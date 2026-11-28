@@ -534,6 +534,25 @@ type CloudflareTunnelListenerStatus struct {
 	ProtectionDomains []CloudflareProtectionDomainStatus `json:"protectionDomains,omitempty"`
 }
 
+// CloudflareTunnelLegacyCarveOutStatus checkpoints an active v0.5.0 wildcard
+// Public carve-out shadow binding across rollout passes until connector convergence
+// commits Applied==Desired. Owned by the gateway field manager.
+type CloudflareTunnelLegacyCarveOutStatus struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Hostname string `json:"hostname"`
+
+	Listener gatewayv1.SectionName `json:"listener"`
+
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ProtectionDomain string `json:"protectionDomain"`
+
+	// +kubebuilder:validation:Minimum=18080
+	// +kubebuilder:validation:Maximum=65535
+	EnvoyPort int32 `json:"envoyPort"`
+}
+
 // CloudflareAUDRevocationLatch records an in-flight Access AUD revocation for
 // one AccessApplication bound to this Tunnel's Gateway.
 type CloudflareAUDRevocationLatch struct {
@@ -600,6 +619,14 @@ type CloudflareTunnelStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	Listeners []CloudflareTunnelListenerStatus `json:"listeners,omitempty"`
+	// LegacyCarveOuts durably checkpoints active v0.5.0 wildcard Public
+	// carve-out shadow bindings across rollout passes until connector
+	// convergence commits ConfigApplied=True and Applied==Desired.
+	// +kubebuilder:validation:MaxItems=256
+	// +listType=map
+	// +listMapKey=listener
+	// +listMapKey=hostname
+	LegacyCarveOuts []CloudflareTunnelLegacyCarveOutStatus `json:"legacyCarveOuts,omitempty"`
 	// AUDRevocationSequence is the monotonic sequence counter used to allocate
 	// revocation latch tokens.
 	// +kubebuilder:validation:Minimum=0

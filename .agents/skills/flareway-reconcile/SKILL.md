@@ -71,7 +71,7 @@ remains set whenever any active private listener falls back to Pod IP.
 
 - **Gateway** (default): the `GatewayReconciler` is the sole writer of the
   remote cloudflared configuration and of `status.configVersion`,
-  `status.hostnames`, `status.listeners`, `ConfigApplied`, and
+  `status.hostnames`, `status.listeners`, `status.legacyCarveOuts`, `ConfigApplied`, and
   `PrivateListenerDegraded`. The tunnel controller never writes those fields
   in Gateway mode. Ownership is UID-bound via `status.gatewayRef` +
   `status.gatewayUid`; every Gateway-side write revalidates the live Gateway
@@ -96,9 +96,13 @@ When `Programmed` stays `False`, work the gate in order — see
    current resource fingerprints through ACKs or matching initial versions. A
    missing active stream or current NACK blocks convergence, while streams for
    terminating Pods are excluded from `nodeIDs` (though during `ShadowOnly`
-   upgrade migrations, live non-completed terminating Pods whose phase is neither
-   `Succeeded` nor `Failed` hold both pre-PUT tunnel writes and `Applied`/shadow
-   retirement).
+   upgrade migrations, active carve-outs are checkpointed in
+   `status.legacyCarveOuts` at PUT time until `ConfigApplied=True` and
+   `configVersion.applied == configVersion.desired > 0` commit (cleared afterward
+   and restored with pre-promotion `applied`/`hostnames`/`listeners` on
+   `errTunnelConvergenceLost` or `errTunnelGateObservation`), and live
+   non-completed terminating Pods whose phase is neither `Succeeded` nor
+   `Failed` hold both pre-PUT tunnel writes and `Applied`/shadow retirement).
 3. DNS: every public listener hostname has exactly one `state: Ready` entry in
    `status.dnsRecords`, matched using canonical normalized DNS hostnames (skipped for
    `dns.mode: External`).

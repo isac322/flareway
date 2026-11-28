@@ -1719,9 +1719,91 @@ func TestEnvoyPublicWildcardLegacyCarveOutWithNewSiblingSpecListener(t *testing.
 		t.Fatalf("with newly declared spec sibling web-public, 18080 app.example.com /health must return 200 OK: %v\n%s", err, containerLogs(containerName))
 	}
 
+	// Simulate post-PUT Reconcile 2 while connector is STILL on v1:
+	// Status.Listeners now includes both "web" and newly persisted sibling "web-public",
+	// ConfigApplied=False/Pending (Desired=2, Applied=1), and Status.LegacyCarveOuts
+	// retains (web, app.example.com) -> web-public:18080. Envoy MUST keep 200 OK on 18080.
+	in.CloudflareTunnel.Status.ConfigVersion = v1alpha1.CloudflareTunnelConfigVersion{Desired: 2, Applied: 1}
+	in.CloudflareTunnel.Status.Conditions = []metav1.Condition{{
+		Type:   v1alpha1.CloudflareTunnelConditionConfigApplied,
+		Status: metav1.ConditionFalse,
+		Reason: "Pending",
+	}}
+	in.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{
+		{
+			Name:     "web",
+			Exposure: v1alpha1.ExposurePublic,
+			ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+				{Name: "web", EnvoyPort: 18080},
+				{Name: newPubDomainName, EnvoyPort: int32(newPubPort)},
+			},
+		},
+		{
+			Name:     "web-public",
+			Exposure: v1alpha1.ExposurePublic,
+			ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+				{Name: "web-public", EnvoyPort: 18081},
+			},
+		},
+	}
+	in.CloudflareTunnel.Status.LegacyCarveOuts = []v1alpha1.CloudflareTunnelLegacyCarveOutStatus{{
+		Hostname:         "app.example.com",
+		Listener:         "web",
+		ProtectionDomain: "web-public",
+		EnvoyPort:        18080,
+	}}
+	gwPostPUT, _ := gatewayapi.Translate(in)
+	hasShadowPostPUT := false
+	for _, d := range gwPostPUT.Domains {
+		if d.ShadowOnly && d.ListenerName == "web" && d.LegacyProtectionDomain == "web-public" && d.EnvoyPort == int32(basePort) {
+			hasShadowPostPUT = true
+			break
+		}
+	}
+	if !hasShadowPostPUT {
+		t.Fatalf("post-PUT Reconcile 2 (connector still v1) must retain ShadowOnly domain for web-public on port %d; domains=%#v", basePort, gwPostPUT.Domains)
+	}
+	snapPostPUT, verPostPUT := buildDockerDynamicSnap(gwPostPUT)
+	if err := srv.SetSnapshot(ctx, gwKey.String(), snapPostPUT); err != nil {
+		t.Fatalf("SetSnapshot post-PUT v1: %v", err)
+	}
+	waitPostPUTCtx, waitPostPUTCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer waitPostPUTCancel()
+	if err := waitForHTTP(waitPostPUTCtx, 200*time.Millisecond, func() (int, string, error) {
+		if err := checkServerAlive(waitPostPUTCancel); err != nil {
+			return 0, "", err
+		}
+		if !srv.IsACKedForNodes(gwKey.String(), verPostPUT, []string{podID}) {
+			return 0, "", fmt.Errorf("waiting for post-PUT v1 ACK")
+		}
+		req, _ := http.NewRequest(http.MethodGet, addr18080+"/health", nil)
+		req.Host = "app.example.com"
+		return doEnvoyRequest(req)
+	}, http.StatusOK); err != nil {
+		t.Fatalf("post-PUT Reconcile 2 (connector still v1) 18080 app.example.com /health must remain 200 OK: %v\n%s", err, containerLogs(containerName))
+	}
+	// Verify worker threads finished applying verPostPUT and still serve 200 OK consistently.
+	for range 3 {
+		time.Sleep(100 * time.Millisecond)
+		req, _ := http.NewRequest(http.MethodGet, addr18080+"/health", nil)
+		req.Host = "app.example.com"
+		if status, body, err := doEnvoyRequest(req); err != nil || status != http.StatusOK {
+			t.Fatalf("post-PUT Reconcile 2 settled 18080 app.example.com /health = (%d, %q, %v), want 200", status, body, err)
+		}
+	}
+
+	in.CloudflareTunnel.Status.ConfigVersion.Applied = 2
+	in.CloudflareTunnel.Status.Conditions[0].Status = metav1.ConditionTrue
+	in.CloudflareTunnel.Status.Conditions[0].Reason = "Applied"
+	in.CloudflareTunnel.Status.LegacyCarveOuts = nil
 	in.CloudflareTunnel.Status.Hostnames[0].ProtectionDomain = newPubDomainName
 	in.CloudflareTunnel.Status.Hostnames[0].AppliedVersion = 2
 	gw2, _ := gatewayapi.Translate(in)
+	for _, d := range gw2.Domains {
+		if d.ShadowOnly {
+			t.Fatalf("post-ACK v2 must not retain ShadowOnly domain %#v", d)
+		}
+	}
 	snap2, ver2 := buildDockerDynamicSnap(gw2)
 	if err := srv.SetSnapshot(ctx, gwKey.String(), snap2); err != nil {
 		t.Fatalf("SetSnapshot v2: %v", err)

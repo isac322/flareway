@@ -449,6 +449,7 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 			v1alpha1.CloudflareTunnelConfigVersion{Desired: 7, Applied: 7, Remote: 7},
 			[]v1alpha1.CloudflareTunnelHostnameStatus{{Hostname: "edge.example.com", ProtectionDomain: "http", Guard: v1alpha1.HostnameGuardUnprotected}},
 			[]v1alpha1.CloudflareTunnelListenerStatus{{Name: "http", Exposure: v1alpha1.ExposurePublic}},
+			nil,
 			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "configuration applied", seedNow),
 		)).To(gomega.Succeed())
 		observed = fixture.live()
@@ -467,7 +468,7 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 		observed = fixture.live()
 		gomega.Expect(gatewayWriter.patchTunnelGatewayStatus(
 			testContext, writerGateway, observed,
-			observed.Status.ConfigVersion, observed.Status.Hostnames, observed.Status.Listeners,
+			observed.Status.ConfigVersion, observed.Status.Hostnames, observed.Status.Listeners, nil,
 			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "Pending", "waiting for cloudflared configuration", falseNow),
 		)).To(gomega.Succeed())
 
@@ -500,6 +501,7 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 			v1alpha1.CloudflareTunnelConfigVersion{Desired: 7, Applied: 7, Remote: 7},
 			[]v1alpha1.CloudflareTunnelHostnameStatus{{Hostname: "edge.example.com", ProtectionDomain: "http", Guard: v1alpha1.HostnameGuardUnprotected}},
 			[]v1alpha1.CloudflareTunnelListenerStatus{{Name: "http", Exposure: v1alpha1.ExposurePublic}},
+			nil,
 			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "configuration applied", seedNow),
 		)).To(gomega.Succeed())
 		observed = fixture.live()
@@ -517,7 +519,7 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 		observed = fixture.live()
 		gomega.Expect(gatewayWriter.patchTunnelGatewayStatus(
 			testContext, writerGateway, observed,
-			observed.Status.ConfigVersion, observed.Status.Hostnames, observed.Status.Listeners,
+			observed.Status.ConfigVersion, observed.Status.Hostnames, observed.Status.Listeners, nil,
 			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "Pending", "waiting for cloudflared configuration", falseNow),
 		)).To(gomega.Succeed())
 		gomega.Expect(fixture.requireCondition(v1alpha1.CloudflareTunnelConditionReady).Status).To(gomega.Equal(metav1.ConditionFalse))

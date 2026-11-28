@@ -831,16 +831,17 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 		if !gateway.ConformanceMode && listener != nil && listener.Exposure == ir.ExposurePublic && isWildcardHostname(listener.Hostname) {
 			if legacyPD, legacyPort, ok := publicPorts.legacyCarveOut(in, base.ListenerName, host.Hostname); ok && legacyPort != publicDomain.EnvoyPort {
 				gateway.Domains = append(gateway.Domains, ir.ProtectionDomain{
-					Name:               legacyPD,
-					ListenerName:       base.ListenerName,
-					Exposure:           ir.ExposurePublic,
-					EnvoyPort:          legacyPort,
-					Protected:          false,
-					AccessApplication:  "",
-					Guard:              ir.GuardUnprotected,
-					StripAccessHeaders: true,
-					ShadowOnly:         true,
-					VirtualHosts:       []ir.VirtualHost{{Name: host.Name + "-public-legacy", Hostname: host.Hostname, Routes: keptPublic}},
+					Name:                   legacyPD,
+					ListenerName:           base.ListenerName,
+					Exposure:               ir.ExposurePublic,
+					EnvoyPort:              legacyPort,
+					Protected:              false,
+					AccessApplication:      "",
+					Guard:                  ir.GuardUnprotected,
+					StripAccessHeaders:     true,
+					ShadowOnly:             true,
+					LegacyProtectionDomain: legacyPD,
+					VirtualHosts:           []ir.VirtualHost{{Name: host.Name + "-public-legacy", Hostname: host.Hostname, Routes: keptPublic}},
 				})
 			}
 		}

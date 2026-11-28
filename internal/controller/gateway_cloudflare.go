@@ -873,7 +873,7 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 		checkpoint.Remote = result.remoteVersion
 		checkpoint.CreatedAt = result.remoteCreatedAt
 		checkpoint.AppliedAt = result.appliedAt
-		if err := r.patchTunnelGatewayData(ctx, gateway, tunnel, checkpoint, tunnel.Status.Hostnames, desiredTunnelListeners(gateway, tunnel)); err != nil {
+		if err := r.patchTunnelGatewayData(ctx, gateway, tunnel, checkpoint, tunnel.Status.Hostnames, desiredTunnelListeners(gateway, tunnel), desiredTunnelLegacyCarveOuts(gateway)); err != nil {
 			return cloudflareConfigResult{}, fmt.Errorf("checkpoint Cloudflare Tunnel configuration version: %w", err)
 		}
 	}
@@ -1139,6 +1139,59 @@ func desiredTunnelHostnames(gateway *ir.Gateway, appliedVersion int64) []v1alpha
 	return result
 }
 
+func desiredTunnelLegacyCarveOuts(gateway *ir.Gateway) []v1alpha1.CloudflareTunnelLegacyCarveOutStatus {
+	if gateway == nil || len(gateway.Domains) == 0 {
+		return nil
+	}
+	type legacyCarveOutKey struct {
+		listener string
+		hostname string
+	}
+	byKey := make(map[legacyCarveOutKey]v1alpha1.CloudflareTunnelLegacyCarveOutStatus)
+	for _, domain := range gateway.Domains {
+		if !domain.ShadowOnly || domain.ListenerName == "" || domain.EnvoyPort <= 0 {
+			continue
+		}
+		pd := domain.LegacyProtectionDomain
+		if pd == "" {
+			pd = domain.Name
+		}
+		if pd == "" {
+			continue
+		}
+		for _, vh := range domain.VirtualHosts {
+			hostname := strings.ToLower(strings.TrimSpace(vh.Hostname))
+			if hostname == "" {
+				continue
+			}
+			key := legacyCarveOutKey{listener: domain.ListenerName, hostname: hostname}
+			if _, exists := byKey[key]; exists {
+				continue
+			}
+			byKey[key] = v1alpha1.CloudflareTunnelLegacyCarveOutStatus{
+				Hostname:         hostname,
+				Listener:         gatewayv1.SectionName(domain.ListenerName),
+				ProtectionDomain: pd,
+				EnvoyPort:        domain.EnvoyPort,
+			}
+		}
+	}
+	if len(byKey) == 0 {
+		return nil
+	}
+	result := make([]v1alpha1.CloudflareTunnelLegacyCarveOutStatus, 0, len(byKey))
+	for _, item := range byKey {
+		result = append(result, item)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Listener != result[j].Listener {
+			return result[i].Listener < result[j].Listener
+		}
+		return result[i].Hostname < result[j].Hostname
+	})
+	return result
+}
+
 type preparedTunnelListenerStatus struct {
 	status          v1alpha1.CloudflareTunnelListenerStatus
 	liveList        []v1alpha1.CloudflareProtectionDomainStatus
@@ -1361,6 +1414,7 @@ const (
 	maxTunnelStatusListeners           = 64
 	maxTunnelListenerProtectionDomains = 256
 	maxTunnelStatusHostnames           = 256
+	maxTunnelStatusLegacyCarveOuts     = 256
 )
 
 func validateDesiredGatewayCloudflareConfig(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) error {
@@ -1424,6 +1478,9 @@ func validateDesiredTunnelStatusLimits(gateway *ir.Gateway, tunnel *v1alpha1.Clo
 	}
 	if hostnames := desiredTunnelHostnames(gateway, 1); len(hostnames) > maxTunnelStatusHostnames {
 		return fmt.Errorf("desired CloudflareTunnel status.hostnames count %d exceeds maximum %d", len(hostnames), maxTunnelStatusHostnames)
+	}
+	if legacy := desiredTunnelLegacyCarveOuts(gateway); len(legacy) > maxTunnelStatusLegacyCarveOuts {
+		return fmt.Errorf("desired CloudflareTunnel status.legacyCarveOuts count %d exceeds maximum %d", len(legacy), maxTunnelStatusLegacyCarveOuts)
 	}
 	return nil
 }
@@ -1523,12 +1580,13 @@ func (r *GatewayReconciler) patchTunnelGatewayStatus(
 	config v1alpha1.CloudflareTunnelConfigVersion,
 	hostnames []v1alpha1.CloudflareTunnelHostnameStatus,
 	listeners []v1alpha1.CloudflareTunnelListenerStatus,
+	legacyCarveOuts []v1alpha1.CloudflareTunnelLegacyCarveOutStatus,
 	conditions ...metav1.Condition,
 ) error {
 	if err := r.patchTunnelGatewayConditions(ctx, gateway, tunnel, metav1.NewTime(r.gatewayNow()), conditions...); err != nil {
 		return err
 	}
-	return r.patchTunnelGatewayData(ctx, gateway, tunnel, config, hostnames, listeners)
+	return r.patchTunnelGatewayData(ctx, gateway, tunnel, config, hostnames, listeners, legacyCarveOuts)
 }
 
 // patchTunnelGatewayConditions commits the authored Gateway-owned condition
@@ -1729,7 +1787,7 @@ func (r *GatewayReconciler) activeDataplaneEnvoyNodeIDs(ctx context.Context, gat
 }
 
 // patchTunnelGatewayData applies the Gateway-owned data fields
-// (configVersion, hostnames, listeners) under the flareway-gateway manager.
+// (configVersion, hostnames, listeners, legacyCarveOuts) under the flareway-gateway manager.
 // The document deliberately omits status.conditions: they are owned by the
 // shared flareway-tunnel-status manager, and every call site must run the
 // conditions stage first so legacy ownership has migrated before this apply —
@@ -1741,8 +1799,9 @@ func (r *GatewayReconciler) patchTunnelGatewayData(
 	config v1alpha1.CloudflareTunnelConfigVersion,
 	hostnames []v1alpha1.CloudflareTunnelHostnameStatus,
 	listeners []v1alpha1.CloudflareTunnelListenerStatus,
+	legacyCarveOuts []v1alpha1.CloudflareTunnelLegacyCarveOutStatus,
 ) error {
-	return r.patchTunnelGatewayDataValidated(ctx, gateway, tunnel, config, hostnames, listeners)
+	return r.patchTunnelGatewayDataValidated(ctx, gateway, tunnel, config, hostnames, listeners, legacyCarveOuts)
 }
 
 func (r *GatewayReconciler) patchTunnelGatewayDataValidated(
@@ -1752,27 +1811,32 @@ func (r *GatewayReconciler) patchTunnelGatewayDataValidated(
 	config v1alpha1.CloudflareTunnelConfigVersion,
 	hostnames []v1alpha1.CloudflareTunnelHostnameStatus,
 	listeners []v1alpha1.CloudflareTunnelListenerStatus,
+	legacyCarveOuts []v1alpha1.CloudflareTunnelLegacyCarveOutStatus,
 	extraValidates ...func(*v1alpha1.CloudflareTunnel) error,
 ) error {
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
 		return errors.New("the Gateway reconciler cannot own Direct-mode CloudflareTunnel status")
 	}
 	statusValue := v1alpha1.CloudflareTunnelStatus{
-		ConfigVersion: config,
-		Hostnames:     hostnames,
-		Listeners:     listeners,
+		ConfigVersion:   config,
+		Hostnames:       hostnames,
+		Listeners:       listeners,
+		LegacyCarveOuts: legacyCarveOuts,
 	}
 	statusMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&statusValue)
 	if err != nil {
 		return fmt.Errorf("convert Gateway-owned CloudflareTunnel status: %w", err)
 	}
-	// Force empty lists into the apply document so removing the last hostname or
-	// listener releases stale status instead of omitting the field.
+	// Force empty lists into the apply document so removing the last hostname,
+	// listener, or legacy carve-out releases stale status instead of omitting the field.
 	if len(hostnames) == 0 {
 		statusMap["hostnames"] = []any{}
 	}
 	if len(listeners) == 0 {
 		statusMap["listeners"] = []any{}
+	}
+	if len(legacyCarveOuts) == 0 {
+		statusMap["legacyCarveOuts"] = []any{}
 	}
 	key := client.ObjectKeyFromObject(tunnel)
 	validate := r.gatewayTunnelConditionGuard(ctx, gateway, tunnel)
@@ -1801,7 +1865,7 @@ func (r *GatewayReconciler) patchTunnelGatewayDataValidated(
 				return err
 			}
 		}
-		if tunnelGatewayDataUnchanged(&live, statusMap, config, hostnames, listeners) {
+		if tunnelGatewayDataUnchanged(&live, statusMap, config, hostnames, listeners, legacyCarveOuts) {
 			return nil
 		}
 		apply := &unstructured.Unstructured{Object: map[string]any{"status": statusMap}}
@@ -1828,13 +1892,15 @@ func tunnelGatewayDataUnchanged(
 	config v1alpha1.CloudflareTunnelConfigVersion,
 	hostnames []v1alpha1.CloudflareTunnelHostnameStatus,
 	listeners []v1alpha1.CloudflareTunnelListenerStatus,
+	legacyCarveOuts []v1alpha1.CloudflareTunnelLegacyCarveOutStatus,
 ) bool {
 	if live == nil {
 		return false
 	}
 	if !tunnelConfigVersionEqual(live.Status.ConfigVersion, config) ||
 		!apiequality.Semantic.DeepEqual(live.Status.Hostnames, hostnames) ||
-		!apiequality.Semantic.DeepEqual(live.Status.Listeners, listeners) {
+		!apiequality.Semantic.DeepEqual(live.Status.Listeners, listeners) ||
+		!apiequality.Semantic.DeepEqual(live.Status.LegacyCarveOuts, legacyCarveOuts) {
 		return false
 	}
 	return gatewayDataOwnershipPresent(live, statusMap)
@@ -1939,6 +2005,21 @@ func fieldsV1CoversStatusMap(statusFields, statusMap map[string]any) bool {
 				return false
 			}
 			if !fieldsV1CoversMapList(ownedList, items, []string{"name"}, map[string][]string{"protectionDomains": {"name"}}) {
+				return false
+			}
+		case "legacyCarveOuts":
+			items, ok := val.([]any)
+			if !ok {
+				return false
+			}
+			if len(items) == 0 {
+				continue
+			}
+			ownedList, ok := statusFields["f:legacyCarveOuts"].(map[string]any)
+			if !ok {
+				return false
+			}
+			if !fieldsV1CoversMapList(ownedList, items, []string{"listener", "hostname"}, nil) {
 				return false
 			}
 		default:

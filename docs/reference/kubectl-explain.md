@@ -13,6 +13,7 @@ kubectl explain cloudflareaccount.spec.grants --api-version=flareway.bhyoo.com/v
 kubectl explain cloudflaretunnel.spec --api-version=flareway.bhyoo.com/v1alpha1
 kubectl explain cloudflaretunnel.status.hostnames --api-version=flareway.bhyoo.com/v1alpha1
 kubectl explain cloudflaretunnel.status.hostnames.accessBinding --api-version=flareway.bhyoo.com/v1alpha1
+kubectl explain cloudflaretunnel.status.legacyCarveOuts --api-version=flareway.bhyoo.com/v1alpha1
 kubectl explain accessapplication.spec --api-version=flareway.bhyoo.com/v1alpha1
 kubectl explain accessstandaloneapplication.spec --api-version=flareway.bhyoo.com/v1alpha1
 kubectl explain accesspolicy.spec --api-version=flareway.bhyoo.com/v1alpha1

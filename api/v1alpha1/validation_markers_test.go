@@ -143,6 +143,14 @@ func TestCloudflareTunnelContractMarkers(t *testing.T) {
 	Clients []CloudflareTunnelClientStatus`,
 		`ManagementToken *CloudflareTunnelManagementTokenRequest`,
 		`ConnectorTokenSecretRef  *corev1.LocalObjectReference`,
+		`+kubebuilder:validation:MaxItems=256
+	// +listType=map
+	// +listMapKey=listener
+	// +listMapKey=hostname
+	LegacyCarveOuts []CloudflareTunnelLegacyCarveOutStatus`,
+		`+kubebuilder:validation:Minimum=18080
+	// +kubebuilder:validation:Maximum=65535
+	EnvoyPort int32`,
 	)
 }
 

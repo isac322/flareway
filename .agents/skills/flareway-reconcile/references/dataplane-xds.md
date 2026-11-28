@@ -110,11 +110,16 @@ Its checks run in order:
    `Succeeded` nor `Failed`) both block the pre-PUT Cloudflare write (alongside
    un-ACKed active Envoy Pods, while an empty/terminal-only initial fleet still
    writes) and append `pod.Name+"(terminating)"` to `lagging` to hold `Applied`
-   promotion. Both `patchTunnelGatewayDataValidated` and
-   `patchTunnelGatewayConditionsValidated` run `gatewayPromotionGuard`; on
-   `errTunnelConvergenceLost`, `ConfigApplied=False`/`Pending` demotes first and
-   pre-promotion `applied`, `hostnames`, and `listeners` are withheld/restored
-   (preserving `desired`/`desiredHash`). A Pod with no IP, a failed probe, or a
+   promotion. Active `ShadowOnly` upgrade carve-outs are checkpointed in
+   `status.legacyCarveOuts` at PUT time, kept through Step A (`patchTunnelGatewayDataValidated`),
+   and cleared in Step C only after Step B (`patchTunnelGatewayConditionsValidated`)
+   commits `ConfigApplied=True` (so `tunnelPromotionCommitted` treats `legacyCarveOuts`
+   as active whenever `ConfigApplied != True` or `applied != desired`, even across
+   a newly persisted sibling listener or crashed rollback). On either
+   `errTunnelConvergenceLost` or `errTunnelGateObservation` during Step B,
+   `ConfigApplied=False` (`Pending` or `GateError`) demotes first and
+   pre-promotion `applied`, `hostnames`, and `listeners` (plus `legacyCarveOuts`)
+   are restored (preserving `desired`/`desiredHash`). A Pod with no IP, a failed probe, or a
    stale version is listed by name in the gate message.
 4. `Snapshots.IsACKedForNodes(gatewayKey, snapshotVersion, nodeIDs)` — the per-Pod
    Envoy ACK gate across active dataplane Pods, annotated with

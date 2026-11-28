@@ -602,6 +602,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				config,
 				tunnel.Status.Hostnames,
 				desiredTunnelListeners(compiled, tunnel),
+				desiredTunnelLegacyCarveOuts(compiled),
 				gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, reason, message, now),
 				privateListenerCondition(compiled, privateState, now),
 				driftCondition,
@@ -729,7 +730,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		prePromotionConfig := config
 		prePromotionHostnames := tunnel.Status.Hostnames
+		prePromotionListeners := tunnel.Status.Listeners
+		prePromotionLegacyCarveOuts := tunnel.Status.LegacyCarveOuts
 		desiredListeners := desiredTunnelListeners(compiled, tunnel)
+		desiredLegacyCarveOuts := desiredTunnelLegacyCarveOuts(compiled)
 		if ready || denySnapshotApplied {
 			config.Applied = cloudflareResult.version
 			hostnames = desiredTunnelHostnames(compiled, cloudflareResult.version)
@@ -781,7 +785,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 							privateListenerCondition(compiled, privateState, now),
 							driftCondition,
 						}
-						if demoteErr := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, prePromotionConfig, prePromotionHostnames, desiredListeners, demoteConditions...); demoteErr != nil {
+						if demoteErr := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, prePromotionConfig, prePromotionHostnames, prePromotionListeners, desiredLegacyCarveOuts, demoteConditions...); demoteErr != nil {
 							return false, fmt.Errorf("%w (restoring pre-promotion Tunnel status also failed: %v)", err, demoteErr)
 						}
 						config = prePromotionConfig
@@ -793,7 +797,17 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					r.setCloudflareProgrammedStatus(&statuses.Gateway, &gateway, false, err.Error(), nil)
 					return true, nil
 				case errors.Is(err, errTunnelGateObservation):
-					if demoteErr := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "GateError", "Cloudflare programming gate observation failed; see controller logs"); demoteErr != nil {
+					if restorePrePromotionData && shadowMigration {
+						demoteConditions := []metav1.Condition{
+							gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "GateError", "Cloudflare programming gate observation failed; see controller logs", metav1.NewTime(r.gatewayNow())),
+							privateListenerCondition(compiled, privateState, now),
+							driftCondition,
+						}
+						if demoteErr := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, prePromotionConfig, prePromotionHostnames, prePromotionListeners, desiredLegacyCarveOuts, demoteConditions...); demoteErr != nil {
+							return false, fmt.Errorf("%w (restoring pre-promotion Tunnel status also failed: %v)", err, demoteErr)
+						}
+						config = prePromotionConfig
+					} else if demoteErr := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "GateError", "Cloudflare programming gate observation failed; see controller logs"); demoteErr != nil {
 						return false, fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", err, demoteErr)
 					}
 					return false, err
@@ -808,7 +822,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if shadowMigration {
 				dataExtra = append(dataExtra, promotionGuard)
 			}
-			if err := r.patchTunnelGatewayDataValidated(ctx, compiled, tunnel, config, hostnames, desiredListeners, dataExtra...); err != nil {
+			if err := r.patchTunnelGatewayDataValidated(ctx, compiled, tunnel, config, hostnames, desiredListeners, desiredLegacyCarveOuts, dataExtra...); err != nil {
 				lost, handleErr := handlePromotionErr(err, false)
 				if handleErr != nil {
 					return ctrl.Result{}, handleErr
@@ -820,10 +834,14 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					return ctrl.Result{}, handleErr
 				}
 				pending = lost
+			} else if len(desiredLegacyCarveOuts) > 0 || len(prePromotionLegacyCarveOuts) > 0 {
+				if err := r.patchTunnelGatewayData(ctx, compiled, tunnel, config, hostnames, desiredListeners, nil); err != nil {
+					return ctrl.Result{}, err
+				}
 			}
 		} else {
 			// Demotion commits before the data apply.
-			if err := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, config, hostnames, desiredListeners, conditions...); err != nil {
+			if err := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, config, hostnames, desiredListeners, desiredLegacyCarveOuts, conditions...); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -1616,7 +1634,7 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocation(
 					privateListenerCondition(compiled, privateState, now),
 					driftCondition,
 				}
-				if err := r.patchTunnelGatewayStatus(ctx, compiled, currentTunnel, config, currentTunnel.Status.Hostnames, listeners, conditions...); err != nil {
+				if err := r.patchTunnelGatewayStatus(ctx, compiled, currentTunnel, config, currentTunnel.Status.Hostnames, listeners, currentTunnel.Status.LegacyCarveOuts, conditions...); err != nil {
 					return 0, err
 				}
 			}
@@ -1635,7 +1653,7 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocation(
 		privateListenerCondition(compiled, privateState, now),
 		driftCondition,
 	}
-	if err := r.patchTunnelGatewayStatus(ctx, compiled, currentTunnel, config, hostnames, listeners, conditions...); err != nil {
+	if err := r.patchTunnelGatewayStatus(ctx, compiled, currentTunnel, config, hostnames, listeners, nil, conditions...); err != nil {
 		return 0, err
 	}
 	return requeueAfter, nil

@@ -159,10 +159,14 @@ func translate(in Inputs, holds *accessRevocationHolds) (*ir.Gateway, Statuses) 
 
 	out.PublicPortSpec = buildPublicPortSpec(in, holds.reservedPorts())
 	var persistedListeners []v1alpha1.CloudflareTunnelListenerStatus
+	var persistedLegacyCarveOuts []v1alpha1.CloudflareTunnelLegacyCarveOutStatus
 	if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.DeletedAt == nil {
 		persistedListeners = in.CloudflareTunnel.Status.Listeners
+		if !tunnelPromotionCommitted(in.CloudflareTunnel) {
+			persistedLegacyCarveOuts = in.CloudflareTunnel.Status.LegacyCarveOuts
+		}
 	}
-	publicPorts := newPublicEnvoyPortsFromProjected(out.PublicPortSpec, conformanceMode, persistedListeners)
+	publicPorts := newPublicEnvoyPortsFromProjected(out.PublicPortSpec, conformanceMode, persistedListeners, persistedLegacyCarveOuts...)
 	publicPorts.allocs = &out.PublicPortSpec.Allocations
 	listeners, gatewayReason, gatewayMessage := translateListeners(in, out, publicPorts)
 	topLevelReason, topLevelMessage, globalInvalid := ValidateTopLevelGateway(in.Gateway)

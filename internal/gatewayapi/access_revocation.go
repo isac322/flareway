@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -449,16 +450,29 @@ func buildPublicPortSpec(in Inputs, reserved map[int32]struct{}) *ir.PublicPortS
 	return spec
 }
 
+func tunnelPromotionCommitted(tunnel *v1alpha1.CloudflareTunnel) bool {
+	if tunnel == nil || tunnel.Status.DeletedAt != nil {
+		return false
+	}
+	return tunnel.Status.ConfigVersion.Desired > 0 &&
+		tunnel.Status.ConfigVersion.Applied == tunnel.Status.ConfigVersion.Desired &&
+		meta.IsStatusConditionTrue(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+}
+
 func newPublicEnvoyPorts(in Inputs, reserved map[int32]struct{}, conformance bool) *publicEnvoyPorts {
 	spec := buildPublicPortSpec(in, reserved)
 	var persisted []v1alpha1.CloudflareTunnelListenerStatus
+	var legacyCarveOuts []v1alpha1.CloudflareTunnelLegacyCarveOutStatus
 	if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.DeletedAt == nil {
 		persisted = in.CloudflareTunnel.Status.Listeners
+		if !tunnelPromotionCommitted(in.CloudflareTunnel) {
+			legacyCarveOuts = in.CloudflareTunnel.Status.LegacyCarveOuts
+		}
 	}
-	return newPublicEnvoyPortsFromProjected(spec, conformance, persisted)
+	return newPublicEnvoyPortsFromProjected(spec, conformance, persisted, legacyCarveOuts...)
 }
 
-func newPublicEnvoyPortsFromProjected(spec *ir.PublicPortSpec, conformance bool, projected []v1alpha1.CloudflareTunnelListenerStatus) *publicEnvoyPorts {
+func newPublicEnvoyPortsFromProjected(spec *ir.PublicPortSpec, conformance bool, projected []v1alpha1.CloudflareTunnelListenerStatus, legacyCarveOuts ...v1alpha1.CloudflareTunnelLegacyCarveOutStatus) *publicEnvoyPorts {
 	holdCount := 0
 	if spec != nil {
 		holdCount = len(spec.HoldReservedPorts)
@@ -501,63 +515,86 @@ func newPublicEnvoyPortsFromProjected(spec *ir.PublicPortSpec, conformance bool,
 			liveExactPublic[listener.Name] = struct{}{}
 		}
 	}
-	if !spec.HasPersistedListeners || len(projected) == 0 {
-		return ports
-	}
-	ports.hasPersistedListeners = true
-	// Pass 1 claims literal base entries (pd.Name == listenerName) ahead of any
-	// derived/non-base entries so legacy status listing e.g. "web-public" before
-	// "web" on the same port never starves stickyBase["web"].
-	for _, wantBase := range []bool{true, false} {
-		for _, ls := range projected {
-			if ls.Exposure == v1alpha1.ExposurePrivate {
-				continue
-			}
-			listenerName := string(ls.Name)
-			if _, live := livePublic[listenerName]; !live {
-				continue
-			}
-			for _, pd := range ls.ProtectionDomains {
-				isBase := pd.Name == listenerName
-				if isBase != wantBase {
+	if spec.HasPersistedListeners && len(projected) > 0 {
+		ports.hasPersistedListeners = true
+		// Pass 1 claims literal base entries (pd.Name == listenerName) ahead of any
+		// derived/non-base entries so legacy status listing e.g. "web-public" before
+		// "web" on the same port never starves stickyBase["web"].
+		for _, wantBase := range []bool{true, false} {
+			for _, ls := range projected {
+				if ls.Exposure == v1alpha1.ExposurePrivate {
 					continue
 				}
-				port := pd.EnvoyPort
-				if port < publicPortMin || port > publicPortMax {
+				listenerName := string(ls.Name)
+				if _, live := livePublic[listenerName]; !live {
 					continue
 				}
-				if _, blocked := ports.reserved[port]; blocked {
-					continue
-				}
-				if !isBase {
-					if _, wildcard := liveWildcardPublic[listenerName]; wildcard &&
-						(pd.Name == listenerName+"-public" || pd.Name == listenerName+"-public-"+disambiguateListenerHash(listenerName)) {
-						if _, claimed := ports.preClaimed[port]; !claimed || ports.stickyBase[listenerName] == port {
-							if _, exists := ports.legacyCarveOutPort[listenerName+"\x00"+pd.Name]; !exists {
-								ports.legacyCarveOutPort[listenerName+"\x00"+pd.Name] = port
+				for _, pd := range ls.ProtectionDomains {
+					isBase := pd.Name == listenerName
+					if isBase != wantBase {
+						continue
+					}
+					port := pd.EnvoyPort
+					if port < publicPortMin || port > publicPortMax {
+						continue
+					}
+					if _, blocked := ports.reserved[port]; blocked {
+						continue
+					}
+					if !isBase {
+						if _, wildcard := liveWildcardPublic[listenerName]; wildcard &&
+							(pd.Name == listenerName+"-public" || pd.Name == listenerName+"-public-"+disambiguateListenerHash(listenerName)) {
+							if _, claimed := ports.preClaimed[port]; !claimed || ports.stickyBase[listenerName] == port {
+								if _, exists := ports.legacyCarveOutPort[listenerName+"\x00"+pd.Name]; !exists {
+									ports.legacyCarveOutPort[listenerName+"\x00"+pd.Name] = port
+								}
 							}
 						}
 					}
-				}
-				if _, claimed := ports.preClaimed[port]; claimed {
-					continue
-				}
-				ports.preClaimed[port] = struct{}{}
-				ports.stickyDomain[listenerName+"\x00"+pd.Name] = port
-				if isBase {
-					if _, exists := ports.stickyBase[listenerName]; !exists {
-						ports.stickyBase[listenerName] = port
+					if _, claimed := ports.preClaimed[port]; claimed {
+						continue
 					}
-				} else if _, exact := liveExactPublic[listenerName]; exact &&
-					(pd.Name == listenerName+"-public" || pd.Name == listenerName+"-public-"+disambiguateListenerHash(listenerName)) {
-					// Record the -public carve-out port as a fallback for exact Public
-					// listeners so removing the last AccessApplication restores the base
-					// domain onto its previously served Envoy port without shifting.
-					if _, exists := ports.stickyBaseFallback[listenerName]; !exists {
-						ports.stickyBaseFallback[listenerName] = port
+					ports.preClaimed[port] = struct{}{}
+					ports.stickyDomain[listenerName+"\x00"+pd.Name] = port
+					if isBase {
+						if _, exists := ports.stickyBase[listenerName]; !exists {
+							ports.stickyBase[listenerName] = port
+						}
+					} else if _, exact := liveExactPublic[listenerName]; exact &&
+						(pd.Name == listenerName+"-public" || pd.Name == listenerName+"-public-"+disambiguateListenerHash(listenerName)) {
+						// Record the -public carve-out port as a fallback for exact Public
+						// listeners so removing the last AccessApplication restores the base
+						// domain onto its previously served Envoy port without shifting.
+						if _, exists := ports.stickyBaseFallback[listenerName]; !exists {
+							ports.stickyBaseFallback[listenerName] = port
+						}
 					}
 				}
 			}
+		}
+	}
+	for _, c := range legacyCarveOuts {
+		listenerName := string(c.Listener)
+		if _, wildcard := liveWildcardPublic[listenerName]; !wildcard {
+			continue
+		}
+		plainPD := listenerName + "-public"
+		disambigPD := plainPD + "-" + disambiguateListenerHash(listenerName)
+		if c.ProtectionDomain != plainPD && c.ProtectionDomain != disambigPD {
+			continue
+		}
+		port := c.EnvoyPort
+		if port < publicPortMin || port > publicPortMax {
+			continue
+		}
+		if _, blocked := ports.reserved[port]; blocked {
+			continue
+		}
+		if _, claimed := ports.preClaimed[port]; !claimed || ports.stickyBase[listenerName] == port {
+			if _, exists := ports.legacyCarveOutPort[listenerName+"\x00"+c.ProtectionDomain]; !exists {
+				ports.legacyCarveOutPort[listenerName+"\x00"+c.ProtectionDomain] = port
+			}
+			ports.preClaimed[port] = struct{}{}
 		}
 	}
 	return ports
@@ -708,6 +745,41 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 	}
 	plainPD := listenerName + "-public"
 	disambigPD := plainPD + "-" + disambiguateListenerHash(listenerName)
+	type candidateMatch struct {
+		pd   string
+		port int32
+	}
+	if !tunnelPromotionCommitted(in.CloudflareTunnel) && len(in.CloudflareTunnel.Status.LegacyCarveOuts) > 0 {
+		matchedDurable := false
+		durableCandidates := make([]candidateMatch, 0, 1)
+		durableSeen := make(map[candidateMatch]struct{}, 1)
+		for _, c := range in.CloudflareTunnel.Status.LegacyCarveOuts {
+			if string(c.Listener) != listenerName || !strings.EqualFold(c.Hostname, hostname) {
+				continue
+			}
+			matchedDurable = true
+			if c.ProtectionDomain != plainPD && c.ProtectionDomain != disambigPD {
+				continue
+			}
+			if c.EnvoyPort < publicPortMin || c.EnvoyPort > publicPortMax {
+				continue
+			}
+			if _, blocked := ports.reserved[c.EnvoyPort]; blocked {
+				continue
+			}
+			match := candidateMatch{pd: c.ProtectionDomain, port: c.EnvoyPort}
+			if _, dup := durableSeen[match]; !dup {
+				durableSeen[match] = struct{}{}
+				durableCandidates = append(durableCandidates, match)
+			}
+		}
+		if matchedDurable {
+			if len(durableCandidates) != 1 {
+				return "", 0, false
+			}
+			return durableCandidates[0].pd, durableCandidates[0].port, true
+		}
+	}
 	persistedSiblingUsesPD := func(pdName string) bool {
 		for _, ls := range in.CloudflareTunnel.Status.Listeners {
 			if string(ls.Name) == listenerName {
@@ -741,10 +813,6 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 	disambigPDTaken := persistedSiblingUsesPD(disambigPD)
 	hasLegacyCarveOut := persistedListenerHasLegacyCarveOut(listenerName)
 
-	type candidateMatch struct {
-		pd   string
-		port int32
-	}
 	var candidates []candidateMatch
 	seen := make(map[candidateMatch]struct{}, 2)
 	for _, hs := range in.CloudflareTunnel.Status.Hostnames {

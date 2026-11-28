@@ -1738,4 +1738,125 @@ func TestLegacyCarveOutIgnoresSiblingLiteralPublicName(t *testing.T) {
 			t.Fatalf("legacyCarveOut accepted ambiguous dual matches: pd=%q port=%d", pd, port)
 		}
 	})
+
+	t.Run("post-PUT Reconcile 2 with persisted sibling web-public keeps ShadowOnly via Status.LegacyCarveOuts in Case A and Case B", func(t *testing.T) {
+		for _, caseB := range []bool{false, true} {
+			name := "caseA"
+			if caseB {
+				name = "caseB"
+			}
+			t.Run(name, func(t *testing.T) {
+				in := accessInputs(true)
+				in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+				in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+				in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+					{Name: "web", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+					{Name: "web-public", Hostname: new(gatewayv1.Hostname("new-sibling.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+				}
+				in.HTTPRoutes = []gatewayv1.HTTPRoute{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "route-app", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+						Spec: gatewayv1.HTTPRouteSpec{
+							CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("web"))}}},
+							Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+							Rules: []gatewayv1.HTTPRouteRule{
+								namedRouteRule("admin", "/admin", "backend"),
+								namedRouteRule("health", "/health", "backend"),
+							},
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "route-sibling", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+						Spec: gatewayv1.HTTPRouteSpec{
+							CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("web-public"))}}},
+							Hostnames:       []gatewayv1.Hostname{"new-sibling.example.com"},
+							Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("root", "/", "backend")},
+						},
+					},
+				}
+				if !caseB {
+					in.HTTPRoutes = append(in.HTTPRoutes, gatewayv1.HTTPRoute{
+						ObjectMeta: metav1.ObjectMeta{Name: "route-base", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(3, 0))},
+						Spec: gatewayv1.HTTPRouteSpec{
+							CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("web"))}}},
+							Hostnames:       []gatewayv1.Hostname{"other.example.com"},
+							Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("root", "/", "backend")},
+						},
+					})
+				}
+				in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("admin-app", "HTTPRoute", "route-app", "admin")}
+				in.AUDSecrets = map[types.NamespacedName]AUDSecret{{Namespace: "default", Name: "admin-app"}: {AUD: "aud-1", ApplicationID: "id-1", Ready: true}}
+
+				// Post-PUT Reconcile 2 state: Desired=2, Applied=1, ConfigApplied=False/Pending,
+				// Status.Listeners now includes both "web" and newly persisted sibling "web-public",
+				// while Status.LegacyCarveOuts durably checkpoints (web, app.example.com) -> web-public:18080.
+				in.CloudflareTunnel.Status.ConfigVersion = v1alpha1.CloudflareTunnelConfigVersion{Desired: 2, Applied: 1}
+				in.CloudflareTunnel.Status.Conditions = []metav1.Condition{{
+					Type:   v1alpha1.CloudflareTunnelConditionConfigApplied,
+					Status: metav1.ConditionFalse,
+					Reason: "Pending",
+				}}
+				in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{
+					{Hostname: "app.example.com", ProtectionDomain: "web-public", Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+				}
+				webPDs := []v1alpha1.CloudflareProtectionDomainStatus{
+					{Name: "web-public-ba7765d5", EnvoyPort: 54598},
+				}
+				if caseB {
+					webPDs = append(webPDs, v1alpha1.CloudflareProtectionDomainStatus{Name: disambigPD, EnvoyPort: 18080})
+				} else {
+					webPDs = append([]v1alpha1.CloudflareProtectionDomainStatus{{Name: "web", EnvoyPort: 18080}}, webPDs...)
+				}
+				in.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{
+					{Name: "web", Exposure: v1alpha1.ExposurePublic, ProtectionDomains: webPDs},
+					{
+						Name:     "web-public",
+						Exposure: v1alpha1.ExposurePublic,
+						ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+							{Name: "web-public", EnvoyPort: 18081},
+						},
+					},
+				}
+				in.CloudflareTunnel.Status.LegacyCarveOuts = []v1alpha1.CloudflareTunnelLegacyCarveOutStatus{{
+					Hostname:         "app.example.com",
+					Listener:         "web",
+					ProtectionDomain: "web-public",
+					EnvoyPort:        18080,
+				}}
+
+				gw, _ := Translate(in)
+				var shadow *ir.ProtectionDomain
+				var siblingPort int32
+				for idx := range gw.Domains {
+					d := &gw.Domains[idx]
+					if d.ListenerName == "web" && d.ShadowOnly {
+						shadow = d
+					}
+					if d.ListenerName == "web-public" && d.Name == "web-public" {
+						siblingPort = d.EnvoyPort
+					}
+				}
+				if shadow == nil || shadow.EnvoyPort != 18080 || shadow.Name != disambigPD {
+					t.Fatalf("%s post-PUT Reconcile 2 expected ShadowOnly on 18080 (name=%q), got shadow=%#v", name, disambigPD, shadow)
+				}
+				if siblingPort == 0 || siblingPort == 18080 {
+					t.Fatalf("%s expected sibling web-public on distinct port != 18080, got %d", name, siblingPort)
+				}
+
+				// Once promotion commits (ConfigApplied=True && Applied==Desired>0),
+				// stale LegacyCarveOuts must be ignored even if Status.LegacyCarveOuts has an entry.
+				in.CloudflareTunnel.Status.ConfigVersion.Applied = 2
+				in.CloudflareTunnel.Status.Conditions[0].Status = metav1.ConditionTrue
+				in.CloudflareTunnel.Status.Conditions[0].Reason = "Applied"
+				in.CloudflareTunnel.Status.Hostnames[0].ProtectionDomain = "web-public-ba7765d5"
+				in.CloudflareTunnel.Status.Hostnames[0].AppliedVersion = 2
+				gwCommitted, _ := Translate(in)
+				for _, d := range gwCommitted.Domains {
+					if d.ListenerName == "web" && d.ShadowOnly {
+						t.Fatalf("%s committed tunnel must ignore stale LegacyCarveOuts, got ShadowOnly=%#v", name, d)
+					}
+				}
+			})
+		}
+	})
 }

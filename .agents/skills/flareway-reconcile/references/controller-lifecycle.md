@@ -54,7 +54,7 @@ assuming a field is stale:
 | Field manager | Owns |
 |---|---|
 | `flareway-tunnel` (tunnel reconciler) | `tunnelId`, `accountId`, `name`, `tunnelType`, `configSource`, `connectorState`, timestamps, `ownershipVerified`, `observedGeneration`, token Secret refs, `clients`, `addresses`, `dnsRecords`, `gatewayRef`/`gatewayUid`, `orphanedTunnelId`, conditions `Accepted`/`TunnelReady`/`DNSReady`/`Ready`/`CleanupBlocked`/`Conflict` (+ `ConfigApplied` in Direct mode only) |
-| `flareway-gateway` (Gateway reconciler) | `configVersion.desired`/`desiredHash`/`applied`, `hostnames`, `listeners`, conditions `ConfigApplied` and `PrivateListenerDegraded` in Gateway mode |
+| `flareway-gateway` (Gateway reconciler) | `configVersion.desired`/`desiredHash`/`applied`, `hostnames`, `listeners`, `legacyCarveOuts`, conditions `ConfigApplied` and `PrivateListenerDegraded` in Gateway mode |
 
 In Gateway mode the tunnel reconciler still writes `configVersion.remote`
 and `createdAt` (observed remote version) but strips the gateway-owned keys

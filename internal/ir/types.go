@@ -275,9 +275,10 @@ type ProtectionDomain struct {
 	// ShadowOnly marks an upgrade-transition Envoy protection domain preserved
 	// temporarily on a legacy port until cloudflared connectors acknowledge the
 	// replacement dedicated port; omitted from cloudflared ingress and status.hostnames.
-	ShadowOnly   bool          `json:"shadowOnly,omitempty"`
-	IngressPaths []PathMatch   `json:"ingressPaths,omitempty"`
-	VirtualHosts []VirtualHost `json:"virtualHosts,omitempty"`
+	ShadowOnly             bool          `json:"shadowOnly,omitempty"`
+	LegacyProtectionDomain string        `json:"legacyProtectionDomain,omitempty"`
+	IngressPaths           []PathMatch   `json:"ingressPaths,omitempty"`
+	VirtualHosts           []VirtualHost `json:"virtualHosts,omitempty"`
 }
 
 // AccessGuard describes Cloudflare Access JWT enforcement for a domain.

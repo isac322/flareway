@@ -91,7 +91,7 @@ func TestGatewayCloudflareRefusesDirectTunnelOwnership(t *testing.T) {
 	if _, err := reconciler.reconcileCloudflaredConfiguration(context.Background(), &ir.Gateway{}, tunnel, &v1alpha1.CloudflareAccount{}); err == nil {
 		t.Fatal("Gateway configuration writer accepted a Direct-mode tunnel")
 	}
-	if err := reconciler.patchTunnelGatewayStatus(context.Background(), nil, tunnel, v1alpha1.CloudflareTunnelConfigVersion{}, nil, nil); err == nil {
+	if err := reconciler.patchTunnelGatewayStatus(context.Background(), nil, tunnel, v1alpha1.CloudflareTunnelConfigVersion{}, nil, nil, nil); err == nil {
 		t.Fatal("Gateway status writer accepted a Direct-mode tunnel")
 	}
 }
@@ -321,7 +321,7 @@ func TestGatewayCloudflareRejectsRemotelyDeletedTunnel(t *testing.T) {
 	if _, err := reconciler.reconcileCloudflaredConfiguration(context.Background(), compiled, selectedTunnel, account); err == nil {
 		t.Fatal("soft-deleted Tunnel authorized Cloudflare configuration")
 	}
-	if err := reconciler.patchTunnelGatewayStatus(context.Background(), compiled, selectedTunnel, v1alpha1.CloudflareTunnelConfigVersion{Desired: 9}, nil, nil); err == nil {
+	if err := reconciler.patchTunnelGatewayStatus(context.Background(), compiled, selectedTunnel, v1alpha1.CloudflareTunnelConfigVersion{Desired: 9}, nil, nil, nil); err == nil {
 		t.Fatal("soft-deleted Tunnel authorized Gateway-owned Tunnel status")
 	}
 	var observedTunnel v1alpha1.CloudflareTunnel

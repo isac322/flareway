@@ -128,6 +128,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 				v1alpha1.CloudflareTunnelConfigVersion{Desired: 3, DesiredHash: "hash"},
 				[]v1alpha1.CloudflareTunnelHostnameStatus{{Hostname: "edge.example.com", ProtectionDomain: "http", Guard: v1alpha1.HostnameGuardBlocked}},
 				[]v1alpha1.CloudflareTunnelListenerStatus{{Name: "http", Exposure: v1alpha1.ExposurePublic}},
+				nil,
 				gatewayTunnelCondition(&freshObserved, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "Pending", "waiting for probes", metav1.Now()),
 			)
 			if err != nil && !apierrors.IsConflict(err) {
@@ -155,6 +156,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 				writerGateway,
 				&freshObserved,
 				freshObserved.Status.ConfigVersion,
+				nil,
 				nil,
 				nil,
 				gatewayTunnelCondition(&freshObserved, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "applied", metav1.Now()),

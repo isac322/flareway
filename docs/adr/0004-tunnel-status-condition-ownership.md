@@ -6,7 +6,7 @@
 
 ## Context
 
-Two reconcilers write `CloudflareTunnel` status with server-side apply (SSA). The tunnel reconciler owns the remote tunnel data (`tunnelId`, `dnsRecords`, `clients`, `addresses`, and the identity fields) under the `flareway-tunnel` field manager. In Gateway configuration mode, the Gateway reconciler owns `configVersion`, `hostnames`, and `listeners` under `flareway-gateway`. Both reconcilers also author conditions: the Gateway reconciler reports `ConfigApplied`, and the tunnel reconciler reports `TunnelReady`, `DNSReady`, and the aggregate `Ready`.
+Two reconcilers write `CloudflareTunnel` status with server-side apply (SSA). The tunnel reconciler owns the remote tunnel data (`tunnelId`, `dnsRecords`, `clients`, `addresses`, and the identity fields) under the `flareway-tunnel` field manager. In Gateway configuration mode, the Gateway reconciler owns `configVersion`, `hostnames`, `listeners`, and `legacyCarveOuts` under `flareway-gateway`. Both reconcilers also author conditions: the Gateway reconciler reports `ConfigApplied`, and the tunnel reconciler reports `TunnelReady`, `DNSReady`, and the aggregate `Ready`.
 
 `Ready` is a function of `TunnelReady`, `ConfigApplied`, and `DNSReady`. If the two writers each committed their own conditions from their own snapshots, independent commits could expose a `Ready` value inconsistent with its inputs, restore an obsolete transition timestamp, and generate unnecessary watch events (issue #92): a mid-pass `ConfigApplied=False` could reach consumers such as `kubectl wait` and GitOps health checks, a restored `True` could move `lastTransitionTime` backwards, and a `Ready` derived from a stale snapshot could persist alongside `ConfigApplied=False`. Every condition write would also bump `resourceVersion` and wake both reconcilers through their tunnel watches, so a transient `False` would feed its own churn.
 
@@ -22,7 +22,7 @@ All Flareway condition types on `CloudflareTunnel` are owned by one shared SSA f
 |---|---|
 | `flareway-tunnel-status` | `Accepted`, `TunnelReady`, `ConfigApplied`, `DNSReady`, `PrivateListenerDegraded`, `Ready`, `CleanupBlocked`, `Conflict`, `DriftDetected` |
 | `flareway-tunnel` | Tunnel-owned data: remote identity, `dnsRecords`, `clients`, `addresses` |
-| `flareway-gateway` | `configVersion`, `hostnames`, `listeners` (Gateway mode only) |
+| `flareway-gateway` | `configVersion`, `hostnames`, `listeners`, `legacyCarveOuts` (Gateway mode only) |
 
 Data applies omit `status.conditions`. `status.conditions` is a `+listType=map` list keyed by `type`, so an entry missing from an apply document stays untouched and unowned. The shared manager never places a non-Flareway condition type in its document, and external conditions keep their owners.
 
@@ -54,7 +54,7 @@ Promotions wait for their evidence. A `True` value for `Ready` or one of its inp
 
 - The tunnel reconciler's `patchOwnedStatus` commits conditions with promotions withheld, applies its data, then commits the withheld promotions.
 - A Gateway demotion uses `patchTunnelGatewayStatus`: conditions first, then data.
-- A Gateway promotion runs a conditions commit with no deltas (ownership claim and clamp), applies the data, then commits `ConfigApplied=True` through `patchTunnelGatewayConditionsValidated` with the promotion guard.
+- A Gateway promotion runs a conditions commit with no deltas (ownership claim and clamp), applies the data (keeping `legacyCarveOuts` while `ShadowOnly` upgrade carve-outs are active), commits `ConfigApplied=True` through `patchTunnelGatewayConditionsValidated` with the promotion guard, and—when `legacyCarveOuts` was populated—runs a follow-up `patchTunnelGatewayData` apply to clear `legacyCarveOuts` once `ConfigApplied=True` is durable.
 
 ### Writer guards
 
@@ -68,7 +68,7 @@ The Gateway reconciler re-runs `gatewayTunnelConditionGuard` against the fresh t
 
 Managed DNS and private routing readiness are independent of this `ConfigApplied` checkpoint. Gateway `Programmed` still requires every listener's prerequisites. Public listeners require exactly one managed DNS record with `state: Ready` per canonical normalized DNS hostname; missing, empty, unknown, duplicate, or conflicted entries remain unready. Private listeners use their own VNet, HostnameRoute, and origin-JWT TLS-decryption contract. Missing prerequisites block the affected listener before publication without delaying another listener's applied checkpoint. Account ownership and DeviceSettings remain shared private prerequisites. Tunnel `Ready` retains its documented three-condition formula, so Gateway/listener `Programmed` carries private routing availability. See [Applied hostname status and Access transitions](../reference/api.md#applied-hostname-status-and-access-transitions).
 
-The xDS snapshot identity is a string and the Cloudflare configuration version is an int64. They are never compared with each other. If convergence evidence is lost between the gate and the commit, the pass demotes `ConfigApplied` and reports the Gateway pending. A provenance mismatch aborts without demoting, so a pass never writes to another owner's or another generation's object.
+The xDS snapshot identity is a string and the Cloudflare configuration version is an int64. They are never compared with each other. If convergence evidence is lost or gate observation fails between the gate and the commit, the pass demotes `ConfigApplied` (`Pending` or `GateError`) and (for active `ShadowOnly` upgrade migrations) restores pre-promotion `configVersion.applied`, `hostnames`, `listeners`, and `legacyCarveOuts` (keeping `desired`/`desiredHash`). A provenance mismatch aborts without demoting, so a pass never writes to another owner's or another generation's object.
 
 The tunnel reconciler has no ownership guard because it is the authority that sets `ownershipVerified`, `gatewayRef`, and `deletedAt`. Gating on those fields would block provisioning, ObserveOnly, conflict, and teardown writes.
 
@@ -78,7 +78,7 @@ The Gateway reconciler writes `ConfigApplied=False` before the data-plane conver
 
 ### Invalidation around the configuration push
 
-`reconcileCloudflaredConfiguration` takes the tunnel lock and reads the remote configuration. If the persisted `desiredHash` matches the compiled hash and the remote version equals the persisted desired version, the pass confirms the recorded version without a push. Otherwise, immediately before `UpdateTunnelConfiguration`, it commits `ConfigApplied=False` (reason `Applying`) through the conditions transaction. The derived `Ready` drops to `False` in the same document. The intended hash appears only in the message; `configVersion.desiredHash` keeps the hash of the last successful push until the push succeeds. After a successful push, one data apply records the provider-assigned version, hash, remote version, and `appliedAt`, and the data-plane convergence gate decides `ConfigApplied` promotion. A remote error demotes `ConfigApplied` before the error returns.
+`reconcileCloudflaredConfiguration` takes the tunnel lock and reads the remote configuration. If the persisted `desiredHash` matches the compiled hash and the remote version equals the persisted desired version, the pass confirms the recorded version without a push. Otherwise, immediately before `UpdateTunnelConfiguration`, it commits `ConfigApplied=False` (reason `Applying`) through the conditions transaction. The derived `Ready` drops to `False` in the same document. The intended hash appears only in the message; `configVersion.desiredHash` keeps the hash of the last successful push until the push succeeds. After a successful push, one data apply records the provider-assigned version, hash, remote version, `appliedAt`, desired `listeners`, and active `legacyCarveOuts`, and the data-plane convergence gate decides `ConfigApplied` promotion. A remote error demotes `ConfigApplied` before the error returns.
 
 ### Remote identity capture
 
