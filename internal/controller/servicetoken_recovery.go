@@ -305,8 +305,9 @@ func (journal *serviceTokenJournal) matchesIdentity(object *v1alpha1.ServiceToke
 }
 
 // matchesDeleteIdentity validates CR, cluster, live account binding, and
-// journaled attempt provenance for pending-journal teardown without requiring
-// desired spec.zone, spec.name, or spec.secretRef.name to still match.
+// phase-specific journaled attempt/retirement provenance for pending-journal
+// teardown without requiring desired spec.zone, spec.name, or spec.secretRef.name
+// to still match.
 func (journal *serviceTokenJournal) matchesDeleteIdentity(object *v1alpha1.ServiceToken, account *v1alpha1.CloudflareAccount, clusterID string) bool {
 	if journal.crUID != string(object.UID) ||
 		clusterID == "" ||
@@ -321,13 +322,40 @@ func (journal *serviceTokenJournal) matchesDeleteIdentity(object *v1alpha1.Servi
 	if journal.attemptName != serviceTokenAttemptNameForName(clusterID, object, journal.specName, journal.nonce) {
 		return false
 	}
-	if journal.phase == serviceTokenJournalPhaseRetiring {
+	switch journal.phase {
+	case serviceTokenJournalPhasePrepared:
+		return journal.issuedID == "" && journal.retiringID == "" && journal.retiringName == ""
+	case serviceTokenJournalPhaseDispatched:
+		return journal.retiringID == "" && journal.retiringName == ""
+	case serviceTokenJournalPhaseRetiring:
 		prefix := serviceTokenAttemptPrefix(clusterID, object)
-		if journal.retiringName == "" || !strings.HasPrefix(journal.retiringName, prefix) {
+		if !isValidServiceTokenAttemptName(prefix, journal.retiringName) {
 			return false
 		}
+		if journal.issuedID != "" && journal.retiringID != "" && journal.issuedID != journal.retiringID {
+			return false
+		}
+		return true
+	default:
+		return false
 	}
-	return true
+}
+
+func isValidServiceTokenAttemptName(prefix, name string) bool {
+	if !strings.HasPrefix(name, prefix) || len(name) > serviceTokenAttemptNameMaxLength {
+		return false
+	}
+	rest := strings.TrimPrefix(name, prefix)
+	sep := strings.LastIndexByte(rest, '-')
+	if sep < 0 {
+		return false
+	}
+	nonce := rest[sep+1:]
+	if len(nonce) < 8 || len(nonce)%2 != 0 {
+		return false
+	}
+	_, err := hex.DecodeString(nonce)
+	return err == nil
 }
 
 // matchesCheckpointedToken reports whether the journal describes the exact

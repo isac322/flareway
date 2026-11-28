@@ -31,6 +31,9 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,6 +52,7 @@ import (
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
@@ -58,12 +62,64 @@ import (
 	"github.com/isac322/flareway/internal/sweep"
 )
 
+type pr2ClusterBaseline struct {
+	namespaces             map[string]struct{}
+	clusterRoles           map[string]struct{}
+	clusterRoleBindings    map[string]struct{}
+	systemRoles            map[types.NamespacedName]struct{}
+	systemRoleBindings     map[types.NamespacedName]struct{}
+	defaultServices        map[types.NamespacedName]struct{}
+	defaultServiceAccounts map[types.NamespacedName]struct{}
+	defaultSecrets         map[types.NamespacedName]struct{}
+	defaultConfigMaps      map[types.NamespacedName]struct{}
+}
+
+type pr2ManagerLifecycle struct {
+	started       atomic.Bool
+	cleanShutdown atomic.Bool
+}
+
 var (
 	pr2EnvMu      sync.Mutex
 	pr2Env        *envtest.Environment
 	pr2RestCfg    *rest.Config
+	pr2Baseline   *pr2ClusterBaseline
+	pr2EnvOwned   bool
 	pr2EnvRunning bool
+
+	pr2ManagerMu         sync.Mutex
+	pr2ManagerLifecycles = make(map[ctrl.Manager]*pr2ManagerLifecycle)
 )
+
+func registerPR2ManagerLifecycle(mgr ctrl.Manager) *pr2ManagerLifecycle {
+	lc := &pr2ManagerLifecycle{}
+	pr2ManagerMu.Lock()
+	pr2ManagerLifecycles[mgr] = lc
+	pr2ManagerMu.Unlock()
+	return lc
+}
+
+func getPR2ManagerLifecycle(mgr ctrl.Manager) *pr2ManagerLifecycle {
+	pr2ManagerMu.Lock()
+	defer pr2ManagerMu.Unlock()
+	return pr2ManagerLifecycles[mgr]
+}
+
+func deletePR2ManagerLifecycle(mgr ctrl.Manager) {
+	pr2ManagerMu.Lock()
+	delete(pr2ManagerLifecycles, mgr)
+	pr2ManagerMu.Unlock()
+}
+
+func shouldWipePR2Cluster(ownedEnvStarted bool, lc *pr2ManagerLifecycle) bool {
+	if !ownedEnvStarted {
+		return false
+	}
+	if lc != nil && lc.started.Load() && !lc.cleanShutdown.Load() {
+		return false
+	}
+	return true
+}
 
 func TestMain(m *testing.M) {
 	code := m.Run()
@@ -71,6 +127,8 @@ func TestMain(m *testing.M) {
 	env := pr2Env
 	pr2Env = nil
 	pr2RestCfg = nil
+	pr2Baseline = nil
+	pr2EnvOwned = false
 	pr2EnvRunning = false
 	pr2EnvMu.Unlock()
 	if env != nil {
@@ -84,12 +142,21 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func sharedPR2Envtest(t *testing.T) (*envtest.Environment, *rest.Config) {
-	t.Helper()
-	pr2EnvMu.Lock()
-	defer pr2EnvMu.Unlock()
-	if pr2EnvRunning {
-		return pr2Env, rest.CopyConfig(pr2RestCfg)
+func newPR2EnvtestScheme() (*runtime.Scheme, error) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, gatewayv1.Install, gatewayv1beta1.Install, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			return nil, err
+		}
+	}
+	return scheme, nil
+}
+
+func newPR2EnvtestEnvironment(lookupEnv func(string) string) (*envtest.Environment, error) {
+	if lookupEnv != nil {
+		if raw := strings.TrimSpace(lookupEnv("USE_EXISTING_CLUSTER")); strings.EqualFold(raw, "true") || raw == "1" {
+			return nil, fmt.Errorf("refusing shared PR2 envtest while USE_EXISTING_CLUSTER=%q is set; tests require a disposable local envtest control plane", raw)
+		}
 	}
 	env := &envtest.Environment{
 		CRDDirectoryPaths: []string{
@@ -97,29 +164,140 @@ func sharedPR2Envtest(t *testing.T) (*envtest.Environment, *rest.Config) {
 			filepath.Join(managerGatewayAPIDir(), "config", "crd", "standard"),
 		},
 		ErrorIfCRDPathMissing: true,
+		UseExistingCluster:    ptr.To(false),
 	}
 	if dir := managerEnvtestAssets(); dir != "" {
 		env.BinaryAssetsDirectory = dir
+	}
+	return env, nil
+}
+
+func capturePR2ClusterBaseline(ctx context.Context, direct client.Client) (*pr2ClusterBaseline, error) {
+	baseline := &pr2ClusterBaseline{
+		namespaces:             make(map[string]struct{}),
+		clusterRoles:           make(map[string]struct{}),
+		clusterRoleBindings:    make(map[string]struct{}),
+		systemRoles:            make(map[types.NamespacedName]struct{}),
+		systemRoleBindings:     make(map[types.NamespacedName]struct{}),
+		defaultServices:        make(map[types.NamespacedName]struct{}),
+		defaultServiceAccounts: make(map[types.NamespacedName]struct{}),
+		defaultSecrets:         make(map[types.NamespacedName]struct{}),
+		defaultConfigMaps:      make(map[types.NamespacedName]struct{}),
+	}
+	var nsList corev1.NamespaceList
+	if err := direct.List(ctx, &nsList); err != nil {
+		return nil, err
+	}
+	for i := range nsList.Items {
+		baseline.namespaces[nsList.Items[i].Name] = struct{}{}
+	}
+	var crList rbacv1.ClusterRoleList
+	if err := direct.List(ctx, &crList); err != nil {
+		return nil, err
+	}
+	for i := range crList.Items {
+		baseline.clusterRoles[crList.Items[i].Name] = struct{}{}
+	}
+	var crbList rbacv1.ClusterRoleBindingList
+	if err := direct.List(ctx, &crbList); err != nil {
+		return nil, err
+	}
+	for i := range crbList.Items {
+		baseline.clusterRoleBindings[crbList.Items[i].Name] = struct{}{}
+	}
+	var roleList rbacv1.RoleList
+	if err := direct.List(ctx, &roleList); err != nil {
+		return nil, err
+	}
+	for i := range roleList.Items {
+		baseline.systemRoles[client.ObjectKeyFromObject(&roleList.Items[i])] = struct{}{}
+	}
+	var rbList rbacv1.RoleBindingList
+	if err := direct.List(ctx, &rbList); err != nil {
+		return nil, err
+	}
+	for i := range rbList.Items {
+		baseline.systemRoleBindings[client.ObjectKeyFromObject(&rbList.Items[i])] = struct{}{}
+	}
+	var svcList corev1.ServiceList
+	if err := direct.List(ctx, &svcList); err != nil {
+		return nil, err
+	}
+	for i := range svcList.Items {
+		baseline.defaultServices[client.ObjectKeyFromObject(&svcList.Items[i])] = struct{}{}
+	}
+	var saList corev1.ServiceAccountList
+	if err := direct.List(ctx, &saList); err != nil {
+		return nil, err
+	}
+	for i := range saList.Items {
+		baseline.defaultServiceAccounts[client.ObjectKeyFromObject(&saList.Items[i])] = struct{}{}
+	}
+	var secList corev1.SecretList
+	if err := direct.List(ctx, &secList); err != nil {
+		return nil, err
+	}
+	for i := range secList.Items {
+		baseline.defaultSecrets[client.ObjectKeyFromObject(&secList.Items[i])] = struct{}{}
+	}
+	var cmList corev1.ConfigMapList
+	if err := direct.List(ctx, &cmList); err != nil {
+		return nil, err
+	}
+	for i := range cmList.Items {
+		baseline.defaultConfigMaps[client.ObjectKeyFromObject(&cmList.Items[i])] = struct{}{}
+	}
+	return baseline, nil
+}
+
+func sharedPR2Envtest(t *testing.T) (*envtest.Environment, *rest.Config, *pr2ClusterBaseline, bool) {
+	t.Helper()
+	if _, err := newPR2EnvtestEnvironment(os.Getenv); err != nil {
+		t.Fatal(err)
+	}
+	pr2EnvMu.Lock()
+	defer pr2EnvMu.Unlock()
+	if pr2EnvRunning {
+		return pr2Env, rest.CopyConfig(pr2RestCfg), pr2Baseline, pr2EnvOwned
+	}
+	env, err := newPR2EnvtestEnvironment(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
 	}
 	cfg, err := env.Start()
 	if err != nil {
 		t.Fatalf("start envtest: %v", err)
 	}
+	scheme, err := newPR2EnvtestScheme()
+	if err != nil {
+		_ = env.Stop()
+		t.Fatalf("add scheme for baseline: %v", err)
+	}
+	baseClient, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		_ = env.Stop()
+		t.Fatalf("baseline client: %v", err)
+	}
+	baseline, err := capturePR2ClusterBaseline(context.Background(), baseClient)
+	if err != nil {
+		_ = env.Stop()
+		t.Fatalf("capture PR2 cluster baseline: %v", err)
+	}
 	pr2Env = env
 	pr2RestCfg = cfg
+	pr2Baseline = baseline
+	pr2EnvOwned = true
 	pr2EnvRunning = true
-	return pr2Env, rest.CopyConfig(pr2RestCfg)
+	return pr2Env, rest.CopyConfig(pr2RestCfg), pr2Baseline, pr2EnvOwned
 }
 
 func startPR2EnvtestManager(t *testing.T) (*envtest.Environment, ctrl.Manager, client.Client, *runtime.Scheme) {
 	t.Helper()
-	env, cfg := sharedPR2Envtest(t)
+	env, cfg, baseline, ownedEnvStarted := sharedPR2Envtest(t)
 
-	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, gatewayv1.Install, v1alpha1.AddToScheme} {
-		if err := add(scheme); err != nil {
-			t.Fatalf("add scheme: %v", err)
-		}
+	scheme, err := newPR2EnvtestScheme()
+	if err != nil {
+		t.Fatalf("add scheme: %v", err)
 	}
 	ctrllog.SetLogger(logr.Discard())
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
@@ -135,10 +313,18 @@ func startPR2EnvtestManager(t *testing.T) (*envtest.Environment, ctrl.Manager, c
 	if err != nil {
 		t.Fatalf("direct client: %v", err)
 	}
+	lc := registerPR2ManagerLifecycle(mgr)
 	// Register cluster wipe before startManagerAndWait registers manager shutdown
 	// so Go's LIFO t.Cleanup stops the manager first and then wipes all state.
 	t.Cleanup(func() {
-		wipePR2EnvtestCluster(t, direct, cfg)
+		defer deletePR2ManagerLifecycle(mgr)
+		if !shouldWipePR2Cluster(ownedEnvStarted, lc) {
+			if ownedEnvStarted {
+				t.Errorf("skipping PR2 cluster wipe because manager shutdown did not complete cleanly")
+			}
+			return
+		}
+		wipePR2EnvtestCluster(t, direct, cfg, baseline)
 	})
 	if err := direct.Create(context.Background(), &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: dataplane.DefaultOperatorNamespace},
@@ -148,7 +334,7 @@ func startPR2EnvtestManager(t *testing.T) (*envtest.Environment, ctrl.Manager, c
 	return env, mgr, direct, scheme
 }
 
-func wipePR2EnvtestCluster(t *testing.T, direct client.Client, cfg *rest.Config) {
+func wipePR2EnvtestCluster(t *testing.T, direct client.Client, cfg *rest.Config, baseline *pr2ClusterBaseline) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -179,10 +365,18 @@ func wipePR2EnvtestCluster(t *testing.T, direct client.Client, cfg *rest.Config)
 		func() client.ObjectList { return &gatewayv1.HTTPRouteList{} },
 		func() client.ObjectList { return &gatewayv1.GRPCRouteList{} },
 		func() client.ObjectList { return &gatewayv1.ReferenceGrantList{} },
+		func() client.ObjectList { return &gatewayv1beta1.ReferenceGrantList{} },
 		func() client.ObjectList { return &gatewayv1.BackendTLSPolicyList{} },
 		func() client.ObjectList { return &gatewayv1.GatewayList{} },
 		func() client.ObjectList { return &gatewayv1.GatewayClassList{} },
+		func() client.ObjectList { return &policyv1.PodDisruptionBudgetList{} },
+		func() client.ObjectList { return &networkingv1.NetworkPolicyList{} },
 		func() client.ObjectList { return &appsv1.DeploymentList{} },
+		func() client.ObjectList { return &appsv1.ReplicaSetList{} },
+		func() client.ObjectList { return &rbacv1.RoleList{} },
+		func() client.ObjectList { return &rbacv1.RoleBindingList{} },
+		func() client.ObjectList { return &rbacv1.ClusterRoleList{} },
+		func() client.ObjectList { return &rbacv1.ClusterRoleBindingList{} },
 		func() client.ObjectList { return &corev1.PodList{} },
 		func() client.ObjectList { return &corev1.ServiceList{} },
 		func() client.ObjectList { return &corev1.SecretList{} },
@@ -191,24 +385,46 @@ func wipePR2EnvtestCluster(t *testing.T, direct client.Client, cfg *rest.Config)
 		func() client.ObjectList { return &corev1.EventList{} },
 	}
 
-	shouldKeepSystemObject := func(obj client.Object) bool {
+	shouldKeepBaselineObject := func(obj client.Object) bool {
 		ns := obj.GetNamespace()
 		switch ns {
 		case "kube-system", "kube-public", "kube-node-lease":
 			return true
-		case "default":
-			switch obj.(type) {
-			case *corev1.ServiceAccount:
-				return obj.GetName() == "default"
-			case *corev1.Service:
-				return obj.GetName() == "kubernetes"
-			case *corev1.ConfigMap:
-				return obj.GetName() == "kube-root-ca.crt"
-			}
 		case dataplane.DefaultOperatorNamespace:
 			if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Name == "kube-root-ca.crt" {
 				return true
 			}
+			return false
+		}
+		key := client.ObjectKeyFromObject(obj)
+		switch obj.(type) {
+		case *rbacv1.ClusterRole:
+			_, ok := baseline.clusterRoles[obj.GetName()]
+			return ok
+		case *rbacv1.ClusterRoleBinding:
+			_, ok := baseline.clusterRoleBindings[obj.GetName()]
+			return ok
+		case *rbacv1.Role:
+			_, ok := baseline.systemRoles[key]
+			return ok
+		case *rbacv1.RoleBinding:
+			_, ok := baseline.systemRoleBindings[key]
+			return ok
+		case *corev1.Service:
+			_, ok := baseline.defaultServices[key]
+			return ok
+		case *corev1.ServiceAccount:
+			_, ok := baseline.defaultServiceAccounts[key]
+			return ok
+		case *corev1.Secret:
+			_, ok := baseline.defaultSecrets[key]
+			return ok
+		case *corev1.ConfigMap:
+			if obj.GetName() == "kube-root-ca.crt" {
+				return true
+			}
+			_, ok := baseline.defaultConfigMaps[key]
+			return ok
 		}
 		return false
 	}
@@ -229,7 +445,7 @@ func wipePR2EnvtestCluster(t *testing.T, direct client.Client, cfg *rest.Config)
 			}
 			for _, raw := range items {
 				obj, ok := raw.(client.Object)
-				if !ok || shouldKeepSystemObject(obj) {
+				if !ok || shouldKeepBaselineObject(obj) {
 					continue
 				}
 				remaining++
@@ -268,12 +484,11 @@ func wipePR2EnvtestCluster(t *testing.T, direct client.Client, cfg *rest.Config)
 		return
 	}
 	isProtectedNamespace := func(name string) bool {
-		switch name {
-		case "default", "kube-system", "kube-public", "kube-node-lease", dataplane.DefaultOperatorNamespace:
+		if name == dataplane.DefaultOperatorNamespace {
 			return true
-		default:
-			return false
 		}
+		_, ok := baseline.namespaces[name]
+		return ok
 	}
 	for {
 		var nsList corev1.NamespaceList
@@ -313,6 +528,10 @@ func wipePR2EnvtestCluster(t *testing.T, direct client.Client, cfg *rest.Config)
 
 func startManagerAndWait(t *testing.T, mgr ctrl.Manager) context.Context {
 	t.Helper()
+	lc := getPR2ManagerLifecycle(mgr)
+	if lc != nil {
+		lc.started.Store(true)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	var startErr error
@@ -320,12 +539,15 @@ func startManagerAndWait(t *testing.T, mgr ctrl.Manager) context.Context {
 		defer close(done)
 		startErr = mgr.Start(ctx)
 	}()
-	// Registered after env.Stop() in startPR2EnvtestManager so Go's LIFO
-	// cleanup stops the manager before tearing down kube-apiserver.
+	// Registered after wipePR2EnvtestCluster in startPR2EnvtestManager so Go's
+	// LIFO cleanup stops the manager before wiping objects.
 	t.Cleanup(func() {
 		cancel()
 		select {
 		case <-done:
+			if lc != nil {
+				lc.cleanShutdown.Store(true)
+			}
 			if startErr != nil && !errors.Is(startErr, context.Canceled) {
 				t.Errorf("manager exited with error: %v", startErr)
 			}
@@ -1238,5 +1460,138 @@ func TestQA2A2GatewayReceivesUnstructuredTunnelSweepEventEnvtest(t *testing.T) {
 		if tunnelAfter.ResourceVersion != tunnelRVBefore {
 			t.Fatalf("pulse %d CloudflareTunnel mutated status during sweep wakeup (RV %s -> %s), conflating status watch with SweepEvents delivery", pulse, tunnelRVBefore, tunnelAfter.ResourceVersion)
 		}
+	}
+}
+
+func TestPR2EnvtestWipeRemovesPDBNetworkPolicyAndClusterRoleEnvtest(t *testing.T) {
+	const (
+		nsName          = "tenant-wipe-iso"
+		pdbName         = "gw-pdb"
+		netpolName      = "gw-netpol"
+		clusterRoleName = "pr2-test-clusterrole"
+		crbName         = "pr2-test-crb"
+		roleName        = "pr2-test-role"
+		rbName          = "pr2-test-rb"
+	)
+
+	t.Run("seed_resources_in_first_fixture", func(t *testing.T) {
+		_, _, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+		if err := direct.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: nsName}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Create(ctx, &policyv1.PodDisruptionBudget{
+			ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: pdbName, Finalizers: []string{"test.flareway.io/keep"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Create(ctx, &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: netpolName},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Create(ctx, &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: roleName},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Create(ctx, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Namespace: nsName, Name: rbName},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: roleName},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Create(ctx, &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: clusterRoleName, Finalizers: []string{"test.flareway.io/keep"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Create(ctx, &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: crbName},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: clusterRoleName},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("verify_absent_in_next_fixture", func(t *testing.T) {
+		_, _, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+		var pdbs policyv1.PodDisruptionBudgetList
+		if err := direct.List(ctx, &pdbs); err != nil {
+			t.Fatal(err)
+		}
+		if len(pdbs.Items) != 0 {
+			t.Fatalf("expected 0 PodDisruptionBudgets after prior wipe, got %d (%v)", len(pdbs.Items), pdbs.Items)
+		}
+		var netpols networkingv1.NetworkPolicyList
+		if err := direct.List(ctx, &netpols); err != nil {
+			t.Fatal(err)
+		}
+		if len(netpols.Items) != 0 {
+			t.Fatalf("expected 0 NetworkPolicies after prior wipe, got %d (%v)", len(netpols.Items), netpols.Items)
+		}
+		var roles rbacv1.RoleList
+		if err := direct.List(ctx, &roles, client.InNamespace(nsName)); err != nil {
+			t.Fatal(err)
+		}
+		if len(roles.Items) != 0 {
+			t.Fatalf("expected 0 Roles after prior wipe, got %d", len(roles.Items))
+		}
+		var rbs rbacv1.RoleBindingList
+		if err := direct.List(ctx, &rbs, client.InNamespace(nsName)); err != nil {
+			t.Fatal(err)
+		}
+		if len(rbs.Items) != 0 {
+			t.Fatalf("expected 0 RoleBindings after prior wipe, got %d", len(rbs.Items))
+		}
+		var cr rbacv1.ClusterRole
+		if err := direct.Get(ctx, types.NamespacedName{Name: clusterRoleName}, &cr); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected non-system ClusterRole %q deleted after prior wipe, got err=%v", clusterRoleName, err)
+		}
+		var crb rbacv1.ClusterRoleBinding
+		if err := direct.Get(ctx, types.NamespacedName{Name: crbName}, &crb); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected non-system ClusterRoleBinding %q deleted after prior wipe, got err=%v", crbName, err)
+		}
+	})
+}
+
+func TestPR2EnvtestRefusesExistingClusterAndSkipsWipeOnShutdownTimeout(t *testing.T) {
+	for _, val := range []string{"true", "TRUE", "1"} {
+		env, err := newPR2EnvtestEnvironment(func(key string) string {
+			if key == "USE_EXISTING_CLUSTER" {
+				return val
+			}
+			return ""
+		})
+		if err == nil || env != nil {
+			t.Fatalf("expected newPR2EnvtestEnvironment to refuse USE_EXISTING_CLUSTER=%q, got env=%v err=%v", val, env, err)
+		}
+	}
+	env, err := newPR2EnvtestEnvironment(func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("unexpected error for empty USE_EXISTING_CLUSTER: %v", err)
+	}
+	if env.UseExistingCluster == nil || *env.UseExistingCluster {
+		t.Fatalf("expected explicit UseExistingCluster=false, got %v", env.UseExistingCluster)
+	}
+
+	if shouldWipePR2Cluster(false, &pr2ManagerLifecycle{}) {
+		t.Fatal("shouldWipePR2Cluster returned true when ownedEnvStarted is false")
+	}
+	timedOut := &pr2ManagerLifecycle{}
+	timedOut.started.Store(true)
+	if shouldWipePR2Cluster(true, timedOut) {
+		t.Fatal("shouldWipePR2Cluster returned true when started manager did not cleanly shut down")
+	}
+	unstarted := &pr2ManagerLifecycle{}
+	if !shouldWipePR2Cluster(true, unstarted) {
+		t.Fatal("shouldWipePR2Cluster returned false for unstarted manager with owned envtest")
+	}
+	clean := &pr2ManagerLifecycle{}
+	clean.started.Store(true)
+	clean.cleanShutdown.Store(true)
+	if !shouldWipePR2Cluster(true, clean) {
+		t.Fatal("shouldWipePR2Cluster returned false after clean manager shutdown")
 	}
 }

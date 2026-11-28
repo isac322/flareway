@@ -9933,8 +9933,8 @@ func TestServiceTokenJournalRecoveredIDPersistedBeforeDeleteEnvtest(t *testing.T
 		j.Data[serviceTokenJournalKeyIssuedID] = nil
 		j.Data[serviceTokenJournalKeyRetiringID] = nil
 		j.Data[serviceTokenJournalKeyRetiringName] = []byte(attemptName)
-		j.Data[serviceTokenJournalKeyNonce] = []byte("nextnonce00000001")
-		j.Data[serviceTokenJournalKeyAttemptName] = []byte(serviceTokenAttemptName(clusterID, current, "nextnonce00000001"))
+		j.Data[serviceTokenJournalKeyNonce] = []byte("0000000000000001")
+		j.Data[serviceTokenJournalKeyAttemptName] = []byte(serviceTokenAttemptName(clusterID, current, "0000000000000001"))
 		if err := direct.Update(ctx, &j); err != nil {
 			t.Fatal(err)
 		}
@@ -10891,4 +10891,209 @@ func TestServiceTokenDotZoneDoesNotResumeAccountJournalEnvtest(t *testing.T) {
 	if ready == nil || ready.Status != metav1.ConditionFalse || (ready.Reason != "Conflict" && ready.Reason != "Invalid") {
 		t.Fatalf("expected Ready=False Conflict/Invalid for spec.zone='.', got %+v", after.Status.Conditions)
 	}
+}
+
+func TestServiceTokenPendingJournalPhaseRetirementProvenanceBlocksEnvtest(t *testing.T) {
+	runCase := func(t *testing.T, suffix string, commitToken bool, mutateJournal func(clusterID string, st *v1alpha1.ServiceToken, j *corev1.Secret)) {
+		t.Helper()
+		_, mgr, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+		ns := "tenant-st-phaseprov-" + suffix
+		if err := direct.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{"tenant": "true"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "api-tok"}, Data: map[string][]byte{"token": []byte("tok")}}); err != nil {
+			t.Fatal(err)
+		}
+		account := &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "acct-st-phaseprov-" + suffix},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID:   "0123456789abcdef0123456789abcdef",
+				Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: ns, Name: "api-tok", Key: "token"}},
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+					Hostnames:         []string{"*"},
+					Zones:             []string{"*"},
+					Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+					PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				}},
+			},
+		}
+		if err := direct.Create(ctx, account); err != nil {
+			t.Fatal(err)
+		}
+		markAccountReady(ctx, t, direct, account, []v1alpha1.CloudflareVerifiedZone{{ID: "z1", Name: "z1.example.com"}})
+
+		api := &serviceTokenFakeAPI{
+			now:     time.Now,
+			tokens:  make(map[string]flarecloudflare.ServiceToken),
+			secrets: make(map[string]string),
+		}
+		if commitToken {
+			api.commitThenFailCreateAt = 1
+		} else {
+			api.failCreateAt = 1
+		}
+		var factoryCalls atomic.Int32
+		readerSpy := &journalFaultClient{Client: direct, credSecretName: "api-tok"}
+		reconciler := &ServiceTokenReconciler{
+			Client:    readerSpy,
+			APIReader: readerSpy,
+			Scheme:    mgr.GetScheme(),
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+				factoryCalls.Add(1)
+				return api, nil
+			},
+			Freshness:   freshness.DefaultPolicy(),
+			Invalidator: freshness.NewLatch(),
+		}
+		startManagerAndWait(t, mgr)
+		waitUntilTrue(t, 10*time.Second, "phaseprov account ready", func() (bool, error) {
+			var cur v1alpha1.CloudflareAccount
+			if err := direct.Get(ctx, client.ObjectKeyFromObject(account), &cur); err != nil {
+				return false, nil
+			}
+			return assertConditionTrueForCurrentGen(cur.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted, cur.Generation), nil
+		})
+
+		st := &v1alpha1.ServiceToken{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "st-phaseprov"},
+			Spec: v1alpha1.ServiceTokenSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: account.Name},
+				Zone:             "z1.example.com",
+				Name:             "st-phaseprov",
+				Enabled:          true,
+				Duration:         "8760h",
+				SecretRef:        corev1.LocalObjectReference{Name: "st-creds-v1"},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			},
+		}
+		if err := direct.Create(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+		stKey := client.ObjectKeyFromObject(st)
+
+		var sawErr bool
+		for i := 0; i < 4; i++ {
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err != nil {
+				sawErr = true
+				break
+			}
+		}
+		if !sawErr {
+			t.Fatal("expected initial create attempt error")
+		}
+
+		var current v1alpha1.ServiceToken
+		if err := direct.Get(ctx, stKey, &current); err != nil {
+			t.Fatal(err)
+		}
+		var j corev1.Secret
+		if err := direct.Get(ctx, types.NamespacedName{Namespace: ns, Name: serviceTokenJournalName(&current)}, &j); err != nil {
+			t.Fatal(err)
+		}
+		clusterID := string(j.Data[serviceTokenJournalKeyClusterUID])
+		mutateJournal(clusterID, &current, &j)
+		if err := direct.Update(ctx, &j); err != nil {
+			t.Fatal(err)
+		}
+
+		// Clear call logs / counters before triggering Delete so we prove 0 Secret reads / 0 factory / 0 provider calls.
+		secretReadsBefore := readerSpy.credSecretGetCount.Load()
+		factoryCallsBefore := factoryCalls.Load()
+		providerCallsBefore := len(api.calls)
+		tokensBefore := len(api.tokens)
+
+		if err := direct.Delete(ctx, &current); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err == nil {
+			t.Fatal("expected CleanupBlocked when pending journal violates phase-specific retirement provenance")
+		}
+		if got := readerSpy.credSecretGetCount.Load() - secretReadsBefore; got != 0 {
+			t.Fatalf("expected 0 credential Secret reads, got %d", got)
+		}
+		if got := factoryCalls.Load() - factoryCallsBefore; got != 0 {
+			t.Fatalf("expected 0 factory calls, got %d", got)
+		}
+		if got := len(api.calls) - providerCallsBefore; got != 0 {
+			t.Fatalf("expected 0 provider API calls, got %d (%v)", got, api.calls[providerCallsBefore:])
+		}
+		if len(api.tokens) != tokensBefore {
+			t.Fatalf("expected remote tokens unchanged (%d), got %d (%v)", tokensBefore, len(api.tokens), api.tokens)
+		}
+		var blocked v1alpha1.ServiceToken
+		if err := direct.Get(ctx, stKey, &blocked); err != nil {
+			t.Fatal(err)
+		}
+		if cond := serviceTokenCondition(blocked.Status.Conditions, "CleanupBlocked"); cond == nil || cond.Status != metav1.ConditionTrue {
+			t.Fatalf("expected CleanupBlocked=True, got %+v", blocked.Status.Conditions)
+		}
+		if !slices.Contains(blocked.Finalizers, v1alpha1.ServiceTokenFinalizer) ||
+			!slices.Contains(blocked.Finalizers, serviceTokenAttemptFinalizer) {
+			t.Fatalf("expected both finalizers retained, got %v", blocked.Finalizers)
+		}
+		if err := direct.Get(ctx, types.NamespacedName{Namespace: ns, Name: serviceTokenJournalName(&current)}, &j); err != nil {
+			t.Fatalf("expected journal Secret retained: %v", err)
+		}
+	}
+
+	t.Run("prepared_with_retiringID", func(t *testing.T) {
+		runCase(t, "prepretiringid", false, func(_ string, _ *v1alpha1.ServiceToken, j *corev1.Secret) {
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhasePrepared)
+			j.Data[serviceTokenJournalKeyRetiringID] = []byte("forged-retiring-id")
+		})
+	})
+
+	t.Run("prepared_with_retiringName", func(t *testing.T) {
+		runCase(t, "prepretiringname", false, func(clusterID string, st *v1alpha1.ServiceToken, j *corev1.Secret) {
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhasePrepared)
+			j.Data[serviceTokenJournalKeyRetiringName] = []byte(serviceTokenAttemptName(clusterID, st, "0011223344556677"))
+		})
+	})
+
+	t.Run("prepared_with_issuedID", func(t *testing.T) {
+		runCase(t, "prepissuedid", false, func(_ string, _ *v1alpha1.ServiceToken, j *corev1.Secret) {
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhasePrepared)
+			j.Data[serviceTokenJournalKeyIssuedID] = []byte("forged-issued-id")
+		})
+	})
+
+	t.Run("dispatched_with_retiringID", func(t *testing.T) {
+		runCase(t, "dispretiringid", true, func(_ string, _ *v1alpha1.ServiceToken, j *corev1.Secret) {
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhaseDispatched)
+			j.Data[serviceTokenJournalKeyRetiringID] = []byte("forged-retiring-id")
+		})
+	})
+
+	t.Run("dispatched_with_retiringName", func(t *testing.T) {
+		runCase(t, "dispretiringname", true, func(clusterID string, st *v1alpha1.ServiceToken, j *corev1.Secret) {
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhaseDispatched)
+			j.Data[serviceTokenJournalKeyRetiringName] = []byte(serviceTokenAttemptName(clusterID, st, "0011223344556677"))
+		})
+	})
+
+	t.Run("retiring_with_foreign_retiringName", func(t *testing.T) {
+		runCase(t, "retforeign", true, func(_ string, _ *v1alpha1.ServiceToken, j *corev1.Secret) {
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhaseRetiring)
+			j.Data[serviceTokenJournalKeyRetiringName] = []byte("flareway/other-cluster/other-ns/other-uid/tok-0011223344556677")
+		})
+	})
+
+	t.Run("retiring_with_malformed_retiringName", func(t *testing.T) {
+		runCase(t, "retmalformed", true, func(clusterID string, st *v1alpha1.ServiceToken, j *corev1.Secret) {
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhaseRetiring)
+			j.Data[serviceTokenJournalKeyRetiringName] = []byte(serviceTokenAttemptPrefix(clusterID, st) + "forged-no-hex-nonce")
+		})
+	})
+
+	t.Run("retiring_with_mismatched_issuedID_and_retiringID", func(t *testing.T) {
+		runCase(t, "retmismatch", true, func(clusterID string, st *v1alpha1.ServiceToken, j *corev1.Secret) {
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhaseRetiring)
+			j.Data[serviceTokenJournalKeyRetiringName] = []byte(serviceTokenAttemptName(clusterID, st, "0011223344556677"))
+			j.Data[serviceTokenJournalKeyIssuedID] = []byte("token-a")
+			j.Data[serviceTokenJournalKeyRetiringID] = []byte("token-b")
+		})
+	})
 }
