@@ -116,17 +116,31 @@ Its checks run in order:
    commits `ConfigApplied=True` (so `TunnelPromotionCommitted` treats `legacyCarveOuts`
    as active whenever `ConfigApplied != True` or `applied != desired`, even across
    a newly persisted sibling listener or crashed rollback; and once committed,
-   `clearCommittedLegacyCarveOuts` clears any leftover `legacyCarveOuts` before
-   every demotion path—including `GatewayInvalid`, `ConfigurationError`, `DriftHold`,
-   `Applying`, `RemoteError`, `Pending`, and `GateError`—or new desired-hash push,
-   returning live status so `tunnelTranslationStale` requeues before `SetSnapshot`
-   whenever status moved concurrently or the compiled shadow `desiredHash` is already
-   committed while still allowing converged `v0.5.0` Tunnels to start new migrations;
-   all Tunnel Gateway-owned data/condition writes guard the `configVersion`/promotion
-   baseline via `validateTunnelProjectionBaseline`; and `patchGatewayAdmissionStatus`
-   plus `ir.Gateway.Generation` / `isGatewayGenerationSuperseded` preserve same-generation
-   `Programmed`/`Addresses` mid-reconcile while stopping superseded older-generation
-   passes before xDS publication, Tunnel writes, or Gateway/Route/Policy status patches). On either
+   `clearCommittedLegacyCarveOuts` (with `clearCommittedLegacyCarveOutsVerified`)
+   clears any leftover `legacyCarveOuts` before every demotion path—including
+   `GatewayInvalid`, `ConfigurationError`, `DriftHold`, `Applying`, `RemoteError`,
+   `Pending`, and `GateError`—or new desired-hash push, syncing cleared carve-outs
+   on `translatedTunnel` when the pre-clear baseline matched so `tunnelTranslationStale`
+   (checking `UID`, `Generation`, `tunnelConfigurationMode`, writer provenance,
+   `configVersion`, `hostnames`, `listeners`, `legacyCarveOuts`, and shadow promotion)
+   requeues before `SetSnapshot` whenever status or identity moved concurrently while
+   still allowing converged `v0.5.0` Tunnels to start new migrations; at `Reconcile`
+   entry `isGatewayIdentityOrGenerationStale` vetoes stale/deleted/UID-replaced
+   cached `Gateway` reads before provisioning default `CloudflareTunnel` objects;
+   `publishGatewaySnapshot` and `clearSnapshotForGateway` fence normal and
+   prevalidation deny-only `Snapshots.SetSnapshot`/`ClearSnapshot` under per-Gateway
+   in-process `publishMu` + monotonic sequence/generation watermarks and uncached
+   live `Gateway`/`CloudflareTunnel` revalidation immediately prior to cache write;
+   `reconcileCloudflaredConfiguration` closes the freshness gate across `Applying` /
+   `RemoteError` states and revalidates `Gateway` and `CloudflareTunnel` inside
+   `WithTunnelLock` immediately before `UpdateTunnelConfiguration` (invalidating the
+   freshness latch before the remote push); all Tunnel Gateway-owned data/condition
+   writes guard `configVersion`, promotion commitment, `hostnames`, `listeners`, and
+   `legacyCarveOuts` via `validateTunnelProjectionBaseline`; and
+   `withGatewayStatusWriteLock` serializes Gateway, `HTTPRoute`, and `BackendTLSPolicy`
+   status writes per Gateway (re-reading each child via `directReader()` and
+   revalidating live `Gateway` after reading the child before optimistic-lock patching)
+   while `patchGatewayAdmissionStatus` preserves same-generation `Programmed`/`Addresses`). On either
    `errTunnelConvergenceLost` or `errTunnelGateObservation` during Step B,
    `ConfigApplied=False` (`Pending` or `GateError`) demotes first and
    pre-promotion `applied`, `hostnames`, and `listeners` (plus `legacyCarveOuts`)

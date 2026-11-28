@@ -531,7 +531,10 @@ func validateTunnelProjectionBaseline(observed, live *v1alpha1.CloudflareTunnel)
 		return nil
 	}
 	if !tunnelConfigVersionProjectionEqual(observed.Status.ConfigVersion, live.Status.ConfigVersion) ||
-		gatewayapi.TunnelPromotionCommitted(observed) != gatewayapi.TunnelPromotionCommitted(live) {
+		gatewayapi.TunnelPromotionCommitted(observed) != gatewayapi.TunnelPromotionCommitted(live) ||
+		!apiequality.Semantic.DeepEqual(observed.Status.Hostnames, live.Status.Hostnames) ||
+		!apiequality.Semantic.DeepEqual(observed.Status.Listeners, live.Status.Listeners) ||
+		!apiequality.Semantic.DeepEqual(observed.Status.LegacyCarveOuts, live.Status.LegacyCarveOuts) {
 		return fmt.Errorf("%w: live CloudflareTunnel %s/%s moved since observation", errTunnelProjectionMoved, live.Namespace, live.Name)
 	}
 	return nil
@@ -806,7 +809,10 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 		tunnel.Status.ConfigVersion.AppliedAt,
 		now,
 	).Gate
-	if gate.Open {
+	configApplied := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+	interruptedRemote := configApplied != nil && configApplied.Status == metav1.ConditionFalse &&
+		(configApplied.Reason == "Applying" || configApplied.Reason == "RemoteError")
+	if gate.Open && !interruptedRemote {
 		return cloudflareConfigResult{
 			hash:            hash,
 			version:         tunnel.Status.ConfigVersion.Desired,
@@ -877,16 +883,20 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 		// status.configVersion.desiredHash stays the hash of the last
 		// successful remote write until the checkpoint below records the
 		// provider-assigned version.
-		preClear, clearErr := r.clearCommittedLegacyCarveOuts(ctx, gateway, tunnel)
-		if clearErr != nil {
-			return clearErr
-		}
-		if projErr := validateTunnelProjectionBaseline(tunnel, preClear); projErr != nil {
-			return projErr
+		if err := r.clearCommittedLegacyCarveOutsVerified(ctx, gateway, tunnel); err != nil {
+			return err
 		}
 		if err := r.demoteTunnelConfigApplied(ctx, gateway, tunnel, now, "Applying", fmt.Sprintf("Applying Cloudflare Tunnel configuration with desired hash %s", hash)); err != nil {
 			return err
 		}
+		revalidated, valErr := r.validateGatewayTunnelWriter(ctx, gateway, tunnel)
+		if valErr != nil {
+			return valErr
+		}
+		if projErr := validateTunnelProjectionBaseline(tunnel, revalidated); projErr != nil {
+			return projErr
+		}
+		r.Invalidator.Invalidate(configFreshnessKind, gateKey, "applying remote tunnel configuration")
 		updated, err := api.UpdateTunnelConfiguration(ctx, tunnel.Status.TunnelID, params)
 		if err != nil {
 			return err
@@ -939,31 +949,40 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 	return result, nil
 }
 
-func (r *GatewayReconciler) clearCommittedLegacyCarveOuts(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) (*v1alpha1.CloudflareTunnel, error) {
+func (r *GatewayReconciler) clearCommittedLegacyCarveOuts(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) (*v1alpha1.CloudflareTunnel, error, error) {
 	if tunnel == nil || tunnel.Name == "" || (gateway != nil && gateway.ConformanceMode) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var live v1alpha1.CloudflareTunnel
 	if err := r.directReader().Get(ctx, client.ObjectKeyFromObject(tunnel), &live); err != nil {
-		return nil, fmt.Errorf("read live CloudflareTunnel %s to clear LegacyCarveOuts: %w", client.ObjectKeyFromObject(tunnel), err)
+		return nil, nil, fmt.Errorf("read live CloudflareTunnel %s to clear LegacyCarveOuts: %w", client.ObjectKeyFromObject(tunnel), err)
 	}
 	preClear := live.DeepCopy()
+	baselineErr := validateTunnelProjectionBaseline(tunnel, preClear)
 	if len(live.Status.LegacyCarveOuts) == 0 {
-		if validateTunnelProjectionBaseline(tunnel, preClear) == nil {
+		if baselineErr == nil {
 			tunnel.Status.LegacyCarveOuts = nil
 		}
-		return preClear, nil
+		return preClear, baselineErr, nil
 	}
 	if !gatewayapi.TunnelPromotionCommitted(&live) {
-		return preClear, nil
+		return preClear, baselineErr, nil
 	}
 	if err := r.patchTunnelGatewayData(ctx, gateway, &live, live.Status.ConfigVersion, live.Status.Hostnames, live.Status.Listeners, nil); err != nil {
-		return preClear, err
+		return preClear, baselineErr, err
 	}
-	if validateTunnelProjectionBaseline(tunnel, preClear) == nil {
+	if baselineErr == nil {
 		tunnel.Status.LegacyCarveOuts = nil
 	}
-	return preClear, nil
+	return preClear, baselineErr, nil
+}
+
+func (r *GatewayReconciler) clearCommittedLegacyCarveOutsVerified(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) error {
+	_, baselineErr, err := r.clearCommittedLegacyCarveOuts(ctx, gateway, tunnel)
+	if err != nil {
+		return err
+	}
+	return baselineErr
 }
 
 // remoteConfigFailure records ConfigApplied=False before returning a remote
@@ -972,12 +991,11 @@ func (r *GatewayReconciler) clearCommittedLegacyCarveOuts(ctx context.Context, g
 // a writer-guard rejection (ownership lost mid-pass) leaves the original
 // error authoritative.
 func (r *GatewayReconciler) remoteConfigFailure(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel, now time.Time, cause error) error {
-	preClear, clearErr := r.clearCommittedLegacyCarveOuts(ctx, gateway, tunnel)
-	if clearErr != nil {
-		return fmt.Errorf("%w (clearing committed LegacyCarveOuts before demotion also failed: %v)", cause, clearErr)
-	}
-	if projErr := validateTunnelProjectionBaseline(tunnel, preClear); projErr != nil {
-		return fmt.Errorf("%w (recording ConfigApplied=False skipped after superseding write: %v)", cause, projErr)
+	if err := r.clearCommittedLegacyCarveOutsVerified(ctx, gateway, tunnel); err != nil {
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return fmt.Errorf("%w (recording ConfigApplied=False skipped after superseding write: %v)", cause, err)
+		}
+		return fmt.Errorf("%w (clearing committed LegacyCarveOuts before demotion also failed: %v)", cause, err)
 	}
 	if demoteErr := r.demoteTunnelConfigApplied(ctx, gateway, tunnel, now, "RemoteError", "Cloudflare Tunnel remote operation failed; see controller logs"); demoteErr != nil {
 		return fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", cause, demoteErr)
@@ -989,11 +1007,7 @@ func (r *GatewayReconciler) remoteConfigFailure(ctx context.Context, gateway *ir
 // conditions transaction after clearing any committed LegacyCarveOuts so
 // retired legacy shadow routes can never revive under ConfigApplied=False.
 func (r *GatewayReconciler) demoteTunnelConfigApplied(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel, now time.Time, reason, message string) error {
-	preClear, err := r.clearCommittedLegacyCarveOuts(ctx, gateway, tunnel)
-	if err != nil {
-		return err
-	}
-	if err := validateTunnelProjectionBaseline(tunnel, preClear); err != nil {
+	if err := r.clearCommittedLegacyCarveOutsVerified(ctx, gateway, tunnel); err != nil {
 		return err
 	}
 	return r.patchTunnelGatewayConditions(ctx, gateway, tunnel, metav1.NewTime(now),

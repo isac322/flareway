@@ -111,11 +111,14 @@ connector scale-up, addresses, private routes, and further config writes.
 
 Config drift (both modes): the remote configuration is read under
 `WithTunnelLock`. If `desiredHash` matches the freshly compiled hash and the
-remote version equals `configVersion.desired`, no write happens. If the
-remote version differs from the recorded baseline (`applied`, else
-`desired`), the tunnel reports `Conflict=True`/`ConfigurationChanged`; the
-Gateway writer additionally emits an `OutOfBandChange` warning Event and
-overwrites with the desired config. Never bump versions or clear the
+remote version equals `configVersion.desired`, no write happens (the Gateway
+freshness shortcut stays closed whenever `ConfigApplied=False` carries `Applying`
+or `RemoteError`). If the remote version differs from the recorded baseline
+(`applied`, else `desired`), the tunnel reports `Conflict=True`/`ConfigurationChanged`;
+the Gateway writer additionally emits an `OutOfBandChange` warning Event,
+revalidates live `Gateway` and `CloudflareTunnel` baseline immediately before
+`UpdateTunnelConfiguration`, invalidates the freshness latch before mutating
+remote state, and overwrites with the desired config. Never bump versions or clear the
 condition manually — fix the foreign writer.
 
 ## DNS lifecycle

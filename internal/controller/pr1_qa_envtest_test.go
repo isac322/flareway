@@ -22,9 +22,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -33,6 +35,7 @@ import (
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	jwtauthnv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/jwt_authn/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
@@ -5946,9 +5949,10 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		// syncRejectedGatewayTunnelRevocation reaches GatewayInvalid directly), while keeping
 		// ConfigApplied=True/Applied and LegacyCarveOuts=[app.example.com].
 		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
-		for i := range tunnel.Status.Hostnames {
-			if tunnel.Status.Hostnames[i].AccessApplication != "" {
-				tunnel.Status.Hostnames[i].Guard = v1alpha1.HostnameGuardBlocked
+		blockedHostnames := slices.Clone(tunnel.Status.Hostnames)
+		for i := range blockedHostnames {
+			if blockedHostnames[i].AccessApplication != "" {
+				blockedHostnames[i].Guard = v1alpha1.HostnameGuardBlocked
 			}
 		}
 		var gw gatewayv1.Gateway
@@ -5956,7 +5960,7 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		patchWriter := &GatewayReconciler{Client: f.direct, APIReader: f.direct, Scheme: f.direct.Scheme()}
 		patchIR := &ir.Gateway{Key: f.gatewayKey, UID: gw.UID}
 		gomega.Expect(patchWriter.patchTunnelGatewayData(
-			f.ctx, patchIR, &tunnel, tunnel.Status.ConfigVersion, tunnel.Status.Hostnames, tunnel.Status.Listeners, tunnel.Status.LegacyCarveOuts,
+			f.ctx, patchIR, &tunnel, tunnel.Status.ConfigVersion, blockedHostnames, tunnel.Status.Listeners, tunnel.Status.LegacyCarveOuts,
 		)).To(gomega.Succeed())
 
 		// Make Gateway top-level invalid and drain dataplane Pod.
@@ -6166,6 +6170,334 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.BeEmpty())
 		gomega.Expect(meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionTrue))
 	})
+
+	ginkgo.It("Finding 4D-21: per-Gateway xDS publication fence vetoes post-cleanup promotion before SetSnapshot and enforces monotonic watermark", func() {
+		// Subcase A: promotion commits right during ensureXDSClientCertificate (after
+		// clearCommittedLegacyCarveOuts and after isGatewayGenerationSuperseded, right
+		// before SetSnapshot). The publication fence must re-check CloudflareTunnel and
+		// veto SetSnapshot cleanly with RequeueAfter=1ms.
+		f, _, _ := setupWildcardLegacyUpgrade(false)
+		assertPreEnvoyACKShadowHold(f)
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+
+		f.snapshots.publisher = newFakeSnapshotPublisher()
+		f.prober.version = 2
+		racedBeforePublish := false
+		baseClient := f.reconciler.Client
+		f.reconciler.Client = &xdsSecretRaceClient{
+			Client: baseClient,
+			onCertGet: func() {
+				if racedBeforePublish {
+					return
+				}
+				racedBeforePublish = true
+				var gw gatewayv1.Gateway
+				gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+				var curTunnel v1alpha1.CloudflareTunnel
+				gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &curTunnel)).To(gomega.Succeed())
+				appPD, appDigest, pubNewPD := "", "", ""
+				for _, hs := range curTunnel.Status.Hostnames {
+					if hs.AccessApplication != "" {
+						appPD = hs.ProtectionDomain
+						appDigest = hs.AccessBinding
+					}
+				}
+				for _, ls := range curTunnel.Status.Listeners {
+					if ls.Name != "web" {
+						continue
+					}
+					for _, pd := range ls.ProtectionDomains {
+						if pd.Name != "web" && pd.Name != "web-public" && !pd.Protected {
+							pubNewPD = pd.Name
+						}
+					}
+				}
+				gomega.Expect(pubNewPD).NotTo(gomega.BeEmpty())
+				commitWriter := &GatewayReconciler{Client: f.direct, APIReader: f.direct, Scheme: f.direct.Scheme()}
+				commitIR := &ir.Gateway{Key: f.gatewayKey, UID: gw.UID, Generation: gw.Generation}
+				v2Hostnames := []v1alpha1.CloudflareTunnelHostnameStatus{
+					{Hostname: "app.example.com", ProtectionDomain: pubNewPD, Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 2},
+					{Hostname: "app.example.com", ProtectionDomain: appPD, AccessApplication: f.gatewayKey.Namespace + "/app-a", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 2, AccessBinding: appDigest},
+					{Hostname: "other.example.com", ProtectionDomain: "web", Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 2},
+				}
+				cfg := curTunnel.Status.ConfigVersion
+				cfg.Applied = 2
+				gomega.Expect(commitWriter.patchTunnelGatewayData(f.ctx, commitIR, &curTunnel, cfg, v2Hostnames, curTunnel.Status.Listeners, nil)).To(gomega.Succeed())
+				gomega.Expect(commitWriter.patchTunnelGatewayConditions(f.ctx, commitIR, &curTunnel, metav1.NewTime(f.clock),
+					gatewayTunnelCondition(&curTunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "promoted during cert ensure", metav1.NewTime(f.clock)))).To(gomega.Succeed())
+			},
+		}
+
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(racedBeforePublish).To(gomega.BeTrue())
+		f.reconciler.Client = baseClient
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"post-cleanup promotion race before SetSnapshot must requeue cleanly")
+
+		f.snapshots.publisher.mu.RLock()
+		publishedSnap := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(publishedSnap).To(gomega.BeNil(),
+			"post-cleanup promotion race must veto SetSnapshot so stale shadow route cannot be published")
+
+		// Subcase B: Two concurrent Reconcile goroutines racing on the same Gateway key:
+		// goroutine 1 pauses right after isGatewayGenerationSuperseded (inside
+		// ensureXDSClientCertificate) while goroutine 2 bumps Gateway generation and
+		// runs Reconcile to publish gen-2's snapshot. Once goroutine 1 unblocks,
+		// the per-Gateway xDS fence must veto goroutine 1 instead of overwriting gen-2's
+		// snapshot.
+		baseClient2 := f.reconciler.Client
+		enteredCert := make(chan struct{})
+		releaseCert := make(chan struct{})
+		var pausedOnce atomic.Bool
+		pausedClient := &xdsSecretRaceClient{
+			Client: baseClient2,
+			onCertGet: func() {
+				if pausedOnce.CompareAndSwap(false, true) {
+					close(enteredCert)
+					<-releaseCert
+				}
+			},
+		}
+		recSnapshots := &recordingSnapshotPublisher{base: newFakeSnapshotPublisher()}
+		f.reconciler.Client = pausedClient
+		f.reconciler.Snapshots = recSnapshots
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		var g1Err error
+		go func() {
+			defer wg.Done()
+			_, g1Err = f.reconciler.Reconcile(f.ctx, f.request)
+		}()
+
+		<-enteredCert
+		// Advance Gateway generation while goroutine 1 is paused (subsequent client
+		// gets pass through pausedClient immediately) and let goroutine 2 publish gen-2.
+		gomega.Eventually(func() error {
+			var gw gatewayv1.Gateway
+			if err := f.direct.Get(f.ctx, f.gatewayKey, &gw); err != nil {
+				return err
+			}
+			extra := gatewayv1.Hostname("gen-newer.example.com")
+			gw.Spec.Listeners = append(gw.Spec.Listeners, gatewayv1.Listener{
+				Name: "extra", Hostname: &extra, Port: 8080, Protocol: gatewayv1.HTTPProtocolType,
+			})
+			return f.direct.Update(f.ctx, &gw)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+
+		_, g2Err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(g2Err).NotTo(gomega.HaveOccurred())
+		countAfterG2 := recSnapshots.countFor(f.gatewayKey.String())
+		gomega.Expect(countAfterG2).To(gomega.Equal(1))
+
+		close(releaseCert)
+		wg.Wait()
+		f.reconciler.Client = baseClient2
+		gomega.Expect(g1Err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(recSnapshots.countFor(f.gatewayKey.String())).To(gomega.Equal(countAfterG2),
+			"resumed older goroutine must NOT publish an obsolete xDS snapshot over goroutine 2")
+	})
+
+	ginkgo.It("Finding 4D-22: tunnelTranslationStale detects UID, Generation, mode, and writer provenance changes on cleanup read", func() {
+		// Direct unit matrix for tunnelTranslationStale coverage.
+		baseGW := &ir.Gateway{Key: types.NamespacedName{Namespace: "default", Name: "edge"}, UID: types.UID("gw-uid-1")}
+		baseTunnel := &v1alpha1.CloudflareTunnel{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default", Name: "edge", UID: types.UID("tunnel-uid-1"), Generation: 3,
+			},
+			Spec: v1alpha1.CloudflareTunnelSpec{
+				AccountRef: corev1.LocalObjectReference{Name: "acct"},
+			},
+			Status: v1alpha1.CloudflareTunnelStatus{
+				TunnelID:   "tun-1",
+				AccountID:  "acc-1",
+				GatewayUID: types.UID("gw-uid-1"),
+				GatewayRef: &corev1.LocalObjectReference{Name: "edge"},
+			},
+		}
+		gomega.Expect(tunnelTranslationStale(baseGW, baseTunnel, baseTunnel.DeepCopy())).To(gomega.BeFalse())
+
+		diffUID := baseTunnel.DeepCopy()
+		diffUID.UID = "tunnel-uid-2"
+		gomega.Expect(tunnelTranslationStale(baseGW, baseTunnel, diffUID)).To(gomega.BeTrue(), "UID change must mark translation stale")
+
+		diffGen := baseTunnel.DeepCopy()
+		diffGen.Generation = 4
+		gomega.Expect(tunnelTranslationStale(baseGW, baseTunnel, diffGen)).To(gomega.BeTrue(), "Generation change must mark translation stale")
+
+		diffMode := baseTunnel.DeepCopy()
+		diffMode.Spec.Configuration.Mode = v1alpha1.CloudflareTunnelConfigurationModeDirect
+		gomega.Expect(tunnelTranslationStale(baseGW, baseTunnel, diffMode)).To(gomega.BeTrue(), "tunnelConfigurationMode change must mark translation stale")
+
+		diffTunnelID := baseTunnel.DeepCopy()
+		diffTunnelID.Status.TunnelID = "tun-2"
+		gomega.Expect(tunnelTranslationStale(baseGW, baseTunnel, diffTunnelID)).To(gomega.BeTrue(), "TunnelID change must mark translation stale")
+
+		diffAccountID := baseTunnel.DeepCopy()
+		diffAccountID.Status.AccountID = "acc-2"
+		gomega.Expect(tunnelTranslationStale(baseGW, baseTunnel, diffAccountID)).To(gomega.BeTrue(), "AccountID change must mark translation stale")
+
+		diffGatewayUID := baseTunnel.DeepCopy()
+		diffGatewayUID.Status.GatewayUID = "gw-uid-2"
+		gomega.Expect(tunnelTranslationStale(baseGW, baseTunnel, diffGatewayUID)).To(gomega.BeTrue(), "GatewayUID change must mark translation stale")
+
+		diffGatewayRef := baseTunnel.DeepCopy()
+		diffGatewayRef.Status.GatewayRef = &corev1.LocalObjectReference{Name: "other"}
+		gomega.Expect(tunnelTranslationStale(baseGW, baseTunnel, diffGatewayRef)).To(gomega.BeTrue(), "GatewayRef change must mark translation stale")
+
+		// Envtest race: Tunnel Spec.DNS.RecordComment bumps Tunnel.Generation on the 3rd direct Get
+		// (inside clearCommittedLegacyCarveOuts after validateGatewayTunnelWriter already ran).
+		f, _, _ := setupWildcardLegacyUpgrade(false)
+		assertPreEnvoyACKShadowHold(f)
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		f.snapshots.publisher = newFakeSnapshotPublisher()
+
+		racedOnThirdGet := false
+		baseReader := f.reconciler.APIReader
+		f.reconciler.APIReader = &raceTunnelAPIReader{
+			Reader:    baseReader,
+			tunnelKey: f.tunnelKey,
+			onThirdGet: func() {
+				if racedOnThirdGet {
+					return
+				}
+				racedOnThirdGet = true
+				gomega.Eventually(func() error {
+					var cur v1alpha1.CloudflareTunnel
+					if err := f.direct.Get(f.ctx, f.tunnelKey, &cur); err != nil {
+						return err
+					}
+					cur.Spec.DNS.RecordComment = "bumped-at-cleanup-read"
+					return f.direct.Update(f.ctx, &cur)
+				}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+			},
+		}
+
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(racedOnThirdGet).To(gomega.BeTrue())
+		f.reconciler.APIReader = baseReader
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"Tunnel spec/Generation change at cleanup read must mark translation stale and requeue")
+		f.snapshots.publisher.mu.RLock()
+		publishedSnap := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(publishedSnap).To(gomega.BeNil(),
+			"Tunnel spec/Generation change at cleanup read must veto SetSnapshot")
+	})
+
+	ginkgo.It("Finding 4D-23: validateTunnelProjectionBaseline protects Hostnames, Listeners, and LegacyCarveOuts against same-version SSA retries", func() {
+		f, _, _ := setupWildcardLegacyUpgrade(false)
+		assertPreEnvoyACKShadowHold(f)
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		f.prober.version = 2
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		var gw gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+		var staleV2 v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &staleV2)).To(gomega.Succeed())
+		irGW := &ir.Gateway{Key: f.gatewayKey, UID: gw.UID, Generation: gw.Generation}
+
+		// A concurrent same-version write appends an updated Hostname/Listener projection
+		// (e.g. a LegacyCarveOuts entry or Hostname status change) WITHOUT changing ConfigVersion
+		// or ConfigApplied.
+		newerWriter := &GatewayReconciler{Client: f.direct, APIReader: f.direct, Scheme: f.direct.Scheme()}
+		var live v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &live)).To(gomega.Succeed())
+		updatedHostnames := append([]v1alpha1.CloudflareTunnelHostnameStatus{}, live.Status.Hostnames...)
+		updatedHostnames = append(updatedHostnames, v1alpha1.CloudflareTunnelHostnameStatus{
+			Hostname:         "same-version-extra.example.com",
+			ProtectionDomain: "web",
+			Guard:            v1alpha1.HostnameGuardUnprotected,
+			AppliedVersion:   live.Status.ConfigVersion.Applied,
+		})
+		gomega.Expect(newerWriter.patchTunnelGatewayData(f.ctx, irGW, &live, live.Status.ConfigVersion, updatedHostnames, live.Status.Listeners, live.Status.LegacyCarveOuts)).To(gomega.Succeed())
+
+		staleWriter := &GatewayReconciler{Client: f.direct, APIReader: f.direct, Scheme: f.direct.Scheme()}
+		staleErr := staleWriter.patchTunnelGatewayData(f.ctx, irGW, staleV2.DeepCopy(), staleV2.Status.ConfigVersion, staleV2.Status.Hostnames, staleV2.Status.Listeners, staleV2.Status.LegacyCarveOuts)
+		gomega.Expect(errors.Is(staleErr, errTunnelProjectionMoved)).To(gomega.BeTrue(),
+			"same-version Hostnames movement must trigger errTunnelProjectionMoved instead of clobbering newer Hostnames; got %v", staleErr)
+
+		// Also verify Listeners and LegacyCarveOuts individually trip validateTunnelProjectionBaseline.
+		liveWithListener := live.DeepCopy()
+		liveWithListener.Status.Listeners = append(liveWithListener.Status.Listeners, v1alpha1.CloudflareTunnelListenerStatus{Name: "extra-listener"})
+		gomega.Expect(errors.Is(validateTunnelProjectionBaseline(&staleV2, liveWithListener), errTunnelProjectionMoved)).To(gomega.BeTrue())
+
+		liveWithCarveOut := live.DeepCopy()
+		liveWithCarveOut.Status.LegacyCarveOuts = []v1alpha1.CloudflareTunnelLegacyCarveOutStatus{{
+			Hostname: "app.example.com", Listener: "web", ProtectionDomain: "web-public-abc", EnvoyPort: 19080,
+		}}
+		gomega.Expect(errors.Is(validateTunnelProjectionBaseline(&staleV2, liveWithCarveOut), errTunnelProjectionMoved)).To(gomega.BeTrue())
+
+		var after v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &after)).To(gomega.Succeed())
+		gomega.Expect(after.Status.Hostnames).To(gomega.Equal(updatedHostnames))
+	})
+
+	ginkgo.It("Finding 4D-24: stale cached Gateway at Reconcile entry stops before provisioning implicit default CloudflareTunnel", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		var gw gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+		ns := gw.Namespace
+		className := gw.Spec.GatewayClassName
+
+		// Create an implicit-tunnel gen-1 Gateway (no Infrastructure.ParametersRef) and snapshot it as stale.
+		implicitGWName := "implicit-race-gw"
+		implicitGWKey := types.NamespacedName{Namespace: ns, Name: implicitGWName}
+		pubHost := gatewayv1.Hostname("implicit-race.example.com")
+		gen1GW := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: implicitGWName, Namespace: ns},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: className,
+				Listeners:        []gatewayv1.Listener{{Name: "http", Hostname: &pubHost, Port: 80, Protocol: gatewayv1.HTTPProtocolType}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, gen1GW)).To(gomega.Succeed())
+		var staleGen1 gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, implicitGWKey, &staleGen1)).To(gomega.Succeed())
+		gomega.Expect(staleGen1.Generation).To(gomega.Equal(int64(1)))
+
+		// Advance the live Gateway to gen-2 pointing explicitly to the already-created explicit tunnel.
+		gomega.Eventually(func() error {
+			var live gatewayv1.Gateway
+			if err := f.direct.Get(f.ctx, implicitGWKey, &live); err != nil {
+				return err
+			}
+			live.Spec.Infrastructure = &gatewayv1.GatewayInfrastructure{
+				ParametersRef: &gatewayv1.LocalParametersReference{Group: v1alpha1.Group, Kind: "CloudflareTunnel", Name: f.tunnelKey.Name},
+			}
+			return f.direct.Update(f.ctx, &live)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+
+		// Reconcile with Client returning stale gen-1 (no ParametersRef) while APIReader reads live gen-2.
+		baseClient := f.reconciler.Client
+		f.reconciler.Client = &qa92StaleGatewayClient{
+			Client:     baseClient,
+			gatewayKey: implicitGWKey,
+			stale:      staleGen1.DeepCopy(),
+		}
+		defer func() { f.reconciler.Client = baseClient }()
+
+		res, err := f.reconciler.Reconcile(f.ctx, ctrl.Request{NamespacedName: implicitGWKey})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(res).To(gomega.Equal(ctrl.Result{}))
+
+		var defaultTunnel v1alpha1.CloudflareTunnel
+		getErr := f.direct.Get(f.ctx, implicitGWKey, &defaultTunnel)
+		gomega.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue(),
+			"stale gen-1 Gateway must stop before provisioning default CloudflareTunnel %s; err=%v", implicitGWKey, getErr)
+	})
 })
 
 type laggingTunnelGetClient struct {
@@ -6201,6 +6533,56 @@ func (r *raceTunnelAPIReader) Get(ctx context.Context, key client.ObjectKey, obj
 		}
 	}
 	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+type xdsSecretRaceClient struct {
+	client.Client
+	onCertGet func()
+}
+
+func (c *xdsSecretRaceClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok && key.Name == "flareway-xds-ca" && c.onCertGet != nil {
+		c.onCertGet()
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+type recordingSnapshotPublisher struct {
+	base   SnapshotPublisher
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (p *recordingSnapshotPublisher) SetSnapshot(ctx context.Context, key string, snapshot *cachev3.Snapshot) error {
+	p.mu.Lock()
+	if p.counts == nil {
+		p.counts = map[string]int{}
+	}
+	p.counts[key]++
+	p.mu.Unlock()
+	return p.base.SetSnapshot(ctx, key, snapshot)
+}
+
+func (p *recordingSnapshotPublisher) ClearSnapshot(key string) {
+	p.base.ClearSnapshot(key)
+}
+
+func (p *recordingSnapshotPublisher) IsACKed(key, version string) bool {
+	return p.base.IsACKed(key, version)
+}
+
+func (p *recordingSnapshotPublisher) IsACKedForNodes(key, version string, nodeIDs []string) bool {
+	return p.base.IsACKedForNodes(key, version, nodeIDs)
+}
+
+func (p *recordingSnapshotPublisher) LastNACK(key string) (string, string, bool) {
+	return p.base.LastNACK(key)
+}
+
+func (p *recordingSnapshotPublisher) countFor(key string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.counts[key]
 }
 
 func configAppliedVersion(cv map[string]any) int64 {

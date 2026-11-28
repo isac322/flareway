@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
@@ -136,6 +137,40 @@ type GatewayReconciler struct {
 	// Programmed drops when a dataplane stream closes. When nil no raw source
 	// is registered in SetupWithManager.
 	XDSEvents <-chan event.GenericEvent
+
+	fencesMu sync.Mutex
+	fences   map[types.NamespacedName]*gatewayKeyFence
+}
+
+type gatewayKeyFence struct {
+	publishMu        sync.Mutex
+	statusWriteMu    sync.Mutex
+	seqMu            sync.Mutex
+	nextSeq          uint64
+	lastPublishedSeq uint64
+	lastPublishedGen int64
+	lastStatusGen    int64
+}
+
+func (f *gatewayKeyFence) nextPublishSeq() uint64 {
+	f.seqMu.Lock()
+	defer f.seqMu.Unlock()
+	f.nextSeq++
+	return f.nextSeq
+}
+
+func (r *GatewayReconciler) gatewayFence(key types.NamespacedName) *gatewayKeyFence {
+	r.fencesMu.Lock()
+	defer r.fencesMu.Unlock()
+	if r.fences == nil {
+		r.fences = make(map[types.NamespacedName]*gatewayKeyFence)
+	}
+	fence, ok := r.fences[key]
+	if !ok {
+		fence = &gatewayKeyFence{}
+		r.fences[key] = fence
+	}
+	return fence
 }
 
 func (r *GatewayReconciler) operatorNamespace() string {
@@ -168,7 +203,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	var gateway gatewayv1.Gateway
 	if err := r.Get(ctx, req.NamespacedName, &gateway); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.clearSnapshot(req.NamespacedName)
+			if clearErr := r.clearSnapshotIfNotFound(ctx, req.NamespacedName); clearErr != nil {
+				return ctrl.Result{}, clearErr
+			}
 			if err := r.clearAUDRevocationsForGateway(ctx, req.NamespacedName); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -176,11 +213,22 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{}, err
 	}
+	if stale, err := r.isGatewayIdentityOrGenerationStale(ctx, req.NamespacedName, &gateway); err != nil {
+		return ctrl.Result{}, err
+	} else if stale {
+		return ctrl.Result{}, nil
+	}
+	reconcileSeq := r.gatewayFence(req.NamespacedName).nextPublishSeq()
 
 	var gatewayClass gatewayv1.GatewayClass
 	if err := r.Get(ctx, types.NamespacedName{Name: string(gateway.Spec.GatewayClassName)}, &gatewayClass); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.clearSnapshot(req.NamespacedName)
+			if clearErr := r.clearSnapshotForGateway(ctx, req.NamespacedName, &gateway, reconcileSeq); clearErr != nil {
+				if errors.Is(clearErr, errGatewayGenerationSuperseded) || errors.Is(clearErr, errTunnelProjectionMoved) {
+					return ctrl.Result{}, nil
+				}
+				return ctrl.Result{}, clearErr
+			}
 			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -189,7 +237,12 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	if gatewayClass.Spec.ControllerName != gatewayapi.ControllerName {
-		r.clearSnapshot(req.NamespacedName)
+		if clearErr := r.clearSnapshotForGateway(ctx, req.NamespacedName, &gateway, reconcileSeq); clearErr != nil {
+			if errors.Is(clearErr, errGatewayGenerationSuperseded) || errors.Is(clearErr, errTunnelProjectionMoved) {
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, clearErr
+		}
 		if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -202,12 +255,12 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	cfg, err := r.loadGatewayClassConfig(ctx, &gatewayClass)
 	if err != nil {
 		if isGatewayClassConfigInvalid(err) {
-			if superseded, supErr := r.isGatewayGenerationSuperseded(ctx, req.NamespacedName, gateway.Generation); supErr != nil {
-				return ctrl.Result{}, supErr
-			} else if superseded {
-				return ctrl.Result{}, nil
+			if clearErr := r.clearSnapshotForGateway(ctx, req.NamespacedName, &gateway, reconcileSeq); clearErr != nil {
+				if errors.Is(clearErr, errGatewayGenerationSuperseded) || errors.Is(clearErr, errTunnelProjectionMoved) {
+					return ctrl.Result{}, nil
+				}
+				return ctrl.Result{}, clearErr
 			}
-			r.clearSnapshot(req.NamespacedName)
 			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -246,12 +299,12 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		var missingAccount *missingCloudflareAccountError
 		switch {
 		case errors.As(err, &missingTunnel):
-			if superseded, supErr := r.isGatewayGenerationSuperseded(ctx, req.NamespacedName, gateway.Generation); supErr != nil {
-				return ctrl.Result{}, supErr
-			} else if superseded {
-				return ctrl.Result{}, nil
+			if clearErr := r.clearSnapshotForGateway(ctx, req.NamespacedName, &gateway, reconcileSeq); clearErr != nil {
+				if errors.Is(clearErr, errGatewayGenerationSuperseded) || errors.Is(clearErr, errTunnelProjectionMoved) {
+					return ctrl.Result{}, nil
+				}
+				return ctrl.Result{}, clearErr
 			}
-			r.clearSnapshot(req.NamespacedName)
 			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -388,7 +441,15 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			programmedMessage += "; " + block.message
 		}
-		r.clearSnapshot(req.NamespacedName)
+		if clearErr := r.clearSnapshotForGateway(ctx, req.NamespacedName, &gateway, reconcileSeq); clearErr != nil {
+			if errors.Is(clearErr, errGatewayGenerationSuperseded) {
+				return ctrl.Result{}, nil
+			}
+			if errors.Is(clearErr, errTunnelProjectionMoved) {
+				return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+			}
+			return ctrl.Result{}, clearErr
+		}
 		statuses.Gateway.Addresses = nil
 		now := metav1.Now()
 		if r.Now != nil {
@@ -510,8 +571,8 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{RequeueAfter: programmedRequeue}, nil
 	}
 
+	translatedTunnel := tunnel
 	if !compiled.ConformanceMode {
-		translatedTunnel := tunnel
 		currentTunnel, err := r.validateGatewayTunnelWriter(ctx, compiled, tunnel)
 		if err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
@@ -521,7 +582,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		tunnel = currentTunnel
 		if tunnelTranslationStale(compiled, translatedTunnel, currentTunnel) {
-			if _, clearErr := r.clearCommittedLegacyCarveOuts(ctx, compiled, currentTunnel); clearErr != nil {
+			if _, _, clearErr := r.clearCommittedLegacyCarveOuts(ctx, compiled, currentTunnel); clearErr != nil {
 				if errors.Is(clearErr, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
 				}
@@ -529,7 +590,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 		}
-		preClear, err := r.clearCommittedLegacyCarveOuts(ctx, compiled, tunnel)
+		preClear, _, err := r.clearCommittedLegacyCarveOuts(ctx, compiled, tunnel)
 		if err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
@@ -539,19 +600,37 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if tunnelTranslationStale(compiled, translatedTunnel, preClear) {
 			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 		}
+		if translatedTunnel != nil && tunnel != nil {
+			// Keep translatedTunnel aligned with this pass's own committed
+			// LegacyCarveOuts cleanup so publishGatewaySnapshot does not treat
+			// it as concurrent external drift.
+			translatedTunnel = translatedTunnel.DeepCopy()
+			translatedTunnel.Status.LegacyCarveOuts = tunnel.Status.LegacyCarveOuts
+		}
 		if tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeGateway &&
 			tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
 			if err := validateDesiredGatewayCloudflareConfig(compiled, tunnel); err != nil {
 				if hasBlockedAccessDomain(compiled) {
-					key := req.Namespace + "/" + req.Name
 					publishedDeny := false
 					if denySnap, denyErr := snapshotBuilder(buildDenyOnlyGateway(compiled), cfg); denyErr == nil {
-						if setErr := r.Snapshots.SetSnapshot(ctx, key, denySnap); setErr == nil {
+						if setErr := r.publishGatewaySnapshot(ctx, req.NamespacedName, &gateway, compiled, translatedTunnel, denySnap, reconcileSeq); setErr == nil {
 							publishedDeny = true
+						} else if errors.Is(setErr, errGatewayGenerationSuperseded) {
+							return ctrl.Result{}, nil
+						} else if errors.Is(setErr, errTunnelProjectionMoved) {
+							return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 						}
 					}
 					if !publishedDeny {
-						r.clearSnapshot(req.NamespacedName)
+						if clearErr := r.clearSnapshotForGateway(ctx, req.NamespacedName, &gateway, reconcileSeq); clearErr != nil {
+							if errors.Is(clearErr, errGatewayGenerationSuperseded) {
+								return ctrl.Result{}, nil
+							}
+							if errors.Is(clearErr, errTunnelProjectionMoved) {
+								return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+							}
+							return ctrl.Result{}, clearErr
+						}
 						if retractErr := r.retractGatewayDataplane(ctx, &gateway); retractErr != nil {
 							err = errors.Join(err, retractErr)
 						}
@@ -577,10 +656,16 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.ensureXDSClientCertificate(ctx, &gateway); err != nil {
 		return ctrl.Result{}, err
 	}
-	key := req.Namespace + "/" + req.Name
-	if err := r.Snapshots.SetSnapshot(ctx, key, snapshot); err != nil {
-		return ctrl.Result{}, fmt.Errorf("publish xDS snapshot for %s: %w", key, err)
+	if setErr := r.publishGatewaySnapshot(ctx, req.NamespacedName, &gateway, compiled, translatedTunnel, snapshot, reconcileSeq); setErr != nil {
+		if errors.Is(setErr, errGatewayGenerationSuperseded) {
+			return ctrl.Result{}, nil
+		}
+		if errors.Is(setErr, errTunnelProjectionMoved) {
+			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("publish xDS snapshot for %s: %w", req.NamespacedName, setErr)
 	}
+	key := req.Namespace + "/" + req.Name
 	resources, err := r.desiredResources(compiled, cfg)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -653,15 +738,14 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				}
 			}
 		}
-		preClear, err := r.clearCommittedLegacyCarveOuts(ctx, compiled, tunnel)
-		if err != nil {
+		if err := r.clearCommittedLegacyCarveOutsVerified(ctx, compiled, tunnel); err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
 			}
+			if errors.Is(err, errTunnelProjectionMoved) {
+				return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+			}
 			return ctrl.Result{}, err
-		}
-		if err := validateTunnelProjectionBaseline(tunnel, preClear); err != nil {
-			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 		}
 		cloudflareResult, err = r.reconcileCloudflaredConfiguration(ctx, compiled, tunnel, account)
 		if err != nil {
@@ -1096,12 +1180,9 @@ func (r *GatewayReconciler) rejectDirectTunnelAttachment(
 	if tunnel.Spec.Configuration.Mode != v1alpha1.CloudflareTunnelConfigurationModeDirect {
 		return false, nil
 	}
-	if superseded, supErr := r.isGatewayGenerationSuperseded(ctx, client.ObjectKeyFromObject(gateway), gateway.Generation); supErr != nil {
-		return false, supErr
-	} else if superseded {
-		return false, errGatewayGenerationSuperseded
+	if clearErr := r.clearSnapshotForGateway(ctx, client.ObjectKeyFromObject(gateway), gateway, 0); clearErr != nil {
+		return false, clearErr
 	}
-	r.clearSnapshot(client.ObjectKeyFromObject(gateway))
 	if err := r.retractGatewayDataplane(ctx, gateway); err != nil {
 		return false, err
 	}
@@ -1624,6 +1705,161 @@ func (r *GatewayReconciler) clearSnapshot(key types.NamespacedName) {
 	observability.Default.DeleteGateway(key.String())
 }
 
+// isGatewayIdentityOrGenerationStale checks the uncached API reader at Reconcile
+// entry so a cached stale Gateway (superseded generation, deleted/terminating
+// object, or recreated UID) never provisions a default CloudflareTunnel or
+// retracts/modifies cluster state belonging to a newer revision.
+func (r *GatewayReconciler) isGatewayIdentityOrGenerationStale(ctx context.Context, key types.NamespacedName, observed *gatewayv1.Gateway) (bool, error) {
+	if observed == nil {
+		return false, nil
+	}
+	var live gatewayv1.Gateway
+	if err := r.directReader().Get(ctx, key, &live); err != nil {
+		if apierrors.IsNotFound(err) {
+			if clearErr := r.clearSnapshotIfNotFound(ctx, key); clearErr != nil {
+				return false, clearErr
+			}
+			if audErr := r.clearAUDRevocationsForGateway(ctx, key); audErr != nil {
+				return false, audErr
+			}
+			return true, nil
+		}
+		return false, err
+	}
+	if !sameGatewayIdentity(observed, &live) || !live.DeletionTimestamp.IsZero() {
+		return true, nil
+	}
+	if observed.Generation > 0 && live.Generation != observed.Generation {
+		return true, nil
+	}
+	return false, nil
+}
+
+func (r *GatewayReconciler) clearSnapshotIfNotFound(ctx context.Context, key types.NamespacedName) error {
+	fence := r.gatewayFence(key)
+	fence.publishMu.Lock()
+	defer fence.publishMu.Unlock()
+	var live gatewayv1.Gateway
+	if err := r.directReader().Get(ctx, key, &live); err == nil {
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	}
+	r.clearSnapshot(key)
+	return nil
+}
+
+func (r *GatewayReconciler) clearSnapshotForGateway(ctx context.Context, key types.NamespacedName, observed *gatewayv1.Gateway, reconcileSeq uint64) error {
+	fence := r.gatewayFence(key)
+	fence.publishMu.Lock()
+	defer fence.publishMu.Unlock()
+	if observed != nil && observed.Generation > 0 && fence.lastPublishedGen > observed.Generation {
+		return fmt.Errorf("%w: Gateway %s generation %d behind published watermark %d", errGatewayGenerationSuperseded, key, observed.Generation, fence.lastPublishedGen)
+	}
+	if reconcileSeq > 0 && fence.lastPublishedSeq > 0 && reconcileSeq < fence.lastPublishedSeq {
+		return fmt.Errorf("%w: snapshot clear sequence %d behind published watermark %d", errTunnelProjectionMoved, reconcileSeq, fence.lastPublishedSeq)
+	}
+	var live gatewayv1.Gateway
+	if err := r.directReader().Get(ctx, key, &live); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.clearSnapshot(key)
+			if reconcileSeq > fence.lastPublishedSeq {
+				fence.lastPublishedSeq = reconcileSeq
+			}
+			return nil
+		}
+		return err
+	}
+	if observed != nil {
+		if !sameGatewayIdentity(observed, &live) || (observed.Generation > 0 && live.Generation != observed.Generation) {
+			return fmt.Errorf("%w: live Gateway %s moved since observation", errGatewayGenerationSuperseded, key)
+		}
+	}
+	r.clearSnapshot(key)
+	if reconcileSeq > fence.lastPublishedSeq {
+		fence.lastPublishedSeq = reconcileSeq
+	}
+	if live.Generation > fence.lastPublishedGen {
+		fence.lastPublishedGen = live.Generation
+	}
+	return nil
+}
+
+// publishGatewaySnapshot serializes per-Gateway xDS snapshot writes in process
+// and revalidates live Gateway, live CloudflareTunnel, and the monotonic
+// per-Gateway watermark right before calling Snapshots.SetSnapshot.
+func (r *GatewayReconciler) publishGatewaySnapshot(
+	ctx context.Context,
+	key types.NamespacedName,
+	gateway *gatewayv1.Gateway,
+	compiled *ir.Gateway,
+	translatedTunnel *v1alpha1.CloudflareTunnel,
+	snapshot *cachev3.Snapshot,
+	reconcileSeq uint64,
+) error {
+	fence := r.gatewayFence(key)
+	fence.publishMu.Lock()
+	defer fence.publishMu.Unlock()
+
+	if gateway != nil && gateway.Generation > 0 && fence.lastPublishedGen > gateway.Generation {
+		return fmt.Errorf("%w: Gateway %s generation %d behind published watermark %d", errGatewayGenerationSuperseded, key, gateway.Generation, fence.lastPublishedGen)
+	}
+	if reconcileSeq > 0 && fence.lastPublishedSeq > 0 && reconcileSeq < fence.lastPublishedSeq {
+		return fmt.Errorf("%w: xDS snapshot sequence %d behind published watermark %d", errTunnelProjectionMoved, reconcileSeq, fence.lastPublishedSeq)
+	}
+
+	var liveGateway gatewayv1.Gateway
+	if err := r.directReader().Get(ctx, key, &liveGateway); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: Gateway %s no longer exists", errGatewayGenerationSuperseded, key)
+		}
+		return err
+	}
+	if gateway != nil {
+		if !sameGatewayIdentity(gateway, &liveGateway) || !liveGateway.DeletionTimestamp.IsZero() ||
+			(gateway.Generation > 0 && liveGateway.Generation != gateway.Generation) {
+			return fmt.Errorf("%w: live Gateway %s moved before xDS publication", errGatewayGenerationSuperseded, key)
+		}
+	}
+
+	if compiled != nil && !compiled.ConformanceMode && translatedTunnel != nil {
+		var currentTunnel *v1alpha1.CloudflareTunnel
+		if compiled.UID != "" {
+			var err error
+			currentTunnel, err = r.validateGatewayTunnelWriter(ctx, compiled, translatedTunnel)
+			if err != nil {
+				if errors.Is(err, errGatewayGenerationSuperseded) {
+					return err
+				}
+				return fmt.Errorf("%w: %v", errTunnelProjectionMoved, err)
+			}
+		} else {
+			var liveTunnel v1alpha1.CloudflareTunnel
+			if err := r.directReader().Get(ctx, client.ObjectKeyFromObject(translatedTunnel), &liveTunnel); err != nil {
+				if apierrors.IsNotFound(err) {
+					return fmt.Errorf("%w: CloudflareTunnel %s no longer exists", errTunnelProjectionMoved, client.ObjectKeyFromObject(translatedTunnel))
+				}
+				return err
+			}
+			currentTunnel = &liveTunnel
+		}
+		if tunnelTranslationStale(compiled, translatedTunnel, currentTunnel) {
+			return fmt.Errorf("%w: CloudflareTunnel %s changed before xDS publication", errTunnelProjectionMoved, client.ObjectKeyFromObject(translatedTunnel))
+		}
+	}
+
+	if err := r.Snapshots.SetSnapshot(ctx, key.String(), snapshot); err != nil {
+		return err
+	}
+	if reconcileSeq > fence.lastPublishedSeq {
+		fence.lastPublishedSeq = reconcileSeq
+	}
+	if liveGateway.Generation > fence.lastPublishedGen {
+		fence.lastPublishedGen = liveGateway.Generation
+	}
+	return nil
+}
+
 // retractGatewayDataplane scales the dataplane Deployment of a retracted
 // Gateway to zero so a cleared snapshot cannot keep serving traffic through
 // full replicas. A missing Deployment is success. A Deployment controlled by
@@ -1729,6 +1965,15 @@ func needsRejectedGatewayTunnelSync(compiled *ir.Gateway, tunnel *v1alpha1.Cloud
 func tunnelTranslationStale(compiled *ir.Gateway, translated, current *v1alpha1.CloudflareTunnel) bool {
 	if compiled == nil || translated == nil || current == nil {
 		return false
+	}
+	if translated.UID != current.UID ||
+		translated.Generation != current.Generation ||
+		tunnelConfigurationMode(translated) != tunnelConfigurationMode(current) ||
+		translated.Status.TunnelID != current.Status.TunnelID ||
+		translated.Status.AccountID != current.Status.AccountID ||
+		translated.Status.GatewayUID != current.Status.GatewayUID ||
+		localRefName(translated.Status.GatewayRef) != localRefName(current.Status.GatewayRef) {
+		return true
 	}
 	if gatewayapi.TunnelPromotionCommitted(translated) != gatewayapi.TunnelPromotionCommitted(current) {
 		return true
@@ -1861,12 +2106,8 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocation(
 		}
 		if cloudflareResult.pending != "" || cloudflareResult.held || cloudflareResult.version <= 0 {
 			if cloudflareResult.held {
-				preClear, clearErr := r.clearCommittedLegacyCarveOuts(ctx, compiled, currentTunnel)
-				if clearErr != nil {
+				if clearErr := r.clearCommittedLegacyCarveOutsVerified(ctx, compiled, currentTunnel); clearErr != nil {
 					return 0, clearErr
-				}
-				if projErr := validateTunnelProjectionBaseline(currentTunnel, preClear); projErr != nil {
-					return 0, projErr
 				}
 				legacyCarveOuts := currentTunnel.Status.LegacyCarveOuts
 				if gatewayapi.TunnelPromotionCommitted(currentTunnel) {
@@ -1890,11 +2131,7 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocation(
 		requeueAfter = cloudflareResult.requeue
 	}
 
-	preClear, err := r.clearCommittedLegacyCarveOuts(ctx, compiled, currentTunnel)
-	if err != nil {
-		return 0, err
-	}
-	if err := validateTunnelProjectionBaseline(currentTunnel, preClear); err != nil {
+	if err := r.clearCommittedLegacyCarveOutsVerified(ctx, compiled, currentTunnel); err != nil {
 		return 0, err
 	}
 	hostnames := desiredTunnelHostnames(compiled, config.Applied)
@@ -2006,7 +2243,9 @@ func (r *GatewayReconciler) reportCloudflareUnprogrammed(
 	message string,
 	retractDataplane bool,
 ) error {
-	r.clearSnapshot(key)
+	if clearErr := r.clearSnapshotForGateway(ctx, key, gateway, 0); clearErr != nil {
+		return clearErr
+	}
 	statuses.Gateway.Addresses = nil
 	r.setCloudflareProgrammedStatus(&statuses.Gateway, gateway, false, message, nil)
 	if retractDataplane {
@@ -2032,13 +2271,10 @@ func (r *GatewayReconciler) rejectDirectModeTunnel(
 	if tunnel == nil || tunnel.Spec.Configuration.Mode != v1alpha1.CloudflareTunnelConfigurationModeDirect {
 		return false, nil
 	}
-	if superseded, supErr := r.isGatewayGenerationSuperseded(ctx, key, gateway.Generation); supErr != nil {
-		return false, supErr
-	} else if superseded {
-		return false, errGatewayGenerationSuperseded
+	if clearErr := r.clearSnapshotForGateway(ctx, key, gateway, 0); clearErr != nil {
+		return false, clearErr
 	}
 	reason, acceptedMessage, programmedMessage := directTunnelRejection(client.ObjectKeyFromObject(tunnel))
-	r.clearSnapshot(key)
 	if err := r.retractGatewayDataplane(ctx, gateway); err != nil {
 		return false, err
 	}
@@ -2398,85 +2634,137 @@ func (r *GatewayReconciler) isGatewayGenerationSuperseded(ctx context.Context, k
 	return current.Generation > expectedGeneration, nil
 }
 
+func (r *GatewayReconciler) withGatewayStatusWriteLock(
+	key types.NamespacedName,
+	expectedGeneration int64,
+	fn func() (int64, error),
+) error {
+	fence := r.gatewayFence(key)
+	fence.statusWriteMu.Lock()
+	defer fence.statusWriteMu.Unlock()
+	if expectedGeneration > 0 && fence.lastStatusGen > expectedGeneration {
+		return fmt.Errorf("%w: Gateway %s status generation %d behind watermark %d", errGatewayGenerationSuperseded, key, expectedGeneration, fence.lastStatusGen)
+	}
+	writtenGen, err := fn()
+	if err != nil {
+		return err
+	}
+	if writtenGen > fence.lastStatusGen {
+		fence.lastStatusGen = writtenGen
+	}
+	return nil
+}
+
+func (r *GatewayReconciler) validateLiveGatewayForChildStatus(ctx context.Context, gatewayKey types.NamespacedName, expectedGeneration int64) error {
+	if expectedGeneration <= 0 {
+		return nil
+	}
+	var current gatewayv1.Gateway
+	if err := r.directReader().Get(ctx, gatewayKey, &current); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: Gateway %s no longer exists", errGatewayGenerationSuperseded, gatewayKey)
+		}
+		return err
+	}
+	if !current.DeletionTimestamp.IsZero() || current.Generation != expectedGeneration {
+		return fmt.Errorf("%w: Gateway %s generation %d != %d", errGatewayGenerationSuperseded, gatewayKey, current.Generation, expectedGeneration)
+	}
+	return nil
+}
+
 func (r *GatewayReconciler) patchGatewayStatusWithOptions(ctx context.Context, key types.NamespacedName, desired gatewayv1.GatewayStatus, preserveGeneration, expectedGeneration int64) error {
+	lockGen := expectedGeneration
+	if lockGen <= 0 {
+		lockGen = preserveGeneration
+	}
 	deleted := false
 	var patched gatewayv1.GatewayStatus
-	reader := client.Reader(r.Client)
-	if preserveGeneration > 0 || expectedGeneration > 0 {
-		reader = r.directReader()
-	}
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var current gatewayv1.Gateway
-		if err := reader.Get(ctx, key, &current); err != nil {
-			if apierrors.IsNotFound(err) {
-				deleted = true
-				return nil
-			}
-			return err
+	err := r.withGatewayStatusWriteLock(key, lockGen, func() (int64, error) {
+		var observedGen int64
+		reader := client.Reader(r.Client)
+		if preserveGeneration > 0 || expectedGeneration > 0 {
+			reader = r.directReader()
 		}
-		if expectedGeneration > 0 && current.Generation > expectedGeneration {
-			return fmt.Errorf("%w: Gateway %s generation %d > %d", errGatewayGenerationSuperseded, key, current.Generation, expectedGeneration)
-		}
-		if preserveGeneration > 0 && current.Generation > preserveGeneration {
-			return fmt.Errorf("%w: Gateway %s generation %d > %d", errGatewayGenerationSuperseded, key, current.Generation, preserveGeneration)
-		}
-
-		ownedGatewayConditions := map[string]struct{}{
-			string(gatewayv1.GatewayConditionAccepted):   {},
-			string(gatewayv1.GatewayConditionProgrammed): {},
-		}
-		merged := desired
-		var preservedProgrammed *metav1.Condition
-		merged.Conditions, preservedProgrammed = mergeGatewayOwnedConditions(
-			desired.Conditions,
-			current.Status.Conditions,
-			ownedGatewayConditions,
-			string(gatewayv1.GatewayConditionProgrammed),
-			preserveGeneration,
-		)
-		if preservedProgrammed != nil && len(desired.Addresses) == 0 && len(current.Status.Addresses) > 0 {
-			merged.Addresses = current.Status.Addresses
-		}
-		if desired.Listeners != nil {
-			ownedListenerConditions := map[string]struct{}{
-				string(gatewayv1.ListenerConditionAccepted):     {},
-				string(gatewayv1.ListenerConditionResolvedRefs): {},
-				string(gatewayv1.ListenerConditionConflicted):   {},
-				string(gatewayv1.ListenerConditionProgrammed):   {},
-			}
-			merged.Listeners = make([]gatewayv1.ListenerStatus, len(desired.Listeners))
-			for i := range desired.Listeners {
-				merged.Listeners[i] = desired.Listeners[i]
-				var currentConditions []metav1.Condition
-				for j := range current.Status.Listeners {
-					if current.Status.Listeners[j].Name == merged.Listeners[i].Name {
-						currentConditions = current.Status.Listeners[j].Conditions
-						break
-					}
+		if retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var current gatewayv1.Gateway
+			if err := reader.Get(ctx, key, &current); err != nil {
+				if apierrors.IsNotFound(err) {
+					deleted = true
+					return nil
 				}
-				merged.Listeners[i].Conditions, _ = mergeGatewayOwnedConditions(
-					desired.Listeners[i].Conditions,
-					currentConditions,
-					ownedListenerConditions,
-					string(gatewayv1.ListenerConditionProgrammed),
-					preserveGeneration,
-				)
+				return err
 			}
-		}
-		patched = merged
-		if reflect.DeepEqual(current.Status, merged) {
-			return nil
-		}
-		before := current.DeepCopy()
-		current.Status = merged
-		if err := r.Status().Patch(ctx, &current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-			if apierrors.IsNotFound(err) {
-				deleted = true
+			if expectedGeneration > 0 && current.Generation > expectedGeneration {
+				return fmt.Errorf("%w: Gateway %s generation %d > %d", errGatewayGenerationSuperseded, key, current.Generation, expectedGeneration)
+			}
+			if preserveGeneration > 0 && current.Generation > preserveGeneration {
+				return fmt.Errorf("%w: Gateway %s generation %d > %d", errGatewayGenerationSuperseded, key, current.Generation, preserveGeneration)
+			}
+			observedGen = current.Generation
+
+			ownedGatewayConditions := map[string]struct{}{
+				string(gatewayv1.GatewayConditionAccepted):   {},
+				string(gatewayv1.GatewayConditionProgrammed): {},
+			}
+			merged := desired
+			var preservedProgrammed *metav1.Condition
+			merged.Conditions, preservedProgrammed = mergeGatewayOwnedConditions(
+				desired.Conditions,
+				current.Status.Conditions,
+				ownedGatewayConditions,
+				string(gatewayv1.GatewayConditionProgrammed),
+				preserveGeneration,
+			)
+			if preservedProgrammed != nil && len(desired.Addresses) == 0 && len(current.Status.Addresses) > 0 {
+				merged.Addresses = current.Status.Addresses
+			}
+			if desired.Listeners != nil {
+				ownedListenerConditions := map[string]struct{}{
+					string(gatewayv1.ListenerConditionAccepted):     {},
+					string(gatewayv1.ListenerConditionResolvedRefs): {},
+					string(gatewayv1.ListenerConditionConflicted):   {},
+					string(gatewayv1.ListenerConditionProgrammed):   {},
+				}
+				merged.Listeners = make([]gatewayv1.ListenerStatus, len(desired.Listeners))
+				for i := range desired.Listeners {
+					merged.Listeners[i] = desired.Listeners[i]
+					var currentConditions []metav1.Condition
+					for j := range current.Status.Listeners {
+						if current.Status.Listeners[j].Name == merged.Listeners[i].Name {
+							currentConditions = current.Status.Listeners[j].Conditions
+							break
+						}
+					}
+					merged.Listeners[i].Conditions, _ = mergeGatewayOwnedConditions(
+						desired.Listeners[i].Conditions,
+						currentConditions,
+						ownedListenerConditions,
+						string(gatewayv1.ListenerConditionProgrammed),
+						preserveGeneration,
+					)
+				}
+			}
+			patched = merged
+			if reflect.DeepEqual(current.Status, merged) {
 				return nil
 			}
-			return fmt.Errorf("patch Gateway %s status: %w", key, err)
+			before := current.DeepCopy()
+			current.Status = merged
+			if err := r.Status().Patch(ctx, &current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+				if apierrors.IsNotFound(err) {
+					deleted = true
+					return nil
+				}
+				return fmt.Errorf("patch Gateway %s status: %w", key, err)
+			}
+			return nil
+		}); retryErr != nil {
+			return 0, retryErr
 		}
-		return nil
+		if deleted {
+			return 0, nil
+		}
+		return observedGen, nil
 	})
 	if err != nil {
 		return err
@@ -2550,51 +2838,51 @@ func (r *GatewayReconciler) patchHTTPRouteStatusesForGeneration(
 	gatewayKey types.NamespacedName,
 	expectedGatewayGeneration int64,
 ) error {
-	for index := range routes {
-		route := &routes[index]
-		key := client.ObjectKeyFromObject(route)
-		desiredStatus, hasDesired := desired[key]
-		if !hasDesired && !hasControllerParentForGateway(route.Status.Parents, route.Namespace, gatewayKey) {
-			continue
-		}
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			if superseded, supErr := r.isGatewayGenerationSuperseded(ctx, gatewayKey, expectedGatewayGeneration); supErr != nil {
-				return supErr
-			} else if superseded {
-				return errGatewayGenerationSuperseded
+	return r.withGatewayStatusWriteLock(gatewayKey, expectedGatewayGeneration, func() (int64, error) {
+		for index := range routes {
+			route := &routes[index]
+			key := client.ObjectKeyFromObject(route)
+			desiredStatus, hasDesired := desired[key]
+			if !hasDesired && !hasControllerParentForGateway(route.Status.Parents, route.Namespace, gatewayKey) {
+				continue
 			}
-			var current gatewayv1.HTTPRoute
-			if err := r.Get(ctx, key, &current); err != nil {
-				return client.IgnoreNotFound(err)
-			}
-			parents := make([]gatewayv1.RouteParentStatus, 0, len(current.Status.Parents)+len(desiredStatus.Parents))
-			for _, parent := range current.Status.Parents {
-				if parent.ControllerName != gatewayapi.ControllerName || !parentRefTargetsGateway(parent.ParentRef, route.Namespace, gatewayKey) {
-					parents = append(parents, parent)
+			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var current gatewayv1.HTTPRoute
+				if err := r.directReader().Get(ctx, key, &current); err != nil {
+					return client.IgnoreNotFound(err)
 				}
-			}
-			for _, parent := range desiredStatus.Parents {
-				if parent.ControllerName == gatewayapi.ControllerName && parentRefTargetsGateway(parent.ParentRef, route.Namespace, gatewayKey) {
-					parents = append(parents, parent)
+				if err := r.validateLiveGatewayForChildStatus(ctx, gatewayKey, expectedGatewayGeneration); err != nil {
+					return err
 				}
-			}
-			if reflect.DeepEqual(current.Status.Parents, parents) {
-				return nil
-			}
-			before := current.DeepCopy()
-			current.Status.Parents = parents
-			if err := r.Status().Patch(ctx, &current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-				if apierrors.IsNotFound(err) {
+				parents := make([]gatewayv1.RouteParentStatus, 0, len(current.Status.Parents)+len(desiredStatus.Parents))
+				for _, parent := range current.Status.Parents {
+					if parent.ControllerName != gatewayapi.ControllerName || !parentRefTargetsGateway(parent.ParentRef, route.Namespace, gatewayKey) {
+						parents = append(parents, parent)
+					}
+				}
+				for _, parent := range desiredStatus.Parents {
+					if parent.ControllerName == gatewayapi.ControllerName && parentRefTargetsGateway(parent.ParentRef, route.Namespace, gatewayKey) {
+						parents = append(parents, parent)
+					}
+				}
+				if reflect.DeepEqual(current.Status.Parents, parents) {
 					return nil
 				}
-				return fmt.Errorf("patch HTTPRoute %s status: %w", key, err)
+				before := current.DeepCopy()
+				current.Status.Parents = parents
+				if err := r.Status().Patch(ctx, &current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+					if apierrors.IsNotFound(err) {
+						return nil
+					}
+					return fmt.Errorf("patch HTTPRoute %s status: %w", key, err)
+				}
+				return nil
+			}); err != nil {
+				return 0, err
 			}
-			return nil
-		}); err != nil {
-			return err
 		}
-	}
-	return nil
+		return expectedGatewayGeneration, nil
+	})
 }
 
 func (r *GatewayReconciler) patchBackendTLSPolicyStatuses(
@@ -2613,51 +2901,51 @@ func (r *GatewayReconciler) patchBackendTLSPolicyStatusesForGeneration(
 	gatewayKey types.NamespacedName,
 	expectedGatewayGeneration int64,
 ) error {
-	for index := range policies {
-		policy := &policies[index]
-		key := client.ObjectKeyFromObject(policy)
-		desiredStatus, hasDesired := desired[key]
-		if !hasDesired && !hasControllerAncestorForGateway(policy.Status.Ancestors, policy.Namespace, gatewayKey) {
-			continue
-		}
-		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			if superseded, supErr := r.isGatewayGenerationSuperseded(ctx, gatewayKey, expectedGatewayGeneration); supErr != nil {
-				return supErr
-			} else if superseded {
-				return errGatewayGenerationSuperseded
+	return r.withGatewayStatusWriteLock(gatewayKey, expectedGatewayGeneration, func() (int64, error) {
+		for index := range policies {
+			policy := &policies[index]
+			key := client.ObjectKeyFromObject(policy)
+			desiredStatus, hasDesired := desired[key]
+			if !hasDesired && !hasControllerAncestorForGateway(policy.Status.Ancestors, policy.Namespace, gatewayKey) {
+				continue
 			}
-			var current gatewayv1.BackendTLSPolicy
-			if err := r.Get(ctx, key, &current); err != nil {
-				return client.IgnoreNotFound(err)
-			}
-			ancestors := make([]gatewayv1.PolicyAncestorStatus, 0, len(current.Status.Ancestors)+len(desiredStatus.Ancestors))
-			for _, ancestor := range current.Status.Ancestors {
-				if ancestor.ControllerName != gatewayapi.ControllerName || !parentRefTargetsGateway(ancestor.AncestorRef, policy.Namespace, gatewayKey) {
-					ancestors = append(ancestors, ancestor)
+			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var current gatewayv1.BackendTLSPolicy
+				if err := r.directReader().Get(ctx, key, &current); err != nil {
+					return client.IgnoreNotFound(err)
 				}
-			}
-			for _, ancestor := range desiredStatus.Ancestors {
-				if ancestor.ControllerName == gatewayapi.ControllerName && parentRefTargetsGateway(ancestor.AncestorRef, policy.Namespace, gatewayKey) {
-					ancestors = append(ancestors, ancestor)
+				if err := r.validateLiveGatewayForChildStatus(ctx, gatewayKey, expectedGatewayGeneration); err != nil {
+					return err
 				}
-			}
-			if reflect.DeepEqual(current.Status.Ancestors, ancestors) {
-				return nil
-			}
-			before := current.DeepCopy()
-			current.Status.Ancestors = ancestors
-			if err := r.Status().Patch(ctx, &current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-				if apierrors.IsNotFound(err) {
+				ancestors := make([]gatewayv1.PolicyAncestorStatus, 0, len(current.Status.Ancestors)+len(desiredStatus.Ancestors))
+				for _, ancestor := range current.Status.Ancestors {
+					if ancestor.ControllerName != gatewayapi.ControllerName || !parentRefTargetsGateway(ancestor.AncestorRef, policy.Namespace, gatewayKey) {
+						ancestors = append(ancestors, ancestor)
+					}
+				}
+				for _, ancestor := range desiredStatus.Ancestors {
+					if ancestor.ControllerName == gatewayapi.ControllerName && parentRefTargetsGateway(ancestor.AncestorRef, policy.Namespace, gatewayKey) {
+						ancestors = append(ancestors, ancestor)
+					}
+				}
+				if reflect.DeepEqual(current.Status.Ancestors, ancestors) {
 					return nil
 				}
-				return fmt.Errorf("patch BackendTLSPolicy %s status: %w", key, err)
+				before := current.DeepCopy()
+				current.Status.Ancestors = ancestors
+				if err := r.Status().Patch(ctx, &current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+					if apierrors.IsNotFound(err) {
+						return nil
+					}
+					return fmt.Errorf("patch BackendTLSPolicy %s status: %w", key, err)
+				}
+				return nil
+			}); err != nil {
+				return 0, err
 			}
-			return nil
-		}); err != nil {
-			return err
 		}
-	}
-	return nil
+		return expectedGatewayGeneration, nil
+	})
 }
 
 // dataplaneRejectionError marks a Kubernetes admission rejection (Invalid,

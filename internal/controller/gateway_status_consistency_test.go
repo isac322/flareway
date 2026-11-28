@@ -41,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -983,6 +984,271 @@ var _ = ginkgo.Describe("Gateway tunnel status consistency (issue 92)", func() {
 		gomega.Expect(prog.Status).To(gomega.Equal(metav1.ConditionTrue))
 		gomega.Expect(prog.ObservedGeneration).To(gomega.Equal(int64(2)))
 	})
+
+	// QA-92-32: child HTTPRoute and BackendTLSPolicy status writers must read the
+	// child object first via directReader, re-check live Gateway identity/generation
+	// AFTER reading the child and before patching, and serialize status writes per Gateway.
+	ginkgo.It("QA-92-32 prevents stale-generation child HTTPRoute and BackendTLSPolicy status overwrites when Gateway advances after pre-read check", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var gw gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+		gomega.Expect(gw.Generation).To(gomega.Equal(int64(1)))
+
+		backendPort := gatewayv1.PortNumber(8080)
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "qa92-svc", Namespace: gw.Namespace},
+			Spec: corev1.ServiceSpec{
+				Ports: []corev1.ServicePort{{Name: "http", Port: 8080}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, svc)).To(gomega.Succeed())
+
+		route := &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "qa92-route", Namespace: gw.Namespace},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{
+					ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(gw.Name)}},
+				},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					BackendRefs: []gatewayv1.HTTPBackendRef{{
+						BackendRef: gatewayv1.BackendRef{
+							BackendObjectReference: gatewayv1.BackendObjectReference{
+								Name: gatewayv1.ObjectName(svc.Name),
+								Port: &backendPort,
+							},
+						},
+					}},
+				}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, route)).To(gomega.Succeed())
+
+		wellKnown := gatewayv1.WellKnownCACertificatesType("System")
+		policy := &gatewayv1.BackendTLSPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "qa92-btls", Namespace: gw.Namespace},
+			Spec: gatewayv1.BackendTLSPolicySpec{
+				TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+					LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{
+						Group: gatewayv1.Group(""), Kind: gatewayv1.Kind("Service"), Name: gatewayv1.ObjectName(svc.Name),
+					},
+				}},
+				Validation: gatewayv1.BackendTLSPolicyValidation{
+					Hostname: gatewayv1.PreciseHostname("backend.example"), WellKnownCACertificates: &wellKnown,
+				},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, policy)).To(gomega.Succeed())
+
+		routeKey := client.ObjectKeyFromObject(route)
+		policyKey := client.ObjectKeyFromObject(policy)
+		gatewayGroup := gatewayv1.Group(gatewayv1.GroupVersion.Group)
+		gatewayKind := gatewayv1.Kind("Gateway")
+		gatewayNS := gatewayv1.Namespace(gw.Namespace)
+		parentRef := gatewayv1.ParentReference{
+			Group:     &gatewayGroup,
+			Kind:      &gatewayKind,
+			Namespace: &gatewayNS,
+			Name:      gatewayv1.ObjectName(gw.Name),
+		}
+
+		// Subcase A: HTTPRoute read-vs-Gateway-check race.
+		// Pre-check at top of retry sees Gateway gen=1; right on HTTPRoute Get,
+		// Gateway advances to gen=2 and gen-2 status is written to HTTPRoute BEFORE
+		// Get returns the fresh RV. Gen-1 writer must abort instead of overwriting gen-2.
+		baseReader := f.reconciler.APIReader
+		baseClient := f.reconciler.Client
+		routeRace := &qa92ChildRaceInterceptor{
+			reader: baseReader,
+			client: baseClient,
+			onRouteGet: func() {
+				f.setListenerHostname("gen2-route-race.example.com")
+				var curRoute gatewayv1.HTTPRoute
+				gomega.Expect(f.direct.Get(f.ctx, routeKey, &curRoute)).To(gomega.Succeed())
+				curRoute.Status.Parents = []gatewayv1.RouteParentStatus{{
+					ParentRef:      parentRef,
+					ControllerName: gatewayapi.ControllerName,
+					Conditions: []metav1.Condition{{
+						Type:               string(gatewayv1.RouteConditionAccepted),
+						Status:             metav1.ConditionTrue,
+						Reason:             "Accepted",
+						Message:            "gen2-committed-route",
+						ObservedGeneration: 1,
+						LastTransitionTime: metav1.NewTime(f.clock),
+					}},
+				}}
+				gomega.Expect(f.direct.Status().Update(f.ctx, &curRoute)).To(gomega.Succeed())
+			},
+		}
+		f.reconciler.APIReader = routeRace
+		f.reconciler.Client = routeRace
+
+		var curRoute gatewayv1.HTTPRoute
+		gomega.Expect(f.direct.Get(f.ctx, routeKey, &curRoute)).To(gomega.Succeed())
+		staleRouteStatus := map[types.NamespacedName]gatewayv1.HTTPRouteStatus{
+			routeKey: {
+				Parents: []gatewayv1.RouteParentStatus{{
+					ParentRef:      parentRef,
+					ControllerName: gatewayapi.ControllerName,
+					Conditions: []metav1.Condition{{
+						Type:               string(gatewayv1.RouteConditionAccepted),
+						Status:             metav1.ConditionFalse,
+						Reason:             "StaleGen1",
+						Message:            "gen1-stale-route",
+						ObservedGeneration: 1,
+						LastTransitionTime: metav1.NewTime(f.clock),
+					}},
+				}},
+			},
+		}
+		err := f.reconciler.patchHTTPRouteStatusesForGeneration(f.ctx, []gatewayv1.HTTPRoute{curRoute}, staleRouteStatus, f.gatewayKey, 1)
+		f.reconciler.APIReader = baseReader
+		f.reconciler.Client = baseClient
+		gomega.Expect(errors.Is(err, errGatewayGenerationSuperseded)).To(gomega.BeTrue(),
+			"HTTPRoute writer must abort with errGatewayGenerationSuperseded when Gateway advances before child patch; got %v", err)
+		gomega.Expect(f.direct.Get(f.ctx, routeKey, &curRoute)).To(gomega.Succeed())
+		gomega.Expect(curRoute.Status.Parents).To(gomega.HaveLen(1))
+		gomega.Expect(curRoute.Status.Parents[0].Conditions[0].Message).To(gomega.Equal("gen2-committed-route"),
+			"stale gen-1 HTTPRoute write must not clobber gen-2 HTTPRoute status")
+
+		// Subcase B: BackendTLSPolicy read-vs-Gateway-check race (gen=2 -> gen=3).
+		var gen2GW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gen2GW)).To(gomega.Succeed())
+		gomega.Expect(gen2GW.Generation).To(gomega.Equal(int64(2)))
+
+		policyRace := &qa92ChildRaceInterceptor{
+			reader: baseReader,
+			client: baseClient,
+			onPolicyGet: func() {
+				f.setListenerHostname("gen3-policy-race.example.com")
+				var curPolicy gatewayv1.BackendTLSPolicy
+				gomega.Expect(f.direct.Get(f.ctx, policyKey, &curPolicy)).To(gomega.Succeed())
+				curPolicy.Status.Ancestors = []gatewayv1.PolicyAncestorStatus{{
+					AncestorRef:    parentRef,
+					ControllerName: gatewayapi.ControllerName,
+					Conditions: []metav1.Condition{{
+						Type:               string(gatewayv1.PolicyConditionAccepted),
+						Status:             metav1.ConditionTrue,
+						Reason:             "Accepted",
+						Message:            "gen3-committed-policy",
+						ObservedGeneration: 1,
+						LastTransitionTime: metav1.NewTime(f.clock),
+					}},
+				}}
+				gomega.Expect(f.direct.Status().Update(f.ctx, &curPolicy)).To(gomega.Succeed())
+			},
+		}
+		f.reconciler.APIReader = policyRace
+		f.reconciler.Client = policyRace
+
+		var curPolicy gatewayv1.BackendTLSPolicy
+		gomega.Expect(f.direct.Get(f.ctx, policyKey, &curPolicy)).To(gomega.Succeed())
+		stalePolicyStatus := map[types.NamespacedName]gatewayv1.PolicyStatus{
+			policyKey: {
+				Ancestors: []gatewayv1.PolicyAncestorStatus{{
+					AncestorRef:    parentRef,
+					ControllerName: gatewayapi.ControllerName,
+					Conditions: []metav1.Condition{{
+						Type:               string(gatewayv1.PolicyConditionAccepted),
+						Status:             metav1.ConditionFalse,
+						Reason:             "StaleGen2",
+						Message:            "gen2-stale-policy",
+						ObservedGeneration: 1,
+						LastTransitionTime: metav1.NewTime(f.clock),
+					}},
+				}},
+			},
+		}
+		err = f.reconciler.patchBackendTLSPolicyStatusesForGeneration(f.ctx, []gatewayv1.BackendTLSPolicy{curPolicy}, stalePolicyStatus, f.gatewayKey, 2)
+		f.reconciler.APIReader = baseReader
+		f.reconciler.Client = baseClient
+		gomega.Expect(errors.Is(err, errGatewayGenerationSuperseded)).To(gomega.BeTrue(),
+			"BackendTLSPolicy writer must abort with errGatewayGenerationSuperseded when Gateway advances before child patch; got %v", err)
+		gomega.Expect(f.direct.Get(f.ctx, policyKey, &curPolicy)).To(gomega.Succeed())
+		gomega.Expect(curPolicy.Status.Ancestors).To(gomega.HaveLen(1))
+		gomega.Expect(curPolicy.Status.Ancestors[0].Conditions[0].Message).To(gomega.Equal("gen3-committed-policy"),
+			"stale gen-2 BackendTLSPolicy write must not clobber gen-3 BackendTLSPolicy status")
+	})
+
+	// QA-92-33: inside api.WithTunnelLock right before api.UpdateTunnelConfiguration,
+	// Gateway generation and CloudflareTunnel projection baseline must be revalidated
+	// so a Gateway edit after Applying SSA emits 0 obsolete PUTs; and if a Gateway
+	// edit lands during/after UpdateTunnelConfiguration, patchTunnelGatewayData rejects
+	// the stale DesiredHash write while preserving remote drift repair for the next pass.
+	ginkgo.It("QA-92-33 revalidates Gateway and Tunnel baseline inside WithTunnelLock before UpdateTunnelConfiguration and handles post-PUT spec advance", func() {
+		// Subcase A: Gateway spec changes right after demoteTunnelConfigApplied ("Applying" SSA)
+		// inside WithTunnelLock BEFORE api.UpdateTunnelConfiguration runs -> 0 PUTs emitted.
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+		updatesBeforeRace := f.remote.updates
+		gomega.Expect(updatesBeforeRace).To(gomega.Equal(1))
+
+		// Trigger a gen-2 change and intercept the Applying SSA write immediately inside
+		// WithTunnelLock before UpdateTunnelConfiguration runs.
+		f.setListenerHostname("edge-b.example.com")
+
+		bumpedPrePUT := false
+		baseClient := f.reconciler.Client
+		f.reconciler.Client = &qa92TunnelApplyHookClient{
+			Client:     baseClient,
+			tunnelName: f.tunnelKey.Name,
+			onAfterApply: func(statusMap map[string]any) {
+				if bumpedPrePUT {
+					return
+				}
+				// Trigger once the "Applying" Cloudflared condition SSA is written inside WithTunnelLock.
+				if conditions, ok := statusMap["conditions"].([]any); ok {
+					for _, raw := range conditions {
+						if cond, ok := raw.(map[string]any); ok && cond["type"] == v1alpha1.CloudflareTunnelConditionConfigApplied && cond["reason"] == "Applying" {
+							bumpedPrePUT = true
+							f.setListenerHostname("edge-a.example.com")
+							return
+						}
+					}
+				}
+			},
+		}
+
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(bumpedPrePUT).To(gomega.BeTrue())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesBeforeRace),
+			"Gateway spec advance inside WithTunnelLock before UpdateTunnelConfiguration must emit 0 obsolete PUTs")
+
+		// Converge cleanly on gen-3.
+		f.converge()
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(f.gatewayProgrammed().ObservedGeneration).To(gomega.Equal(int64(3)))
+		updatesAfterGen3 := f.remote.updates
+
+		// Subcase B: Gateway spec advances during/after UpdateTunnelConfiguration executes
+		// inside WithTunnelLock -> patchTunnelGatewayData must reject the obsolete
+		// DesiredHash checkpoint, and the subsequent gen-5 converge repairs remote drift.
+		f.setListenerHostname("edge-b.example.com")
+
+		bumpedPostPUT := false
+		f.remote.afterUpdate = func() {
+			if bumpedPostPUT {
+				return
+			}
+			bumpedPostPUT = true
+			f.setListenerHostname("edge-a.example.com")
+		}
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		f.remote.afterUpdate = nil
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(bumpedPostPUT).To(gomega.BeTrue())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesAfterGen3 + 1))
+
+		// Verify obsolete gen-4 DesiredHash was NOT recorded as converged on gen-5.
+		f.converge()
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(f.gatewayProgrammed().ObservedGeneration).To(gomega.Equal(int64(5)))
+		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesAfterGen3+2),
+			"subsequent gen-5 converge must repair drift from gen-4 PUT rather than trusting stale gen-4 DesiredHash")
+	})
 })
 
 // qa92FixtureOptions selects fixture variations per spec.
@@ -1726,4 +1992,123 @@ func (w *qa92StaleGatewayStatusWriter) Patch(ctx context.Context, obj client.Obj
 		w.owner.patchedGatewayStatuses = append(w.owner.patchedGatewayStatuses, *gw.Status.DeepCopy())
 	}
 	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+}
+
+type qa92ChildRaceInterceptor struct {
+	reader      client.Reader
+	client      client.Client
+	onRouteGet  func()
+	onPolicyGet func()
+	routeFired  bool
+	policyFired bool
+}
+
+func (c *qa92ChildRaceInterceptor) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch obj.(type) {
+	case *gatewayv1.HTTPRoute:
+		if c.onRouteGet != nil && !c.routeFired {
+			c.routeFired = true
+			c.onRouteGet()
+		}
+	case *gatewayv1.BackendTLSPolicy:
+		if c.onPolicyGet != nil && !c.policyFired {
+			c.policyFired = true
+			c.onPolicyGet()
+		}
+	}
+	return c.reader.Get(ctx, key, obj, opts...)
+}
+
+func (c *qa92ChildRaceInterceptor) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return c.reader.List(ctx, list, opts...)
+}
+
+func (c *qa92ChildRaceInterceptor) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	return c.client.Create(ctx, obj, opts...)
+}
+
+func (c *qa92ChildRaceInterceptor) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	return c.client.Delete(ctx, obj, opts...)
+}
+
+func (c *qa92ChildRaceInterceptor) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	return c.client.Update(ctx, obj, opts...)
+}
+
+func (c *qa92ChildRaceInterceptor) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	return c.client.Patch(ctx, obj, patch, opts...)
+}
+
+func (c *qa92ChildRaceInterceptor) DeleteAllOf(ctx context.Context, obj client.Object, opts ...client.DeleteAllOfOption) error {
+	return c.client.DeleteAllOf(ctx, obj, opts...)
+}
+
+func (c *qa92ChildRaceInterceptor) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+	return c.client.Apply(ctx, obj, opts...)
+}
+
+func (c *qa92ChildRaceInterceptor) Status() client.SubResourceWriter {
+	return c.client.Status()
+}
+
+func (c *qa92ChildRaceInterceptor) SubResource(subResource string) client.SubResourceClient {
+	return c.client.SubResource(subResource)
+}
+
+func (c *qa92ChildRaceInterceptor) Scheme() *runtime.Scheme {
+	return c.client.Scheme()
+}
+
+func (c *qa92ChildRaceInterceptor) RESTMapper() meta.RESTMapper {
+	return c.client.RESTMapper()
+}
+
+func (c *qa92ChildRaceInterceptor) GroupVersionKindFor(obj runtime.Object) (schema.GroupVersionKind, error) {
+	return c.client.GroupVersionKindFor(obj)
+}
+
+func (c *qa92ChildRaceInterceptor) IsObjectNamespaced(obj runtime.Object) (bool, error) {
+	return c.client.IsObjectNamespaced(obj)
+}
+
+type qa92TunnelApplyHookClient struct {
+	client.Client
+	tunnelName   string
+	onAfterApply func(statusMap map[string]any)
+}
+
+func (c *qa92TunnelApplyHookClient) Status() client.SubResourceWriter {
+	return &qa92TunnelApplyHookWriter{writer: c.Client.Status(), owner: c}
+}
+
+type qa92TunnelApplyHookWriter struct {
+	writer client.SubResourceWriter
+	owner  *qa92TunnelApplyHookClient
+}
+
+func (w *qa92TunnelApplyHookWriter) Create(ctx context.Context, obj client.Object, subResource client.Object, opts ...client.SubResourceCreateOption) error {
+	return w.writer.Create(ctx, obj, subResource, opts...)
+}
+
+func (w *qa92TunnelApplyHookWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	return w.writer.Update(ctx, obj, opts...)
+}
+
+func (w *qa92TunnelApplyHookWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	return w.writer.Patch(ctx, obj, patch, opts...)
+}
+
+func (w *qa92TunnelApplyHookWriter) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+	if err := w.writer.Apply(ctx, obj, opts...); err != nil {
+		return err
+	}
+	if u, ok := obj.(interface{ UnstructuredContent() map[string]any }); ok && w.owner.onAfterApply != nil {
+		content := u.UnstructuredContent()
+		if metaMap, ok := content["metadata"].(map[string]any); ok && metaMap["name"] == w.owner.tunnelName {
+			if statusMap, ok := content["status"].(map[string]any); ok {
+				w.owner.onAfterApply(statusMap)
+			}
+		}
+	}
+	return nil
 }
