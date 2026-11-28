@@ -712,12 +712,26 @@ func wipePR2EnvtestCluster(direct client.Client, cfg *rest.Config, baseline *pr2
 				continue
 			}
 			remainingNS++
+			if len(ns.Finalizers) > 0 {
+				if _, patchErr := clientset.CoreV1().Namespaces().Patch(ctx, ns.Name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); patchErr != nil && !apierrors.IsNotFound(patchErr) {
+					return fmt.Errorf("clear metadata finalizers on namespace %q: %w", ns.Name, patchErr)
+				}
+			}
 			if ns.DeletionTimestamp.IsZero() {
 				_ = direct.Delete(ctx, ns, client.GracePeriodSeconds(0))
 			}
 			cur, getErr := clientset.CoreV1().Namespaces().Get(ctx, ns.Name, metav1.GetOptions{})
 			if apierrors.IsNotFound(getErr) {
 				continue
+			}
+			if getErr == nil && len(cur.Finalizers) > 0 {
+				if _, patchErr := clientset.CoreV1().Namespaces().Patch(ctx, ns.Name, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); patchErr != nil && !apierrors.IsNotFound(patchErr) {
+					return fmt.Errorf("clear metadata finalizers on namespace %q: %w", ns.Name, patchErr)
+				}
+				cur, getErr = clientset.CoreV1().Namespaces().Get(ctx, ns.Name, metav1.GetOptions{})
+				if apierrors.IsNotFound(getErr) {
+					continue
+				}
 			}
 			if getErr == nil && len(cur.Spec.Finalizers) > 0 {
 				cur.Spec.Finalizers = nil
@@ -866,11 +880,14 @@ func startCancellableManagerAndWait(t *testing.T, mgr ctrl.Manager, shutdownTime
 			cancel()
 			select {
 			case <-done:
+				if startErr != nil {
+					if !errors.Is(startErr, context.Canceled) {
+						reportErr("manager exited with error: %v", startErr)
+					}
+					return
+				}
 				if lc != nil {
 					lc.cleanShutdown.Store(true)
-				}
-				if startErr != nil && !errors.Is(startErr, context.Canceled) {
-					reportErr("manager exited with error: %v", startErr)
 				}
 			case <-time.After(shutdownTimeout):
 				reportErr("timed out waiting for manager shutdown")
@@ -2302,6 +2319,119 @@ func TestPR2EnvtestWipeRetiresBaselineCRDStatusMutationEnvtest(t *testing.T) {
 			if cond.Type == probeCondType {
 				t.Errorf("expected injected CRD status condition %q absent on next fixture, got %+v", probeCondType, cond)
 			}
+		}
+	})
+}
+
+func TestPR2EnvtestRetiresTaintedControlPlaneOnManagerStartErrorEnvtest(t *testing.T) {
+	const taintedNS = "tenant-tainted-start-error"
+	var firstClusterUID types.UID
+	var firstEnv *envtest.Environment
+	var recordedMu sync.Mutex
+	var recordedErrors []string
+	recordErr := func(format string, args ...any) {
+		recordedMu.Lock()
+		recordedErrors = append(recordedErrors, fmt.Sprintf(format, args...))
+		recordedMu.Unlock()
+	}
+
+	t.Run("manager_start_error_retires_tainted_control_plane", func(t *testing.T) {
+		env, mgr, direct, _ := startPR2EnvtestFixture(t, recordErr)
+		firstEnv = env
+		ctx := context.Background()
+		var kubeSys corev1.Namespace
+		if err := direct.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		firstClusterUID = kubeSys.UID
+		if err := direct.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: taintedNS}}); err != nil {
+			t.Fatal(err)
+		}
+		failNow := make(chan struct{})
+		if err := mgr.Add(manager.RunnableFunc(func(runCtx context.Context) error {
+			select {
+			case <-failNow:
+				return errors.New("injected runnable start error")
+			case <-runCtx.Done():
+				return nil
+			}
+		})); err != nil {
+			t.Fatal(err)
+		}
+		startManagerAndWaitWithTimeout(t, mgr, 5*time.Second, recordErr)
+		close(failNow)
+		// Allow mgr.Start to observe errChan before t.Cleanup calls cancel().
+		time.Sleep(150 * time.Millisecond)
+	})
+
+	recordedMu.Lock()
+	errs := append([]string(nil), recordedErrors...)
+	recordedMu.Unlock()
+	if len(errs) == 0 {
+		t.Fatal("expected manager exit error to be recorded")
+	}
+	pr2EnvMu.Lock()
+	stillRunning := pr2EnvRunning || pr2Env != nil
+	pr2EnvMu.Unlock()
+	if stillRunning {
+		t.Fatal("expected shared control plane to be retired and cleared when manager Start returns an error")
+	}
+
+	t.Run("next_fixture_receives_fresh_control_plane", func(t *testing.T) {
+		env2, _, direct2, _ := startPR2EnvtestManager(t)
+		if env2 == firstEnv {
+			t.Fatal("expected next fixture to allocate a fresh envtest.Environment instead of reusing retired pointer")
+		}
+		ctx := context.Background()
+		var kubeSys corev1.Namespace
+		if err := direct2.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		if kubeSys.UID == firstClusterUID {
+			t.Fatalf("expected fresh kube-system UID on new control plane, still got %q", kubeSys.UID)
+		}
+		var leftover corev1.Namespace
+		if err := direct2.Get(ctx, types.NamespacedName{Name: taintedNS}, &leftover); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected previous fixture namespace %q absent on fresh control plane, got err=%v", taintedNS, err)
+		}
+	})
+}
+
+func TestPR2EnvtestWipeClearsNamespaceMetadataFinalizersEnvtest(t *testing.T) {
+	const nsName = "tenant-pr2-ns-meta-finalizer"
+	var controlPlaneUID types.UID
+
+	t.Run("seed_namespace_with_metadata_finalizer", func(t *testing.T) {
+		_, _, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+		var kubeSys corev1.Namespace
+		if err := direct.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		controlPlaneUID = kubeSys.UID
+		if err := direct.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       nsName,
+				Finalizers: []string{"test.flareway.io/keep-ns"},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("verify_namespace_absent_and_cluster_reused", func(t *testing.T) {
+		_, _, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+		var kubeSys corev1.Namespace
+		if err := direct.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		if kubeSys.UID != controlPlaneUID {
+			t.Fatalf("expected clean namespace metadata-finalizer wipe to reuse kube-system UID %q, got %q", controlPlaneUID, kubeSys.UID)
+		}
+		var leftover corev1.Namespace
+		if err := direct.Get(ctx, types.NamespacedName{Name: nsName}, &leftover); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected test namespace %q deleted after prior wipe, got err=%v (phase=%v finalizers=%v)", nsName, err, leftover.Status.Phase, leftover.Finalizers)
 		}
 	})
 }

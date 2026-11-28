@@ -11137,3 +11137,166 @@ func TestServiceTokenPendingJournalPhaseRetirementProvenanceBlocksEnvtest(t *tes
 		})
 	})
 }
+
+func TestServiceTokenPreparedJournalDeleteWithOrWithoutRemoteMatchEnvtest(t *testing.T) {
+	setupPrepared := func(t *testing.T, suffix string) (context.Context, client.Client, *ServiceTokenReconciler, *serviceTokenFakeAPI, *v1alpha1.ServiceToken, types.NamespacedName, string, corev1.Secret) {
+		t.Helper()
+		_, mgr, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+		ns := "tenant-st-prepdel-" + suffix
+		if err := direct.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{"tenant": "true"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "api-tok"}, Data: map[string][]byte{"token": []byte("tok")}}); err != nil {
+			t.Fatal(err)
+		}
+		account := &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "acct-st-prepdel-" + suffix},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID:   "0123456789abcdef0123456789abcdef",
+				Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: ns, Name: "api-tok", Key: "token"}},
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+					Hostnames:         []string{"*"},
+					Zones:             []string{"*"},
+					Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+					PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				}},
+			},
+		}
+		if err := direct.Create(ctx, account); err != nil {
+			t.Fatal(err)
+		}
+		markAccountReady(ctx, t, direct, account, []v1alpha1.CloudflareVerifiedZone{{ID: "z1", Name: "z1.example.com"}})
+
+		api := &serviceTokenFakeAPI{
+			now:          time.Now,
+			tokens:       make(map[string]flarecloudflare.ServiceToken),
+			secrets:      make(map[string]string),
+			failCreateAt: 1,
+		}
+		reconciler := &ServiceTokenReconciler{
+			Client:    direct,
+			APIReader: direct,
+			Scheme:    mgr.GetScheme(),
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+				return api, nil
+			},
+			Freshness:   freshness.DefaultPolicy(),
+			Invalidator: freshness.NewLatch(),
+		}
+		startManagerAndWait(t, mgr)
+		waitUntilTrue(t, 10*time.Second, "prepdel account ready", func() (bool, error) {
+			var cur v1alpha1.CloudflareAccount
+			if err := direct.Get(ctx, client.ObjectKeyFromObject(account), &cur); err != nil {
+				return false, nil
+			}
+			return assertConditionTrueForCurrentGen(cur.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted, cur.Generation), nil
+		})
+
+		st := &v1alpha1.ServiceToken{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "st-prepdel"},
+			Spec: v1alpha1.ServiceTokenSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: account.Name},
+				Zone:             "z1.example.com",
+				Name:             "st-prepdel",
+				Enabled:          true,
+				Duration:         "8760h",
+				SecretRef:        corev1.LocalObjectReference{Name: "st-creds"},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			},
+		}
+		if err := direct.Create(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+		stKey := client.ObjectKeyFromObject(st)
+		var sawErr bool
+		for i := 0; i < 4; i++ {
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err != nil {
+				sawErr = true
+				break
+			}
+		}
+		if !sawErr {
+			t.Fatal("expected initial create attempt error")
+		}
+		var current v1alpha1.ServiceToken
+		if err := direct.Get(ctx, stKey, &current); err != nil {
+			t.Fatal(err)
+		}
+		var j corev1.Secret
+		if err := direct.Get(ctx, types.NamespacedName{Namespace: ns, Name: serviceTokenJournalName(&current)}, &j); err != nil {
+			t.Fatal(err)
+		}
+		j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhasePrepared)
+		j.Data[serviceTokenJournalKeyIssuedID] = nil
+		if err := direct.Update(ctx, &j); err != nil {
+			t.Fatal(err)
+		}
+		return ctx, direct, reconciler, api, &current, stKey, ns, j
+	}
+
+	t.Run("unexpected_remote_match_blocks_without_recovering_or_deleting", func(t *testing.T) {
+		ctx, direct, reconciler, api, current, stKey, ns, j := setupPrepared(t, "conflict")
+		attemptName := string(j.Data[serviceTokenJournalKeyAttemptName])
+		tokKey := parityServiceTokenKey(flarecloudflare.AccessScope{ZoneID: "z1"}, "unexpected-remote-id")
+		api.tokens[tokKey] = flarecloudflare.ServiceToken{
+			ID:       "unexpected-remote-id",
+			Name:     attemptName,
+			ClientID: "unexpected-client-id",
+		}
+
+		if err := direct.Delete(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err == nil {
+			t.Fatal("expected CleanupBlocked error when unexpected remote token matches prepared journal")
+		}
+		if api.deletes != 0 {
+			t.Fatalf("expected 0 DeleteServiceToken calls in prepared phase, got %d (calls=%v)", api.deletes, api.calls)
+		}
+		if _, ok := api.tokens[tokKey]; !ok || len(api.tokens) != 1 {
+			t.Fatalf("expected unexpected remote token untouched, got %v", api.tokens)
+		}
+		var refreshedJ corev1.Secret
+		if err := direct.Get(ctx, types.NamespacedName{Namespace: ns, Name: serviceTokenJournalName(current)}, &refreshedJ); err != nil {
+			t.Fatalf("expected prepared journal Secret retained: %v", err)
+		}
+		if gotIssued := string(refreshedJ.Data[serviceTokenJournalKeyIssuedID]); gotIssued != "" {
+			t.Fatalf("expected prepared journal issuedID to remain empty, got %q", gotIssued)
+		}
+		var blocked v1alpha1.ServiceToken
+		if err := direct.Get(ctx, stKey, &blocked); err != nil {
+			t.Fatal(err)
+		}
+		if cond := serviceTokenCondition(blocked.Status.Conditions, "CleanupBlocked"); cond == nil || cond.Status != metav1.ConditionTrue {
+			t.Fatalf("expected CleanupBlocked=True, got %+v", blocked.Status.Conditions)
+		}
+		if !slices.Contains(blocked.Finalizers, v1alpha1.ServiceTokenFinalizer) ||
+			!slices.Contains(blocked.Finalizers, serviceTokenAttemptFinalizer) {
+			t.Fatalf("expected both finalizers retained, got %v", blocked.Finalizers)
+		}
+	})
+
+	t.Run("no_remote_match_deletes_prepared_journal_and_cr", func(t *testing.T) {
+		ctx, direct, reconciler, api, current, stKey, ns, _ := setupPrepared(t, "clean")
+		if err := direct.Delete(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err != nil {
+			t.Fatalf("expected clean prepared delete when no remote token matches: %v", err)
+		}
+		if api.deletes != 0 {
+			t.Fatalf("expected 0 DeleteServiceToken calls, got %d", api.deletes)
+		}
+		var gone v1alpha1.ServiceToken
+		if err := direct.Get(ctx, stKey, &gone); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected ServiceToken deleted, got err=%v", err)
+		}
+		var goneJ corev1.Secret
+		if err := direct.Get(ctx, types.NamespacedName{Namespace: ns, Name: serviceTokenJournalName(current)}, &goneJ); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected journal Secret deleted, got err=%v", err)
+		}
+	})
+}

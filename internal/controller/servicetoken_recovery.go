@@ -1086,33 +1086,42 @@ func (r *ServiceTokenReconciler) cleanupPendingServiceTokenJournal(ctx context.C
 			matches[remote.Name] = remote
 		}
 	}
-	if journal.phase == serviceTokenJournalPhaseDispatched && journal.issuedID == "" {
-		if _, ok := matches[journal.attemptName]; !ok {
+	var recoveredIssuedID, recoveredRetiringID string
+	switch journal.phase {
+	case serviceTokenJournalPhasePrepared:
+		if match, ok := matches[journal.attemptName]; ok {
+			return fmt.Errorf("unexpected remote service token %q (%s) matches prepared journal attempt %q; refusing cleanup", match.Name, match.ID, journal.attemptName)
+		}
+		if object.Status.TokenID == "" {
+			prefix := serviceTokenAttemptPrefix(journal.clusterUID, object)
+			for _, remote := range tokens {
+				if strings.HasPrefix(remote.Name, prefix) {
+					return fmt.Errorf("unexpected remote service token %q (%s) collides with prepared journal prefix %q; refusing cleanup", remote.Name, remote.ID, prefix)
+				}
+			}
+		}
+	case serviceTokenJournalPhaseDispatched:
+		match, ok := matches[journal.attemptName]
+		if journal.issuedID == "" && !ok {
 			return errors.New("dispatched service token journal has no issued ID or exact remote candidate")
 		}
-	}
-	if journal.phase == serviceTokenJournalPhaseRetiring && journal.retiringName != "" && journal.retiringID == "" {
-		if _, ok := matches[journal.retiringName]; !ok {
+		if ok {
+			if match.ID == "" {
+				return fmt.Errorf("matched remote service token %q omitted ID", journal.attemptName)
+			}
+			if journal.issuedID != "" && match.ID != journal.issuedID {
+				return fmt.Errorf("remote service token %q ID %q disagrees with journaled issued ID %q", journal.attemptName, match.ID, journal.issuedID)
+			}
+			if journal.issuedID == "" {
+				recoveredIssuedID = match.ID
+			}
+		}
+	case serviceTokenJournalPhaseRetiring:
+		match, ok := matches[journal.retiringName]
+		if journal.retiringID == "" && !ok {
 			return errors.New("retiring service token journal has no retiring ID or exact remote candidate")
 		}
-	}
-	var recoveredIssuedID, recoveredRetiringID string
-	if match, ok := matches[journal.attemptName]; ok {
-		if match.ID == "" {
-			return fmt.Errorf("matched remote service token %q omitted ID", journal.attemptName)
-		}
-		if journal.issuedID != "" && match.ID != journal.issuedID {
-			return fmt.Errorf("remote service token %q ID %q disagrees with journaled issued ID %q", journal.attemptName, match.ID, journal.issuedID)
-		}
-		if journal.retiringID != "" && match.ID != journal.retiringID {
-			return fmt.Errorf("remote service token %q ID %q disagrees with journaled retiring ID %q", journal.attemptName, match.ID, journal.retiringID)
-		}
-		if journal.issuedID == "" {
-			recoveredIssuedID = match.ID
-		}
-	}
-	if journal.retiringName != "" {
-		if match, ok := matches[journal.retiringName]; ok {
+		if ok {
 			if match.ID == "" {
 				return fmt.Errorf("matched remote service token %q omitted ID", journal.retiringName)
 			}
@@ -1126,6 +1135,8 @@ func (r *ServiceTokenReconciler) cleanupPendingServiceTokenJournal(ctx context.C
 				recoveredRetiringID = match.ID
 			}
 		}
+	default:
+		return fmt.Errorf("unsupported pending journal phase %q during cleanup", journal.phase)
 	}
 	destName := journal.destination
 	if destName == "" {
