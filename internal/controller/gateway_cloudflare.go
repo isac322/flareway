@@ -1919,6 +1919,11 @@ func (r *GatewayReconciler) gatewayPromotionGuardValidated(
 				return fmt.Errorf("%w: Cloudflare programming gate no longer holds: %s", errTunnelConvergenceLost, strings.Join(lagging, ", "))
 			}
 		}
+		if classGuard != nil {
+			if err := classGuard(); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 }

@@ -146,8 +146,9 @@ Its checks run in order:
    freshness latch before the remote push); all Tunnel Gateway-owned data/condition
    writes guard `configVersion`, promotion commitment, `hostnames`, `listeners`, and
    `legacyCarveOuts` via `validateTunnelProjectionBaseline` while `gatewayPromotionGuardValidated`
-   and `patchTunnelGatewayDataValidated` enforce `validateClassAndConfig` before `ConfigApplied=True`
-   promotion; and
+   and `patchTunnelGatewayDataValidated` enforce `validateClassAndConfig` **after** all Pod,
+   xDS ACK, and connector readiness/`ConfigVersion` probes immediately before each Step A data
+   and Step B condition promotion SSA Apply on every retry; and
    `withGatewayStatusWriteLock` serializes Gateway, `HTTPRoute`, and `BackendTLSPolicy`
    status writes per Gateway under strict `statusWriteMu -> publishMu` ordering (enforcing `lastStatusSeq`, `latestPublishedSeq`,
    `checkStatusAuthorityLocked`, and `statusGuard`—including `validateClassAndConfig` on positive writes—inside `publishMu` together with `Status().Patch`

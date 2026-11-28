@@ -7507,6 +7507,60 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionFalse),
 			"Programmed must remain False after GatewayClassConfig deletion in locked matching read")
 	})
+
+	ginkgo.It("Finding 4D-30: GatewayClassConfig deleted during inner ConfigVersion probe blocks ConfigApplied=True commit and requeues 1ms", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.reconciler.Freshness = freshness.DefaultPolicy()
+		f.reconciler.Invalidator = freshness.NewLatch()
+		f.converge()
+
+		// Stage Desired/remote version 2 vs Applied 1 (ConfigApplied=False, Programmed=False).
+		f.setListenerHostname("edge-b.example.com")
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionFalse))
+
+		// Supply matching Envoy ACK and connector version; delete GatewayClassConfig during
+		// the second ConfigVersion connector probe (inside Step B condition promotionGuard).
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		f.prober.version = f.remote.remoteVersion
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		var cls gatewayv1.GatewayClass
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: string(liveGW.Spec.GatewayClassName)}, &cls)).To(gomega.Succeed())
+		cfgName := cls.Spec.ParametersRef.Name
+
+		configVersionCalls := 0
+		deletedInInnerProbe := false
+		f.prober.onConfigVersion = func() {
+			configVersionCalls++
+			if configVersionCalls == 2 && !deletedInInnerProbe {
+				deletedInInnerProbe = true
+				var cfgObj v1alpha1.GatewayClassConfig
+				if err := f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj); err == nil {
+					gomega.Expect(f.direct.Delete(f.ctx, &cfgObj)).To(gomega.Succeed())
+					gomega.Eventually(func() bool {
+						return apierrors.IsNotFound(f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj))
+					}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+				}
+			}
+		}
+		locksBefore := f.remote.locks
+		putsBefore := f.remote.updates
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.prober.onConfigVersion = nil
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(deletedInInnerProbe).To(gomega.BeTrue())
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"GatewayClassConfig deleted during inner ConfigVersion probe must requeue 1ms")
+		gomega.Expect(f.remote.locks).To(gomega.Equal(locksBefore))
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBefore))
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionFalse),
+			"ConfigApplied must NOT commit True after GatewayClassConfig deletion during inner connector probe")
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionFalse),
+			"Programmed must remain False after GatewayClassConfig deletion during inner connector probe")
+	})
 })
 
 type laggingTunnelGetClient struct {
