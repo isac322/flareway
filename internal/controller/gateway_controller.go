@@ -422,7 +422,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{RequeueAfter: programmedRequeue}, nil
 	}
-	if err := r.patchGatewayStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
+	if err := r.patchGatewayAdmissionStatus(ctx, req.NamespacedName, gateway.Generation, statuses.Gateway); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -2140,17 +2140,37 @@ func prepareConditions(
 	return result
 }
 
+// patchGatewayAdmissionStatus persists the mid-reconcile admission and listener
+// validation verdicts without overwriting a same- or newer-generation
+// Programmed verdict or clearing Addresses already committed by a newer cache
+// revision.
+func (r *GatewayReconciler) patchGatewayAdmissionStatus(ctx context.Context, key types.NamespacedName, generation int64, desired gatewayv1.GatewayStatus) error {
+	return r.patchGatewayStatusWithOptions(ctx, key, desired, generation)
+}
+
 func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.NamespacedName, desired gatewayv1.GatewayStatus) error {
+	return r.patchGatewayStatusWithOptions(ctx, key, desired, 0)
+}
+
+func (r *GatewayReconciler) patchGatewayStatusWithOptions(ctx context.Context, key types.NamespacedName, desired gatewayv1.GatewayStatus, preserveGeneration int64) error {
 	deleted := false
 	var patched gatewayv1.GatewayStatus
+	reader := client.Reader(r.Client)
+	if preserveGeneration > 0 {
+		reader = r.directReader()
+	}
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current gatewayv1.Gateway
-		if err := r.Get(ctx, key, &current); err != nil {
+		if err := reader.Get(ctx, key, &current); err != nil {
 			if apierrors.IsNotFound(err) {
 				deleted = true
 				return nil
 			}
 			return err
+		}
+		if preserveGeneration > 0 && current.Generation > preserveGeneration {
+			patched = current.Status
+			return nil
 		}
 
 		ownedGatewayConditions := map[string]struct{}{
@@ -2158,17 +2178,16 @@ func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.Na
 			string(gatewayv1.GatewayConditionProgrammed): {},
 		}
 		merged := desired
-		merged.Conditions = make([]metav1.Condition, 0, len(current.Status.Conditions)+len(desired.Conditions))
-		for _, condition := range desired.Conditions {
-			if _, owned := ownedGatewayConditions[condition.Type]; owned {
-				merged.Conditions = append(merged.Conditions, condition)
-			}
-		}
-		for _, condition := range current.Status.Conditions {
-			if _, owned := ownedGatewayConditions[condition.Type]; owned {
-				continue
-			}
-			merged.Conditions = append(merged.Conditions, condition)
+		var preservedProgrammed *metav1.Condition
+		merged.Conditions, preservedProgrammed = mergeGatewayOwnedConditions(
+			desired.Conditions,
+			current.Status.Conditions,
+			ownedGatewayConditions,
+			string(gatewayv1.GatewayConditionProgrammed),
+			preserveGeneration,
+		)
+		if preservedProgrammed != nil && len(desired.Addresses) == 0 && len(current.Status.Addresses) > 0 {
+			merged.Addresses = current.Status.Addresses
 		}
 		if desired.Listeners != nil {
 			ownedListenerConditions := map[string]struct{}{
@@ -2180,24 +2199,20 @@ func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.Na
 			merged.Listeners = make([]gatewayv1.ListenerStatus, len(desired.Listeners))
 			for i := range desired.Listeners {
 				merged.Listeners[i] = desired.Listeners[i]
-				merged.Listeners[i].Conditions = make([]metav1.Condition, 0, len(desired.Listeners[i].Conditions))
-				for _, condition := range desired.Listeners[i].Conditions {
-					if _, owned := ownedListenerConditions[condition.Type]; owned {
-						merged.Listeners[i].Conditions = append(merged.Listeners[i].Conditions, condition)
-					}
-				}
+				var currentConditions []metav1.Condition
 				for j := range current.Status.Listeners {
-					if current.Status.Listeners[j].Name != merged.Listeners[i].Name {
-						continue
+					if current.Status.Listeners[j].Name == merged.Listeners[i].Name {
+						currentConditions = current.Status.Listeners[j].Conditions
+						break
 					}
-					for _, condition := range current.Status.Listeners[j].Conditions {
-						if _, owned := ownedListenerConditions[condition.Type]; owned {
-							continue
-						}
-						merged.Listeners[i].Conditions = append(merged.Listeners[i].Conditions, condition)
-					}
-					break
 				}
+				merged.Listeners[i].Conditions, _ = mergeGatewayOwnedConditions(
+					desired.Listeners[i].Conditions,
+					currentConditions,
+					ownedListenerConditions,
+					string(gatewayv1.ListenerConditionProgrammed),
+					preserveGeneration,
+				)
 			}
 		}
 		patched = merged
@@ -2225,6 +2240,50 @@ func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.Na
 	condition := meta.FindStatusCondition(patched.Conditions, string(gatewayv1.GatewayConditionProgrammed))
 	observability.Default.SetGatewayProgrammed(key.String(), condition != nil && condition.Status == metav1.ConditionTrue)
 	return nil
+}
+
+// mergeGatewayOwnedConditions merges controller-owned condition types from
+// desired with foreign condition types carried verbatim from current. When
+// preserveGeneration > 0, an existing programmedType condition on current at
+// preserveGeneration or newer is kept instead of desired's entry so an
+// admission-stage publish cannot regress a newer cache revision.
+func mergeGatewayOwnedConditions(
+	desired []metav1.Condition,
+	current []metav1.Condition,
+	owned map[string]struct{},
+	programmedType string,
+	preserveGeneration int64,
+) ([]metav1.Condition, *metav1.Condition) {
+	var preservedProgrammed *metav1.Condition
+	if preserveGeneration > 0 && programmedType != "" {
+		if candidate := meta.FindStatusCondition(current, programmedType); candidate != nil && candidate.ObservedGeneration >= preserveGeneration {
+			copyCond := *candidate
+			preservedProgrammed = &copyCond
+		}
+	}
+	merged := make([]metav1.Condition, 0, len(current)+len(desired))
+	var insertedPreserved bool
+	for _, condition := range desired {
+		if _, isOwned := owned[condition.Type]; !isOwned {
+			continue
+		}
+		if condition.Type == programmedType && preservedProgrammed != nil {
+			merged = append(merged, *preservedProgrammed)
+			insertedPreserved = true
+			continue
+		}
+		merged = append(merged, condition)
+	}
+	if preservedProgrammed != nil && !insertedPreserved {
+		merged = append(merged, *preservedProgrammed)
+	}
+	for _, condition := range current {
+		if _, isOwned := owned[condition.Type]; isOwned {
+			continue
+		}
+		merged = append(merged, condition)
+	}
+	return merged, preservedProgrammed
 }
 
 func (r *GatewayReconciler) patchHTTPRouteStatuses(

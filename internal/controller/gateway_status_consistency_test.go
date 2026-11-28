@@ -868,6 +868,66 @@ var _ = ginkgo.Describe("Gateway tunnel status consistency (issue 92)", func() {
 			}
 		}),
 	)
+
+	// QA-92-30: a stale cached Gateway read at the start of Reconcile (carrying
+	// an older same-generation Programmed=False condition and nil Addresses
+	// before the informer caught up) must never let the mid-reconcile
+	// admission publish regress live Programmed=True or wipe Addresses.
+	ginkgo.It("QA-92-30 keeps same-generation Programmed=True and Addresses during mid-reconcile admission publish despite stale Gateway read", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionTrue))
+
+		var live gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &live)).To(gomega.Succeed())
+		gomega.Expect(live.Status.Addresses).NotTo(gomega.BeEmpty())
+
+		stale := live.DeepCopy()
+		stale.Status.Addresses = nil
+		meta.SetStatusCondition(&stale.Status.Conditions, metav1.Condition{
+			Type:               string(gatewayv1.GatewayConditionProgrammed),
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: stale.Generation,
+			Reason:             string(gatewayv1.GatewayReasonPending),
+			Message:            "CloudflareTunnel stale: OwnershipCheckpoint",
+			LastTransitionTime: metav1.NewTime(f.clock.Add(-time.Minute)),
+		})
+		for i := range stale.Status.Listeners {
+			meta.SetStatusCondition(&stale.Status.Listeners[i].Conditions, metav1.Condition{
+				Type:               string(gatewayv1.ListenerConditionProgrammed),
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: stale.Generation,
+				Reason:             string(gatewayv1.ListenerReasonPending),
+				Message:            "stale listener programmed",
+				LastTransitionTime: metav1.NewTime(f.clock.Add(-time.Minute)),
+			})
+		}
+
+		recorder := &qa92StaleGatewayClient{
+			Client:     f.fault,
+			gatewayKey: f.gatewayKey,
+			stale:      stale,
+		}
+		f.reconciler.Client = recorder
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		for i, status := range recorder.patchedGatewayStatuses {
+			prog := meta.FindStatusCondition(status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+			gomega.Expect(prog).NotTo(gomega.BeNil(), "patch %d missing Programmed", i)
+			gomega.Expect(prog.Status).To(gomega.Equal(metav1.ConditionTrue),
+				"mid-reconcile patch %d regressed Programmed to False (%s: %s)", i, prog.Reason, prog.Message)
+			gomega.Expect(status.Addresses).NotTo(gomega.BeEmpty(),
+				"mid-reconcile patch %d wiped Gateway Addresses", i)
+			for _, l := range status.Listeners {
+				lprog := meta.FindStatusCondition(l.Conditions, string(gatewayv1.ListenerConditionProgrammed))
+				gomega.Expect(lprog).NotTo(gomega.BeNil(), "patch %d listener %s missing Programmed", i, l.Name)
+				gomega.Expect(lprog.Status).To(gomega.Equal(metav1.ConditionTrue),
+					"mid-reconcile patch %d regressed listener %s Programmed", i, l.Name)
+			}
+		}
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionTrue))
+	})
 })
 
 // qa92FixtureOptions selects fixture variations per spec.
@@ -1567,4 +1627,37 @@ func (r *qa92GenerationRaceReader) Get(ctx context.Context, key client.ObjectKey
 
 func (r *qa92GenerationRaceReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
 	return r.reader.List(ctx, list, opts...)
+}
+
+type qa92StaleGatewayClient struct {
+	client.Client
+	gatewayKey             types.NamespacedName
+	stale                  *gatewayv1.Gateway
+	servedStale            bool
+	patchedGatewayStatuses []gatewayv1.GatewayStatus
+}
+
+func (c *qa92StaleGatewayClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if gw, ok := obj.(*gatewayv1.Gateway); ok && key == c.gatewayKey && !c.servedStale {
+		c.servedStale = true
+		c.stale.DeepCopyInto(gw)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *qa92StaleGatewayClient) Status() client.SubResourceWriter {
+	return &qa92StaleGatewayStatusWriter{SubResourceWriter: c.Client.Status(), owner: c}
+}
+
+type qa92StaleGatewayStatusWriter struct {
+	client.SubResourceWriter
+	owner *qa92StaleGatewayClient
+}
+
+func (w *qa92StaleGatewayStatusWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if gw, ok := obj.(*gatewayv1.Gateway); ok && client.ObjectKeyFromObject(gw) == w.owner.gatewayKey {
+		w.owner.patchedGatewayStatuses = append(w.owner.patchedGatewayStatuses, *gw.Status.DeepCopy())
+	}
+	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
 }
