@@ -1200,9 +1200,34 @@ type preparedTunnelListenerStatus struct {
 
 const deferSubsetBudget = 65536
 
+type listenerDomainPortKey struct {
+	listener string
+	name     string
+	port     int32
+}
+
 func desiredTunnelListeners(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) []v1alpha1.CloudflareTunnelListenerStatus {
 	var appliedDomains map[string]struct{}
-	if tunnel != nil && len(tunnel.Status.Hostnames) > 0 {
+	var appliedDomainPorts map[listenerDomainPortKey]struct{}
+	isTentativeStepA := tunnel != nil &&
+		len(tunnel.Status.LegacyCarveOuts) > 0 &&
+		tunnel.Status.ConfigVersion.Desired > 0 &&
+		tunnel.Status.ConfigVersion.Applied == tunnel.Status.ConfigVersion.Desired &&
+		!meta.IsStatusConditionTrue(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+	if isTentativeStepA {
+		appliedDomainPorts = make(map[listenerDomainPortKey]struct{})
+		for _, ls := range tunnel.Status.Listeners {
+			for _, pd := range ls.ProtectionDomains {
+				if pd.Name != "" && pd.EnvoyPort > 0 {
+					appliedDomainPorts[listenerDomainPortKey{
+						listener: string(ls.Name),
+						name:     pd.Name,
+						port:     pd.EnvoyPort,
+					}] = struct{}{}
+				}
+			}
+		}
+	} else if tunnel != nil && len(tunnel.Status.Hostnames) > 0 {
 		appliedDomains = make(map[string]struct{}, len(tunnel.Status.Hostnames))
 		for _, hs := range tunnel.Status.Hostnames {
 			if hs.ProtectionDomain != "" {
@@ -1308,7 +1333,7 @@ func desiredTunnelListeners(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunn
 		}
 		deficit := len(item.liveList) + len(item.requiredShadows) - maxTunnelListenerProtectionDomains
 		listenerName := string(item.status.Name)
-		deferred := selectDeferrableProtectionDomains(gateway, result, li, listenerName, item.liveList, item.requiredShadows, deficit, appliedDomains)
+		deferred := selectDeferrableProtectionDomains(gateway, result, li, listenerName, item.liveList, item.requiredShadows, deficit, appliedDomains, appliedDomainPorts)
 		if deferred != nil {
 			result[li].ProtectionDomains = buildListenerProtectionDomains(item.liveList, item.requiredShadows, deferred, maxTunnelListenerProtectionDomains)
 		}
@@ -1325,6 +1350,7 @@ func selectDeferrableProtectionDomains(
 	requiredShadows []v1alpha1.CloudflareProtectionDomainStatus,
 	deficit int,
 	appliedDomains map[string]struct{},
+	appliedDomainPorts map[listenerDomainPortKey]struct{},
 ) map[int]bool {
 	trial := make([]v1alpha1.CloudflareTunnelListenerStatus, len(baseline))
 	copy(trial, baseline)
@@ -1343,6 +1369,9 @@ func selectDeferrableProtectionDomains(
 			continue
 		}
 		if _, applied := appliedDomains[pd.Name]; applied {
+			continue
+		}
+		if _, applied := appliedDomainPorts[listenerDomainPortKey{listener: listenerName, name: pd.Name, port: pd.EnvoyPort}]; applied {
 			continue
 		}
 		single[i] = true

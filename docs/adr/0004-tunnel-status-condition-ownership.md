@@ -96,7 +96,7 @@ The tunnel reconciler's `For(&CloudflareTunnel{})` and the Gateway reconciler's 
 - `ConfigApplied=False` with reason `Applying` is visible for the duration of a configuration push. Consumers see a real pending state, not a flap.
 - A crash after the push and before the checkpoint leaves remote state ahead of status. The next pass sees a remote version different from its baseline and takes the drift path: the default policy re-pushes, and `DriftPolicy: Hold` reports an out-of-band change. Delivery is at least once.
 - The optimistic-concurrency check covers only the `CloudflareTunnel` object. A Gateway spec change can race a tunnel commit; the Gateway watch requeues a correcting pass.
-- A status update costs up to three requests (conditions, data, promotion), each retried at most three times on conflict.
+- Ordinary status updates cost up to three requests (conditions, data, promotion), each retried at most three times on conflict; a shadow carve-out promotion adds a fourth `patchTunnelGatewayData` request after `ConfigApplied=True` commits to clear `status.legacyCarveOuts`.
 - A legacy co-owner that never releases its condition entries (a deleted Gateway, or a tunnel that moved from Gateway to Direct mode) does not force a write every pass. Once the shared manager covers the set, equal content skips.
 
 ## Alternatives considered

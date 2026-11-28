@@ -48,19 +48,21 @@ with `ForceOwnership`.
 
 ## CloudflareTunnel status split
 
-Two controllers share `CloudflareTunnel.status`. Know the boundary before
-assuming a field is stale:
+Two controllers share `CloudflareTunnel.status` across three SSA field managers. Know the boundary before assuming a field is stale:
 
-| Field manager | Owns |
-|---|---|
-| `flareway-tunnel` (tunnel reconciler) | `tunnelId`, `accountId`, `name`, `tunnelType`, `configSource`, `connectorState`, timestamps, `ownershipVerified`, `observedGeneration`, token Secret refs, `clients`, `addresses`, `dnsRecords`, `gatewayRef`/`gatewayUid`, `orphanedTunnelId`, conditions `Accepted`/`TunnelReady`/`DNSReady`/`Ready`/`CleanupBlocked`/`Conflict` (+ `ConfigApplied` in Direct mode only) |
-| `flareway-gateway` (Gateway reconciler) | `configVersion.desired`/`desiredHash`/`applied`, `hostnames`, `listeners`, `legacyCarveOuts`, conditions `ConfigApplied` and `PrivateListenerDegraded` in Gateway mode |
+| Field manager | Controller | Owns |
+|---|---|---|
+| `flareway-tunnel-status` | Both (`CloudflareTunnelReconciler` + `GatewayReconciler`) | All Flareway conditions: `Accepted`, `TunnelReady`, `DNSReady`, `Ready`, `CleanupBlocked`, `Conflict`, `PrivateListenerDegraded`, `DriftDetected`, `ConfigApplied` |
+| `flareway-tunnel` | `CloudflareTunnelReconciler` | Remote identity and tunnel data: `tunnelId`, `accountId`, `name`, `tunnelType`, `configSource`, `connectorState`, timestamps, `ownershipVerified`, `observedGeneration`, token Secret refs, `clients`, `addresses`, `dnsRecords`, `gatewayRef`/`gatewayUid`, `orphanedTunnelId`, plus observed `configVersion.remote` and `createdAt` (`configVersion` and all conditions are omitted in Gateway mode) |
+| `flareway-gateway` | `GatewayReconciler` | Gateway-mode data: `configVersion.desired`/`desiredHash`/`applied`, `hostnames`, `listeners`, `legacyCarveOuts` (conditions omitted) |
 
-In Gateway mode the tunnel reconciler still writes `configVersion.remote`
-and `createdAt` (observed remote version) but strips the gateway-owned keys
-from its apply. `Ready` is computed from `TunnelReady && ConfigApplied &&
-DNSReady`, reading `ConfigApplied` from the *stored* status in Gateway mode
-because the gateway controller owns it.
+In Gateway mode `CloudflareTunnelReconciler` still writes `configVersion.remote`
+and `createdAt` (observed remote version) under `flareway-tunnel` while omitting
+the remaining `configVersion` keys and `flareway-gateway`-owned fields from its
+apply, and commits conditions separately through `flareway-tunnel-status`.
+`Ready` is computed from `TunnelReady && ConfigApplied && DNSReady`, reading
+`ConfigApplied` from the *stored* status in Gateway mode because
+`GatewayReconciler` authors it through `flareway-tunnel-status`.
 
 ## Ownership: selectLiveTunnelGateway
 
