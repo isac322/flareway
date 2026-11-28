@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -83,6 +84,7 @@ type pr2BaselineFingerprint struct {
 	annotations     map[string]string
 	finalizers      []string
 	specFinalizers  []string
+	payload         string
 	deleting        bool
 }
 
@@ -281,19 +283,51 @@ func pr2WipeableResourcesFrom(all []pr2ServerResource) []pr2ServerResource {
 	return resources
 }
 
+func isPR2ApiserverLease(gvr schema.GroupVersionResource, ns, name string) bool {
+	return gvr.Group == "coordination.k8s.io" && gvr.Resource == "leases" && ns == "kube-system" && strings.HasPrefix(name, "apiserver-")
+}
+
 func pr2ChecksResourceVersion(gvr schema.GroupVersionResource, ns, name string) bool {
 	switch gvr.Group {
-	case "apiextensions.k8s.io", "apiregistration.k8s.io", "flowcontrol.apiserver.k8s.io":
+	case "apiregistration.k8s.io", "flowcontrol.apiserver.k8s.io":
 		return false
 	case "coordination.k8s.io":
-		if gvr.Resource == "leases" && ns == "kube-system" && strings.HasPrefix(name, "apiserver-") {
+		if isPR2ApiserverLease(gvr, ns, name) {
 			return false
 		}
 	}
 	return true
 }
 
-func fingerprintUnstructured(item *unstructured.Unstructured) pr2BaselineFingerprint {
+func canonicalUnstructuredPayload(gvr schema.GroupVersionResource, item *unstructured.Unstructured) (string, error) {
+	payload := make(map[string]any, len(item.Object))
+	for k, v := range item.Object {
+		if k == "metadata" {
+			continue
+		}
+		payload[k] = v
+	}
+	// Strip only the autonomous apiserver heartbeat renewTime timestamp on
+	// kube-system/apiserver-* leases while still checking holder/duration/status.
+	if isPR2ApiserverLease(gvr, item.GetNamespace(), item.GetName()) {
+		if specMap, ok := payload["spec"].(map[string]any); ok {
+			trimmedSpec := maps.Clone(specMap)
+			delete(trimmedSpec, "renewTime")
+			payload["spec"] = trimmedSpec
+		}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal baseline payload for %s %s/%s: %w", gvr.String(), item.GetNamespace(), item.GetName(), err)
+	}
+	return string(raw), nil
+}
+
+func fingerprintUnstructured(gvr schema.GroupVersionResource, item *unstructured.Unstructured) (pr2BaselineFingerprint, error) {
+	payload, err := canonicalUnstructuredPayload(gvr, item)
+	if err != nil {
+		return pr2BaselineFingerprint{}, err
+	}
 	return pr2BaselineFingerprint{
 		uid:             item.GetUID(),
 		resourceVersion: item.GetResourceVersion(),
@@ -301,17 +335,28 @@ func fingerprintUnstructured(item *unstructured.Unstructured) pr2BaselineFingerp
 		labels:          maps.Clone(item.GetLabels()),
 		annotations:     maps.Clone(item.GetAnnotations()),
 		finalizers:      slices.Clone(item.GetFinalizers()),
+		payload:         payload,
 		deleting:        item.GetDeletionTimestamp() != nil,
-	}
+	}, nil
 }
 
-func fingerprintNamespace(ns *corev1.Namespace) pr2BaselineFingerprint {
+func fingerprintNamespace(ns *corev1.Namespace) (pr2BaselineFingerprint, error) {
 	var specFinalizers []string
 	if len(ns.Spec.Finalizers) > 0 {
 		specFinalizers = make([]string, len(ns.Spec.Finalizers))
 		for i, f := range ns.Spec.Finalizers {
 			specFinalizers[i] = string(f)
 		}
+	}
+	raw, err := json.Marshal(struct {
+		Spec   corev1.NamespaceSpec   `json:"spec"`
+		Status corev1.NamespaceStatus `json:"status"`
+	}{
+		Spec:   ns.Spec,
+		Status: ns.Status,
+	})
+	if err != nil {
+		return pr2BaselineFingerprint{}, fmt.Errorf("marshal baseline payload for namespace %q: %w", ns.Name, err)
 	}
 	return pr2BaselineFingerprint{
 		uid:             ns.UID,
@@ -321,8 +366,9 @@ func fingerprintNamespace(ns *corev1.Namespace) pr2BaselineFingerprint {
 		annotations:     maps.Clone(ns.Annotations),
 		finalizers:      slices.Clone(ns.Finalizers),
 		specFinalizers:  specFinalizers,
+		payload:         string(raw),
 		deleting:        !ns.DeletionTimestamp.IsZero(),
-	}
+	}, nil
 }
 
 func diffBaselineFingerprint(expected, actual pr2BaselineFingerprint, checkRV bool) string {
@@ -341,6 +387,8 @@ func diffBaselineFingerprint(expected, actual pr2BaselineFingerprint, checkRV bo
 		return fmt.Sprintf("finalizers changed (%v -> %v)", expected.finalizers, actual.finalizers)
 	case !slices.Equal(expected.specFinalizers, actual.specFinalizers):
 		return fmt.Sprintf("spec.finalizers changed (%v -> %v)", expected.specFinalizers, actual.specFinalizers)
+	case expected.payload != actual.payload:
+		return "semantic payload changed"
 	case checkRV && expected.resourceVersion != actual.resourceVersion:
 		return fmt.Sprintf("resourceVersion changed (%s -> %s)", expected.resourceVersion, actual.resourceVersion)
 	default:
@@ -371,7 +419,11 @@ func capturePR2ClusterBaseline(ctx context.Context, direct client.Client, cfg *r
 	}
 	for i := range nsList.Items {
 		ns := &nsList.Items[i]
-		baseline.namespaces[ns.Name] = fingerprintNamespace(ns)
+		fp, fpErr := fingerprintNamespace(ns)
+		if fpErr != nil {
+			return nil, fpErr
+		}
+		baseline.namespaces[ns.Name] = fp
 	}
 	crdList, err := dyn.Resource(pr2CRDGVR).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -379,7 +431,11 @@ func capturePR2ClusterBaseline(ctx context.Context, direct client.Client, cfg *r
 	}
 	for i := range crdList.Items {
 		item := &crdList.Items[i]
-		baseline.crds[item.GetName()] = fingerprintUnstructured(item)
+		fp, fpErr := fingerprintUnstructured(pr2CRDGVR, item)
+		if fpErr != nil {
+			return nil, fpErr
+		}
+		baseline.crds[item.GetName()] = fp
 	}
 	for _, res := range resources {
 		baseline.preferredGVRs[res.gvr] = struct{}{}
@@ -392,11 +448,15 @@ func capturePR2ClusterBaseline(ctx context.Context, direct client.Client, cfg *r
 		}
 		for i := range list.Items {
 			item := &list.Items[i]
+			fp, fpErr := fingerprintUnstructured(res.gvr, item)
+			if fpErr != nil {
+				return nil, fpErr
+			}
 			baseline.objects[pr2BaselineObjectKey{
 				gvr:       res.gvr,
 				namespace: item.GetNamespace(),
 				name:      item.GetName(),
-			}] = fingerprintUnstructured(item)
+			}] = fp
 		}
 	}
 	return baseline, nil
@@ -689,7 +749,11 @@ func verifyPR2ClusterMatchesBaseline(ctx context.Context, direct client.Client, 
 			return fmt.Errorf("%w: non-baseline namespace %q remains after wipe", errPR2BaselineTainted, ns.Name)
 		}
 		seenNS++
-		if diff := diffBaselineFingerprint(expected, fingerprintNamespace(ns), true); diff != "" {
+		actualNS, fpErr := fingerprintNamespace(ns)
+		if fpErr != nil {
+			return fpErr
+		}
+		if diff := diffBaselineFingerprint(expected, actualNS, true); diff != "" {
 			return fmt.Errorf("%w: baseline namespace %q %s", errPR2BaselineTainted, ns.Name, diff)
 		}
 	}
@@ -709,7 +773,11 @@ func verifyPR2ClusterMatchesBaseline(ctx context.Context, direct client.Client, 
 			return fmt.Errorf("%w: non-baseline CRD %q remains after wipe", errPR2BaselineTainted, item.GetName())
 		}
 		seenCRDs++
-		if diff := diffBaselineFingerprint(expected, fingerprintUnstructured(item), false); diff != "" {
+		actualCRD, fpErr := fingerprintUnstructured(pr2CRDGVR, item)
+		if fpErr != nil {
+			return fpErr
+		}
+		if diff := diffBaselineFingerprint(expected, actualCRD, true); diff != "" {
 			return fmt.Errorf("%w: baseline CRD %q %s", errPR2BaselineTainted, item.GetName(), diff)
 		}
 	}
@@ -747,8 +815,12 @@ func verifyPR2ClusterMatchesBaseline(ctx context.Context, direct client.Client, 
 				return fmt.Errorf("%w: non-baseline %s %s/%s remains after wipe", errPR2BaselineTainted, res.gvr.String(), item.GetNamespace(), item.GetName())
 			}
 			seenObjects++
+			actualObj, fpErr := fingerprintUnstructured(res.gvr, item)
+			if fpErr != nil {
+				return fpErr
+			}
 			checkRV := pr2ChecksResourceVersion(res.gvr, item.GetNamespace(), item.GetName())
-			if diff := diffBaselineFingerprint(expected, fingerprintUnstructured(item), checkRV); diff != "" {
+			if diff := diffBaselineFingerprint(expected, actualObj, checkRV); diff != "" {
 				return fmt.Errorf("%w: baseline %s %s/%s %s", errPR2BaselineTainted, res.gvr.String(), item.GetNamespace(), item.GetName(), diff)
 			}
 		}
@@ -2159,6 +2231,77 @@ func TestPR2EnvtestWipeLiveDiscoveryAndBaselineIsolationEnvtest(t *testing.T) {
 		}
 		if _, leaked := kubeSys.Labels[dirtyLabelKey]; leaked {
 			t.Fatalf("expected dirty label %q absent on kube-system after retiring mutated baseline, got labels=%v", dirtyLabelKey, kubeSys.Labels)
+		}
+	})
+}
+
+func TestPR2EnvtestWipeRetiresBaselineCRDStatusMutationEnvtest(t *testing.T) {
+	const (
+		baselineCRDName = "servicetokens.flareway.bhyoo.com"
+		probeCondType   = apiextensionsv1.CustomResourceDefinitionConditionType("AuditProbe")
+	)
+	var controlPlaneUIDBefore types.UID
+
+	t.Run("seed_baseline_crd_status_condition", func(t *testing.T) {
+		_, _, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+
+		var kubeSys corev1.Namespace
+		if err := direct.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		controlPlaneUIDBefore = kubeSys.UID
+
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := direct.Get(ctx, types.NamespacedName{Name: baselineCRDName}, &crd); err != nil {
+			t.Fatal(err)
+		}
+		rvBefore := crd.ResourceVersion
+		genBefore := crd.Generation
+
+		base := client.MergeFrom(crd.DeepCopy())
+		crd.Status.Conditions = append(crd.Status.Conditions, apiextensionsv1.CustomResourceDefinitionCondition{
+			Type:               probeCondType,
+			Status:             apiextensionsv1.ConditionTrue,
+			LastTransitionTime: metav1.Now(),
+			Reason:             "TestOnly",
+			Message:            "harmless status-subresource probe",
+		})
+		if err := direct.Status().Patch(ctx, &crd, base); err != nil {
+			t.Fatal(err)
+		}
+
+		var updated apiextensionsv1.CustomResourceDefinition
+		if err := direct.Get(ctx, types.NamespacedName{Name: baselineCRDName}, &updated); err != nil {
+			t.Fatal(err)
+		}
+		if updated.ResourceVersion == rvBefore {
+			t.Fatalf("expected status patch to advance CRD resourceVersion beyond %q", rvBefore)
+		}
+		if updated.Generation != genBefore {
+			t.Fatalf("expected status-only patch to keep CRD generation %d, got %d", genBefore, updated.Generation)
+		}
+	})
+
+	t.Run("verify_crd_status_mutation_not_reused", func(t *testing.T) {
+		_, _, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+
+		var kubeSys corev1.Namespace
+		if err := direct.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		if kubeSys.UID == controlPlaneUIDBefore {
+			t.Errorf("expected tainted control plane after baseline CRD status mutation to be retired instead of reusing UID %q", controlPlaneUIDBefore)
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := direct.Get(ctx, types.NamespacedName{Name: baselineCRDName}, &crd); err != nil {
+			t.Fatal(err)
+		}
+		for _, cond := range crd.Status.Conditions {
+			if cond.Type == probeCondType {
+				t.Errorf("expected injected CRD status condition %q absent on next fixture, got %+v", probeCondType, cond)
+			}
 		}
 	})
 }
