@@ -11237,13 +11237,15 @@ func TestServiceTokenPreparedJournalDeleteWithOrWithoutRemoteMatchEnvtest(t *tes
 		return ctx, direct, reconciler, api, &current, stKey, ns, j
 	}
 
-	t.Run("unexpected_remote_match_blocks_without_recovering_or_deleting", func(t *testing.T) {
-		ctx, direct, reconciler, api, current, stKey, ns, j := setupPrepared(t, "conflict")
-		attemptName := string(j.Data[serviceTokenJournalKeyAttemptName])
+	assertPreparedBlocked := func(t *testing.T, suffix string, buildTokenName func(clusterID string, current *v1alpha1.ServiceToken, j *corev1.Secret) string) {
+		t.Helper()
+		ctx, direct, reconciler, api, current, stKey, ns, j := setupPrepared(t, suffix)
+		clusterID := string(j.Data[serviceTokenJournalKeyClusterUID])
+		tokenName := buildTokenName(clusterID, current, &j)
 		tokKey := parityServiceTokenKey(flarecloudflare.AccessScope{ZoneID: "z1"}, "unexpected-remote-id")
 		api.tokens[tokKey] = flarecloudflare.ServiceToken{
 			ID:       "unexpected-remote-id",
-			Name:     attemptName,
+			Name:     tokenName,
 			ClientID: "unexpected-client-id",
 		}
 
@@ -11277,6 +11279,22 @@ func TestServiceTokenPreparedJournalDeleteWithOrWithoutRemoteMatchEnvtest(t *tes
 			!slices.Contains(blocked.Finalizers, serviceTokenAttemptFinalizer) {
 			t.Fatalf("expected both finalizers retained, got %v", blocked.Finalizers)
 		}
+	}
+
+	t.Run("unexpected_remote_match_blocks_without_recovering_or_deleting", func(t *testing.T) {
+		assertPreparedBlocked(t, "conflict", func(_ string, _ *v1alpha1.ServiceToken, j *corev1.Secret) string {
+			return string(j.Data[serviceTokenJournalKeyAttemptName])
+		})
+	})
+
+	t.Run("same_prefix_different_attempt_blocks_without_recovering_or_deleting", func(t *testing.T) {
+		assertPreparedBlocked(t, "prefix", func(clusterID string, current *v1alpha1.ServiceToken, j *corev1.Secret) string {
+			otherAttempt := serviceTokenAttemptName(clusterID, current, "0011223344556677")
+			if otherAttempt == string(j.Data[serviceTokenJournalKeyAttemptName]) {
+				t.Fatalf("expected distinct attempt name from %q", otherAttempt)
+			}
+			return otherAttempt
+		})
 	})
 
 	t.Run("no_remote_match_deletes_prepared_journal_and_cr", func(t *testing.T) {

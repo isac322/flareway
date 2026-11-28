@@ -881,9 +881,7 @@ func startCancellableManagerAndWait(t *testing.T, mgr ctrl.Manager, shutdownTime
 			select {
 			case <-done:
 				if startErr != nil {
-					if !errors.Is(startErr, context.Canceled) {
-						reportErr("manager exited with error: %v", startErr)
-					}
+					reportErr("manager exited with error: %v", startErr)
 					return
 				}
 				if lc != nil {
@@ -2393,6 +2391,76 @@ func TestPR2EnvtestRetiresTaintedControlPlaneOnManagerStartErrorEnvtest(t *testi
 		var leftover corev1.Namespace
 		if err := direct2.Get(ctx, types.NamespacedName{Name: taintedNS}, &leftover); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected previous fixture namespace %q absent on fresh control plane, got err=%v", taintedNS, err)
+		}
+	})
+
+	t.Run("wrapped_context_canceled_start_error_is_reported_and_retires_control_plane", func(t *testing.T) {
+		const wrappedCause = "audit runnable invoked with live context"
+		var wrappedUID types.UID
+		var wrappedEnv *envtest.Environment
+		var wrappedMu sync.Mutex
+		var wrappedErrors []string
+		recordWrappedErr := func(format string, args ...any) {
+			wrappedMu.Lock()
+			wrappedErrors = append(wrappedErrors, fmt.Sprintf(format, args...))
+			wrappedMu.Unlock()
+		}
+
+		t.Run("run_with_wrapped_canceled_error", func(t *testing.T) {
+			env, mgr, direct, _ := startPR2EnvtestFixture(t, recordWrappedErr)
+			wrappedEnv = env
+			ctx := context.Background()
+			var kubeSys corev1.Namespace
+			if err := direct.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+				t.Fatal(err)
+			}
+			wrappedUID = kubeSys.UID
+			if err := direct.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: taintedNS + "-wrapped"}}); err != nil {
+				t.Fatal(err)
+			}
+			failNow := make(chan struct{})
+			if err := mgr.Add(manager.RunnableFunc(func(runCtx context.Context) error {
+				select {
+				case <-failNow:
+					if runCtx.Err() != nil {
+						return fmt.Errorf("expected live context, got %w", runCtx.Err())
+					}
+					return fmt.Errorf("%s: %w", wrappedCause, context.Canceled)
+				case <-runCtx.Done():
+					return nil
+				}
+			})); err != nil {
+				t.Fatal(err)
+			}
+			startManagerAndWaitWithTimeout(t, mgr, 5*time.Second, recordWrappedErr)
+			close(failNow)
+			time.Sleep(150 * time.Millisecond)
+		})
+
+		wrappedMu.Lock()
+		errs := append([]string(nil), wrappedErrors...)
+		wrappedMu.Unlock()
+		joined := strings.Join(errs, "\n")
+		if !strings.Contains(joined, wrappedCause) {
+			t.Fatalf("expected manager error report to include original cause %q, got %v", wrappedCause, errs)
+		}
+		pr2EnvMu.Lock()
+		stillRunning := pr2EnvRunning || pr2Env != nil
+		pr2EnvMu.Unlock()
+		if stillRunning {
+			t.Fatal("expected shared control plane to be retired when Start returns wrapped context.Canceled")
+		}
+
+		envNext, _, directNext, _ := startPR2EnvtestManager(t)
+		if envNext == wrappedEnv {
+			t.Fatal("expected next fixture to allocate a fresh envtest.Environment after wrapped context.Canceled error")
+		}
+		var kubeSys corev1.Namespace
+		if err := directNext.Get(context.Background(), types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		if kubeSys.UID == wrappedUID {
+			t.Fatalf("expected fresh kube-system UID on new control plane, still got %q", wrappedUID)
 		}
 	})
 }
