@@ -124,9 +124,12 @@ func serviceTokenAttemptPrefix(clusterID string, object *v1alpha1.ServiceToken) 
 // serviceTokenAttemptName builds the remote name for one create attempt: the
 // deterministic CR UID prefix, the (truncated) spec name, and the attempt nonce.
 func serviceTokenAttemptName(clusterID string, object *v1alpha1.ServiceToken, nonce string) string {
+	return serviceTokenAttemptNameForName(clusterID, object, object.Spec.Name, nonce)
+}
+
+func serviceTokenAttemptNameForName(clusterID string, object *v1alpha1.ServiceToken, specName, nonce string) string {
 	prefix := serviceTokenAttemptPrefix(clusterID, object)
 	budget := serviceTokenAttemptNameMaxLength - len(prefix) - len(nonce) - 1
-	specName := object.Spec.Name
 	if budget < 0 {
 		budget = 0
 	}
@@ -290,7 +293,7 @@ func (journal *serviceTokenJournal) matchesSpecIdentity(object *v1alpha1.Service
 		journal.accountName == object.Spec.AccountRef.Name &&
 		journal.accountUID == string(account.UID) &&
 		journal.accountID == account.Spec.AccountID &&
-		normalizeZoneName(journal.specZone) == normalizeZoneName(object.Spec.Zone) &&
+		sameNormalizedZone(journal.specZone, object.Spec.Zone) &&
 		journal.specName == object.Spec.Name &&
 		journal.destination == object.Spec.SecretRef.Name
 }
@@ -299,6 +302,32 @@ func (journal *serviceTokenJournal) matchesSpecIdentity(object *v1alpha1.Service
 // recovery mutation.
 func (journal *serviceTokenJournal) matchesIdentity(object *v1alpha1.ServiceToken, account *v1alpha1.CloudflareAccount, clusterID string) bool {
 	return journal.matchesSpecIdentity(object, account) && journal.clusterUID == clusterID
+}
+
+// matchesDeleteIdentity validates CR, cluster, live account binding, and
+// journaled attempt provenance for pending-journal teardown without requiring
+// desired spec.zone, spec.name, or spec.secretRef.name to still match.
+func (journal *serviceTokenJournal) matchesDeleteIdentity(object *v1alpha1.ServiceToken, account *v1alpha1.CloudflareAccount, clusterID string) bool {
+	if journal.crUID != string(object.UID) ||
+		clusterID == "" ||
+		journal.clusterUID != clusterID ||
+		journal.accountName != object.Spec.AccountRef.Name ||
+		journal.accountUID != string(account.UID) ||
+		journal.accountID != account.Spec.AccountID ||
+		journal.specName == "" ||
+		journal.nonce == "" {
+		return false
+	}
+	if journal.attemptName != serviceTokenAttemptNameForName(clusterID, object, journal.specName, journal.nonce) {
+		return false
+	}
+	if journal.phase == serviceTokenJournalPhaseRetiring {
+		prefix := serviceTokenAttemptPrefix(clusterID, object)
+		if journal.retiringName == "" || !strings.HasPrefix(journal.retiringName, prefix) {
+			return false
+		}
+	}
+	return true
 }
 
 // matchesCheckpointedToken reports whether the journal describes the exact
@@ -360,22 +389,27 @@ func (r *ServiceTokenReconciler) persistServiceTokenJournal(ctx context.Context,
 // committed: non-empty client ID, client secret, and token-id annotation. A
 // reserved-but-empty Secret or a partial credential does not qualify.
 func (r *ServiceTokenReconciler) committedServiceTokenCredential(ctx context.Context, object *v1alpha1.ServiceToken) (string, error) {
+	tokenID, _, err := r.committedServiceTokenCredentialForSecret(ctx, object, object.Spec.SecretRef.Name)
+	return tokenID, err
+}
+
+func (r *ServiceTokenReconciler) committedServiceTokenCredentialForSecret(ctx context.Context, object *v1alpha1.ServiceToken, secretName string) (string, string, error) {
 	secret := new(corev1.Secret)
-	key := types.NamespacedName{Namespace: object.Namespace, Name: object.Spec.SecretRef.Name}
+	key := types.NamespacedName{Namespace: object.Namespace, Name: secretName}
 	if err := r.apiReader().Get(ctx, key, secret); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", nil
+			return "", "", nil
 		}
-		return "", err
+		return "", "", err
 	}
 	if !metav1.IsControlledBy(secret, object) {
-		return "", errServiceTokenDestinationForeign
+		return "", "", errServiceTokenDestinationForeign
 	}
 	if len(secret.Data[v1alpha1.ServiceTokenClientIDKey]) == 0 ||
 		len(secret.Data[v1alpha1.ServiceTokenClientSecretKey]) == 0 {
-		return "", nil
+		return "", "", nil
 	}
-	return secret.Annotations[v1alpha1.ServiceTokenIDAnnotation], nil
+	return secret.Annotations[v1alpha1.ServiceTokenIDAnnotation], string(secret.Data[v1alpha1.ServiceTokenClientIDKey]), nil
 }
 
 // reserveServiceTokenDestination claims the credential destination with an
@@ -996,7 +1030,7 @@ func (r *ServiceTokenReconciler) cleanupPendingServiceTokenJournal(ctx context.C
 	if err != nil {
 		return err
 	}
-	if !journal.matchesIdentity(object, account, clusterID) {
+	if !journal.matchesDeleteIdentity(object, account, clusterID) {
 		return errors.New("service token journal identity does not match the live object or authoritative cluster")
 	}
 	authzReq, err := authzRequestForJournal(journal, account)
@@ -1062,17 +1096,13 @@ func (r *ServiceTokenReconciler) cleanupPendingServiceTokenJournal(ctx context.C
 			}
 		}
 	}
-	committedID, err := r.committedServiceTokenCredential(ctx, object)
+	destName := journal.destination
+	if destName == "" {
+		destName = object.Spec.SecretRef.Name
+	}
+	committedID, committedClientID, err := r.committedServiceTokenCredentialForSecret(ctx, object, destName)
 	if err != nil {
 		return err
-	}
-	committedClientID := ""
-	if committedID != "" {
-		secret := new(corev1.Secret)
-		if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: object.Spec.SecretRef.Name}, secret); err != nil {
-			return err
-		}
-		committedClientID = string(secret.Data[v1alpha1.ServiceTokenClientIDKey])
 	}
 	seenIDs := map[string]bool{}
 	idList := make([]string, 0, 4)
@@ -1156,7 +1186,13 @@ func (r *ServiceTokenReconciler) cleanupUntrackedServiceTokenAttempts(ctx contex
 }
 
 func authzRequestForJournal(journal *serviceTokenJournal, account *v1alpha1.CloudflareAccount) (authz.Request, error) {
+	if journal.specZone != "" && normalizeZoneName(journal.specZone) == "" {
+		return authz.Request{}, fmt.Errorf("service token journal has invalid specZone %q", journal.specZone)
+	}
 	if journal.zoneID != "" {
+		if journal.specZone == "" {
+			return authz.Request{}, errors.New("service token journal has zoneID without specZone")
+		}
 		verifiedZoneName, err := serviceTokenVerifiedZoneName(journal.zoneID, account.Status.Verified.Zones)
 		if err != nil {
 			return authz.Request{}, err

@@ -831,7 +831,6 @@ func TestQA2A2GatewayReceivesUnstructuredTunnelSweepEventEnvtest(t *testing.T) {
 		t.Fatalf("setup GatewayReconciler: %v", err)
 	}
 	var tunnelSweepEnqueued atomic.Int64
-	var callsAtLastTunnelSweepEnqueue atomic.Int64
 	if err := (&CloudflareTunnelReconciler{
 		Client:              mgr.GetClient(),
 		APIReader:           mgr.GetAPIReader(),
@@ -843,7 +842,6 @@ func TestQA2A2GatewayReceivesUnstructuredTunnelSweepEventEnvtest(t *testing.T) {
 		onSweepEnqueue: func(reqs []ctrl.Request) {
 			for _, req := range reqs {
 				if req.NamespacedName == gwKey {
-					callsAtLastTunnelSweepEnqueue.Store(int64(len(tunnelFake.Calls())))
 					tunnelSweepEnqueued.Add(1)
 				}
 			}
@@ -994,6 +992,7 @@ func TestQA2A2GatewayReceivesUnstructuredTunnelSweepEventEnvtest(t *testing.T) {
 			t.Fatalf("refresh tunnel before pulse %d: %v", pulse, err)
 		}
 		tunnelRVBefore := tunnelObj.ResourceVersion
+		tunnelCallsBefore := int64(len(tunnelFake.Calls()))
 		probesBefore := prober.probes.Load()
 		deliveredBefore := gwSweepDelivered.Load()
 		enqueuedBefore := gwSweepEnqueued.Load()
@@ -1017,7 +1016,7 @@ func TestQA2A2GatewayReceivesUnstructuredTunnelSweepEventEnvtest(t *testing.T) {
 		}
 		waitUntilTrue(t, 10*time.Second, fmt.Sprintf("pulse %d CloudflareTunnel reconciler executed remote verify after sweep event", pulse), func() (bool, error) {
 			return tunnelSweepEnqueued.Load() > tunnelEnqueuedBefore &&
-				int64(len(tunnelFake.Calls())) > callsAtLastTunnelSweepEnqueue.Load() &&
+				int64(len(tunnelFake.Calls())) > tunnelCallsBefore &&
 				!latch.IsInvalidated("CloudflareTunnel", client.ObjectKeyFromObject(&tunnelObj)), nil
 		})
 		waitUntilTrue(t, 10*time.Second, fmt.Sprintf("pulse %d GatewayReconciler SweepEvents enqueued gwKey and woke", pulse), func() (bool, error) {

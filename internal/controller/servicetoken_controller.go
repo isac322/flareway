@@ -137,6 +137,9 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		journal.validateRejected() == nil
 	scope, err := serviceTokenScope(object.Spec.Zone, account.Status.Verified.Zones)
 	if err != nil {
+		if object.Spec.Zone != "" && normalizeZoneName(object.Spec.Zone) == "" {
+			return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Invalid", err.Error(), serviceTokenStatusUpdate{})
+		}
 		if journal != nil && !validRejectedForObserve && !journal.matchesSpecIdentity(object, account) {
 			return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Conflict", "service token journal identity does not match the live spec; refusing to resume", serviceTokenStatusUpdate{})
 		}
@@ -415,11 +418,29 @@ func normalizeZoneName(zone string) string {
 	return strings.ToLower(strings.TrimSuffix(zone, "."))
 }
 
+// sameNormalizedZone treats an omitted zone ("") as equal only to "", and two
+// non-empty values as equal only when both normalize to the same non-empty DNS
+// name (preventing "." from aliasing "").
+func sameNormalizedZone(a, b string) bool {
+	if (a == "") != (b == "") {
+		return false
+	}
+	if a == "" {
+		return true
+	}
+	na := normalizeZoneName(a)
+	nb := normalizeZoneName(b)
+	return na != "" && na == nb
+}
+
 func serviceTokenScope(zoneName string, zones []v1alpha1.CloudflareVerifiedZone) (flarecloudflare.AccessScope, error) {
 	if zoneName == "" {
 		return flarecloudflare.AccessScope{}, nil
 	}
 	wanted := normalizeZoneName(zoneName)
+	if wanted == "" {
+		return flarecloudflare.AccessScope{}, fmt.Errorf("zone %q is not a valid DNS zone name", zoneName)
+	}
 	for _, zone := range zones {
 		if normalizeZoneName(zone.Name) == wanted {
 			return flarecloudflare.AccessScope{ZoneID: zone.ID}, nil
@@ -723,7 +744,7 @@ func (r *ServiceTokenReconciler) persistIdentity(ctx context.Context, object *v1
 	persisted, err := persistIdentityWithDirectReader(ctx, r.Client, r.APIReader, object, func(live *v1alpha1.ServiceToken) error {
 		if live.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly ||
 			live.Spec.AccountRef.Name != object.Spec.AccountRef.Name ||
-			normalizeZoneName(live.Spec.Zone) != normalizeZoneName(object.Spec.Zone) {
+			!sameNormalizedZone(live.Spec.Zone, object.Spec.Zone) {
 			return errSkipStatusPatch
 		}
 		applyServiceTokenIdentityFields(live, scope, remote, update)
