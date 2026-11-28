@@ -53,13 +53,15 @@ Two controllers share `CloudflareTunnel.status` across three SSA field managers.
 | Field manager | Controller | Owns |
 |---|---|---|
 | `flareway-tunnel-status` | Both (`CloudflareTunnelReconciler` + `GatewayReconciler`) | All Flareway conditions: `Accepted`, `TunnelReady`, `DNSReady`, `Ready`, `CleanupBlocked`, `Conflict`, `PrivateListenerDegraded`, `DriftDetected`, `ConfigApplied` |
-| `flareway-tunnel` | `CloudflareTunnelReconciler` | Remote identity and tunnel data: `tunnelId`, `accountId`, `name`, `tunnelType`, `configSource`, `connectorState`, timestamps, `ownershipVerified`, `observedGeneration`, token Secret refs, `clients`, `addresses`, `dnsRecords`, `gatewayRef`/`gatewayUid`, `orphanedTunnelId`, plus observed `configVersion.remote` and `createdAt` (`configVersion` and all conditions are omitted in Gateway mode) |
-| `flareway-gateway` | `GatewayReconciler` | Gateway-mode data: `configVersion.desired`/`desiredHash`/`applied`, `hostnames`, `listeners`, `legacyCarveOuts` (conditions omitted) |
+| `flareway-tunnel` | `CloudflareTunnelReconciler` | Remote identity and tunnel data: `tunnelId`, `accountId`, `name`, `tunnelType`, `configSource`, `connectorState`, timestamps, `ownershipVerified`, `observedGeneration`, token Secret refs, `clients`, `addresses`, `dnsRecords`, `gatewayRef`/`gatewayUid`, `orphanedTunnelId`, plus `configVersion` in Direct mode only (in Gateway mode `tunnelOwnedStatusMap` omits `configVersion`, `hostnames`, `listeners`, and all conditions) |
+| `flareway-gateway` | `GatewayReconciler` | Gateway-mode data: `configVersion` (`desired`, `desiredHash`, `applied`, `remote`, `createdAt`, `appliedAt`), `hostnames`, `listeners`, `legacyCarveOuts` (conditions omitted) |
 
-In Gateway mode `CloudflareTunnelReconciler` still writes `configVersion.remote`
-and `createdAt` (observed remote version) under `flareway-tunnel` while omitting
-the remaining `configVersion` keys and `flareway-gateway`-owned fields from its
-apply, and commits conditions separately through `flareway-tunnel-status`.
+In Gateway mode `tunnelOwnedStatusMap` deletes the entire `configVersion` key
+along with `hostnames`, `listeners`, and `conditions`, so `flareway-tunnel`
+never writes `configVersion` in Gateway mode; `GatewayReconciler` writes all
+`configVersion` fields (`desired`, `desiredHash`, `applied`, `remote`,
+`createdAt`, `appliedAt`) via `flareway-gateway`, and both controllers commit
+all Flareway conditions separately through `flareway-tunnel-status`.
 `Ready` is computed from `TunnelReady && ConfigApplied && DNSReady`, reading
 `ConfigApplied` from the *stored* status in Gateway mode because
 `GatewayReconciler` authors it through `flareway-tunnel-status`.
