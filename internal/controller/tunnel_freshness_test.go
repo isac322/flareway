@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -264,7 +265,29 @@ type tunnelFreshnessGatewayAPI struct {
 	flarecloudflare.API
 	accountID     string
 	remoteVersion int64
+	mu            sync.Mutex
 	calls         []string
+}
+
+func (api *tunnelFreshnessGatewayAPI) recordCall(name string) {
+	api.mu.Lock()
+	api.calls = append(api.calls, name)
+	api.mu.Unlock()
+}
+
+func (api *tunnelFreshnessGatewayAPI) callCount() int {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	return len(api.calls)
+}
+
+func (api *tunnelFreshnessGatewayAPI) callsSince(start int) []string {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if start >= len(api.calls) {
+		return nil
+	}
+	return append([]string(nil), api.calls[start:]...)
 }
 
 func (api *tunnelFreshnessGatewayAPI) WithTunnelLock(_ context.Context, _ string, fn func() error) error {
@@ -272,7 +295,7 @@ func (api *tunnelFreshnessGatewayAPI) WithTunnelLock(_ context.Context, _ string
 }
 
 func (api *tunnelFreshnessGatewayAPI) GetTunnel(_ context.Context, tunnelID string) (flarecloudflare.Tunnel, error) {
-	api.calls = append(api.calls, "GetTunnel")
+	api.recordCall("GetTunnel")
 	return flarecloudflare.Tunnel{
 		ID: tunnelID, AccountTag: api.accountID,
 		Type:         flarecloudflare.TunnelTypeCloudflared,
@@ -281,18 +304,24 @@ func (api *tunnelFreshnessGatewayAPI) GetTunnel(_ context.Context, tunnelID stri
 }
 
 func (api *tunnelFreshnessGatewayAPI) GetTunnelConfiguration(_ context.Context, tunnelID string) (flarecloudflare.TunnelConfiguration, error) {
+	api.mu.Lock()
+	version := api.remoteVersion
 	api.calls = append(api.calls, "GetTunnelConfiguration")
+	api.mu.Unlock()
 	return flarecloudflare.TunnelConfiguration{
-		AccountID: api.accountID, TunnelID: tunnelID, Version: api.remoteVersion,
+		AccountID: api.accountID, TunnelID: tunnelID, Version: version,
 		Source: flarecloudflare.TunnelConfigSourceCloudflare,
 	}, nil
 }
 
 func (api *tunnelFreshnessGatewayAPI) UpdateTunnelConfiguration(_ context.Context, tunnelID string, _ zero_trust.TunnelCloudflaredConfigurationUpdateParams) (flarecloudflare.TunnelConfiguration, error) {
+	api.mu.Lock()
 	api.calls = append(api.calls, "UpdateTunnelConfiguration")
 	api.remoteVersion++
+	version := api.remoteVersion
+	api.mu.Unlock()
 	return flarecloudflare.TunnelConfiguration{
-		AccountID: api.accountID, TunnelID: tunnelID, Version: api.remoteVersion,
+		AccountID: api.accountID, TunnelID: tunnelID, Version: version,
 		Source: flarecloudflare.TunnelConfigSourceCloudflare,
 	}, nil
 }

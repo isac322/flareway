@@ -147,6 +147,21 @@ func newServiceTokenNonce() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+// isValidServiceTokenNonce verifies the exact 16-character lowercase hex nonce
+// shape produced by newServiceTokenNonce so forged or truncated nonces fail closed.
+func isValidServiceTokenNonce(nonce string) bool {
+	if len(nonce) != 16 {
+		return false
+	}
+	for i := 0; i < len(nonce); i++ {
+		c := nonce[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // apiReader returns the authoritative reader used for journal and credential
 // readback. SetupWithManager self-initializes it; standalone tests may leave it
 // nil, in which case the primary client is used.
@@ -316,7 +331,7 @@ func (journal *serviceTokenJournal) matchesDeleteIdentity(object *v1alpha1.Servi
 		journal.accountUID != string(account.UID) ||
 		journal.accountID != account.Spec.AccountID ||
 		journal.specName == "" ||
-		journal.nonce == "" {
+		!isValidServiceTokenNonce(journal.nonce) {
 		return false
 	}
 	if journal.attemptName != serviceTokenAttemptNameForName(clusterID, object, journal.specName, journal.nonce) {

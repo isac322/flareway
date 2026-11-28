@@ -2836,22 +2836,17 @@ type failingTunnelConfigCloudflareAPI struct {
 	*tunnelFreshnessGatewayAPI
 	failGetTunnel atomic.Bool
 	onGetTunnel   func(ctx context.Context, tunnelID string) error
-	mu            sync.Mutex
 }
 
 func (api *failingTunnelConfigCloudflareAPI) GetTunnel(ctx context.Context, tunnelID string) (flarecloudflare.Tunnel, error) {
 	if api.onGetTunnel != nil {
 		if err := api.onGetTunnel(ctx, tunnelID); err != nil {
-			api.mu.Lock()
-			api.calls = append(api.calls, "GetTunnel(hookErr)")
-			api.mu.Unlock()
+			api.recordCall("GetTunnel(hookErr)")
 			return flarecloudflare.Tunnel{}, err
 		}
 	}
 	if api.failGetTunnel.Load() {
-		api.mu.Lock()
-		api.calls = append(api.calls, "GetTunnel(err)")
-		api.mu.Unlock()
+		api.recordCall("GetTunnel(err)")
 		return flarecloudflare.Tunnel{}, fmt.Errorf("injected GetTunnel failure")
 	}
 	return api.tunnelFreshnessGatewayAPI.GetTunnel(ctx, tunnelID)
@@ -2900,7 +2895,7 @@ func TestGatewayTunnelConfigGateRecoversAfterRemoteErrorEnvtest(t *testing.T) {
 	}).SetupWithManager(mgr); err != nil {
 		t.Fatalf("setup CloudflareTunnelReconciler: %v", err)
 	}
-	startManagerAndWait(t, mgr)
+	_, stopMgr := startCancellableManagerAndWait(t, mgr, 15*time.Second, t.Errorf)
 
 	const ns = "tenant-reg4"
 	if err := direct.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{"tenant": "true"}}}); err != nil {
@@ -3000,6 +2995,21 @@ func TestGatewayTunnelConfigGateRecoversAfterRemoteErrorEnvtest(t *testing.T) {
 			assertConditionTrueForCurrentGen(curTunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied, curTunnel.Generation), nil
 	})
 
+	// Stop the manager workers once initial convergence completes so background
+	// Gateway reconciles cannot race with the manual demotion/recovery check.
+	stopMgr()
+	isolatedGWReconciler := &GatewayReconciler{
+		Client:            direct,
+		APIReader:         direct,
+		Scheme:            mgr.GetScheme(),
+		Snapshots:         snapshots,
+		OperatorNamespace: dataplane.DefaultOperatorNamespace,
+		CloudflareFactory: gatewayCloudflareFactory{api: gwAPI},
+		Prober:            prober,
+		Freshness:         policy,
+		Invalidator:       latch,
+	}
+
 	// Simulate remoteConfigFailure demoting ConfigApplied=False (RemoteError).
 	var curTunnel v1alpha1.CloudflareTunnel
 	if err := direct.Get(ctx, tunnelKey, &curTunnel); err != nil {
@@ -3012,7 +3022,7 @@ func TestGatewayTunnelConfigGateRecoversAfterRemoteErrorEnvtest(t *testing.T) {
 	}
 	gwAPI.failGetTunnel.Store(true)
 	latch.InvalidateForUID("CloudflareTunnelConfig", tunnelKey, curTunnel.UID, "force remote pass")
-	_, err := gwReconciler.reconcileCloudflaredConfiguration(ctx, compiled, &curTunnel, account)
+	_, err := isolatedGWReconciler.reconcileCloudflaredConfiguration(ctx, compiled, &curTunnel, account)
 	if err == nil {
 		t.Fatal("expected remoteConfigFailure error")
 	}
@@ -3033,14 +3043,15 @@ func TestGatewayTunnelConfigGateRecoversAfterRemoteErrorEnvtest(t *testing.T) {
 		t.Fatal("remoteConfigFailure left VerifiedAt in latch")
 	}
 	// Verify ADR 0004 SSA condition ownership split is intact (tunnel-owned Ready/Accepted vs gateway-owned ConfigApplied).
-	callsBefore := len(innerAPI.calls)
-	if _, err := gwReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)}); err != nil {
+	callsBefore := innerAPI.callCount()
+	if _, err := isolatedGWReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)}); err != nil {
 		t.Fatalf("recovery reconcile: %v", err)
 	}
 	// Gate MUST have closed (DecisionClosedUnconverged) and called GetTunnel/GetTunnelConfiguration
 	// rather than trusting AppliedAt within TTL!
-	if !slices.Contains(innerAPI.calls[callsBefore:], "GetTunnelConfiguration") {
-		t.Fatalf("CloudflareTunnelConfig gate stayed open despite ConfigApplied=False(RemoteError); calls=%v", innerAPI.calls[callsBefore:])
+	recentCalls := innerAPI.callsSince(callsBefore)
+	if !slices.Contains(recentCalls, "GetTunnelConfiguration") {
+		t.Fatalf("CloudflareTunnelConfig gate stayed open despite ConfigApplied=False(RemoteError); calls=%v", recentCalls)
 	}
 	if err := direct.Get(ctx, tunnelKey, &curTunnel); err != nil {
 		t.Fatalf("get tunnel after recovery: %v", err)
@@ -5145,12 +5156,13 @@ func TestDemotedGatewayTunnelConfigStaysInvalidatedOnStatusWriteFailure(t *testi
 	// Retry still seeing stale converged snapshots with status Patch working MUST re-verify
 	// GetTunnelConfiguration and clear/MarkVerified only after durable Programmed=True persistence.
 	faultClient.failStatusWrite.Store(false)
-	callsBefore := len(innerAPI.calls)
+	callsBefore := innerAPI.callCount()
 	if _, err := gwReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: gwKey}); err != nil {
 		t.Fatalf("retry gw reconcile: %v", err)
 	}
-	if !slices.Contains(innerAPI.calls[callsBefore:], "GetTunnelConfiguration") {
-		t.Fatalf("retry skipped GetTunnelConfiguration despite unpersisted Programmed=True; calls=%v", innerAPI.calls[callsBefore:])
+	recentCalls := innerAPI.callsSince(callsBefore)
+	if !slices.Contains(recentCalls, "GetTunnelConfiguration") {
+		t.Fatalf("retry skipped GetTunnelConfiguration despite unpersisted Programmed=True; calls=%v", recentCalls)
 	}
 	if latch.IsInvalidatedForUID("CloudflareTunnelConfig", gwKey, staleTunnel.UID) {
 		t.Fatal("CloudflareTunnelConfig invalidation latch stayed set after durable Programmed=True persistence")
@@ -11100,6 +11112,28 @@ func TestServiceTokenPendingJournalPhaseRetirementProvenanceBlocksEnvtest(t *tes
 			j.Data[serviceTokenJournalKeyRetiringID] = nil
 			j.Data[serviceTokenJournalKeyIssuedID] = nil
 			j.Data[serviceTokenJournalKeyRetiringName] = []byte(serviceTokenAttemptName(clusterID, st, "0011223344556677"))
+		})
+	})
+
+	t.Run("retiring_with_malformed_nonce_matching_names", func(t *testing.T) {
+		runCase(t, "retbadnonce", true, func(clusterID string, st *v1alpha1.ServiceToken, j *corev1.Secret) {
+			const forgedNonce = "forged-no-hex-nonce"
+			forgedName := serviceTokenAttemptName(clusterID, st, forgedNonce)
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhaseRetiring)
+			j.Data[serviceTokenJournalKeyNonce] = []byte(forgedNonce)
+			j.Data[serviceTokenJournalKeyAttemptName] = []byte(forgedName)
+			j.Data[serviceTokenJournalKeyRetiringName] = []byte(forgedName)
+		})
+	})
+
+	t.Run("retiring_with_short_nonce_matching_names", func(t *testing.T) {
+		runCase(t, "retshortnonce", true, func(clusterID string, st *v1alpha1.ServiceToken, j *corev1.Secret) {
+			const shortNonce = "00112233"
+			shortName := serviceTokenAttemptName(clusterID, st, shortNonce)
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhaseRetiring)
+			j.Data[serviceTokenJournalKeyNonce] = []byte(shortNonce)
+			j.Data[serviceTokenJournalKeyAttemptName] = []byte(shortName)
+			j.Data[serviceTokenJournalKeyRetiringName] = []byte(shortName)
 		})
 	})
 }

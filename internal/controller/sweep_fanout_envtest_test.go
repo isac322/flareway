@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,6 +36,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -73,16 +75,31 @@ type pr2BaselineObjectKey struct {
 	name      string
 }
 
-type pr2WipeableResource struct {
-	gvr        schema.GroupVersionResource
-	namespaced bool
+type pr2BaselineFingerprint struct {
+	uid             types.UID
+	resourceVersion string
+	generation      int64
+	labels          map[string]string
+	annotations     map[string]string
+	finalizers      []string
+	specFinalizers  []string
+	deleting        bool
+}
+
+type pr2ServerResource struct {
+	gvr            schema.GroupVersionResource
+	namespaced     bool
+	supportsDelete bool
 }
 
 type pr2ClusterBaseline struct {
-	namespaces map[string]struct{}
-	resources  []pr2WipeableResource
-	objects    map[pr2BaselineObjectKey]struct{}
+	namespaces    map[string]pr2BaselineFingerprint
+	crds          map[string]pr2BaselineFingerprint
+	objects       map[pr2BaselineObjectKey]pr2BaselineFingerprint
+	preferredGVRs map[schema.GroupVersionResource]struct{}
 }
+
+var errPR2BaselineTainted = errors.New("PR2 cluster baseline tainted")
 
 type pr2ManagerLifecycle struct {
 	started       atomic.Bool
@@ -177,7 +194,7 @@ func TestMain(m *testing.M) {
 
 func newPR2EnvtestScheme() (*runtime.Scheme, error) {
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, gatewayv1.Install, gatewayv1beta1.Install, v1alpha1.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, apiextensionsv1.AddToScheme, gatewayv1.Install, gatewayv1beta1.Install, v1alpha1.AddToScheme} {
 		if err := add(scheme); err != nil {
 			return nil, err
 		}
@@ -205,7 +222,13 @@ func newPR2EnvtestEnvironment(lookupEnv func(string) string) (*envtest.Environme
 	return env, nil
 }
 
-func discoverPR2WipeableResources(cfg *rest.Config) ([]pr2WipeableResource, error) {
+var pr2CRDGVR = schema.GroupVersionResource{
+	Group:    "apiextensions.k8s.io",
+	Version:  "v1",
+	Resource: "customresourcedefinitions",
+}
+
+func discoverPR2ServerResources(cfg *rest.Config) ([]pr2ServerResource, error) {
 	disc, err := discovery.NewDiscoveryClientForConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -214,39 +237,121 @@ func discoverPR2WipeableResources(cfg *rest.Config) ([]pr2WipeableResource, erro
 	if err != nil {
 		return nil, err
 	}
-	var resources []pr2WipeableResource
+	var resources []pr2ServerResource
 	for _, apiList := range apiLists {
 		gv, parseErr := schema.ParseGroupVersion(apiList.GroupVersion)
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		switch gv.Group {
-		case "apiextensions.k8s.io", "apiregistration.k8s.io", "flowcontrol.apiserver.k8s.io", "events.k8s.io":
-			continue
-		}
 		for _, r := range apiList.APIResources {
 			if strings.Contains(r.Name, "/") {
 				continue
 			}
-			if gv.Group == "" && (r.Name == "namespaces" || r.Name == "nodes" || r.Name == "componentstatuses" || r.Name == "bindings") {
+			if gv.Group == "" && (r.Name == "componentstatuses" || r.Name == "bindings") {
 				continue
 			}
-			if !slices.Contains(r.Verbs, "list") || !slices.Contains(r.Verbs, "delete") {
+			if !slices.Contains(r.Verbs, "list") {
 				continue
 			}
-			resources = append(resources, pr2WipeableResource{
-				gvr:        gv.WithResource(r.Name),
-				namespaced: r.Namespaced,
+			resources = append(resources, pr2ServerResource{
+				gvr:            gv.WithResource(r.Name),
+				namespaced:     r.Namespaced,
+				supportsDelete: slices.Contains(r.Verbs, "delete"),
 			})
 		}
 	}
 	return resources, nil
 }
 
+func pr2WipeableResourcesFrom(all []pr2ServerResource) []pr2ServerResource {
+	var resources []pr2ServerResource
+	for _, res := range all {
+		if !res.supportsDelete {
+			continue
+		}
+		switch res.gvr.Group {
+		case "apiextensions.k8s.io", "apiregistration.k8s.io", "flowcontrol.apiserver.k8s.io":
+			continue
+		}
+		if res.gvr.Group == "" && res.gvr.Resource == "namespaces" {
+			continue
+		}
+		resources = append(resources, res)
+	}
+	return resources
+}
+
+func pr2ChecksResourceVersion(gvr schema.GroupVersionResource, ns, name string) bool {
+	switch gvr.Group {
+	case "apiextensions.k8s.io", "apiregistration.k8s.io", "flowcontrol.apiserver.k8s.io":
+		return false
+	case "coordination.k8s.io":
+		if gvr.Resource == "leases" && ns == "kube-system" && strings.HasPrefix(name, "apiserver-") {
+			return false
+		}
+	}
+	return true
+}
+
+func fingerprintUnstructured(item *unstructured.Unstructured) pr2BaselineFingerprint {
+	return pr2BaselineFingerprint{
+		uid:             item.GetUID(),
+		resourceVersion: item.GetResourceVersion(),
+		generation:      item.GetGeneration(),
+		labels:          maps.Clone(item.GetLabels()),
+		annotations:     maps.Clone(item.GetAnnotations()),
+		finalizers:      slices.Clone(item.GetFinalizers()),
+		deleting:        item.GetDeletionTimestamp() != nil,
+	}
+}
+
+func fingerprintNamespace(ns *corev1.Namespace) pr2BaselineFingerprint {
+	var specFinalizers []string
+	if len(ns.Spec.Finalizers) > 0 {
+		specFinalizers = make([]string, len(ns.Spec.Finalizers))
+		for i, f := range ns.Spec.Finalizers {
+			specFinalizers[i] = string(f)
+		}
+	}
+	return pr2BaselineFingerprint{
+		uid:             ns.UID,
+		resourceVersion: ns.ResourceVersion,
+		generation:      ns.Generation,
+		labels:          maps.Clone(ns.Labels),
+		annotations:     maps.Clone(ns.Annotations),
+		finalizers:      slices.Clone(ns.Finalizers),
+		specFinalizers:  specFinalizers,
+		deleting:        !ns.DeletionTimestamp.IsZero(),
+	}
+}
+
+func diffBaselineFingerprint(expected, actual pr2BaselineFingerprint, checkRV bool) string {
+	switch {
+	case expected.uid != actual.uid:
+		return fmt.Sprintf("UID changed (%s -> %s)", expected.uid, actual.uid)
+	case expected.deleting != actual.deleting:
+		return fmt.Sprintf("deletion state changed (%v -> %v)", expected.deleting, actual.deleting)
+	case expected.generation != actual.generation:
+		return fmt.Sprintf("generation changed (%d -> %d)", expected.generation, actual.generation)
+	case !maps.Equal(expected.labels, actual.labels):
+		return fmt.Sprintf("labels changed (%v -> %v)", expected.labels, actual.labels)
+	case !maps.Equal(expected.annotations, actual.annotations):
+		return fmt.Sprintf("annotations changed (%v -> %v)", expected.annotations, actual.annotations)
+	case !slices.Equal(expected.finalizers, actual.finalizers):
+		return fmt.Sprintf("finalizers changed (%v -> %v)", expected.finalizers, actual.finalizers)
+	case !slices.Equal(expected.specFinalizers, actual.specFinalizers):
+		return fmt.Sprintf("spec.finalizers changed (%v -> %v)", expected.specFinalizers, actual.specFinalizers)
+	case checkRV && expected.resourceVersion != actual.resourceVersion:
+		return fmt.Sprintf("resourceVersion changed (%s -> %s)", expected.resourceVersion, actual.resourceVersion)
+	default:
+		return ""
+	}
+}
+
 func capturePR2ClusterBaseline(ctx context.Context, direct client.Client, cfg *rest.Config) (*pr2ClusterBaseline, error) {
 	quietCfg := rest.CopyConfig(cfg)
 	quietCfg.WarningHandler = rest.NoWarnings{}
-	resources, err := discoverPR2WipeableResources(quietCfg)
+	resources, err := discoverPR2ServerResources(quietCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -255,18 +360,32 @@ func capturePR2ClusterBaseline(ctx context.Context, direct client.Client, cfg *r
 		return nil, err
 	}
 	baseline := &pr2ClusterBaseline{
-		namespaces: make(map[string]struct{}),
-		resources:  resources,
-		objects:    make(map[pr2BaselineObjectKey]struct{}),
+		namespaces:    make(map[string]pr2BaselineFingerprint),
+		crds:          make(map[string]pr2BaselineFingerprint),
+		objects:       make(map[pr2BaselineObjectKey]pr2BaselineFingerprint),
+		preferredGVRs: make(map[schema.GroupVersionResource]struct{}, len(resources)),
 	}
 	var nsList corev1.NamespaceList
 	if err := direct.List(ctx, &nsList); err != nil {
 		return nil, err
 	}
 	for i := range nsList.Items {
-		baseline.namespaces[nsList.Items[i].Name] = struct{}{}
+		ns := &nsList.Items[i]
+		baseline.namespaces[ns.Name] = fingerprintNamespace(ns)
+	}
+	crdList, err := dyn.Resource(pr2CRDGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list baseline %s: %w", pr2CRDGVR.String(), err)
+	}
+	for i := range crdList.Items {
+		item := &crdList.Items[i]
+		baseline.crds[item.GetName()] = fingerprintUnstructured(item)
 	}
 	for _, res := range resources {
+		baseline.preferredGVRs[res.gvr] = struct{}{}
+		if res.gvr == pr2CRDGVR || (res.gvr.Group == "" && res.gvr.Resource == "namespaces") {
+			continue
+		}
 		list, listErr := dyn.Resource(res.gvr).List(ctx, metav1.ListOptions{})
 		if listErr != nil {
 			return nil, fmt.Errorf("list baseline %s: %w", res.gvr.String(), listErr)
@@ -277,7 +396,7 @@ func capturePR2ClusterBaseline(ctx context.Context, direct client.Client, cfg *r
 				gvr:       res.gvr,
 				namespace: item.GetNamespace(),
 				name:      item.GetName(),
-			}] = struct{}{}
+			}] = fingerprintUnstructured(item)
 		}
 	}
 	return baseline, nil
@@ -370,6 +489,11 @@ func startPR2EnvtestFixture(t *testing.T, reportErr func(string, ...any)) (*envt
 			return
 		}
 		if wipeErr := wipePR2EnvtestCluster(direct, cfg, baseline); wipeErr != nil {
+			if errors.Is(wipeErr, errPR2BaselineTainted) {
+				t.Logf("PR2 cluster baseline mutated (%v); retiring tainted control plane", wipeErr)
+				retireSharedPR2Envtest(reportErr, env)
+				return
+			}
 			reportErr("PR2 cluster wipe failed (%v); retiring tainted control plane", wipeErr)
 			retireSharedPR2Envtest(reportErr, env)
 		}
@@ -393,9 +517,9 @@ func wipePR2EnvtestCluster(direct client.Client, cfg *rest.Config, baseline *pr2
 		return fmt.Errorf("build dynamic client for wipe: %w", err)
 	}
 
-	deletePass := func(resources []pr2WipeableResource) ([]pr2WipeableResource, int, error) {
+	deletePass := func(resources []pr2ServerResource) ([]pr2ServerResource, int, error) {
 		remaining := 0
-		var next []pr2WipeableResource
+		var next []pr2ServerResource
 		for _, res := range resources {
 			list, listErr := dyn.Resource(res.gvr).List(ctx, metav1.ListOptions{})
 			if listErr != nil {
@@ -441,16 +565,23 @@ func wipePR2EnvtestCluster(direct client.Client, cfg *rest.Config, baseline *pr2
 		return next, remaining, nil
 	}
 
-	activeResources := baseline.resources
+	// Discover preferred resources live on cleanup so Nodes and post-startup
+	// CRDs' instances are discovered and removed before removing the CRDs.
+	liveAllResources, err := discoverPR2ServerResources(quietCfg)
+	if err != nil {
+		return fmt.Errorf("discover live PR2 cluster resources: %w", err)
+	}
+	liveWipeable := pr2WipeableResourcesFrom(liveAllResources)
+	activeResources := liveWipeable
 	for {
 		next, remaining, err := deletePass(activeResources)
 		if err != nil {
 			return fmt.Errorf("wipe PR2 cluster objects: %w", err)
 		}
 		if remaining == 0 {
-			// Verify once across the full discovered inventory before exiting.
-			if len(activeResources) != len(baseline.resources) {
-				fullNext, fullRemaining, fullErr := deletePass(baseline.resources)
+			// Verify once across the full live discovered wipeable inventory before exiting.
+			if len(activeResources) != len(liveWipeable) {
+				fullNext, fullRemaining, fullErr := deletePass(liveWipeable)
 				if fullErr != nil {
 					return fmt.Errorf("verify PR2 cluster objects wiped: %w", fullErr)
 				}
@@ -466,6 +597,41 @@ func wipePR2EnvtestCluster(direct client.Client, cfg *rest.Config, baseline *pr2
 		activeResources = next
 		if ctx.Err() != nil {
 			return fmt.Errorf("timed out waiting for %d PR2 cluster objects to delete", remaining)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Wipe any non-baseline CRDs after their instances have been removed.
+	crdRI := dyn.Resource(pr2CRDGVR)
+	for {
+		crdList, crdErr := crdRI.List(ctx, metav1.ListOptions{})
+		if crdErr != nil {
+			return fmt.Errorf("list CRDs during wipe: %w", crdErr)
+		}
+		remainingCRDs := 0
+		for i := range crdList.Items {
+			item := &crdList.Items[i]
+			if _, isBaseline := baseline.crds[item.GetName()]; isBaseline {
+				continue
+			}
+			remainingCRDs++
+			if len(item.GetFinalizers()) > 0 {
+				if _, patchErr := crdRI.Patch(ctx, item.GetName(), types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{}); patchErr != nil && !apierrors.IsNotFound(patchErr) {
+					return fmt.Errorf("clear finalizers on CRD %s: %w", item.GetName(), patchErr)
+				}
+			}
+			if delErr := crdRI.Delete(ctx, item.GetName(), metav1.DeleteOptions{
+				GracePeriodSeconds: ptr.To(int64(0)),
+				PropagationPolicy:  ptr.To(metav1.DeletePropagationBackground),
+			}); delErr != nil && !apierrors.IsNotFound(delErr) {
+				return fmt.Errorf("delete CRD %s: %w", item.GetName(), delErr)
+			}
+		}
+		if remainingCRDs == 0 {
+			break
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("timed out waiting for %d PR2 test CRDs to delete", remainingCRDs)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -506,6 +672,95 @@ func wipePR2EnvtestCluster(direct client.Client, cfg *rest.Config, baseline *pr2
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+
+	return verifyPR2ClusterMatchesBaseline(ctx, direct, quietCfg, dyn, baseline)
+}
+
+func verifyPR2ClusterMatchesBaseline(ctx context.Context, direct client.Client, quietCfg *rest.Config, dyn dynamic.Interface, baseline *pr2ClusterBaseline) error {
+	var nsList corev1.NamespaceList
+	if err := direct.List(ctx, &nsList); err != nil {
+		return fmt.Errorf("verify namespaces against baseline: %w", err)
+	}
+	seenNS := 0
+	for i := range nsList.Items {
+		ns := &nsList.Items[i]
+		expected, isBaseline := baseline.namespaces[ns.Name]
+		if !isBaseline {
+			return fmt.Errorf("%w: non-baseline namespace %q remains after wipe", errPR2BaselineTainted, ns.Name)
+		}
+		seenNS++
+		if diff := diffBaselineFingerprint(expected, fingerprintNamespace(ns), true); diff != "" {
+			return fmt.Errorf("%w: baseline namespace %q %s", errPR2BaselineTainted, ns.Name, diff)
+		}
+	}
+	if seenNS != len(baseline.namespaces) {
+		return fmt.Errorf("%w: baseline namespace count changed (%d -> %d)", errPR2BaselineTainted, len(baseline.namespaces), seenNS)
+	}
+
+	crdList, err := dyn.Resource(pr2CRDGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("verify CRDs against baseline: %w", err)
+	}
+	seenCRDs := 0
+	for i := range crdList.Items {
+		item := &crdList.Items[i]
+		expected, isBaseline := baseline.crds[item.GetName()]
+		if !isBaseline {
+			return fmt.Errorf("%w: non-baseline CRD %q remains after wipe", errPR2BaselineTainted, item.GetName())
+		}
+		seenCRDs++
+		if diff := diffBaselineFingerprint(expected, fingerprintUnstructured(item), false); diff != "" {
+			return fmt.Errorf("%w: baseline CRD %q %s", errPR2BaselineTainted, item.GetName(), diff)
+		}
+	}
+	if seenCRDs != len(baseline.crds) {
+		return fmt.Errorf("%w: baseline CRD count changed (%d -> %d)", errPR2BaselineTainted, len(baseline.crds), seenCRDs)
+	}
+
+	liveResources, err := discoverPR2ServerResources(quietCfg)
+	if err != nil {
+		return fmt.Errorf("verify live cluster resources against baseline: %w", err)
+	}
+	liveGVRs := make(map[schema.GroupVersionResource]struct{}, len(liveResources))
+	seenObjects := 0
+	for _, res := range liveResources {
+		liveGVRs[res.gvr] = struct{}{}
+		if _, known := baseline.preferredGVRs[res.gvr]; !known {
+			return fmt.Errorf("%w: new preferred resource %s remains after wipe", errPR2BaselineTainted, res.gvr.String())
+		}
+		if res.gvr == pr2CRDGVR || (res.gvr.Group == "" && res.gvr.Resource == "namespaces") {
+			continue
+		}
+		list, listErr := dyn.Resource(res.gvr).List(ctx, metav1.ListOptions{})
+		if listErr != nil {
+			return fmt.Errorf("verify %s against baseline: %w", res.gvr.String(), listErr)
+		}
+		for i := range list.Items {
+			item := &list.Items[i]
+			key := pr2BaselineObjectKey{
+				gvr:       res.gvr,
+				namespace: item.GetNamespace(),
+				name:      item.GetName(),
+			}
+			expected, isBaseline := baseline.objects[key]
+			if !isBaseline {
+				return fmt.Errorf("%w: non-baseline %s %s/%s remains after wipe", errPR2BaselineTainted, res.gvr.String(), item.GetNamespace(), item.GetName())
+			}
+			seenObjects++
+			checkRV := pr2ChecksResourceVersion(res.gvr, item.GetNamespace(), item.GetName())
+			if diff := diffBaselineFingerprint(expected, fingerprintUnstructured(item), checkRV); diff != "" {
+				return fmt.Errorf("%w: baseline %s %s/%s %s", errPR2BaselineTainted, res.gvr.String(), item.GetNamespace(), item.GetName(), diff)
+			}
+		}
+	}
+	for gvr := range baseline.preferredGVRs {
+		if _, ok := liveGVRs[gvr]; !ok {
+			return fmt.Errorf("%w: baseline preferred resource %s missing after wipe", errPR2BaselineTainted, gvr.String())
+		}
+	}
+	if seenObjects != len(baseline.objects) {
+		return fmt.Errorf("%w: baseline object count changed (%d -> %d)", errPR2BaselineTainted, len(baseline.objects), seenObjects)
+	}
 	return nil
 }
 
@@ -515,6 +770,12 @@ func startManagerAndWait(t *testing.T, mgr ctrl.Manager) context.Context {
 }
 
 func startManagerAndWaitWithTimeout(t *testing.T, mgr ctrl.Manager, shutdownTimeout time.Duration, reportErr func(string, ...any)) context.Context {
+	t.Helper()
+	ctx, _ := startCancellableManagerAndWait(t, mgr, shutdownTimeout, reportErr)
+	return ctx
+}
+
+func startCancellableManagerAndWait(t *testing.T, mgr ctrl.Manager, shutdownTimeout time.Duration, reportErr func(string, ...any)) (context.Context, func()) {
 	t.Helper()
 	lc := getPR2ManagerLifecycle(mgr)
 	if lc != nil {
@@ -527,22 +788,26 @@ func startManagerAndWaitWithTimeout(t *testing.T, mgr ctrl.Manager, shutdownTime
 		defer close(done)
 		startErr = mgr.Start(ctx)
 	}()
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancel()
+			select {
+			case <-done:
+				if lc != nil {
+					lc.cleanShutdown.Store(true)
+				}
+				if startErr != nil && !errors.Is(startErr, context.Canceled) {
+					reportErr("manager exited with error: %v", startErr)
+				}
+			case <-time.After(shutdownTimeout):
+				reportErr("timed out waiting for manager shutdown")
+			}
+		})
+	}
 	// Registered after wipePR2EnvtestCluster in startPR2EnvtestFixture so Go's
 	// LIFO cleanup stops the manager before wiping objects.
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-			if lc != nil {
-				lc.cleanShutdown.Store(true)
-			}
-			if startErr != nil && !errors.Is(startErr, context.Canceled) {
-				reportErr("manager exited with error: %v", startErr)
-			}
-		case <-time.After(shutdownTimeout):
-			reportErr("timed out waiting for manager shutdown")
-		}
-	})
+	t.Cleanup(stop)
 	waitCtx, waitCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer waitCancel()
 	syncedCh := make(chan bool, 1)
@@ -564,7 +829,7 @@ func startManagerAndWaitWithTimeout(t *testing.T, mgr ctrl.Manager, shutdownTime
 	case <-waitCtx.Done():
 		t.Fatal("timed out waiting for manager cache sync")
 	}
-	return ctx
+	return ctx, stop
 }
 
 type noopClientFactory struct{}
@@ -1739,6 +2004,161 @@ func TestPR2EnvtestRetiresTaintedControlPlaneOnShutdownTimeoutEnvtest(t *testing
 		var leftover corev1.Namespace
 		if err := direct2.Get(ctx, types.NamespacedName{Name: taintedNS}, &leftover); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected previous fixture namespace %q absent on fresh control plane, got err=%v", taintedNS, err)
+		}
+	})
+}
+
+func TestPR2EnvtestWipeLiveDiscoveryAndBaselineIsolationEnvtest(t *testing.T) {
+	const (
+		nodeName      = "pr2-wipe-test-node"
+		crdName       = "widgets.pr2test.flareway.io"
+		widgetNS      = "tenant-pr2-wipe-crd"
+		widgetName    = "sample-widget"
+		dirtyLabelKey = "test.flareway.io/dirty-baseline"
+		testFinalizer = "test.flareway.io/keep"
+	)
+	widgetGVR := schema.GroupVersionResource{
+		Group:    "pr2test.flareway.io",
+		Version:  "v1",
+		Resource: "widgets",
+	}
+
+	var controlPlaneUIDBeforeDirty types.UID
+
+	t.Run("seed_node_and_post_startup_crd", func(t *testing.T) {
+		_, _, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+
+		var kubeSys corev1.Namespace
+		if err := direct.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		controlPlaneUIDBeforeDirty = kubeSys.UID
+
+		if err := direct.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: widgetNS}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Create(ctx, &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       nodeName,
+				Finalizers: []string{testFinalizer},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		crd := &apiextensionsv1.CustomResourceDefinition{
+			ObjectMeta: metav1.ObjectMeta{Name: crdName},
+			Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+				Group: "pr2test.flareway.io",
+				Scope: apiextensionsv1.NamespaceScoped,
+				Names: apiextensionsv1.CustomResourceDefinitionNames{
+					Plural:   "widgets",
+					Singular: "widget",
+					Kind:     "Widget",
+					ListKind: "WidgetList",
+				},
+				Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{
+					Name:    "v1",
+					Served:  true,
+					Storage: true,
+					Schema: &apiextensionsv1.CustomResourceValidation{
+						OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+							Type: "object",
+						},
+					},
+				}},
+			},
+		}
+		if err := direct.Create(ctx, crd); err != nil {
+			t.Fatal(err)
+		}
+
+		dyn, err := dynamic.NewForConfig(pr2RestCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		widget := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "pr2test.flareway.io/v1",
+				"kind":       "Widget",
+				"metadata": map[string]any{
+					"name":       widgetName,
+					"namespace":  widgetNS,
+					"finalizers": []any{testFinalizer},
+				},
+			},
+		}
+		waitUntilTrue(t, 10*time.Second, "post-startup CRD accepts instances", func() (bool, error) {
+			if _, createErr := dyn.Resource(widgetGVR).Namespace(widgetNS).Create(ctx, widget, metav1.CreateOptions{}); createErr != nil {
+				if apierrors.IsAlreadyExists(createErr) {
+					return true, nil
+				}
+				return false, nil
+			}
+			return true, nil
+		})
+	})
+
+	t.Run("verify_node_and_post_startup_crd_absent", func(t *testing.T) {
+		_, _, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+
+		var kubeSys corev1.Namespace
+		if err := direct.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		if kubeSys.UID != controlPlaneUIDBeforeDirty {
+			t.Fatalf("expected clean in-place wipe to preserve kube-system UID %q, got %q", controlPlaneUIDBeforeDirty, kubeSys.UID)
+		}
+		var nodes corev1.NodeList
+		if err := direct.List(ctx, &nodes); err != nil {
+			t.Fatal(err)
+		}
+		if len(nodes.Items) != 0 {
+			t.Errorf("expected 0 Nodes after prior wipe, got %d (%v)", len(nodes.Items), nodes.Items)
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := direct.Get(ctx, types.NamespacedName{Name: crdName}, &crd); !apierrors.IsNotFound(err) {
+			t.Errorf("expected post-startup CRD %q absent after prior wipe, got err=%v", crdName, err)
+		}
+		dyn, err := dynamic.NewForConfig(pr2RestCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, listErr := dyn.Resource(widgetGVR).List(ctx, metav1.ListOptions{}); !apierrors.IsNotFound(listErr) {
+			t.Errorf("expected post-startup CRD resource %s NotFound after prior wipe, got err=%v", widgetGVR.String(), listErr)
+		}
+	})
+
+	t.Run("seed_mutated_baseline_namespace_label", func(t *testing.T) {
+		_, _, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+		var kubeSys corev1.Namespace
+		if err := direct.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		base := client.MergeFrom(kubeSys.DeepCopy())
+		if kubeSys.Labels == nil {
+			kubeSys.Labels = map[string]string{}
+		}
+		kubeSys.Labels[dirtyLabelKey] = "true"
+		if err := direct.Patch(ctx, &kubeSys, base); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("verify_mutated_baseline_label_not_reused", func(t *testing.T) {
+		_, _, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+		var kubeSys corev1.Namespace
+		if err := direct.Get(ctx, types.NamespacedName{Name: "kube-system"}, &kubeSys); err != nil {
+			t.Fatal(err)
+		}
+		if kubeSys.UID == controlPlaneUIDBeforeDirty {
+			t.Fatalf("expected tainted control plane with mutated baseline kube-system label to be retired instead of reusing UID %q", controlPlaneUIDBeforeDirty)
+		}
+		if _, leaked := kubeSys.Labels[dirtyLabelKey]; leaked {
+			t.Fatalf("expected dirty label %q absent on kube-system after retiring mutated baseline, got labels=%v", dirtyLabelKey, kubeSys.Labels)
 		}
 	})
 }
