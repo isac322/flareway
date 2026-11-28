@@ -1453,3 +1453,129 @@ func TestCanReconstructPublicPortsIgnoresHeldRemovedCarveOut(t *testing.T) {
 		t.Fatalf("expected CanReconstructPublicPorts to reject when absent held %q shifts surviving %q", heldPDName, otherPDName)
 	}
 }
+
+// #4725374090: When a sibling listener is literally named "<listener>-public",
+// legacyCarveOut must never match plainPD ("<listener>-public") owned by that
+// sibling or fall back to stickyBase; only the disambiguated "<listener>-public-<hash>"
+// domain may match for the wildcard listener.
+func TestLegacyCarveOutIgnoresSiblingLiteralPublicName(t *testing.T) {
+	disambigPD := "web-public-" + disambiguateListenerHash("web")
+
+	t.Run("sibling literal web-public does not produce false shadow on wildcard web", func(t *testing.T) {
+		in := accessInputs(true)
+		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+		in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "web", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: "web-public", Hostname: new(gatewayv1.Hostname("sibling.example.com")), Port: 443, Protocol: gatewayv1.HTTPSProtocolType},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-web-sibling", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("web"))}}},
+					Hostnames:       []gatewayv1.Hostname{"sibling.example.com"},
+					Rules: []gatewayv1.HTTPRouteRule{
+						namedRouteRule("admin", "/admin", "backend"),
+						namedRouteRule("health", "/health", "backend"),
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-sibling-listener", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("web-public"))}}},
+					Hostnames:       []gatewayv1.Hostname{"sibling.example.com"},
+					Rules: []gatewayv1.HTTPRouteRule{
+						namedRouteRule("root", "/", "backend"),
+					},
+				},
+			},
+		}
+		in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("admin-app", "HTTPRoute", "route-web-sibling", "admin")}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{{Namespace: "default", Name: "admin-app"}: {AUD: "aud-1", ApplicationID: "id-1", Ready: true}}
+		in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{
+			// Owned by sibling listener "web-public", NOT wildcard listener "web".
+			{Hostname: "sibling.example.com", ProtectionDomain: "web-public", Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+		}
+		in.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{
+			{
+				Name:     "web",
+				Exposure: v1alpha1.ExposurePublic,
+				ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+					{Name: "web", EnvoyPort: 18080},
+				},
+			},
+			{
+				Name:     "web-public",
+				Exposure: v1alpha1.ExposurePublic,
+				ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+					{Name: "web-public", EnvoyPort: 18081},
+				},
+			},
+		}
+
+		gw, _ := Translate(in)
+		for _, d := range gw.Domains {
+			if d.ListenerName == "web" && d.ShadowOnly {
+				t.Fatalf("unexpected ShadowOnly domain on web from sibling web-public: %#v", d)
+			}
+		}
+		ports := newPublicEnvoyPorts(in, nil, false)
+		if pd, port, ok := ports.legacyCarveOut(in, "web", "sibling.example.com"); ok {
+			t.Fatalf("legacyCarveOut matched sibling literal web-public: pd=%q port=%d", pd, port)
+		}
+	})
+
+	t.Run("disambiguatedPD still matches when sibling owns plainPD", func(t *testing.T) {
+		in := accessInputs(true)
+		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+		in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "web", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: "web-public", Hostname: new(gatewayv1.Hostname("sibling.example.com")), Port: 443, Protocol: gatewayv1.HTTPSProtocolType},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-app", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("web"))}}},
+					Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+					Rules: []gatewayv1.HTTPRouteRule{
+						namedRouteRule("admin", "/admin", "backend"),
+						namedRouteRule("health", "/health", "backend"),
+					},
+				},
+			},
+		}
+		in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("admin-app", "HTTPRoute", "route-app", "admin")}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{{Namespace: "default", Name: "admin-app"}: {AUD: "aud-1", ApplicationID: "id-1", Ready: true}}
+		in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{
+			{Hostname: "app.example.com", ProtectionDomain: "web-public", Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+			{Hostname: "app.example.com", ProtectionDomain: disambigPD, Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+		}
+		in.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{
+			{
+				Name:     "web",
+				Exposure: v1alpha1.ExposurePublic,
+				ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+					{Name: "web", EnvoyPort: 18080},
+					{Name: disambigPD, EnvoyPort: 18080},
+				},
+			},
+			{
+				Name:     "web-public",
+				Exposure: v1alpha1.ExposurePublic,
+				ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+					{Name: "web-public", EnvoyPort: 18081},
+				},
+			},
+		}
+
+		ports := newPublicEnvoyPorts(in, nil, false)
+		pd, port, ok := ports.legacyCarveOut(in, "web", "app.example.com")
+		if !ok || pd != disambigPD || port != 18080 {
+			t.Fatalf("legacyCarveOut = (%q, %d, %v), want (%q, 18080, true)", pd, port, ok, disambigPD)
+		}
+	})
+}

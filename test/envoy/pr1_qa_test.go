@@ -25,6 +25,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1334,27 +1335,30 @@ func TestEnvoyPublicWildcardLegacyCarveOutShadowTransition(t *testing.T) {
 	}
 
 	gwKey := types.NamespacedName{Namespace: "demo", Name: "gateway"}
-	caSecret, xdsDir := buildRenderedXDSDir(t, gwKey, bootstrap.Options{NodeCluster: gwKey.String()})
+	caSecret, _ := buildRenderedXDSDir(t, gwKey, bootstrap.Options{NodeCluster: gwKey.String()})
 	serverTLS, err := pki.ServerTLSConfig(caSecret)
 	if err != nil {
 		t.Fatalf("ServerTLSConfig: %v", err)
 	}
 	xdsAddr := reserveLoopbackAddr(t)
-	_, xdsPort, err := net.SplitHostPort(xdsAddr)
-	if err != nil {
-		t.Fatal(err)
-	}
 	srv, err := xdsserver.New(xdsserver.Options{Address: xdsAddr, TLSConfig: serverTLS})
 	if err != nil {
 		t.Fatalf("xdsserver.New: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	go func() { _ = srv.Start(ctx) }()
+	srvErr := make(chan error, 1)
+	go func() { srvErr <- srv.Start(ctx) }()
 
-	xdsDir = writeRenderedXDSMaterial(t, gwKey, caSecret, bootstrap.Options{
+	proxy := startBlackholeProxy(t, xdsAddr)
+	_, proxyPort, err := net.SplitHostPort(proxy.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	xdsDir := writeRenderedXDSMaterial(t, gwKey, caSecret, bootstrap.Options{
 		NodeCluster: gwKey.String(),
-		XDSAddress:  "flareway-xds.flareway-system.svc.cluster.local:" + xdsPort,
+		XDSAddress:  "flareway-xds.flareway-system.svc.cluster.local:" + proxyPort,
 	})
 	snap1, ver1 := buildDockerDynamicSnap(gw1)
 	if err := srv.SetSnapshot(ctx, gwKey.String(), snap1); err != nil {
@@ -1459,5 +1463,16 @@ func TestEnvoyPublicWildcardLegacyCarveOutShadowTransition(t *testing.T) {
 	}
 	if status, _, err := doEnvoyRequest(reqOther18080); err != nil || status != http.StatusOK {
 		t.Fatalf("post-ACK 18080 other.example.com / = (%d, %v), want 200", status, err)
+	}
+
+	cancel()
+	proxy.close()
+	select {
+	case err := <-srvErr:
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("xds server exited with error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for xds server shutdown")
 	}
 }

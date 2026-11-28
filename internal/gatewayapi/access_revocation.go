@@ -708,12 +708,36 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 	}
 	plainPD := listenerName + "-public"
 	disambigPD := plainPD + "-" + disambiguateListenerHash(listenerName)
+	siblingUsesPD := func(pdName string) bool {
+		if in.Gateway != nil {
+			for _, l := range in.Gateway.Spec.Listeners {
+				if string(l.Name) != listenerName && string(l.Name) == pdName {
+					return true
+				}
+			}
+		}
+		for _, ls := range in.CloudflareTunnel.Status.Listeners {
+			if string(ls.Name) == listenerName {
+				continue
+			}
+			if string(ls.Name) == pdName {
+				return true
+			}
+			for _, pd := range ls.ProtectionDomains {
+				if pd.Name == pdName {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	plainPDTaken := siblingUsesPD(plainPD)
 	matchedPD := ""
 	for _, hs := range in.CloudflareTunnel.Status.Hostnames {
 		if !strings.EqualFold(hs.Hostname, hostname) || hs.AccessApplication != "" || hs.Guard != v1alpha1.HostnameGuardUnprotected {
 			continue
 		}
-		if hs.ProtectionDomain == plainPD || hs.ProtectionDomain == disambigPD {
+		if hs.ProtectionDomain == disambigPD || (!plainPDTaken && hs.ProtectionDomain == plainPD) {
 			matchedPD = hs.ProtectionDomain
 			break
 		}
@@ -721,18 +745,19 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 	if matchedPD == "" {
 		return "", 0, false
 	}
+	candidateKeys := []string{listenerName + "\x00" + matchedPD}
+	if !plainPDTaken {
+		candidateKeys = append(candidateKeys, listenerName+"\x00"+plainPD)
+	}
+	candidateKeys = append(candidateKeys, listenerName+"\x00"+disambigPD)
 	var port int32
-	for _, key := range []string{
-		listenerName + "\x00" + matchedPD,
-		listenerName + "\x00" + plainPD,
-		listenerName + "\x00" + disambigPD,
-	} {
+	for _, key := range candidateKeys {
 		if p, ok := ports.legacyCarveOutPort[key]; ok {
 			port = p
 			break
 		}
 	}
-	if port == 0 {
+	if port == 0 && !siblingUsesPD(matchedPD) {
 		if p, ok := ports.stickyBase[listenerName]; ok {
 			port = p
 		}

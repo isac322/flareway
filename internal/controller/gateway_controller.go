@@ -461,6 +461,21 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeGateway &&
 			tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
 			if err := validateDesiredGatewayCloudflareConfig(compiled, tunnel); err != nil {
+				if hasBlockedAccessDomain(compiled) {
+					key := req.Namespace + "/" + req.Name
+					publishedDeny := false
+					if denySnap, denyErr := snapshotBuilder(buildDenyOnlyGateway(compiled), cfg); denyErr == nil {
+						if setErr := r.Snapshots.SetSnapshot(ctx, key, denySnap); setErr == nil {
+							publishedDeny = true
+						}
+					}
+					if !publishedDeny {
+						r.clearSnapshot(req.NamespacedName)
+						if retractErr := r.retractGatewayDataplane(ctx, &gateway); retractErr != nil {
+							err = errors.Join(err, retractErr)
+						}
+					}
+				}
 				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, err)
 			}
 		}
@@ -492,6 +507,38 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	var cloudflareResult cloudflareConfigResult
 	if !compiled.ConformanceMode {
+		if tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeGateway &&
+			tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly &&
+			hasShadowOnlyDomains(compiled) {
+			desiredHash, hashErr := desiredCloudflareConfigHash(compiled)
+			if hashErr != nil {
+				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, hashErr)
+			}
+			if desiredHash != tunnel.Status.ConfigVersion.DesiredHash {
+				nodeIDs, err := r.activeDataplaneEnvoyNodeIDs(ctx, compiled, false)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				if len(nodeIDs) > 0 && !r.Snapshots.IsACKedForNodes(key, version, nodeIDs) {
+					waitMsg := "Waiting for Envoy dataplane to acknowledge xDS snapshot before updating Cloudflare Tunnel ingress"
+					if err := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "Pending", waitMsg); err != nil {
+						return ctrl.Result{}, err
+					}
+					statuses.Gateway.Addresses = tunnelGatewayAddresses(compiled, tunnel)
+					r.setCloudflareProgrammedStatus(&statuses.Gateway, &gateway, false, waitMsg, nil)
+					if err := r.patchGatewayStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
+						return ctrl.Result{}, err
+					}
+					if err := r.patchHTTPRouteStatuses(ctx, routes, statuses.HTTPRoutes, req.NamespacedName); err != nil {
+						return ctrl.Result{}, err
+					}
+					if err := r.patchBackendTLSPolicyStatuses(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName); err != nil {
+						return ctrl.Result{}, err
+					}
+					return ctrl.Result{RequeueAfter: programmedRequeue}, nil
+				}
+			}
+		}
 		cloudflareResult, err = r.reconcileCloudflaredConfiguration(ctx, compiled, tunnel, account)
 		if err != nil {
 			var compileErr *cloudflaredConfigCompileError

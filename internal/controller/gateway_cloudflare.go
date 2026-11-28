@@ -963,6 +963,10 @@ func (r *GatewayReconciler) cloudflareConverged(
 	for index := range pods.Items {
 		pod := &pods.Items[index]
 		if !isActiveDataplanePod(pod, false) {
+			if hasShadowOnlyDomains(gateway) && !pod.DeletionTimestamp.IsZero() &&
+				pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
+				lagging = append(lagging, pod.Name+"(terminating)")
+			}
 			continue
 		}
 		activePods++
@@ -2149,4 +2153,48 @@ func (r *GatewayReconciler) mapPodToGateway(_ context.Context, object client.Obj
 		return nil
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: object.GetNamespace(), Name: name}}}
+}
+
+func hasShadowOnlyDomains(gateway *ir.Gateway) bool {
+	if gateway == nil {
+		return false
+	}
+	for _, domain := range gateway.Domains {
+		if domain.ShadowOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBlockedAccessDomain(gateway *ir.Gateway) bool {
+	if gateway == nil {
+		return false
+	}
+	for _, domain := range gateway.Domains {
+		if !domain.ShadowOnly && domain.Guard == ir.GuardBlocked {
+			return true
+		}
+	}
+	return false
+}
+
+func buildDenyOnlyGateway(compiled *ir.Gateway) *ir.Gateway {
+	deny := *compiled
+	deny.Domains = append([]ir.ProtectionDomain(nil), compiled.Domains...)
+	for index := range deny.Domains {
+		domain := &deny.Domains[index]
+		domain.Guard = ir.GuardBlocked
+		domain.Protected = true
+		domain.Access = nil
+	}
+	return &deny
+}
+
+func desiredCloudflareConfigHash(gateway *ir.Gateway) (string, error) {
+	_, hash, err := cloudflaredconfig.Compile(gateway)
+	if err != nil {
+		return "", &cloudflaredConfigCompileError{err: err}
+	}
+	return hash, nil
 }
