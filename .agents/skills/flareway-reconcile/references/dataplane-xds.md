@@ -117,9 +117,16 @@ Its checks run in order:
    as active whenever `ConfigApplied != True` or `applied != desired`, even across
    a newly persisted sibling listener or crashed rollback; and once committed,
    `clearCommittedLegacyCarveOuts` clears any leftover `legacyCarveOuts` before
-   any demotion path or new desired-hash push, while `resolveCloudflareContextWithOptions`
-   reads via `directReader` and `tunnelTranslationStale` requeues before
-   `SetSnapshot` if status transitioned mid-pass). On either
+   every demotion path—including `GatewayInvalid`, `ConfigurationError`, `DriftHold`,
+   `Applying`, `RemoteError`, `Pending`, and `GateError`—or new desired-hash push,
+   returning live status so `tunnelTranslationStale` requeues before `SetSnapshot`
+   whenever status moved concurrently or the compiled shadow `desiredHash` is already
+   committed while still allowing converged `v0.5.0` Tunnels to start new migrations;
+   all Tunnel Gateway-owned data/condition writes guard the `configVersion`/promotion
+   baseline via `validateTunnelProjectionBaseline`; and `patchGatewayAdmissionStatus`
+   plus `ir.Gateway.Generation` / `isGatewayGenerationSuperseded` preserve same-generation
+   `Programmed`/`Addresses` mid-reconcile while stopping superseded older-generation
+   passes before xDS publication, Tunnel writes, or Gateway/Route/Policy status patches). On either
    `errTunnelConvergenceLost` or `errTunnelGateObservation` during Step B,
    `ConfigApplied=False` (`Pending` or `GateError`) demotes first and
    pre-promotion `applied`, `hostnames`, and `listeners` (plus `legacyCarveOuts`)

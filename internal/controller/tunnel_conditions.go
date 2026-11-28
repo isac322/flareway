@@ -89,6 +89,9 @@ type tunnelConditionUpdate struct {
 	// live object on every attempt (for example the Gateway writer's
 	// ownership checkpoint). A non-nil error aborts without writing.
 	Validate func(*v1alpha1.CloudflareTunnel) error
+	// Merged, when non-nil, receives the effective Flareway condition set
+	// after a successful or already-equivalent transaction.
+	Merged *[]metav1.Condition
 }
 
 // patchTunnelConditions commits CloudflareTunnel status.conditions under the
@@ -141,6 +144,9 @@ func patchTunnelConditions(ctx context.Context, c client.Client, reader client.R
 		}
 		merged := mergeTunnelConditions(&live, update.Conditions, update.ReadyOverride, now)
 		if tunnelConditionsDeepEqual(live.Status.Conditions, merged) && tunnelSharedConditionCoverage(&live, merged) {
+			if update.Merged != nil {
+				*update.Merged = merged
+			}
 			return nil
 		}
 		apply, err := tunnelConditionsApply(&live, merged)
@@ -149,6 +155,9 @@ func patchTunnelConditions(ctx context.Context, c client.Client, reader client.R
 		}
 		err = c.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(apply), client.FieldOwner(tunnelStatusFieldManager), client.ForceOwnership)
 		if err == nil {
+			if update.Merged != nil {
+				*update.Merged = merged
+			}
 			return nil
 		}
 		if !apierrors.IsConflict(err) {

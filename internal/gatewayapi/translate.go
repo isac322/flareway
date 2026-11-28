@@ -121,6 +121,7 @@ func translate(in Inputs, holds *accessRevocationHolds) (*ir.Gateway, Statuses) 
 			Name:      in.Gateway.Name,
 		},
 		UID:                       in.Gateway.UID,
+		Generation:                in.Gateway.Generation,
 		ConformanceMode:           conformanceMode,
 		InfrastructureLabels:      infrastructureLabels(in.Gateway.Spec.Infrastructure),
 		InfrastructureAnnotations: infrastructureAnnotations(in.Gateway.Spec.Infrastructure),

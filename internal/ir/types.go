@@ -58,6 +58,7 @@ const (
 type Gateway struct {
 	Key                       types.NamespacedName `json:"key"`
 	UID                       types.UID            `json:"uid"`
+	Generation                int64                `json:"-"`
 	ConformanceMode           bool                 `json:"conformanceMode"`
 	InfrastructureLabels      map[string]string    `json:"infrastructureLabels,omitempty"`
 	InfrastructureAnnotations map[string]string    `json:"infrastructureAnnotations,omitempty"`

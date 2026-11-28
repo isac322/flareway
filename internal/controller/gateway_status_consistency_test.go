@@ -928,6 +928,61 @@ var _ = ginkgo.Describe("Gateway tunnel status consistency (issue 92)", func() {
 		}
 		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionTrue))
 	})
+
+	// QA-92-31: a reconcile invoked on a stale cached older-generation Gateway
+	// (generation 1 while live generation 2 is already converged) must stop
+	// immediately with 0 xDS snapshot writes, 0 Tunnel PUTs, and generation-2
+	// Programmed=True intact.
+	ginkgo.It("QA-92-31 ignores cached older-generation Gateway without publishing xDS, writing Tunnel, or overwriting generation-2 status", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var gen1Gateway gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gen1Gateway)).To(gomega.Succeed())
+		gomega.Expect(gen1Gateway.Generation).To(gomega.Equal(int64(1)))
+
+		f.setListenerHostname("edge-b.example.com")
+		f.converge()
+
+		var gen2Gateway gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gen2Gateway)).To(gomega.Succeed())
+		gomega.Expect(gen2Gateway.Generation).To(gomega.Equal(int64(2)))
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(f.gatewayProgrammed().ObservedGeneration).To(gomega.Equal(int64(2)))
+
+		updatesV2 := f.remote.updates
+		v2Tunnel := f.tunnel()
+		f.snapshots.publisher.mu.RLock()
+		v2SnapVersion := f.snapshots.publisher.versions[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+
+		countingSnapshots := &qa92CountingSnapshots{SnapshotPublisher: f.snapshots}
+		staleClient := &qa92StaleGatewayClient{
+			Client:      f.fault,
+			gatewayKey:  f.gatewayKey,
+			stale:       gen1Gateway.DeepCopy(),
+			alwaysStale: true,
+		}
+		f.reconciler.Client = staleClient
+		f.reconciler.Snapshots = countingSnapshots
+
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(countingSnapshots.setCount).To(gomega.Equal(0), "older-generation Gateway must not publish xDS")
+		f.snapshots.publisher.mu.RLock()
+		afterSnapVersion := f.snapshots.publisher.versions[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(afterSnapVersion).To(gomega.Equal(v2SnapVersion))
+		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesV2), "older-generation Gateway must emit 0 Tunnel PUTs")
+		gomega.Expect(staleClient.patchedGatewayStatuses).To(gomega.BeEmpty(), "older-generation Gateway must not patch Gateway status")
+
+		afterTunnel := f.tunnel()
+		gomega.Expect(afterTunnel.Status.ConfigVersion).To(gomega.Equal(v2Tunnel.Status.ConfigVersion))
+		gomega.Expect(afterTunnel.Status.Hostnames).To(gomega.Equal(v2Tunnel.Status.Hostnames))
+		prog := f.gatewayProgrammed()
+		gomega.Expect(prog.Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(prog.ObservedGeneration).To(gomega.Equal(int64(2)))
+	})
 })
 
 // qa92FixtureOptions selects fixture variations per spec.
@@ -1633,17 +1688,28 @@ type qa92StaleGatewayClient struct {
 	client.Client
 	gatewayKey             types.NamespacedName
 	stale                  *gatewayv1.Gateway
+	alwaysStale            bool
 	servedStale            bool
 	patchedGatewayStatuses []gatewayv1.GatewayStatus
 }
 
 func (c *qa92StaleGatewayClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if gw, ok := obj.(*gatewayv1.Gateway); ok && key == c.gatewayKey && !c.servedStale {
+	if gw, ok := obj.(*gatewayv1.Gateway); ok && key == c.gatewayKey && (c.alwaysStale || !c.servedStale) {
 		c.servedStale = true
 		c.stale.DeepCopyInto(gw)
 		return nil
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+type qa92CountingSnapshots struct {
+	SnapshotPublisher
+	setCount int
+}
+
+func (s *qa92CountingSnapshots) SetSnapshot(ctx context.Context, key string, snapshot *cachev3.Snapshot) error {
+	s.setCount++
+	return s.SnapshotPublisher.SetSnapshot(ctx, key, snapshot)
 }
 
 func (c *qa92StaleGatewayClient) Status() client.SubResourceWriter {
