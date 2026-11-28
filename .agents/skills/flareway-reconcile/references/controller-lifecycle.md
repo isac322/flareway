@@ -109,15 +109,18 @@ connector scale-up, addresses, private routes, and further config writes.
 - Every remote object is revalidated (account ID, not soft-deleted) before
   use; failures surface as `Conflict`/`Accepted=False`, not retries.
 
-Config drift (both modes): the remote configuration is read under
-`WithTunnelLock`. If `desiredHash` matches the freshly compiled hash and the
-remote version equals `configVersion.desired`, no write happens (the Gateway
-writer keeps that freshness shortcut closed whenever `ConfigApplied=False` carries
-`Applying` or `RemoteError`). When a write is needed, the Direct writer checks
-`configVersion.applied > 0 && remote.Version != configVersion.applied` to record
-`Conflict=True`/`ConfigurationChanged` and overwrites with the desired Direct
-configuration. The Gateway writer checks `remote.Version` against its recorded
-baseline (`applied`, else `desired`) to record
+Config drift (both modes): the Gateway writer keeps the **cached pre-lock**
+freshness shortcut closed whenever `ConfigApplied=False` carries `Applying` or
+`RemoteError`, and runs `prePutGuard` (`GatewayClass` / `GatewayClassConfig`) before
+returning on an open freshness path (`0` remote reads). Inside `WithTunnelLock`,
+an already-matching remote read (`desiredHash == hash` and `remote.Version ==
+configVersion.desired > 0`) can confirm and skip `UpdateTunnelConfiguration`
+even after `Applying` / `RemoteError` (Direct directly returns without overwriting;
+Gateway first revalidates `prePutGuard`). When a write is needed, the Direct
+writer checks `configVersion.applied > 0 && remote.Version != configVersion.applied`
+to record `Conflict=True`/`ConfigurationChanged` and overwrites with the desired
+Direct configuration. The Gateway writer checks `remote.Version` against its
+recorded baseline (`applied`, else `desired`) to record
 `DriftDetected=True`/`OutOfBandChangeDetected` (and `ConfigApplied=False`/`DriftHold`
 when held by `DriftPolicyHold`), emits an `OutOfBandChange` warning Event,
 revalidates live `Gateway`, `GatewayClass` / `GatewayClassConfig`, and

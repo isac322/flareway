@@ -7334,6 +7334,179 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeB),
 			"live GatewayClassConfig deletion inside WithTunnelLock must emit 0 Cloudflare PUTs")
 	})
+
+	ginkgo.It("Finding 4D-29A: GatewayClassConfig deleted during Tunnel read inside publishGatewaySnapshot blocks xDS SetSnapshot and provider PUT", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		f.setListenerHostname("edge-b.example.com")
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		var cls gatewayv1.GatewayClass
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: string(liveGW.Spec.GatewayClassName)}, &cls)).To(gomega.Succeed())
+		gomega.Expect(cls.Spec.ParametersRef).NotTo(gomega.BeNil())
+		cfgName := cls.Spec.ParametersRef.Name
+
+		armed := false
+		deletedDuringTunnelRead := false
+		baseClient := f.reconciler.Client
+		baseReader := f.reconciler.APIReader
+		baseSnaps := f.reconciler.Snapshots
+		snapRecorder := &recordingSnapshotPublisher{base: f.snapshots}
+		putsBefore := f.remote.updates
+
+		f.reconciler.Client = &xdsSecretRaceClient{
+			Client: baseClient,
+			onCertGet: func() {
+				armed = true
+			},
+		}
+		f.reconciler.APIReader = &tunnelGetTriggerReader{
+			Reader:    baseReader,
+			tunnelKey: f.tunnelKey,
+			shouldFire: func() bool {
+				return armed && !deletedDuringTunnelRead
+			},
+			onGet: func() {
+				deletedDuringTunnelRead = true
+				var cfgObj v1alpha1.GatewayClassConfig
+				if err := f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj); err == nil {
+					gomega.Expect(f.direct.Delete(f.ctx, &cfgObj)).To(gomega.Succeed())
+					gomega.Eventually(func() bool {
+						return apierrors.IsNotFound(f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj))
+					}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+				}
+			},
+		}
+		f.reconciler.Snapshots = snapRecorder
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		f.reconciler.APIReader = baseReader
+		f.reconciler.Snapshots = baseSnaps
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(deletedDuringTunnelRead).To(gomega.BeTrue())
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"GatewayClassConfig deleted during Tunnel read inside publishGatewaySnapshot must requeue 1ms")
+		gomega.Expect(snapRecorder.countFor(f.gatewayKey.String())).To(gomega.Equal(0),
+			"GatewayClassConfig deleted during Tunnel read must block SetSnapshot")
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBefore),
+			"GatewayClassConfig deleted during Tunnel read must emit 0 provider PUTs")
+	})
+
+	ginkgo.It("Finding 4D-29B: GatewayClassConfig deleted after SetSnapshot on open freshness path blocks ConfigApplied=True and Programmed=True promotion", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.reconciler.Freshness = freshness.DefaultPolicy()
+		f.reconciler.Invalidator = freshness.NewLatch()
+		f.converge()
+
+		// Issue a fresh PUT with stale pod version so Gateway/Tunnel stay at
+		// Programmed=False / ConfigApplied=False while desiredHash freshness is open.
+		f.setListenerHostname("edge-b.example.com")
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionFalse))
+
+		// Supply matching ACK and connector version, then delete GatewayClassConfig right
+		// after xDS SetSnapshot on the open desired-hash path.
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		f.prober.version = f.remote.remoteVersion
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		var cls gatewayv1.GatewayClass
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: string(liveGW.Spec.GatewayClassName)}, &cls)).To(gomega.Succeed())
+		cfgName := cls.Spec.ParametersRef.Name
+
+		deletedAfterSet := false
+		baseSnaps := f.reconciler.Snapshots
+		f.reconciler.Snapshots = &setSnapshotHookPublisher{
+			SnapshotPublisher: baseSnaps,
+			onAfterSet: func() {
+				if deletedAfterSet {
+					return
+				}
+				deletedAfterSet = true
+				var cfgObj v1alpha1.GatewayClassConfig
+				if err := f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj); err == nil {
+					gomega.Expect(f.direct.Delete(f.ctx, &cfgObj)).To(gomega.Succeed())
+					gomega.Eventually(func() bool {
+						return apierrors.IsNotFound(f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj))
+					}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+				}
+			},
+		}
+		locksBefore := f.remote.locks
+		putsBefore := f.remote.updates
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Snapshots = baseSnaps
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(deletedAfterSet).To(gomega.BeTrue())
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"GatewayClassConfig deleted on open freshness path must abort promotion and requeue 1ms")
+		gomega.Expect(f.remote.locks).To(gomega.Equal(locksBefore),
+			"open freshness fast path must perform 0 provider lock acquisitions")
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBefore))
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionFalse),
+			"ConfigApplied must remain False after GatewayClassConfig deletion on open freshness path")
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionFalse),
+			"Programmed must remain False after GatewayClassConfig deletion on open freshness path")
+	})
+
+	ginkgo.It("Finding 4D-29C: GatewayClassConfig deleted during locked matching remote read blocks ConfigApplied=True and Programmed=True promotion", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.reconciler.Freshness = freshness.DefaultPolicy()
+		f.reconciler.Invalidator = freshness.NewLatch()
+		f.converge()
+
+		// Issue a fresh PUT with stale pod version so Gateway/Tunnel stay unpromoted.
+		f.setListenerHostname("edge-b.example.com")
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionFalse))
+
+		// Advance clock past freshness TTL and supply matching ACK and connector version so
+		// reconcile enters WithTunnelLock and hits the matching remote configuration branch.
+		f.clock = f.clock.Add(10 * time.Minute)
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		f.prober.version = f.remote.remoteVersion
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		var cls gatewayv1.GatewayClass
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: string(liveGW.Spec.GatewayClassName)}, &cls)).To(gomega.Succeed())
+		cfgName := cls.Spec.ParametersRef.Name
+
+		deletedInLockedRead := false
+		f.remote.onGetConfig = func() {
+			if deletedInLockedRead {
+				return
+			}
+			deletedInLockedRead = true
+			var cfgObj v1alpha1.GatewayClassConfig
+			if err := f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj); err == nil {
+				gomega.Expect(f.direct.Delete(f.ctx, &cfgObj)).To(gomega.Succeed())
+				gomega.Eventually(func() bool {
+					return apierrors.IsNotFound(f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj))
+				}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+			}
+		}
+		locksBefore := f.remote.locks
+		putsBefore := f.remote.updates
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.remote.onGetConfig = nil
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(deletedInLockedRead).To(gomega.BeTrue())
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"GatewayClassConfig deleted inside locked matching remote read must abort promotion and requeue 1ms")
+		gomega.Expect(f.remote.locks).To(gomega.Equal(locksBefore+1),
+			"expired freshness path must acquire 1 provider lock")
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBefore),
+			"locked matching read must perform 0 provider PUTs")
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionFalse),
+			"ConfigApplied must remain False after GatewayClassConfig deletion in locked matching read")
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionFalse),
+			"Programmed must remain False after GatewayClassConfig deletion in locked matching read")
+	})
 })
 
 type laggingTunnelGetClient struct {
@@ -7541,6 +7714,33 @@ func clsParametersAccountSpec(ctx context.Context, direct client.Client, tunnelK
 	return v1alpha1.GatewayClassConfigSpec{
 		AccountRef: &corev1.LocalObjectReference{Name: tun.Spec.AccountRef.Name},
 	}
+}
+
+type tunnelGetTriggerReader struct {
+	client.Reader
+	tunnelKey  types.NamespacedName
+	shouldFire func() bool
+	onGet      func()
+}
+
+func (r *tunnelGetTriggerReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*v1alpha1.CloudflareTunnel); ok && key == r.tunnelKey && r.shouldFire != nil && r.shouldFire() && r.onGet != nil {
+		r.onGet()
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+type setSnapshotHookPublisher struct {
+	SnapshotPublisher
+	onAfterSet func()
+}
+
+func (p *setSnapshotHookPublisher) SetSnapshot(ctx context.Context, key string, snapshot *cachev3.Snapshot) error {
+	err := p.SnapshotPublisher.SetSnapshot(ctx, key, snapshot)
+	if err == nil && p.onAfterSet != nil {
+		p.onAfterSet()
+	}
+	return err
 }
 
 func configAppliedVersion(cv map[string]any) int64 {

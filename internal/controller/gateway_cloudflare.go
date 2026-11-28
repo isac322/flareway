@@ -823,6 +823,11 @@ func (r *GatewayReconciler) reconcileCloudflaredConfigurationValidated(
 	interruptedRemote := configApplied != nil && configApplied.Status == metav1.ConditionFalse &&
 		(configApplied.Reason == "Applying" || configApplied.Reason == "RemoteError")
 	if gate.Open && !interruptedRemote {
+		if prePutGuard != nil {
+			if guardErr := prePutGuard(); guardErr != nil {
+				return cloudflareConfigResult{}, guardErr
+			}
+		}
 		return cloudflareConfigResult{
 			hash:            hash,
 			version:         tunnel.Status.ConfigVersion.Desired,
@@ -860,6 +865,11 @@ func (r *GatewayReconciler) reconcileCloudflaredConfigurationValidated(
 		if tunnel.Status.ConfigVersion.Desired > 0 &&
 			tunnel.Status.ConfigVersion.DesiredHash == hash &&
 			remote.Version == tunnel.Status.ConfigVersion.Desired {
+			if prePutGuard != nil {
+				if guardErr := prePutGuard(); guardErr != nil {
+					return guardErr
+				}
+			}
 			result.version = tunnel.Status.ConfigVersion.Desired
 			result.remoteVersion = remote.Version
 			result.remoteCreatedAt = timeStatus(remote.CreatedAt)
@@ -1871,7 +1881,23 @@ func (r *GatewayReconciler) gatewayPromotionGuard(
 	snapshotVersion string,
 	requireGate bool,
 ) func(*v1alpha1.CloudflareTunnel) error {
+	return r.gatewayPromotionGuardValidated(ctx, gateway, result, snapshotVersion, requireGate, nil)
+}
+
+func (r *GatewayReconciler) gatewayPromotionGuardValidated(
+	ctx context.Context,
+	gateway *ir.Gateway,
+	result cloudflareConfigResult,
+	snapshotVersion string,
+	requireGate bool,
+	classGuard func() error,
+) func(*v1alpha1.CloudflareTunnel) error {
 	return func(live *v1alpha1.CloudflareTunnel) error {
+		if classGuard != nil {
+			if err := classGuard(); err != nil {
+				return err
+			}
+		}
 		if live.Status.ConfigVersion.Desired != result.version ||
 			live.Status.ConfigVersion.DesiredHash != result.hash ||
 			live.Status.ConfigVersion.Remote != result.remoteVersion {

@@ -1156,7 +1156,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			// readiness verdict — so it is written with the data apply; the
 			// Tier-2 guard still gates both the data commit and condition commit.
 			requireGate := !denySnapshotApplied || ready
-			promotionGuard := r.gatewayPromotionGuard(ctx, compiled, cloudflareResult, version, requireGate)
+			promotionGuard := r.gatewayPromotionGuardValidated(ctx, compiled, cloudflareResult, version, requireGate, validateClassAndConfig)
 			shadowMigration := hasShadowOnlyDomains(compiled)
 			handlePromotionErr := func(err error, restorePrePromotionData bool) (bool, error) {
 				switch {
@@ -1213,7 +1213,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				}
 				return ctrl.Result{}, err
 			}
-			var dataExtra []func(*v1alpha1.CloudflareTunnel) error
+			dataExtra := []func(*v1alpha1.CloudflareTunnel) error{
+				func(_ *v1alpha1.CloudflareTunnel) error {
+					return validateClassAndConfig()
+				},
+			}
 			if shadowMigration {
 				dataExtra = append(dataExtra, promotionGuard)
 			}
@@ -1279,7 +1283,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		observability.Default.SetConfigVersions(req.String(), config.Desired, config.Applied)
 	}
 
-	if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil, statuses.Gateway); err != nil {
+	positiveStatusGuard := func(_ *gatewayv1.Gateway) error {
+		return validateClassAndConfig()
+	}
+	if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, positiveStatusGuard, statuses.Gateway); err != nil {
 		if errors.Is(err, errGatewayGenerationSuperseded) {
 			return ctrl.Result{}, nil
 		}
@@ -1291,7 +1298,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if compiled.ConformanceMode {
 		observability.Default.SetConfigVersions(req.String(), 0, 0)
 	}
-	if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
+	if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, positiveStatusGuard); err != nil {
 		if errors.Is(err, errGatewayGenerationSuperseded) {
 			return ctrl.Result{}, nil
 		}
@@ -1300,7 +1307,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{}, err
 	}
-	if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
+	if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, positiveStatusGuard); err != nil {
 		if errors.Is(err, errGatewayGenerationSuperseded) {
 			return ctrl.Result{}, nil
 		}
@@ -2202,11 +2209,6 @@ func (r *GatewayReconciler) publishGatewaySnapshotValidated(
 			return fmt.Errorf("%w: live Gateway %s moved before xDS publication", errGatewayGenerationSuperseded, key)
 		}
 	}
-	if prePublishGuard != nil {
-		if err := prePublishGuard(); err != nil {
-			return err
-		}
-	}
 
 	if compiled != nil && !compiled.ConformanceMode && translatedTunnel != nil {
 		var currentTunnel *v1alpha1.CloudflareTunnel
@@ -2231,6 +2233,12 @@ func (r *GatewayReconciler) publishGatewaySnapshotValidated(
 		}
 		if tunnelTranslationStale(compiled, translatedTunnel, currentTunnel) {
 			return fmt.Errorf("%w: CloudflareTunnel %s changed before xDS publication", errTunnelProjectionMoved, client.ObjectKeyFromObject(translatedTunnel))
+		}
+	}
+
+	if prePublishGuard != nil {
+		if err := prePublishGuard(); err != nil {
+			return err
 		}
 	}
 

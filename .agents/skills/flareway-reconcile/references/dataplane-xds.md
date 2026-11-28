@@ -134,24 +134,24 @@ Its checks run in order:
    `SetSnapshot`, snapshot clearing, and Deployment scale-down under per-Gateway in-process
    `publishMu` with UID-bound generation/sequence watermarks (retiring deleted/replaced UIDs
    without rejecting a same-name replacement `Gateway` starting at generation `1`),
-   revalidating live `Gateway` and live `GatewayClass` / `GatewayClassConfig` / Tunnel / Account
-   preconditions (positive class/config existence, UID, `ControllerName`, `ParametersRef`, and spec;
-   negative missing/foreign/`Invalid` class, Direct-mode, missing-tunnel, and unprogrammed-block
-   `retractDataplane`/`terminal`/`message` parity) via `directReader()` immediately prior to
-   cache/workload mutation—entering `publishMu` in `retractGatewayDataplaneValidated` even when
-   the Deployment is absent, foreign-owned, or already at `0` replicas—and patching Deployment
-   replicas with `MergeFromWithOptimisticLock{}`;
-   `reconcileCloudflaredConfigurationValidated` (`reconcileCloudflaredConfiguration`) closes the freshness gate across `Applying` /
-   `RemoteError` states and revalidates live `Gateway`, `GatewayClass` / `GatewayClassConfig`, and `CloudflareTunnel` inside
-   `WithTunnelLock` immediately before `Applying` demotion and before `UpdateTunnelConfiguration` (invalidating the
+   revalidating live `Gateway` and `CloudflareTunnel` first and then `prePublishGuard`
+   (`GatewayClass` / `GatewayClassConfig` existence, UID, `ControllerName`, `ParametersRef`, and spec)
+   via `directReader()` immediately before `SetSnapshot`, plus carrying negative predicates (missing/foreign/`Invalid` class, Direct-mode, missing-tunnel, and unprogrammed-block
+   `retractDataplane`/`terminal`/`message` parity) across `clearSnapshotForGatewayValidated`,
+   `retractGatewayDataplaneValidated` (entering `publishMu` even when
+   the Deployment is absent, foreign-owned, or already at `0` replicas, and patching Deployment
+   replicas with `MergeFromWithOptimisticLock{}`), and negative status writes;
+   `reconcileCloudflaredConfigurationValidated` (`reconcileCloudflaredConfiguration`) closes the cached pre-lock freshness shortcut across `Applying` /
+   `RemoteError` states while running `prePutGuard` before returning on an open freshness path (0 remote reads), before `cloudflareClient`, and inside `WithTunnelLock` on locked matching-version confirmations as well as before `Applying` demotion and `UpdateTunnelConfiguration` (invalidating the
    freshness latch before the remote push); all Tunnel Gateway-owned data/condition
    writes guard `configVersion`, promotion commitment, `hostnames`, `listeners`, and
-   `legacyCarveOuts` via `validateTunnelProjectionBaseline`; and
+   `legacyCarveOuts` via `validateTunnelProjectionBaseline` while `gatewayPromotionGuardValidated`
+   and `patchTunnelGatewayDataValidated` enforce `validateClassAndConfig` before `ConfigApplied=True`
+   promotion; and
    `withGatewayStatusWriteLock` serializes Gateway, `HTTPRoute`, and `BackendTLSPolicy`
    status writes per Gateway under strict `statusWriteMu -> publishMu` ordering (enforcing `lastStatusSeq`, `latestPublishedSeq`,
-   `checkStatusAuthorityLocked`, and `statusGuard` inside `publishMu` together with `Status().Patch`
-   on every retry in `patchGatewayStatusWithOptions` and child status writers after re-reading each child via `directReader()`)
-   while `patchGatewayAdmissionStatus` preserves same-generation `Programmed`/`Addresses`). On either
+   `checkStatusAuthorityLocked`, and `statusGuard`—including `validateClassAndConfig` on positive writes—inside `publishMu` together with `Status().Patch`
+   on every retry in `patchGatewayStatusWithOptions` and child status writers after re-reading each child via `directReader()`, with `patchGatewayAdmissionStatus` preserving same-generation `Programmed`/`Addresses`). Because in-process locks do not serialize external Kubernetes edits across objects, concurrent `GatewayClass`/`GatewayClassConfig` changes after the final uncached read immediately prior to `SetSnapshot` or `Status().Patch` converge on the subsequent watch reconcile. On either
    `errTunnelConvergenceLost` or `errTunnelGateObservation` during Step B,
    `ConfigApplied=False` (`Pending` or `GateError`) demotes first and
    pre-promotion `applied`, `hostnames`, and `listeners` (plus `legacyCarveOuts`)
