@@ -954,17 +954,17 @@ func (r *GatewayReconciler) cloudflareConverged(
 		prober = dataplane.NewHTTPProber(5 * time.Second)
 	}
 
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(gateway.Key.Namespace), client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gateway.Key.Name)}); err != nil {
-		return false, nil, false, fmt.Errorf("list dataplane Pods: %w", err)
+	podItems, err := r.listDataplanePods(ctx, gateway)
+	if err != nil {
+		return false, nil, false, err
 	}
 	activePods := 0
 	var nodeIDs []string
-	for index := range pods.Items {
-		pod := &pods.Items[index]
+	shadowOnly := hasShadowOnlyDomains(gateway)
+	for index := range podItems {
+		pod := &podItems[index]
 		if !isActiveDataplanePod(pod, false) {
-			if hasShadowOnlyDomains(gateway) && !pod.DeletionTimestamp.IsZero() &&
-				pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
+			if shadowOnly && isLiveTerminatingDataplanePod(pod) {
 				lagging = append(lagging, pod.Name+"(terminating)")
 			}
 			continue
@@ -1665,8 +1665,14 @@ func (r *GatewayReconciler) gatewayPromotionGuard(
 	}
 }
 
+func isLiveTerminatingDataplanePod(pod *corev1.Pod) bool {
+	return !pod.DeletionTimestamp.IsZero() &&
+		pod.Status.Phase != corev1.PodSucceeded &&
+		pod.Status.Phase != corev1.PodFailed
+}
+
 func isActiveDataplanePod(pod *corev1.Pod, skipUnscheduledPending bool) bool {
-	if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+	if !pod.DeletionTimestamp.IsZero() || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return false
 	}
 	if skipUnscheduledPending && pod.Status.Phase == corev1.PodPending && pod.Status.PodIP == "" {
@@ -1675,14 +1681,44 @@ func isActiveDataplanePod(pod *corev1.Pod, skipUnscheduledPending bool) bool {
 	return true
 }
 
-func (r *GatewayReconciler) activeDataplaneEnvoyNodeIDs(ctx context.Context, gateway *ir.Gateway, skipUnscheduledPending bool) ([]string, error) {
+func (r *GatewayReconciler) listDataplanePods(ctx context.Context, gateway *ir.Gateway) ([]corev1.Pod, error) {
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods, client.InNamespace(gateway.Key.Namespace), client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gateway.Key.Name)}); err != nil {
 		return nil, fmt.Errorf("list dataplane Pods: %w", err)
 	}
-	nodeIDs := make([]string, 0, len(pods.Items))
-	for index := range pods.Items {
-		pod := &pods.Items[index]
+	return pods.Items, nil
+}
+
+func (r *GatewayReconciler) dataplaneEnvoyAndTerminatingPods(ctx context.Context, gateway *ir.Gateway) ([]string, []string, error) {
+	podItems, err := r.listDataplanePods(ctx, gateway)
+	if err != nil {
+		return nil, nil, err
+	}
+	nodeIDs := make([]string, 0, len(podItems))
+	var terminating []string
+	for index := range podItems {
+		pod := &podItems[index]
+		if !isActiveDataplanePod(pod, false) {
+			if isLiveTerminatingDataplanePod(pod) {
+				terminating = append(terminating, pod.Name)
+			}
+			continue
+		}
+		nodeIDs = append(nodeIDs, dataplane.EnvoyNodeID(pod.Namespace, gateway.Key.Name, string(pod.UID)))
+	}
+	sort.Strings(nodeIDs)
+	sort.Strings(terminating)
+	return nodeIDs, terminating, nil
+}
+
+func (r *GatewayReconciler) activeDataplaneEnvoyNodeIDs(ctx context.Context, gateway *ir.Gateway, skipUnscheduledPending bool) ([]string, error) {
+	podItems, err := r.listDataplanePods(ctx, gateway)
+	if err != nil {
+		return nil, err
+	}
+	nodeIDs := make([]string, 0, len(podItems))
+	for index := range podItems {
+		pod := &podItems[index]
 		if !isActiveDataplanePod(pod, skipUnscheduledPending) {
 			continue
 		}
@@ -1705,6 +1741,18 @@ func (r *GatewayReconciler) patchTunnelGatewayData(
 	config v1alpha1.CloudflareTunnelConfigVersion,
 	hostnames []v1alpha1.CloudflareTunnelHostnameStatus,
 	listeners []v1alpha1.CloudflareTunnelListenerStatus,
+) error {
+	return r.patchTunnelGatewayDataValidated(ctx, gateway, tunnel, config, hostnames, listeners)
+}
+
+func (r *GatewayReconciler) patchTunnelGatewayDataValidated(
+	ctx context.Context,
+	gateway *ir.Gateway,
+	tunnel *v1alpha1.CloudflareTunnel,
+	config v1alpha1.CloudflareTunnelConfigVersion,
+	hostnames []v1alpha1.CloudflareTunnelHostnameStatus,
+	listeners []v1alpha1.CloudflareTunnelListenerStatus,
+	extraValidates ...func(*v1alpha1.CloudflareTunnel) error,
 ) error {
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
 		return errors.New("the Gateway reconciler cannot own Direct-mode CloudflareTunnel status")
@@ -1744,6 +1792,14 @@ func (r *GatewayReconciler) patchTunnelGatewayData(
 		}
 		if err := validate(&live); err != nil {
 			return err
+		}
+		for _, extra := range extraValidates {
+			if extra == nil {
+				continue
+			}
+			if err := extra(&live); err != nil {
+				return err
+			}
 		}
 		if tunnelGatewayDataUnchanged(&live, statusMap, config, hostnames, listeners) {
 			return nil

@@ -515,12 +515,18 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, hashErr)
 			}
 			if desiredHash != tunnel.Status.ConfigVersion.DesiredHash {
-				nodeIDs, err := r.activeDataplaneEnvoyNodeIDs(ctx, compiled, false)
+				nodeIDs, terminatingPods, err := r.dataplaneEnvoyAndTerminatingPods(ctx, compiled)
 				if err != nil {
 					return ctrl.Result{}, err
 				}
-				if len(nodeIDs) > 0 && !r.Snapshots.IsACKedForNodes(key, version, nodeIDs) {
-					waitMsg := "Waiting for Envoy dataplane to acknowledge xDS snapshot before updating Cloudflare Tunnel ingress"
+				var waitMsg string
+				switch {
+				case len(terminatingPods) > 0:
+					waitMsg = "Waiting for terminating dataplane Pods before updating Cloudflare Tunnel ingress: " + strings.Join(terminatingPods, ", ")
+				case len(nodeIDs) > 0 && !r.Snapshots.IsACKedForNodes(key, version, nodeIDs):
+					waitMsg = "Waiting for Envoy dataplane to acknowledge xDS snapshot before updating Cloudflare Tunnel ingress"
+				}
+				if waitMsg != "" {
 					if err := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "Pending", waitMsg); err != nil {
 						return ctrl.Result{}, err
 					}
@@ -721,6 +727,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			denySnapshotApplied = len(teardownNodeIDs) == 0 || r.Snapshots.IsACKedForNodes(key, version, teardownNodeIDs)
 		}
+		prePromotionConfig := config
+		prePromotionHostnames := tunnel.Status.Hostnames
+		desiredListeners := desiredTunnelListeners(compiled, tunnel)
 		if ready || denySnapshotApplied {
 			config.Applied = cloudflareResult.version
 			hostnames = desiredTunnelHostnames(compiled, cloudflareResult.version)
@@ -752,42 +761,69 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			// can delete old-manager entries. configVersion.applied records
 			// the version the edge actually holds — an observation, not the
 			// readiness verdict — so it is written with the data apply; the
-			// Tier-2 guard still gates the condition commit itself.
-			if err := r.patchTunnelGatewayConditions(ctx, compiled, tunnel, now); err != nil {
-				return ctrl.Result{}, err
-			}
-			if err := r.patchTunnelGatewayData(ctx, compiled, tunnel, config, hostnames, desiredTunnelListeners(compiled, tunnel)); err != nil {
-				return ctrl.Result{}, err
-			}
+			// Tier-2 guard still gates both the data commit and condition commit.
 			requireGate := !denySnapshotApplied || ready
-			if err := r.patchTunnelGatewayConditionsValidated(ctx, compiled, tunnel, now, r.gatewayPromotionGuard(ctx, compiled, cloudflareResult, version, requireGate), conditions...); err != nil {
+			promotionGuard := r.gatewayPromotionGuard(ctx, compiled, cloudflareResult, version, requireGate)
+			shadowMigration := hasShadowOnlyDomains(compiled)
+			handlePromotionErr := func(err error, restorePrePromotionData bool) (bool, error) {
 				switch {
 				case errors.Is(err, errTunnelConvergenceLost):
 					// Ordinary pending: convergence evidence was lost between
-					// the gate and the commit. Demote while still authorized
-					// and fall through to the shared tail so Programmed=False
-					// and route statuses persist like any other pending pass.
-					if demoteErr := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "Pending", err.Error()); demoteErr != nil {
-						return ctrl.Result{}, fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", err, demoteErr)
+					// the gate and the commit. When ShadowOnly domains exist,
+					// withhold/restore pre-promotion Applied, Hostnames, and
+					// Listeners (after demoting ConfigApplied=False per ADR 0004)
+					// so legacy shadow routes remain recreated until drain.
+					// For ordinary non-shadow passes, Applied records the outer
+					// gate's observed version while ConfigApplied/Ready carry pending.
+					if restorePrePromotionData && shadowMigration {
+						demoteConditions := []metav1.Condition{
+							gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "Pending", err.Error(), metav1.NewTime(r.gatewayNow())),
+							privateListenerCondition(compiled, privateState, now),
+							driftCondition,
+						}
+						if demoteErr := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, prePromotionConfig, prePromotionHostnames, desiredListeners, demoteConditions...); demoteErr != nil {
+							return false, fmt.Errorf("%w (restoring pre-promotion Tunnel status also failed: %v)", err, demoteErr)
+						}
+						config = prePromotionConfig
+					} else if demoteErr := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "Pending", err.Error()); demoteErr != nil {
+						return false, fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", err, demoteErr)
+					} else if shadowMigration {
+						config = prePromotionConfig
 					}
 					r.setCloudflareProgrammedStatus(&statuses.Gateway, &gateway, false, err.Error(), nil)
-					pending = true
+					return true, nil
 				case errors.Is(err, errTunnelGateObservation):
-					// Real observation failure: demote while still
-					// authorized, then surface the error.
 					if demoteErr := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "GateError", "Cloudflare programming gate observation failed; see controller logs"); demoteErr != nil {
-						return ctrl.Result{}, fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", err, demoteErr)
+						return false, fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", err, demoteErr)
 					}
-					return ctrl.Result{}, err
+					return false, err
 				default:
-					// Provenance mismatch or commit failure: never demote
-					// onto another owner's or another generation's object.
-					return ctrl.Result{}, err
+					return false, err
 				}
+			}
+			if err := r.patchTunnelGatewayConditions(ctx, compiled, tunnel, now); err != nil {
+				return ctrl.Result{}, err
+			}
+			var dataExtra []func(*v1alpha1.CloudflareTunnel) error
+			if shadowMigration {
+				dataExtra = append(dataExtra, promotionGuard)
+			}
+			if err := r.patchTunnelGatewayDataValidated(ctx, compiled, tunnel, config, hostnames, desiredListeners, dataExtra...); err != nil {
+				lost, handleErr := handlePromotionErr(err, false)
+				if handleErr != nil {
+					return ctrl.Result{}, handleErr
+				}
+				pending = lost
+			} else if err := r.patchTunnelGatewayConditionsValidated(ctx, compiled, tunnel, now, promotionGuard, conditions...); err != nil {
+				lost, handleErr := handlePromotionErr(err, true)
+				if handleErr != nil {
+					return ctrl.Result{}, handleErr
+				}
+				pending = lost
 			}
 		} else {
 			// Demotion commits before the data apply.
-			if err := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, config, hostnames, desiredTunnelListeners(compiled, tunnel), conditions...); err != nil {
+			if err := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, config, hostnames, desiredListeners, conditions...); err != nil {
 				return ctrl.Result{}, err
 			}
 		}

@@ -152,8 +152,9 @@ domains also receive distinct loopback ports rather than sharing the base
 wildcard port; while newly compiled `cloudflared` ingress always targets the
 dedicated carve-out port, in-place upgrades from `v0.5.0` wildcard Public
 listeners temporarily keep authorized carve-out routes reachable on the legacy
-shared Envoy socket until active connectors acknowledge the new ingress
-version, after which the legacy route is removed and blocked). Public and protected paths may share a hostname only when the
+shared Envoy socket (after Envoy xDS acknowledgment and drain of live non-completed terminating Pods,
+and before any remote Cloudflare Tunnel ingress update) until active connectors acknowledge the new ingress
+version and live non-completed terminating dataplane Pods disappear (`Succeeded`/`Failed` Pods never block, and pre-promotion `applied`/`hostnames`/`listeners` are withheld or restored on late convergence veto), after which the legacy route is removed and blocked). Public and protected paths may share a hostname only when the
 public carve-out `Q` is disjoint from the protected region `P`, or when `P`
 contains `Q`. In the second case Flareway creates a more specific child
 "bypass" Access application for each carve-out, and the carve-out must be listed

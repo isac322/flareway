@@ -708,14 +708,7 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 	}
 	plainPD := listenerName + "-public"
 	disambigPD := plainPD + "-" + disambiguateListenerHash(listenerName)
-	siblingUsesPD := func(pdName string) bool {
-		if in.Gateway != nil {
-			for _, l := range in.Gateway.Spec.Listeners {
-				if string(l.Name) != listenerName && string(l.Name) == pdName {
-					return true
-				}
-			}
-		}
+	persistedSiblingUsesPD := func(pdName string) bool {
 		for _, ls := range in.CloudflareTunnel.Status.Listeners {
 			if string(ls.Name) == listenerName {
 				continue
@@ -731,44 +724,66 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 		}
 		return false
 	}
-	plainPDTaken := siblingUsesPD(plainPD)
-	matchedPD := ""
+	persistedListenerHasLegacyCarveOut := func(name string) bool {
+		for _, ls := range in.CloudflareTunnel.Status.Listeners {
+			if string(ls.Name) != name {
+				continue
+			}
+			for _, pd := range ls.ProtectionDomains {
+				if pd.Name == plainPD || pd.Name == disambigPD {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	plainPDTaken := persistedSiblingUsesPD(plainPD)
+	disambigPDTaken := persistedSiblingUsesPD(disambigPD)
+	hasLegacyCarveOut := persistedListenerHasLegacyCarveOut(listenerName)
+
+	type candidateMatch struct {
+		pd   string
+		port int32
+	}
+	var candidates []candidateMatch
+	seen := make(map[candidateMatch]struct{}, 2)
 	for _, hs := range in.CloudflareTunnel.Status.Hostnames {
 		if !strings.EqualFold(hs.Hostname, hostname) || hs.AccessApplication != "" || hs.Guard != v1alpha1.HostnameGuardUnprotected {
 			continue
 		}
-		if hs.ProtectionDomain == disambigPD || (!plainPDTaken && hs.ProtectionDomain == plainPD) {
-			matchedPD = hs.ProtectionDomain
-			break
+		pdName := hs.ProtectionDomain
+		switch pdName {
+		case plainPD:
+			if plainPDTaken {
+				continue
+			}
+		case disambigPD:
+			if disambigPDTaken {
+				continue
+			}
+		default:
+			continue
+		}
+		port := ports.legacyCarveOutPort[listenerName+"\x00"+pdName]
+		if port == 0 && pdName == plainPD && !hasLegacyCarveOut {
+			port = ports.stickyBase[listenerName]
+		}
+		if port < publicPortMin || port > publicPortMax {
+			continue
+		}
+		if _, blocked := ports.reserved[port]; blocked {
+			continue
+		}
+		match := candidateMatch{pd: pdName, port: port}
+		if _, dup := seen[match]; !dup {
+			seen[match] = struct{}{}
+			candidates = append(candidates, match)
 		}
 	}
-	if matchedPD == "" {
+	if len(candidates) != 1 {
 		return "", 0, false
 	}
-	candidateKeys := []string{listenerName + "\x00" + matchedPD}
-	if !plainPDTaken {
-		candidateKeys = append(candidateKeys, listenerName+"\x00"+plainPD)
-	}
-	candidateKeys = append(candidateKeys, listenerName+"\x00"+disambigPD)
-	var port int32
-	for _, key := range candidateKeys {
-		if p, ok := ports.legacyCarveOutPort[key]; ok {
-			port = p
-			break
-		}
-	}
-	if port == 0 && !siblingUsesPD(matchedPD) {
-		if p, ok := ports.stickyBase[listenerName]; ok {
-			port = p
-		}
-	}
-	if port < publicPortMin || port > publicPortMax {
-		return "", 0, false
-	}
-	if _, blocked := ports.reserved[port]; blocked {
-		return "", 0, false
-	}
-	return matchedPD, port, true
+	return candidates[0].pd, candidates[0].port, true
 }
 
 func disambiguateListenerHash(listenerName string) string {

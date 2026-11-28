@@ -1396,9 +1396,25 @@ func TestEnvoyPublicWildcardLegacyCarveOutShadowTransition(t *testing.T) {
 	addrNewPub := "http://" + dockerPort(t, containerName, newPubPort)
 
 	// Wait for v1 ACK and verify transition-phase Envoy behavior.
+	checkServerAlive := func(cancelWait context.CancelFunc) error {
+		select {
+		case err := <-srvErr:
+			srvErr <- err
+			cancelWait()
+			if err == nil {
+				return errors.New("xDS server exited unexpectedly")
+			}
+			return fmt.Errorf("xDS server exited: %w", err)
+		default:
+			return nil
+		}
+	}
 	wait1Ctx, wait1Cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer wait1Cancel()
 	if err := waitForHTTP(wait1Ctx, 200*time.Millisecond, func() (int, string, error) {
+		if err := checkServerAlive(wait1Cancel); err != nil {
+			return 0, "", err
+		}
 		if !srv.IsACKedForNodes(gwKey.String(), ver1, []string{podID}) {
 			return 0, "", fmt.Errorf("waiting for v1 ACK")
 		}
@@ -1448,6 +1464,9 @@ func TestEnvoyPublicWildcardLegacyCarveOutShadowTransition(t *testing.T) {
 	wait2Ctx, wait2Cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer wait2Cancel()
 	if err := waitForHTTP(wait2Ctx, 200*time.Millisecond, func() (int, string, error) {
+		if err := checkServerAlive(wait2Cancel); err != nil {
+			return 0, "", err
+		}
 		if !srv.IsACKedForNodes(gwKey.String(), ver2, []string{podID}) {
 			return 0, "", fmt.Errorf("waiting for v2 ACK")
 		}
@@ -1463,6 +1482,264 @@ func TestEnvoyPublicWildcardLegacyCarveOutShadowTransition(t *testing.T) {
 	}
 	if status, _, err := doEnvoyRequest(reqOther18080); err != nil || status != http.StatusOK {
 		t.Fatalf("post-ACK 18080 other.example.com / = (%d, %v), want 200", status, err)
+	}
+
+	cancel()
+	proxy.close()
+	select {
+	case err := <-srvErr:
+		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("xds server exited with error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for xds server shutdown")
+	}
+}
+
+// Finding 1 Envoy test: newly declared sibling listener literally named "web-public"
+// in Gateway.Spec.Listeners while persisted status still uses "web-public" on wildcard "web"
+// must preserve 200 /health on 18080 until post-ACK cleanup.
+func TestEnvoyPublicWildcardLegacyCarveOutWithNewSiblingSpecListener(t *testing.T) {
+	requireDocker(t)
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	echoPort := startHeaderEchoOrigin(t, mustJWKS(t, &key.PublicKey))
+
+	appKey := types.NamespacedName{Namespace: "demo", Name: "admin-app"}
+	in := wildcardAccessInputs([]string{"app.example.com", "other.example.com", "new-sibling.example.com"}, appKey)
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+	in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+		{Name: "web", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		{Name: "web-public", Hostname: new(gatewayv1.Hostname("new-sibling.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+	}
+
+	adminRule := gatewayv1.SectionName("admin")
+	healthRule := gatewayv1.SectionName("health")
+	siblingRule := gatewayv1.SectionName("sibling")
+	pathType := gatewayv1.PathMatchPathPrefix
+	port := gatewayv1.PortNumber(8080)
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "route-app", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("web"))}}},
+				Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{
+					{
+						Name:        &adminRule,
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: new("/admin")}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+					},
+					{
+						Name:        &healthRule,
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: new("/health")}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+					},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "route-sibling", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("web-public"))}}},
+				Hostnames:       []gatewayv1.Hostname{"new-sibling.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					Name:        &siblingRule,
+					Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: new("/")}}},
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+				}},
+			},
+		},
+	}
+
+	app := in.AccessApplications[0]
+	app.Spec.TargetRefs = []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+		LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "route-app"},
+		SectionName:                &adminRule,
+	}}
+	in.AccessApplications = []v1alpha1.AccessApplication{app}
+	in.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{{
+		Name:     "web",
+		Exposure: v1alpha1.ExposurePublic,
+		ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+			{Name: "web", EnvoyPort: 18080},
+			{Name: "web-public", EnvoyPort: 18080},
+		},
+	}}
+	in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{
+		{Hostname: "app.example.com", ProtectionDomain: "web-public", Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+		{Hostname: "app.example.com", ProtectionDomain: "web-access-demo-admin-app", AccessApplication: appKey.String(), Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1},
+	}
+
+	gw1, _ := gatewayapi.Translate(in)
+	var basePort, newPubPort int
+	var newPubDomainName string
+	for _, d := range gw1.Domains {
+		switch {
+		case d.Name == "web":
+			basePort = int(d.EnvoyPort)
+		case d.ListenerName == "web" && !d.ShadowOnly && d.Guard == ir.GuardUnprotected && !d.Protected && d.EnvoyPort != 18080 && len(d.VirtualHosts) > 0 && d.VirtualHosts[0].Hostname == "app.example.com":
+			newPubPort = int(d.EnvoyPort)
+			newPubDomainName = d.Name
+		}
+	}
+	if basePort != 18080 || newPubPort == 0 {
+		t.Fatalf("unexpected ports base=%d newPub=%d domains=%#v", basePort, newPubPort, gw1.Domains)
+	}
+
+	buildDockerDynamicSnap := func(gw *ir.Gateway) (*cachev3.Snapshot, string) {
+		raw, err := translator.Build(gw, nil)
+		if err != nil {
+			t.Fatalf("translator.Build: %v", err)
+		}
+		version := raw.GetVersion(resourcev3.ListenerType)
+		jwksURI := localOriginURI(echoPort)
+		var listeners, routes, clusters []typesv3.Resource
+		for _, res := range raw.GetResources(resourcev3.ListenerType) {
+			cloned := proto.Clone(res).(*listenerv3.Listener)
+			cloned.GetAddress().GetSocketAddress().Address = "0.0.0.0"
+			if err := rewriteJWTFilter(cloned, jwksURI); err != nil && !strings.Contains(err.Error(), "not found") {
+				t.Fatalf("rewriteJWTFilter: %v", err)
+			}
+			listeners = append(listeners, cloned)
+		}
+		for _, res := range raw.GetResources(resourcev3.RouteType) {
+			routes = append(routes, res)
+		}
+		for _, res := range raw.GetResources(resourcev3.ClusterType) {
+			cloned := proto.Clone(res).(*clusterv3.Cluster)
+			setClusterEndpoint(cloned, "host.docker.internal", echoPort)
+			if strings.HasPrefix(cloned.Name, "flareway-jwks-") {
+				cloned.TransportSocket = nil
+			}
+			clusters = append(clusters, cloned)
+		}
+		snap, err := cachev3.NewSnapshot(version, map[resourcev3.Type][]typesv3.Resource{
+			resourcev3.ListenerType: listeners,
+			resourcev3.RouteType:    routes,
+			resourcev3.ClusterType:  clusters,
+		})
+		if err != nil {
+			t.Fatalf("cachev3.NewSnapshot: %v", err)
+		}
+		if err := snap.ConstructVersionMap(); err != nil {
+			t.Fatalf("ConstructVersionMap: %v", err)
+		}
+		return snap, version
+	}
+
+	gwKey := types.NamespacedName{Namespace: "demo", Name: "gateway"}
+	caSecret, _ := buildRenderedXDSDir(t, gwKey, bootstrap.Options{NodeCluster: gwKey.String()})
+	serverTLS, err := pki.ServerTLSConfig(caSecret)
+	if err != nil {
+		t.Fatalf("ServerTLSConfig: %v", err)
+	}
+	xdsAddr := reserveLoopbackAddr(t)
+	srv, err := xdsserver.New(xdsserver.Options{Address: xdsAddr, TLSConfig: serverTLS})
+	if err != nil {
+		t.Fatalf("xdsserver.New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	srvErr := make(chan error, 1)
+	go func() { srvErr <- srv.Start(ctx) }()
+
+	proxy := startBlackholeProxy(t, xdsAddr)
+	_, proxyPort, err := net.SplitHostPort(proxy.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	xdsDir := writeRenderedXDSMaterial(t, gwKey, caSecret, bootstrap.Options{
+		NodeCluster: gwKey.String(),
+		XDSAddress:  "flareway-xds.flareway-system.svc.cluster.local:" + proxyPort,
+	})
+	snap1, ver1 := buildDockerDynamicSnap(gw1)
+	if err := srv.SetSnapshot(ctx, gwKey.String(), snap1); err != nil {
+		t.Fatalf("SetSnapshot v1: %v", err)
+	}
+
+	podID := dataplane.EnvoyNodeID(gwKey.Namespace, gwKey.Name, "upgrade-sibling-pod-1")
+	containerName := "flareway-envoy-sibling-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	if out, err := exec.CommandContext(ctx,
+		"docker", "run", "-d", "--name", containerName,
+		"--dns", "127.0.0.1",
+		"--add-host", "host.docker.internal:host-gateway",
+		"--add-host", "flareway-xds.flareway-system.svc.cluster.local:host-gateway",
+		"-p", "127.0.0.1::"+strconv.Itoa(basePort),
+		"-p", "127.0.0.1::"+strconv.Itoa(newPubPort),
+		"-v", xdsDir+":/etc/flareway/xds:ro",
+		envoyImage,
+		"envoy",
+		"-c", "/etc/flareway/xds/bootstrap.yaml",
+		"--service-node", podID,
+		"--service-cluster", gwKey.String(),
+		"--concurrency", "1",
+		"--disable-hot-restart",
+	).CombinedOutput(); err != nil {
+		t.Fatalf("start Envoy container: %v\n%s", err, out)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cleanupCancel()
+		_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", containerName).Run()
+	})
+
+	addr18080 := "http://" + dockerPort(t, containerName, basePort)
+	checkServerAlive := func(cancelWait context.CancelFunc) error {
+		select {
+		case err := <-srvErr:
+			srvErr <- err
+			cancelWait()
+			if err == nil {
+				return errors.New("xDS server exited unexpectedly")
+			}
+			return fmt.Errorf("xDS server exited: %w", err)
+		default:
+			return nil
+		}
+	}
+	wait1Ctx, wait1Cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer wait1Cancel()
+	if err := waitForHTTP(wait1Ctx, 200*time.Millisecond, func() (int, string, error) {
+		if err := checkServerAlive(wait1Cancel); err != nil {
+			return 0, "", err
+		}
+		if !srv.IsACKedForNodes(gwKey.String(), ver1, []string{podID}) {
+			return 0, "", fmt.Errorf("waiting for v1 ACK")
+		}
+		req, _ := http.NewRequest(http.MethodGet, addr18080+"/health", nil)
+		req.Host = "app.example.com"
+		return doEnvoyRequest(req)
+	}, http.StatusOK); err != nil {
+		t.Fatalf("with newly declared spec sibling web-public, 18080 app.example.com /health must return 200 OK: %v\n%s", err, containerLogs(containerName))
+	}
+
+	in.CloudflareTunnel.Status.Hostnames[0].ProtectionDomain = newPubDomainName
+	in.CloudflareTunnel.Status.Hostnames[0].AppliedVersion = 2
+	gw2, _ := gatewayapi.Translate(in)
+	snap2, ver2 := buildDockerDynamicSnap(gw2)
+	if err := srv.SetSnapshot(ctx, gwKey.String(), snap2); err != nil {
+		t.Fatalf("SetSnapshot v2: %v", err)
+	}
+	wait2Ctx, wait2Cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer wait2Cancel()
+	if err := waitForHTTP(wait2Ctx, 200*time.Millisecond, func() (int, string, error) {
+		if err := checkServerAlive(wait2Cancel); err != nil {
+			return 0, "", err
+		}
+		if !srv.IsACKedForNodes(gwKey.String(), ver2, []string{podID}) {
+			return 0, "", fmt.Errorf("waiting for v2 ACK")
+		}
+		req, _ := http.NewRequest(http.MethodGet, addr18080+"/health", nil)
+		req.Host = "app.example.com"
+		return doEnvoyRequest(req)
+	}, http.StatusForbidden); err != nil {
+		t.Fatalf("post-ACK 18080 app.example.com /health must return 403 Forbidden: %v\n%s", err, containerLogs(containerName))
 	}
 
 	cancel()

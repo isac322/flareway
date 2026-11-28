@@ -95,7 +95,10 @@ When `Programmed` stays `False`, work the gate in order — see
    least one live Delta ADS stream whose subscribed and required types match the
    current resource fingerprints through ACKs or matching initial versions. A
    missing active stream or current NACK blocks convergence, while streams for
-   terminating Pods are excluded.
+   terminating Pods are excluded from `nodeIDs` (though during `ShadowOnly`
+   upgrade migrations, live non-completed terminating Pods whose phase is neither
+   `Succeeded` nor `Failed` hold both pre-PUT tunnel writes and `Applied`/shadow
+   retirement).
 3. DNS: every public listener hostname has exactly one `state: Ready` entry in
    `status.dnsRecords`, matched using canonical normalized DNS hostnames (skipped for
    `dns.mode: External`).

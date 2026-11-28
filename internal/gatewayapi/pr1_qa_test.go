@@ -1578,4 +1578,164 @@ func TestLegacyCarveOutIgnoresSiblingLiteralPublicName(t *testing.T) {
 			t.Fatalf("legacyCarveOut = (%q, %d, %v), want (%q, 18080, true)", pd, port, ok, disambigPD)
 		}
 	})
+
+	t.Run("newly declared spec sibling web-public does not kill persisted web ShadowOnly carve-out", func(t *testing.T) {
+		in := accessInputs(true)
+		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+		in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "web", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			// Newly declared listener in Gateway.Spec only; NOT in Status.Listeners yet.
+			{Name: "web-public", Hostname: new(gatewayv1.Hostname("new-sibling.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-app", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("web"))}}},
+					Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+					Rules: []gatewayv1.HTTPRouteRule{
+						namedRouteRule("admin", "/admin", "backend"),
+						namedRouteRule("health", "/health", "backend"),
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-new-sibling", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("web-public"))}}},
+					Hostnames:       []gatewayv1.Hostname{"new-sibling.example.com"},
+					Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("root", "/", "backend")},
+				},
+			},
+		}
+		in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("admin-app", "HTTPRoute", "route-app", "admin")}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{{Namespace: "default", Name: "admin-app"}: {AUD: "aud-1", ApplicationID: "id-1", Ready: true}}
+		in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{
+			{Hostname: "app.example.com", ProtectionDomain: "web-public", Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+		}
+		in.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{
+			{
+				Name:     "web",
+				Exposure: v1alpha1.ExposurePublic,
+				ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+					{Name: "web", EnvoyPort: 18080},
+					{Name: "web-public", EnvoyPort: 18080},
+				},
+			},
+		}
+
+		gw, _ := Translate(in)
+		var shadow *ir.ProtectionDomain
+		for idx := range gw.Domains {
+			if gw.Domains[idx].ListenerName == "web" && gw.Domains[idx].ShadowOnly {
+				d := gw.Domains[idx]
+				shadow = &d
+				break
+			}
+		}
+		if shadow == nil || shadow.EnvoyPort != 18080 || shadow.Name != disambigPD {
+			t.Fatalf("expected ShadowOnly on web port 18080 disambiguated to %q, got shadow=%#v domains=%#v", disambigPD, shadow, gw.Domains)
+		}
+		ports := newPublicEnvoyPorts(in, nil, false)
+		pd, port, ok := ports.legacyCarveOut(in, "web", "app.example.com")
+		if !ok || pd != "web-public" || port != 18080 {
+			t.Fatalf("legacyCarveOut = (%q, %d, %v), want (\"web-public\", 18080, true)", pd, port, ok)
+		}
+	})
+
+	t.Run("persisted sibling owning disambigPD blocks cross-spelling and stickyBase hijacking", func(t *testing.T) {
+		in := accessInputs(true)
+		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+		in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "web", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: gatewayv1.SectionName(disambigPD), Hostname: new(gatewayv1.Hostname("sibling.example.com")), Port: 443, Protocol: gatewayv1.HTTPSProtocolType},
+		}
+		in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{
+			// Owned by persisted sibling listener named disambigPD, NOT by wildcard "web".
+			{Hostname: "app.example.com", ProtectionDomain: disambigPD, Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+		}
+		in.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{
+			{
+				Name:     "web",
+				Exposure: v1alpha1.ExposurePublic,
+				ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+					{Name: "web", EnvoyPort: 18080},
+					{Name: "web-public", EnvoyPort: 18080},
+				},
+			},
+			{
+				Name:     gatewayv1.SectionName(disambigPD),
+				Exposure: v1alpha1.ExposurePublic,
+				ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+					{Name: disambigPD, EnvoyPort: 18081},
+				},
+			},
+		}
+
+		ports := newPublicEnvoyPorts(in, nil, false)
+		if pd, port, ok := ports.legacyCarveOut(in, "web", "app.example.com"); ok {
+			t.Fatalf("legacyCarveOut hijacked persisted sibling disambigPD: pd=%q port=%d", pd, port)
+		}
+	})
+
+	t.Run("forbids stickyBase fallback when carve-out exists, for disambigPD, or on ambiguous matches", func(t *testing.T) {
+		inCarveOut := accessInputs(true)
+		inCarveOut.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "web", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		}
+		inCarveOut.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{
+			{Hostname: "app.example.com", ProtectionDomain: "web-public", Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+		}
+		inCarveOut.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{{
+			Name:     "web",
+			Exposure: v1alpha1.ExposurePublic,
+			ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+				{Name: "web", EnvoyPort: 18080},
+				{Name: "web-public", EnvoyPort: 53},
+			},
+		}}
+		portsCarveOut := newPublicEnvoyPorts(inCarveOut, nil, false)
+		if pd, port, ok := portsCarveOut.legacyCarveOut(inCarveOut, "web", "app.example.com"); ok {
+			t.Fatalf("legacyCarveOut fell back to stickyBase despite existing web-public entry on reserved port: pd=%q port=%d", pd, port)
+		}
+
+		inDisambig := accessInputs(true)
+		inDisambig.Gateway.Spec.Listeners = inCarveOut.Gateway.Spec.Listeners
+		inDisambig.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{
+			{Hostname: "app.example.com", ProtectionDomain: disambigPD, Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+		}
+		inDisambig.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{{
+			Name:     "web",
+			Exposure: v1alpha1.ExposurePublic,
+			ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+				{Name: "web", EnvoyPort: 18080},
+			},
+		}}
+		portsDisambig := newPublicEnvoyPorts(inDisambig, nil, false)
+		if pd, port, ok := portsDisambig.legacyCarveOut(inDisambig, "web", "app.example.com"); ok {
+			t.Fatalf("legacyCarveOut fell back to stickyBase for disambigPD without matching Status.Listeners entry: pd=%q port=%d", pd, port)
+		}
+
+		inAmbig := accessInputs(true)
+		inAmbig.Gateway.Spec.Listeners = inCarveOut.Gateway.Spec.Listeners
+		inAmbig.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{
+			{Hostname: "app.example.com", ProtectionDomain: "web-public", Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+			{Hostname: "app.example.com", ProtectionDomain: disambigPD, Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+		}
+		inAmbig.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{{
+			Name:     "web",
+			Exposure: v1alpha1.ExposurePublic,
+			ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{
+				{Name: "web", EnvoyPort: 18080},
+				{Name: "web-public", EnvoyPort: 18080},
+				{Name: disambigPD, EnvoyPort: 18081},
+			},
+		}}
+		portsAmbig := newPublicEnvoyPorts(inAmbig, nil, false)
+		if pd, port, ok := portsAmbig.legacyCarveOut(inAmbig, "web", "app.example.com"); ok {
+			t.Fatalf("legacyCarveOut accepted ambiguous dual matches: pd=%q port=%d", pd, port)
+		}
+	})
 }

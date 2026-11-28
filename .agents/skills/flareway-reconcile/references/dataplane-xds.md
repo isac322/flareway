@@ -103,8 +103,19 @@ Its checks run in order:
 2. Remote config version parses and is non-zero.
 3. Every active dataplane Pod (label `gateway.networking.k8s.io/gateway-name`)
    answers `/ready` with 200 **and** `/config` with the desired version.
-   Terminating/failed Pods are skipped; a Pod with no IP, a failed probe, or
-   a stale version is listed by name in the gate message.
+   Terminal `Succeeded`/`Failed` Pods are skipped even if finalizers delay
+   deletion; for ordinary transitions non-completed terminating Pods are skipped,
+   whereas while `ShadowOnly` upgrade-migration domains remain active, live
+   non-completed terminating Pods (`DeletionTimestamp` set and phase neither
+   `Succeeded` nor `Failed`) both block the pre-PUT Cloudflare write (alongside
+   un-ACKed active Envoy Pods, while an empty/terminal-only initial fleet still
+   writes) and append `pod.Name+"(terminating)"` to `lagging` to hold `Applied`
+   promotion. Both `patchTunnelGatewayDataValidated` and
+   `patchTunnelGatewayConditionsValidated` run `gatewayPromotionGuard`; on
+   `errTunnelConvergenceLost`, `ConfigApplied=False`/`Pending` demotes first and
+   pre-promotion `applied`, `hostnames`, and `listeners` are withheld/restored
+   (preserving `desired`/`desiredHash`). A Pod with no IP, a failed probe, or a
+   stale version is listed by name in the gate message.
 4. `Snapshots.IsACKedForNodes(gatewayKey, snapshotVersion, nodeIDs)` — the per-Pod
    Envoy ACK gate across active dataplane Pods, annotated with
    `ACKDetailsForNodes` when available. `ConformanceMode` and teardown deny
