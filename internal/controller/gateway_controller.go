@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
@@ -148,9 +149,11 @@ type gatewayKeyFence struct {
 	seqMu                sync.Mutex
 	nextSeq              uint64
 	lastPublishedSeq     uint64
+	latestPublishedSeq   atomic.Uint64
 	lastPublishedUID     types.UID
 	lastPublishedGen     int64
 	retiredPublishedUIDs map[types.UID]struct{}
+	lastStatusSeq        uint64
 	lastStatusUID        types.UID
 	lastStatusGen        int64
 	retiredStatusUIDs    map[types.UID]struct{}
@@ -250,13 +253,19 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	var gatewayClass gatewayv1.GatewayClass
 	if err := r.Get(ctx, types.NamespacedName{Name: string(gateway.Spec.GatewayClassName)}, &gatewayClass); err != nil {
 		if apierrors.IsNotFound(err) {
-			if clearErr := r.clearSnapshotForGateway(ctx, req.NamespacedName, &gateway, reconcileSeq); clearErr != nil {
-				if errors.Is(clearErr, errGatewayGenerationSuperseded) || errors.Is(clearErr, errTunnelProjectionMoved) {
+			validateMissingClass := func(liveGW *gatewayv1.Gateway) error {
+				return r.validateGatewayClassMissing(ctx, liveGW)
+			}
+			if clearErr := r.clearSnapshotForGatewayValidated(ctx, req.NamespacedName, &gateway, reconcileSeq, validateMissingClass); clearErr != nil {
+				if errors.Is(clearErr, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
+				}
+				if errors.Is(clearErr, errTunnelProjectionMoved) {
+					return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 				}
 				return ctrl.Result{}, clearErr
 			}
-			if err := r.retractGatewayDataplaneForGeneration(ctx, &gateway, reconcileSeq); err != nil {
+			if err := r.retractGatewayDataplaneValidated(ctx, &gateway, reconcileSeq, validateMissingClass); err != nil {
 				if errors.Is(err, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
 				}
@@ -270,13 +279,19 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	if gatewayClass.Spec.ControllerName != gatewayapi.ControllerName {
-		if clearErr := r.clearSnapshotForGateway(ctx, req.NamespacedName, &gateway, reconcileSeq); clearErr != nil {
-			if errors.Is(clearErr, errGatewayGenerationSuperseded) || errors.Is(clearErr, errTunnelProjectionMoved) {
+		validateForeignClass := func(liveGW *gatewayv1.Gateway) error {
+			return r.validateGatewayClassForeign(ctx, liveGW)
+		}
+		if clearErr := r.clearSnapshotForGatewayValidated(ctx, req.NamespacedName, &gateway, reconcileSeq, validateForeignClass); clearErr != nil {
+			if errors.Is(clearErr, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
+			}
+			if errors.Is(clearErr, errTunnelProjectionMoved) {
+				return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 			}
 			return ctrl.Result{}, clearErr
 		}
-		if err := r.retractGatewayDataplaneForGeneration(ctx, &gateway, reconcileSeq); err != nil {
+		if err := r.retractGatewayDataplaneValidated(ctx, &gateway, reconcileSeq, validateForeignClass); err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
 			}
@@ -294,13 +309,19 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	cfg, err := r.loadGatewayClassConfig(ctx, &gatewayClass)
 	if err != nil {
 		if isGatewayClassConfigInvalid(err) {
-			if clearErr := r.clearSnapshotForGateway(ctx, req.NamespacedName, &gateway, reconcileSeq); clearErr != nil {
-				if errors.Is(clearErr, errGatewayGenerationSuperseded) || errors.Is(clearErr, errTunnelProjectionMoved) {
+			validateInvalidConfig := func(liveGW *gatewayv1.Gateway) error {
+				return r.validateGatewayClassConfigInvalid(ctx, liveGW)
+			}
+			if clearErr := r.clearSnapshotForGatewayValidated(ctx, req.NamespacedName, &gateway, reconcileSeq, validateInvalidConfig); clearErr != nil {
+				if errors.Is(clearErr, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
+				}
+				if errors.Is(clearErr, errTunnelProjectionMoved) {
+					return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 				}
 				return ctrl.Result{}, clearErr
 			}
-			if err := r.retractGatewayDataplaneForGeneration(ctx, &gateway, reconcileSeq); err != nil {
+			if err := r.retractGatewayDataplaneValidated(ctx, &gateway, reconcileSeq, validateInvalidConfig); err != nil {
 				if errors.Is(err, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
 				}
@@ -309,9 +330,12 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				}
 				return ctrl.Result{}, err
 			}
-			if err := r.rejectGatewayAdmission(ctx, &gateway, string(gatewayv1.GatewayReasonInvalidParameters), err.Error(), "GatewayClass parametersRef cannot be resolved"); err != nil {
+			if err := r.rejectGatewayAdmission(ctx, &gateway, string(gatewayv1.GatewayReasonInvalidParameters), err.Error(), "GatewayClass parametersRef cannot be resolved", reconcileSeq, validateInvalidConfig); err != nil {
 				if errors.Is(err, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
+				}
+				if errors.Is(err, errTunnelProjectionMoved) {
+					return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 				}
 				return ctrl.Result{}, err
 			}
@@ -347,7 +371,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		var missingAccount *missingCloudflareAccountError
 		switch {
 		case errors.As(err, &missingTunnel):
-			if clearErr := r.clearSnapshotForGatewayValidated(ctx, req.NamespacedName, &gateway, reconcileSeq, func(_ *gatewayv1.Gateway) error {
+			validateMissingTunnel := func(_ *gatewayv1.Gateway) error {
 				var liveTunnel v1alpha1.CloudflareTunnel
 				if getErr := r.directReader().Get(ctx, missingTunnel.key, &liveTunnel); getErr == nil {
 					return fmt.Errorf("%w: CloudflareTunnel %s now exists", errTunnelProjectionMoved, missingTunnel.key)
@@ -355,7 +379,8 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					return getErr
 				}
 				return nil
-			}); clearErr != nil {
+			}
+			if clearErr := r.clearSnapshotForGatewayValidated(ctx, req.NamespacedName, &gateway, reconcileSeq, validateMissingTunnel); clearErr != nil {
 				if errors.Is(clearErr, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
 				}
@@ -364,7 +389,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				}
 				return ctrl.Result{}, clearErr
 			}
-			if err := r.retractGatewayDataplaneForGeneration(ctx, &gateway, reconcileSeq); err != nil {
+			if err := r.retractGatewayDataplaneValidated(ctx, &gateway, reconcileSeq, validateMissingTunnel); err != nil {
 				if errors.Is(err, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
 				}
@@ -373,9 +398,12 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				}
 				return ctrl.Result{}, err
 			}
-			if err := r.rejectGatewayAdmission(ctx, &gateway, string(gatewayv1.GatewayReasonInvalidParameters), err.Error(), "Gateway configuration references a CloudflareTunnel that does not exist"); err != nil {
+			if err := r.rejectGatewayAdmission(ctx, &gateway, string(gatewayv1.GatewayReasonInvalidParameters), err.Error(), "Gateway configuration references a CloudflareTunnel that does not exist", reconcileSeq, validateMissingTunnel); err != nil {
 				if errors.Is(err, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
+				}
+				if errors.Is(err, errTunnelProjectionMoved) {
+					return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 				}
 				return ctrl.Result{}, err
 			}
@@ -572,21 +600,30 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{}, syncErr
 			}
 		}
-		if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, statuses.Gateway); err != nil {
+		if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil, statuses.Gateway); err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
 			}
-			return ctrl.Result{}, err
-		}
-		if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation); err != nil {
-			if errors.Is(err, errGatewayGenerationSuperseded) {
-				return ctrl.Result{}, nil
+			if errors.Is(err, errTunnelProjectionMoved) {
+				return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 			}
 			return ctrl.Result{}, err
 		}
-		if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation); err != nil {
+		if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
+			}
+			if errors.Is(err, errTunnelProjectionMoved) {
+				return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+			}
+			return ctrl.Result{}, err
+		}
+		if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
+			if errors.Is(err, errGatewayGenerationSuperseded) {
+				return ctrl.Result{}, nil
+			}
+			if errors.Is(err, errTunnelProjectionMoved) {
+				return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 			}
 			return ctrl.Result{}, err
 		}
@@ -613,9 +650,12 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{RequeueAfter: programmedRequeue}, nil
 	}
-	if err := r.patchGatewayAdmissionStatus(ctx, req.NamespacedName, gateway.UID, gateway.Generation, statuses.Gateway); err != nil {
+	if err := r.patchGatewayAdmissionStatus(ctx, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, statuses.Gateway); err != nil {
 		if errors.Is(err, errGatewayGenerationSuperseded) {
 			return ctrl.Result{}, nil
+		}
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -626,11 +666,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	snapshot, err := snapshotBuilder(compiled, cfg)
 	if err != nil {
-		return ctrl.Result{}, r.handleSnapshotBuildFailure(ctx, req.NamespacedName, &gateway, routes, inputs.BackendTLSPolicies, &statuses, fmt.Errorf("build xDS snapshot: %w", err))
+		return ctrl.Result{}, r.handleSnapshotBuildFailure(ctx, req.NamespacedName, &gateway, routes, inputs.BackendTLSPolicies, &statuses, reconcileSeq, fmt.Errorf("build xDS snapshot: %w", err))
 	}
 	version, err := translator.SnapshotVersion(snapshot)
 	if err != nil {
-		return ctrl.Result{}, r.handleSnapshotBuildFailure(ctx, req.NamespacedName, &gateway, routes, inputs.BackendTLSPolicies, &statuses, fmt.Errorf("read xDS snapshot version: %w", err))
+		return ctrl.Result{}, r.handleSnapshotBuildFailure(ctx, req.NamespacedName, &gateway, routes, inputs.BackendTLSPolicies, &statuses, reconcileSeq, fmt.Errorf("read xDS snapshot version: %w", err))
 	}
 
 	if !compiled.ConformanceMode && (tunnel == nil || account == nil || compiled.Cloudflare == nil) {
@@ -723,7 +763,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 						}
 					}
 				}
-				compileResErr := r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, err)
+				compileResErr := r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, reconcileSeq, err)
 				if errors.Is(compileResErr, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
 				}
@@ -764,7 +804,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := reconcileGatewayOwnedObject(ctx, r.Client, r.Scheme, &gateway, object); err != nil {
 			reconcileErr := fmt.Errorf("reconcile %T %s/%s: %w", object, object.GetNamespace(), object.GetName(), err)
 			if isDataplaneRejection(err) {
-				return ctrl.Result{}, r.reportDataplaneRejection(ctx, req.NamespacedName, &gateway, &statuses, object, reconcileErr)
+				return ctrl.Result{}, r.reportDataplaneRejection(ctx, req.NamespacedName, &gateway, &statuses, object, reconcileSeq, reconcileErr)
 			}
 			return ctrl.Result{}, reconcileErr
 		}
@@ -777,7 +817,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			hasShadowOnlyDomains(compiled) {
 			desiredHash, hashErr := desiredCloudflareConfigHash(compiled)
 			if hashErr != nil {
-				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, hashErr)
+				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, reconcileSeq, hashErr)
 			}
 			if desiredHash != tunnel.Status.ConfigVersion.DesiredHash {
 				nodeIDs, terminatingPods, err := r.dataplaneEnvoyAndTerminatingPods(ctx, compiled)
@@ -803,21 +843,30 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					}
 					statuses.Gateway.Addresses = tunnelGatewayAddresses(compiled, tunnel)
 					r.setCloudflareProgrammedStatus(&statuses.Gateway, &gateway, false, waitMsg, nil)
-					if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, statuses.Gateway); err != nil {
+					if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil, statuses.Gateway); err != nil {
 						if errors.Is(err, errGatewayGenerationSuperseded) {
 							return ctrl.Result{}, nil
 						}
-						return ctrl.Result{}, err
-					}
-					if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation); err != nil {
-						if errors.Is(err, errGatewayGenerationSuperseded) {
-							return ctrl.Result{}, nil
+						if errors.Is(err, errTunnelProjectionMoved) {
+							return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 						}
 						return ctrl.Result{}, err
 					}
-					if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation); err != nil {
+					if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
 						if errors.Is(err, errGatewayGenerationSuperseded) {
 							return ctrl.Result{}, nil
+						}
+						if errors.Is(err, errTunnelProjectionMoved) {
+							return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+						}
+						return ctrl.Result{}, err
+					}
+					if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
+						if errors.Is(err, errGatewayGenerationSuperseded) {
+							return ctrl.Result{}, nil
+						}
+						if errors.Is(err, errTunnelProjectionMoved) {
+							return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 						}
 						return ctrl.Result{}, err
 					}
@@ -844,7 +893,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			var compileErr *cloudflaredConfigCompileError
 			if errors.As(err, &compileErr) {
-				compileResErr := r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, err)
+				compileResErr := r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, reconcileSeq, err)
 				if errors.Is(compileResErr, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
 				}
@@ -918,21 +967,30 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{}, err
 			}
 			r.setCloudflareProgrammedStatus(&statuses.Gateway, &gateway, false, message, nil)
-			if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, statuses.Gateway); err != nil {
+			if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil, statuses.Gateway); err != nil {
 				if errors.Is(err, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
 				}
-				return ctrl.Result{}, err
-			}
-			if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation); err != nil {
-				if errors.Is(err, errGatewayGenerationSuperseded) {
-					return ctrl.Result{}, nil
+				if errors.Is(err, errTunnelProjectionMoved) {
+					return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 				}
 				return ctrl.Result{}, err
 			}
-			if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation); err != nil {
+			if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
 				if errors.Is(err, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
+				}
+				if errors.Is(err, errTunnelProjectionMoved) {
+					return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+				}
+				return ctrl.Result{}, err
+			}
+			if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
+				if errors.Is(err, errGatewayGenerationSuperseded) {
+					return ctrl.Result{}, nil
+				}
+				if errors.Is(err, errTunnelProjectionMoved) {
+					return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 				}
 				return ctrl.Result{}, err
 			}
@@ -1216,24 +1274,33 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		observability.Default.SetConfigVersions(req.String(), config.Desired, config.Applied)
 	}
 
-	if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, statuses.Gateway); err != nil {
+	if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil, statuses.Gateway); err != nil {
 		if errors.Is(err, errGatewayGenerationSuperseded) {
 			return ctrl.Result{}, nil
+		}
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 		}
 		return ctrl.Result{}, err
 	}
 	if compiled.ConformanceMode {
 		observability.Default.SetConfigVersions(req.String(), 0, 0)
 	}
-	if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation); err != nil {
+	if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
 		if errors.Is(err, errGatewayGenerationSuperseded) {
 			return ctrl.Result{}, nil
 		}
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+		}
 		return ctrl.Result{}, err
 	}
-	if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation); err != nil {
+	if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
 		if errors.Is(err, errGatewayGenerationSuperseded) {
 			return ctrl.Result{}, nil
+		}
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -1282,16 +1349,17 @@ func (r *GatewayReconciler) rejectDirectTunnelAttachment(
 	if tunnel.Spec.Configuration.Mode != v1alpha1.CloudflareTunnelConfigurationModeDirect {
 		return false, nil
 	}
-	if clearErr := r.clearSnapshotForGatewayValidated(ctx, client.ObjectKeyFromObject(gateway), gateway, reconcileSeq, func(_ *gatewayv1.Gateway) error {
+	validateDirect := func(_ *gatewayv1.Gateway) error {
 		return r.validateTunnelStillDirect(ctx, tunnelKey)
-	}); clearErr != nil {
+	}
+	if clearErr := r.clearSnapshotForGatewayValidated(ctx, client.ObjectKeyFromObject(gateway), gateway, reconcileSeq, validateDirect); clearErr != nil {
 		return false, clearErr
 	}
-	if err := r.retractGatewayDataplaneForGeneration(ctx, gateway, reconcileSeq); err != nil {
+	if err := r.retractGatewayDataplaneValidated(ctx, gateway, reconcileSeq, validateDirect); err != nil {
 		return false, err
 	}
 	reason, acceptedMessage, programmedMessage := directTunnelRejection(tunnelKey)
-	if err := r.rejectGatewayAdmission(ctx, gateway, reason, acceptedMessage, programmedMessage); err != nil {
+	if err := r.rejectGatewayAdmission(ctx, gateway, reason, acceptedMessage, programmedMessage, reconcileSeq, validateDirect); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1317,6 +1385,8 @@ func (r *GatewayReconciler) rejectGatewayAdmission(
 	ctx context.Context,
 	gateway *gatewayv1.Gateway,
 	acceptedReason, acceptedMessage, programmedMessage string,
+	reconcileSeq uint64,
+	statusGuard func(*gatewayv1.Gateway) error,
 ) error {
 	desired := gateway.DeepCopy().Status
 	desired.Addresses = nil
@@ -1341,7 +1411,7 @@ func (r *GatewayReconciler) rejectGatewayAdmission(
 		Message:            programmedMessage,
 		LastTransitionTime: now,
 	})
-	return r.patchGatewayStatusForIdentity(ctx, client.ObjectKeyFromObject(gateway), gateway.UID, gateway.Generation, desired)
+	return r.patchGatewayStatusForIdentity(ctx, client.ObjectKeyFromObject(gateway), gateway.UID, gateway.Generation, reconcileSeq, statusGuard, desired)
 }
 
 // invalidGatewayClassConfigError marks a GatewayClass parametersRef that can
@@ -1362,6 +1432,10 @@ func isGatewayClassConfigInvalid(err error) bool {
 }
 
 func (r *GatewayReconciler) loadGatewayClassConfig(ctx context.Context, gatewayClass *gatewayv1.GatewayClass) (*v1alpha1.GatewayClassConfig, error) {
+	return r.loadGatewayClassConfigWithReader(ctx, r.Client, gatewayClass)
+}
+
+func (r *GatewayReconciler) loadGatewayClassConfigWithReader(ctx context.Context, reader client.Reader, gatewayClass *gatewayv1.GatewayClass) (*v1alpha1.GatewayClassConfig, error) {
 	ref := gatewayClass.Spec.ParametersRef
 	if ref == nil {
 		return defaultGatewayClassConfig(), nil
@@ -1371,13 +1445,66 @@ func (r *GatewayReconciler) loadGatewayClassConfig(ctx context.Context, gatewayC
 	}
 
 	var cfg v1alpha1.GatewayClassConfig
-	if err := r.Get(ctx, types.NamespacedName{Name: ref.Name}, &cfg); err != nil {
+	if err := reader.Get(ctx, types.NamespacedName{Name: ref.Name}, &cfg); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, &invalidGatewayClassConfigError{message: fmt.Sprintf("the GatewayClassConfig %q referenced by GatewayClass %q was not found", ref.Name, gatewayClass.Name)}
 		}
 		return nil, fmt.Errorf("get GatewayClassConfig %q: %w", ref.Name, err)
 	}
 	return &cfg, nil
+}
+
+func (r *GatewayReconciler) validateGatewayClassMissing(ctx context.Context, liveGW *gatewayv1.Gateway) error {
+	if liveGW == nil {
+		return nil
+	}
+	var liveClass gatewayv1.GatewayClass
+	if err := r.directReader().Get(ctx, types.NamespacedName{Name: string(liveGW.Spec.GatewayClassName)}, &liveClass); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	return fmt.Errorf("%w: GatewayClass %s now exists", errTunnelProjectionMoved, liveGW.Spec.GatewayClassName)
+}
+
+func (r *GatewayReconciler) validateGatewayClassForeign(ctx context.Context, liveGW *gatewayv1.Gateway) error {
+	if liveGW == nil {
+		return nil
+	}
+	var liveClass gatewayv1.GatewayClass
+	if err := r.directReader().Get(ctx, types.NamespacedName{Name: string(liveGW.Spec.GatewayClassName)}, &liveClass); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: GatewayClass %s no longer exists", errTunnelProjectionMoved, liveGW.Spec.GatewayClassName)
+		}
+		return err
+	}
+	if liveClass.Spec.ControllerName == gatewayapi.ControllerName {
+		return fmt.Errorf("%w: GatewayClass %s controllerName moved to %s", errTunnelProjectionMoved, liveGW.Spec.GatewayClassName, gatewayapi.ControllerName)
+	}
+	return nil
+}
+
+func (r *GatewayReconciler) validateGatewayClassConfigInvalid(ctx context.Context, liveGW *gatewayv1.Gateway) error {
+	if liveGW == nil {
+		return nil
+	}
+	var liveClass gatewayv1.GatewayClass
+	if err := r.directReader().Get(ctx, types.NamespacedName{Name: string(liveGW.Spec.GatewayClassName)}, &liveClass); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: GatewayClass %s no longer exists", errTunnelProjectionMoved, liveGW.Spec.GatewayClassName)
+		}
+		return err
+	}
+	if liveClass.Spec.ControllerName != gatewayapi.ControllerName {
+		return fmt.Errorf("%w: GatewayClass %s controllerName moved to %s", errTunnelProjectionMoved, liveGW.Spec.GatewayClassName, liveClass.Spec.ControllerName)
+	}
+	if _, cfgErr := r.loadGatewayClassConfigWithReader(ctx, r.directReader(), &liveClass); cfgErr == nil {
+		return fmt.Errorf("%w: GatewayClass %s parametersRef is now valid", errTunnelProjectionMoved, liveGW.Spec.GatewayClassName)
+	} else if !isGatewayClassConfigInvalid(cfgErr) {
+		return cfgErr
+	}
+	return nil
 }
 
 func defaultGatewayClassConfig() *v1alpha1.GatewayClassConfig {
@@ -1883,6 +2010,7 @@ func (f *gatewayKeyFence) recordPublishedLocked(live *gatewayv1.Gateway, reconci
 	}
 	if reconcileSeq > f.lastPublishedSeq {
 		f.lastPublishedSeq = reconcileSeq
+		f.latestPublishedSeq.Store(reconcileSeq)
 	}
 }
 
@@ -1903,6 +2031,7 @@ func (r *GatewayReconciler) clearSnapshotIfNotFound(ctx context.Context, key typ
 	fence.lastPublishedUID = ""
 	fence.lastPublishedGen = 0
 	fence.lastPublishedSeq = 0
+	fence.latestPublishedSeq.Store(0)
 	return true, nil
 }
 
@@ -1935,6 +2064,7 @@ func (r *GatewayReconciler) clearSnapshotForGatewayValidated(
 			fence.lastPublishedUID = ""
 			fence.lastPublishedGen = 0
 			fence.lastPublishedSeq = 0
+			fence.latestPublishedSeq.Store(0)
 			return nil
 		}
 		return err
@@ -2029,10 +2159,19 @@ func (r *GatewayReconciler) publishGatewaySnapshot(
 // rejection still completes because mutating foreign workloads is never safe.
 // Transient API failures are returned so the caller retries.
 func (r *GatewayReconciler) retractGatewayDataplane(ctx context.Context, gateway *gatewayv1.Gateway) error {
-	return r.retractGatewayDataplaneForGeneration(ctx, gateway, 0)
+	return r.retractGatewayDataplaneValidated(ctx, gateway, 0, nil)
 }
 
 func (r *GatewayReconciler) retractGatewayDataplaneForGeneration(ctx context.Context, gateway *gatewayv1.Gateway, reconcileSeq uint64) error {
+	return r.retractGatewayDataplaneValidated(ctx, gateway, reconcileSeq, nil)
+}
+
+func (r *GatewayReconciler) retractGatewayDataplaneValidated(
+	ctx context.Context,
+	gateway *gatewayv1.Gateway,
+	reconcileSeq uint64,
+	validate func(*gatewayv1.Gateway) error,
+) error {
 	if gateway == nil || gateway.UID == "" {
 		// Only an exact, non-empty Gateway UID may authorize scaling: without
 		// one there is no ownership to prove, so the dataplane stays untouched.
@@ -2047,25 +2186,13 @@ func (r *GatewayReconciler) retractGatewayDataplaneForGeneration(ctx context.Con
 	fence := r.gatewayFence(gatewayKey)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var deployment appsv1.Deployment
+		depExists := true
 		if err := r.directReader().Get(ctx, key, &deployment); err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil
+				depExists = false
+			} else {
+				return fmt.Errorf("get dataplane Deployment %s: %w", key, err)
 			}
-			return fmt.Errorf("get dataplane Deployment %s: %w", key, err)
-		}
-		if !sameControllerIdentity(metav1.GetControllerOf(&deployment), expected) {
-			ctrl.LoggerFrom(ctx).Info(
-				"Leaving dataplane Deployment untouched during Gateway retraction: not controlled by this Gateway UID",
-				"gateway", gatewayKey, "gatewayUID", gateway.UID, "deployment", key,
-			)
-			if r.Recorder != nil {
-				r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ForeignDataplane", "RetractGateway",
-					"Dataplane Deployment %s is not controlled by Gateway UID %s and was left running", key, gateway.UID)
-			}
-			return nil
-		}
-		if deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 0 {
-			return nil
 		}
 		fence.publishMu.Lock()
 		defer fence.publishMu.Unlock()
@@ -2084,6 +2211,28 @@ func (r *GatewayReconciler) retractGatewayDataplaneForGeneration(ctx context.Con
 		}
 		if gateway.Generation > 0 && liveGateway.Generation != gateway.Generation {
 			return fmt.Errorf("%w: live Gateway %s generation %d != %d", errGatewayGenerationSuperseded, gatewayKey, liveGateway.Generation, gateway.Generation)
+		}
+		if validate != nil {
+			if err := validate(&liveGateway); err != nil {
+				return err
+			}
+		}
+		if !depExists {
+			return nil
+		}
+		if !sameControllerIdentity(metav1.GetControllerOf(&deployment), expected) {
+			ctrl.LoggerFrom(ctx).Info(
+				"Leaving dataplane Deployment untouched during Gateway retraction: not controlled by this Gateway UID",
+				"gateway", gatewayKey, "gatewayUID", gateway.UID, "deployment", key,
+			)
+			if r.Recorder != nil {
+				r.Recorder.Eventf(gateway, nil, corev1.EventTypeWarning, "ForeignDataplane", "RetractGateway",
+					"Dataplane Deployment %s is not controlled by Gateway UID %s and was left running", key, gateway.UID)
+			}
+			return nil
+		}
+		if deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 0 {
+			return nil
 		}
 		before := deployment.DeepCopy()
 		zero := int32(0)
@@ -2419,7 +2568,7 @@ func (r *GatewayReconciler) deploymentAvailable(ctx context.Context, gateway *ir
 	return false, nil
 }
 
-func (r *GatewayReconciler) validateGatewayTunnelUnprogrammed(ctx context.Context, liveGW *gatewayv1.Gateway, cfg *v1alpha1.GatewayClassConfig) error {
+func (r *GatewayReconciler) validateGatewayTunnelUnprogrammed(ctx context.Context, liveGW *gatewayv1.Gateway, cfg *v1alpha1.GatewayClassConfig, checkRetract, requireRetract bool) error {
 	if cfg == nil || cfg.Spec.ConformanceMode || liveGW == nil {
 		return nil
 	}
@@ -2434,18 +2583,28 @@ func (r *GatewayReconciler) validateGatewayTunnelUnprogrammed(ctx context.Contex
 	var liveTunnel v1alpha1.CloudflareTunnel
 	if err := r.directReader().Get(ctx, tunnelKey, &liveTunnel); err != nil {
 		if apierrors.IsNotFound(err) {
+			if checkRetract && !requireRetract {
+				return fmt.Errorf("%w: CloudflareTunnel %s no longer exists", errTunnelProjectionMoved, tunnelKey)
+			}
 			return nil
 		}
 		return err
 	}
 	if tunnelConfigurationMode(&liveTunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
+		if checkRetract && !requireRetract {
+			return fmt.Errorf("%w: CloudflareTunnel %s configuration mode moved to %s", errTunnelProjectionMoved, tunnelKey, liveTunnel.Spec.Configuration.Mode)
+		}
 		return nil
 	}
 	selected, _, waitingForDrain, err := selectLiveTunnelGateway(ctx, r.directReader(), &liveTunnel)
 	if err != nil {
 		return err
 	}
-	if gatewayTunnelProgrammingBlock(liveGW, &liveTunnel, selected, waitingForDrain) != nil {
+	liveBlock := gatewayTunnelProgrammingBlock(liveGW, &liveTunnel, selected, waitingForDrain)
+	if liveBlock != nil {
+		if checkRetract && liveBlock.retractDataplane != requireRetract {
+			return fmt.Errorf("%w: CloudflareTunnel %s dataplane retraction requirement changed (%v != %v)", errTunnelProjectionMoved, tunnelKey, liveBlock.retractDataplane, requireRetract)
+		}
 		return nil
 	}
 	accountName := liveTunnel.Spec.AccountRef.Name
@@ -2455,6 +2614,9 @@ func (r *GatewayReconciler) validateGatewayTunnelUnprogrammed(ctx context.Contex
 	var liveAccount v1alpha1.CloudflareAccount
 	if err := r.directReader().Get(ctx, types.NamespacedName{Name: accountName}, &liveAccount); err != nil {
 		if apierrors.IsNotFound(err) {
+			if checkRetract && !requireRetract {
+				return fmt.Errorf("%w: CloudflareAccount %s not found", errTunnelProjectionMoved, accountName)
+			}
 			return nil
 		}
 		return err
@@ -2478,25 +2640,26 @@ func (r *GatewayReconciler) reportCloudflareUnprogrammed(
 	retractDataplane bool,
 	reconcileSeq uint64,
 ) error {
-	if clearErr := r.clearSnapshotForGatewayValidated(ctx, key, gateway, reconcileSeq, func(liveGW *gatewayv1.Gateway) error {
-		return r.validateGatewayTunnelUnprogrammed(ctx, liveGW, cfg)
-	}); clearErr != nil {
+	validateUnprogrammed := func(liveGW *gatewayv1.Gateway) error {
+		return r.validateGatewayTunnelUnprogrammed(ctx, liveGW, cfg, true, retractDataplane)
+	}
+	if clearErr := r.clearSnapshotForGatewayValidated(ctx, key, gateway, reconcileSeq, validateUnprogrammed); clearErr != nil {
 		return clearErr
 	}
 	statuses.Gateway.Addresses = nil
 	r.setCloudflareProgrammedStatus(&statuses.Gateway, gateway, false, message, nil)
 	if retractDataplane {
-		if err := r.retractGatewayDataplaneForGeneration(ctx, gateway, reconcileSeq); err != nil {
+		if err := r.retractGatewayDataplaneValidated(ctx, gateway, reconcileSeq, validateUnprogrammed); err != nil {
 			return err
 		}
 	}
-	if err := r.patchGatewayStatusForIdentity(ctx, key, gateway.UID, gateway.Generation, statuses.Gateway); err != nil {
+	if err := r.patchGatewayStatusForIdentity(ctx, key, gateway.UID, gateway.Generation, reconcileSeq, validateUnprogrammed, statuses.Gateway); err != nil {
 		return err
 	}
-	if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, key, gateway.UID, gateway.Generation); err != nil {
+	if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, key, gateway.UID, gateway.Generation, reconcileSeq, validateUnprogrammed); err != nil {
 		return err
 	}
-	return r.patchBackendTLSPolicyStatusesForIdentity(ctx, policies, statuses.BackendTLSPolicies, key, gateway.UID, gateway.Generation)
+	return r.patchBackendTLSPolicyStatusesForIdentity(ctx, policies, statuses.BackendTLSPolicies, key, gateway.UID, gateway.Generation, reconcileSeq, validateUnprogrammed)
 }
 
 func (r *GatewayReconciler) rejectDirectModeTunnel(
@@ -2510,16 +2673,17 @@ func (r *GatewayReconciler) rejectDirectModeTunnel(
 		return false, nil
 	}
 	tunnelKey := client.ObjectKeyFromObject(tunnel)
-	if clearErr := r.clearSnapshotForGatewayValidated(ctx, key, gateway, reconcileSeq, func(_ *gatewayv1.Gateway) error {
+	validateDirect := func(_ *gatewayv1.Gateway) error {
 		return r.validateTunnelStillDirect(ctx, tunnelKey)
-	}); clearErr != nil {
+	}
+	if clearErr := r.clearSnapshotForGatewayValidated(ctx, key, gateway, reconcileSeq, validateDirect); clearErr != nil {
 		return false, clearErr
 	}
 	reason, acceptedMessage, programmedMessage := directTunnelRejection(tunnelKey)
-	if err := r.retractGatewayDataplaneForGeneration(ctx, gateway, reconcileSeq); err != nil {
+	if err := r.retractGatewayDataplaneValidated(ctx, gateway, reconcileSeq, validateDirect); err != nil {
 		return false, err
 	}
-	if err := r.rejectGatewayAdmission(ctx, gateway, reason, acceptedMessage, programmedMessage); err != nil {
+	if err := r.rejectGatewayAdmission(ctx, gateway, reason, acceptedMessage, programmedMessage, reconcileSeq, validateDirect); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -2534,6 +2698,7 @@ func (r *GatewayReconciler) failCloudflaredCompile(
 	routes []gatewayv1.HTTPRoute,
 	policies []gatewayv1.BackendTLSPolicy,
 	statuses *gatewayapi.Statuses,
+	reconcileSeq uint64,
 	compileErr error,
 ) error {
 	if demoteErr := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "ConfigurationError", compileErr.Error()); demoteErr != nil {
@@ -2542,7 +2707,7 @@ func (r *GatewayReconciler) failCloudflaredCompile(
 		}
 		return fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", compileErr, demoteErr)
 	}
-	return r.handleGatewayCompileFailure(ctx, key, gateway, routes, policies, statuses, compileErr.Error(), compileErr.Error(), compileErr)
+	return r.handleGatewayCompileFailure(ctx, key, gateway, routes, policies, statuses, reconcileSeq, compileErr.Error(), compileErr.Error(), compileErr)
 }
 
 func (r *GatewayReconciler) handleSnapshotBuildFailure(
@@ -2552,10 +2717,11 @@ func (r *GatewayReconciler) handleSnapshotBuildFailure(
 	routes []gatewayv1.HTTPRoute,
 	policies []gatewayv1.BackendTLSPolicy,
 	statuses *gatewayapi.Statuses,
+	reconcileSeq uint64,
 	buildErr error,
 ) error {
 	return r.handleGatewayCompileFailure(
-		ctx, key, gateway, routes, policies, statuses,
+		ctx, key, gateway, routes, policies, statuses, reconcileSeq,
 		"Gateway configuration could not be compiled",
 		"Listener configuration could not be compiled",
 		buildErr,
@@ -2569,6 +2735,7 @@ func (r *GatewayReconciler) handleGatewayCompileFailure(
 	routes []gatewayv1.HTTPRoute,
 	policies []gatewayv1.BackendTLSPolicy,
 	statuses *gatewayapi.Statuses,
+	reconcileSeq uint64,
 	gatewayMessage string,
 	listenerMessage string,
 	buildErr error,
@@ -2596,21 +2763,30 @@ func (r *GatewayReconciler) handleGatewayCompileFailure(
 			LastTransitionTime: now,
 		})
 	}
-	if err := r.patchGatewayStatusForIdentity(ctx, key, gateway.UID, gateway.Generation, statuses.Gateway); err != nil {
+	if err := r.patchGatewayStatusForIdentity(ctx, key, gateway.UID, gateway.Generation, reconcileSeq, nil, statuses.Gateway); err != nil {
 		if errors.Is(err, errGatewayGenerationSuperseded) {
 			return nil
 		}
-		return errors.Join(buildErr, err)
-	}
-	if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, key, gateway.UID, gateway.Generation); err != nil {
-		if errors.Is(err, errGatewayGenerationSuperseded) {
-			return nil
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return err
 		}
 		return errors.Join(buildErr, err)
 	}
-	if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, policies, statuses.BackendTLSPolicies, key, gateway.UID, gateway.Generation); err != nil {
+	if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, key, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
 		if errors.Is(err, errGatewayGenerationSuperseded) {
 			return nil
+		}
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return err
+		}
+		return errors.Join(buildErr, err)
+	}
+	if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, policies, statuses.BackendTLSPolicies, key, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
+		if errors.Is(err, errGatewayGenerationSuperseded) {
+			return nil
+		}
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return err
 		}
 		return errors.Join(buildErr, err)
 	}
@@ -2633,6 +2809,7 @@ func (r *GatewayReconciler) reportDataplaneRejection(
 	gateway *gatewayv1.Gateway,
 	statuses *gatewayapi.Statuses,
 	object client.Object,
+	reconcileSeq uint64,
 	rejection error,
 ) error {
 	kind := fmt.Sprintf("%T", object)
@@ -2682,7 +2859,7 @@ func (r *GatewayReconciler) reportDataplaneRejection(
 		})
 	}
 
-	if err := r.patchGatewayStatusForIdentity(ctx, key, gateway.UID, gateway.Generation, statuses.Gateway); err != nil {
+	if err := r.patchGatewayStatusForIdentity(ctx, key, gateway.UID, gateway.Generation, reconcileSeq, nil, statuses.Gateway); err != nil {
 		if errors.Is(err, errGatewayGenerationSuperseded) {
 			return nil
 		}
@@ -2849,20 +3026,20 @@ func prepareConditions(
 // validation verdicts without overwriting a same-generation Programmed verdict
 // or clearing Addresses already committed by a newer cache revision, and aborts
 // with errGatewayGenerationSuperseded if a newer Gateway generation is live.
-func (r *GatewayReconciler) patchGatewayAdmissionStatus(ctx context.Context, key types.NamespacedName, expectedUID types.UID, generation int64, desired gatewayv1.GatewayStatus) error {
-	return r.patchGatewayStatusWithOptions(ctx, key, desired, generation, generation, expectedUID)
+func (r *GatewayReconciler) patchGatewayAdmissionStatus(ctx context.Context, key types.NamespacedName, expectedUID types.UID, generation int64, reconcileSeq uint64, desired gatewayv1.GatewayStatus) error {
+	return r.patchGatewayStatusWithOptions(ctx, key, desired, generation, generation, expectedUID, reconcileSeq, nil)
 }
 
-func (r *GatewayReconciler) patchGatewayStatusForIdentity(ctx context.Context, key types.NamespacedName, expectedUID types.UID, expectedGeneration int64, desired gatewayv1.GatewayStatus) error {
-	return r.patchGatewayStatusWithOptions(ctx, key, desired, 0, expectedGeneration, expectedUID)
+func (r *GatewayReconciler) patchGatewayStatusForIdentity(ctx context.Context, key types.NamespacedName, expectedUID types.UID, expectedGeneration int64, reconcileSeq uint64, statusGuard func(*gatewayv1.Gateway) error, desired gatewayv1.GatewayStatus) error {
+	return r.patchGatewayStatusWithOptions(ctx, key, desired, 0, expectedGeneration, expectedUID, reconcileSeq, statusGuard)
 }
 
 func (r *GatewayReconciler) patchGatewayStatusForGeneration(ctx context.Context, key types.NamespacedName, expectedGeneration int64, desired gatewayv1.GatewayStatus) error {
-	return r.patchGatewayStatusWithOptions(ctx, key, desired, 0, expectedGeneration, "")
+	return r.patchGatewayStatusWithOptions(ctx, key, desired, 0, expectedGeneration, "", 0, nil)
 }
 
 func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.NamespacedName, desired gatewayv1.GatewayStatus) error {
-	return r.patchGatewayStatusWithOptions(ctx, key, desired, 0, 0, "")
+	return r.patchGatewayStatusWithOptions(ctx, key, desired, 0, 0, "", 0, nil)
 }
 
 func (r *GatewayReconciler) isGatewayGenerationSuperseded(ctx context.Context, key types.NamespacedName, expectedGeneration int64) (bool, error) {
@@ -2884,6 +3061,8 @@ func (r *GatewayReconciler) withGatewayStatusWriteLock(
 	key types.NamespacedName,
 	expectedUID types.UID,
 	expectedGeneration int64,
+	reconcileSeq uint64,
+	statusGuard func(*gatewayv1.Gateway) error,
 	fn func() (types.UID, int64, error),
 ) error {
 	fence := r.gatewayFence(key)
@@ -2894,7 +3073,7 @@ func (r *GatewayReconciler) withGatewayStatusWriteLock(
 			return fmt.Errorf("%w: Gateway %s UID %s was retired", errGatewayGenerationSuperseded, key, expectedUID)
 		}
 	}
-	if expectedUID != "" || expectedGeneration > 0 {
+	if expectedUID != "" || expectedGeneration > 0 || reconcileSeq > 0 || statusGuard != nil {
 		var live gatewayv1.Gateway
 		if err := r.directReader().Get(ctx, key, &live); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -2903,6 +3082,7 @@ func (r *GatewayReconciler) withGatewayStatusWriteLock(
 				}
 				fence.lastStatusUID = ""
 				fence.lastStatusGen = 0
+				fence.lastStatusSeq = 0
 				if expectedUID != "" || expectedGeneration > 0 {
 					return fmt.Errorf("%w: Gateway %s no longer exists", errGatewayGenerationSuperseded, key)
 				}
@@ -2925,6 +3105,19 @@ func (r *GatewayReconciler) withGatewayStatusWriteLock(
 			if expectedGeneration > 0 && fence.lastStatusGen > expectedGeneration {
 				return fmt.Errorf("%w: Gateway %s status generation %d behind watermark %d", errGatewayGenerationSuperseded, key, expectedGeneration, fence.lastStatusGen)
 			}
+			if reconcileSeq > 0 {
+				if fence.lastStatusSeq > 0 && reconcileSeq < fence.lastStatusSeq {
+					return fmt.Errorf("%w: Gateway %s status sequence %d behind watermark %d", errGatewayGenerationSuperseded, key, reconcileSeq, fence.lastStatusSeq)
+				}
+				if pubSeq := fence.latestPublishedSeq.Load(); pubSeq > 0 && reconcileSeq < pubSeq {
+					return fmt.Errorf("%w: Gateway %s status sequence %d behind published watermark %d", errGatewayGenerationSuperseded, key, reconcileSeq, pubSeq)
+				}
+			}
+			if statusGuard != nil {
+				if err := statusGuard(&live); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	writtenUID, writtenGen, err := fn()
@@ -2941,11 +3134,21 @@ func (r *GatewayReconciler) withGatewayStatusWriteLock(
 	if writtenGen > fence.lastStatusGen {
 		fence.lastStatusGen = writtenGen
 	}
+	if reconcileSeq > fence.lastStatusSeq {
+		fence.lastStatusSeq = reconcileSeq
+	}
 	return nil
 }
 
-func (r *GatewayReconciler) validateLiveGatewayForChildStatus(ctx context.Context, gatewayKey types.NamespacedName, expectedUID types.UID, expectedGeneration int64) (types.UID, error) {
-	if expectedGeneration <= 0 && expectedUID == "" {
+func (r *GatewayReconciler) validateLiveGatewayForChildStatus(
+	ctx context.Context,
+	gatewayKey types.NamespacedName,
+	expectedUID types.UID,
+	expectedGeneration int64,
+	reconcileSeq uint64,
+	statusGuard func(*gatewayv1.Gateway) error,
+) (types.UID, error) {
+	if expectedGeneration <= 0 && expectedUID == "" && reconcileSeq == 0 && statusGuard == nil {
 		return "", nil
 	}
 	var current gatewayv1.Gateway
@@ -2964,21 +3167,39 @@ func (r *GatewayReconciler) validateLiveGatewayForChildStatus(ctx context.Contex
 	if expectedGeneration > 0 && current.Generation != expectedGeneration {
 		return "", fmt.Errorf("%w: Gateway %s generation %d != %d", errGatewayGenerationSuperseded, gatewayKey, current.Generation, expectedGeneration)
 	}
+	if reconcileSeq > 0 {
+		if pubSeq := r.gatewayFence(gatewayKey).latestPublishedSeq.Load(); pubSeq > 0 && reconcileSeq < pubSeq {
+			return "", fmt.Errorf("%w: Gateway %s status sequence %d behind published watermark %d", errGatewayGenerationSuperseded, gatewayKey, reconcileSeq, pubSeq)
+		}
+	}
+	if statusGuard != nil {
+		if err := statusGuard(&current); err != nil {
+			return "", err
+		}
+	}
 	return current.UID, nil
 }
 
-func (r *GatewayReconciler) patchGatewayStatusWithOptions(ctx context.Context, key types.NamespacedName, desired gatewayv1.GatewayStatus, preserveGeneration, expectedGeneration int64, expectedUID types.UID) error {
+func (r *GatewayReconciler) patchGatewayStatusWithOptions(
+	ctx context.Context,
+	key types.NamespacedName,
+	desired gatewayv1.GatewayStatus,
+	preserveGeneration, expectedGeneration int64,
+	expectedUID types.UID,
+	reconcileSeq uint64,
+	statusGuard func(*gatewayv1.Gateway) error,
+) error {
 	lockGen := expectedGeneration
 	if lockGen <= 0 {
 		lockGen = preserveGeneration
 	}
 	deleted := false
 	var patched gatewayv1.GatewayStatus
-	err := r.withGatewayStatusWriteLock(ctx, key, expectedUID, lockGen, func() (types.UID, int64, error) {
+	err := r.withGatewayStatusWriteLock(ctx, key, expectedUID, lockGen, reconcileSeq, statusGuard, func() (types.UID, int64, error) {
 		var observedUID types.UID
 		var observedGen int64
 		reader := client.Reader(r.Client)
-		if preserveGeneration > 0 || expectedGeneration > 0 || expectedUID != "" {
+		if preserveGeneration > 0 || expectedGeneration > 0 || expectedUID != "" || reconcileSeq > 0 || statusGuard != nil {
 			reader = r.directReader()
 		}
 		if retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -3001,6 +3222,16 @@ func (r *GatewayReconciler) patchGatewayStatusWithOptions(ctx context.Context, k
 			}
 			if preserveGeneration > 0 && current.Generation > preserveGeneration {
 				return fmt.Errorf("%w: Gateway %s generation %d > %d", errGatewayGenerationSuperseded, key, current.Generation, preserveGeneration)
+			}
+			if reconcileSeq > 0 {
+				if pubSeq := r.gatewayFence(key).latestPublishedSeq.Load(); pubSeq > 0 && reconcileSeq < pubSeq {
+					return fmt.Errorf("%w: Gateway %s status sequence %d behind published watermark %d", errGatewayGenerationSuperseded, key, reconcileSeq, pubSeq)
+				}
+			}
+			if statusGuard != nil {
+				if err := statusGuard(&current); err != nil {
+					return err
+				}
 			}
 			observedUID = current.UID
 			observedGen = current.Generation
@@ -3131,7 +3362,7 @@ func (r *GatewayReconciler) patchHTTPRouteStatuses(
 	desired map[types.NamespacedName]gatewayv1.HTTPRouteStatus,
 	gatewayKey types.NamespacedName,
 ) error {
-	return r.patchHTTPRouteStatusesForIdentity(ctx, routes, desired, gatewayKey, "", 0)
+	return r.patchHTTPRouteStatusesForIdentity(ctx, routes, desired, gatewayKey, "", 0, 0, nil)
 }
 
 func (r *GatewayReconciler) patchHTTPRouteStatusesForGeneration(
@@ -3141,7 +3372,7 @@ func (r *GatewayReconciler) patchHTTPRouteStatusesForGeneration(
 	gatewayKey types.NamespacedName,
 	expectedGatewayGeneration int64,
 ) error {
-	return r.patchHTTPRouteStatusesForIdentity(ctx, routes, desired, gatewayKey, "", expectedGatewayGeneration)
+	return r.patchHTTPRouteStatusesForIdentity(ctx, routes, desired, gatewayKey, "", expectedGatewayGeneration, 0, nil)
 }
 
 func (r *GatewayReconciler) patchHTTPRouteStatusesForIdentity(
@@ -3151,8 +3382,10 @@ func (r *GatewayReconciler) patchHTTPRouteStatusesForIdentity(
 	gatewayKey types.NamespacedName,
 	expectedGatewayUID types.UID,
 	expectedGatewayGeneration int64,
+	reconcileSeq uint64,
+	statusGuard func(*gatewayv1.Gateway) error,
 ) error {
-	return r.withGatewayStatusWriteLock(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration, func() (types.UID, int64, error) {
+	return r.withGatewayStatusWriteLock(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration, reconcileSeq, statusGuard, func() (types.UID, int64, error) {
 		var observedUID types.UID
 		for index := range routes {
 			route := &routes[index]
@@ -3166,7 +3399,7 @@ func (r *GatewayReconciler) patchHTTPRouteStatusesForIdentity(
 				if err := r.directReader().Get(ctx, key, &current); err != nil {
 					return client.IgnoreNotFound(err)
 				}
-				liveUID, err := r.validateLiveGatewayForChildStatus(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration)
+				liveUID, err := r.validateLiveGatewayForChildStatus(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration, reconcileSeq, statusGuard)
 				if err != nil {
 					return err
 				}
@@ -3213,7 +3446,7 @@ func (r *GatewayReconciler) patchBackendTLSPolicyStatuses(
 	desired map[types.NamespacedName]gatewayv1.PolicyStatus,
 	gatewayKey types.NamespacedName,
 ) error {
-	return r.patchBackendTLSPolicyStatusesForIdentity(ctx, policies, desired, gatewayKey, "", 0)
+	return r.patchBackendTLSPolicyStatusesForIdentity(ctx, policies, desired, gatewayKey, "", 0, 0, nil)
 }
 
 func (r *GatewayReconciler) patchBackendTLSPolicyStatusesForGeneration(
@@ -3223,7 +3456,7 @@ func (r *GatewayReconciler) patchBackendTLSPolicyStatusesForGeneration(
 	gatewayKey types.NamespacedName,
 	expectedGatewayGeneration int64,
 ) error {
-	return r.patchBackendTLSPolicyStatusesForIdentity(ctx, policies, desired, gatewayKey, "", expectedGatewayGeneration)
+	return r.patchBackendTLSPolicyStatusesForIdentity(ctx, policies, desired, gatewayKey, "", expectedGatewayGeneration, 0, nil)
 }
 
 func (r *GatewayReconciler) patchBackendTLSPolicyStatusesForIdentity(
@@ -3233,8 +3466,10 @@ func (r *GatewayReconciler) patchBackendTLSPolicyStatusesForIdentity(
 	gatewayKey types.NamespacedName,
 	expectedGatewayUID types.UID,
 	expectedGatewayGeneration int64,
+	reconcileSeq uint64,
+	statusGuard func(*gatewayv1.Gateway) error,
 ) error {
-	return r.withGatewayStatusWriteLock(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration, func() (types.UID, int64, error) {
+	return r.withGatewayStatusWriteLock(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration, reconcileSeq, statusGuard, func() (types.UID, int64, error) {
 		var observedUID types.UID
 		for index := range policies {
 			policy := &policies[index]
@@ -3248,7 +3483,7 @@ func (r *GatewayReconciler) patchBackendTLSPolicyStatusesForIdentity(
 				if err := r.directReader().Get(ctx, key, &current); err != nil {
 					return client.IgnoreNotFound(err)
 				}
-				liveUID, err := r.validateLiveGatewayForChildStatus(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration)
+				liveUID, err := r.validateLiveGatewayForChildStatus(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration, reconcileSeq, statusGuard)
 				if err != nil {
 					return err
 				}

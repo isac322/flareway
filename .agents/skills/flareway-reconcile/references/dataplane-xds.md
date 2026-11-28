@@ -130,13 +130,16 @@ Its checks run in order:
    `clearSnapshotIfNotFound` clears `AUDRevocations` only on confirmed `NotFound` deletion
    (with `clearAUDRevocationsForGateway` skipping latches owned by a live `GatewayUID`);
    `publishGatewaySnapshot`, `clearSnapshotForGatewayValidated`, and
-   `retractGatewayDataplaneForGeneration` fence normal `SetSnapshot`, prevalidation deny-only
+   `retractGatewayDataplaneValidated` (`retractGatewayDataplaneForGeneration`) fence normal `SetSnapshot`, prevalidation deny-only
    `SetSnapshot`, snapshot clearing, and Deployment scale-down under per-Gateway in-process
    `publishMu` with UID-bound generation/sequence watermarks (retiring deleted/replaced UIDs
    without rejecting a same-name replacement `Gateway` starting at generation `1`),
-   revalidating live `Gateway` and live Tunnel/Account preconditions (including Direct-mode,
-   missing-tunnel, and unprogrammed-block checks) via `directReader()` immediately prior to
-   cache/workload mutation and patching Deployment replicas with `MergeFromWithOptimisticLock{}`;
+   revalidating live `Gateway` and live `GatewayClass` / `GatewayClassConfig` / Tunnel / Account
+   preconditions (missing/foreign/`Invalid` class, Direct-mode, missing-tunnel, and
+   unprogrammed-block `retractDataplane` parity) via `directReader()` immediately prior to
+   cache/workload mutation—entering `publishMu` in `retractGatewayDataplaneValidated` even when
+   the Deployment is absent, foreign-owned, or already at `0` replicas—and patching Deployment
+   replicas with `MergeFromWithOptimisticLock{}`;
    `reconcileCloudflaredConfiguration` closes the freshness gate across `Applying` /
    `RemoteError` states and revalidates `Gateway` and `CloudflareTunnel` inside
    `WithTunnelLock` immediately before `UpdateTunnelConfiguration` (invalidating the
@@ -144,8 +147,10 @@ Its checks run in order:
    writes guard `configVersion`, promotion commitment, `hostnames`, `listeners`, and
    `legacyCarveOuts` via `validateTunnelProjectionBaseline`; and
    `withGatewayStatusWriteLock` serializes Gateway, `HTTPRoute`, and `BackendTLSPolicy`
-   status writes per Gateway (re-reading each child via `directReader()` and
-   revalidating live `Gateway` after reading the child before optimistic-lock patching)
+   status writes per Gateway (enforcing `lastStatusSeq` and atomic `latestPublishedSeq` watermarks
+   plus per-retry `latestPublishedSeq`/`statusGuard` revalidation inside `patchGatewayStatusWithOptions`
+   and child status writers after re-reading each child via `directReader()` and
+   revalidating live `Gateway` prior to optimistic-lock patching)
    while `patchGatewayAdmissionStatus` preserves same-generation `Programmed`/`Addresses`). On either
    `errTunnelConvergenceLost` or `errTunnelGateObservation` during Step B,
    `ConfigApplied=False` (`Pending` or `GateError`) demotes first and

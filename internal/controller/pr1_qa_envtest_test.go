@@ -6762,6 +6762,245 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		f.snapshots.publisher.mu.RUnlock()
 		gomega.Expect(snapAfterCachedNotFound).NotTo(gomega.BeNil())
 	})
+
+	ginkgo.It("Finding 4D-27A: Tunnel switching Direct->Gateway between ClearSnapshot and Deployment scale-down aborts retraction without scaling Deployment to 0", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		depKey := types.NamespacedName{Namespace: liveGW.Namespace, Name: dataplane.ResourceName(&ir.Gateway{Key: f.gatewayKey})}
+		var dep appsv1.Deployment
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0))
+
+		// Switch live Tunnel to Direct mode so rejectDirectTunnelAttachment clears xDS cleanly.
+		gomega.Eventually(func() error {
+			var tun v1alpha1.CloudflareTunnel
+			if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+				return err
+			}
+			tun.Spec.Configuration.Mode = v1alpha1.CloudflareTunnelConfigurationModeDirect
+			tun.Spec.Configuration.Direct = &v1alpha1.CloudflareTunnelDirectConfiguration{
+				Ingress: []v1alpha1.CloudflareTunnelIngressRule{{
+					Service: v1alpha1.CloudflareTunnelIngressService{
+						HTTPStatus: &v1alpha1.CloudflareTunnelHTTPStatusService{Code: 404},
+					},
+				}},
+			}
+			return f.direct.Update(f.ctx, &tun)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+
+		// Right on Deployment Get inside retractGatewayDataplane (AFTER ClearSnapshot ran),
+		// restore Tunnel back to valid Gateway mode without modifying Gateway or Deployment RV.
+		restoredMode := false
+		baseClient := f.reconciler.Client
+		baseReader := f.reconciler.APIReader
+		hook := &deploymentGetRaceClient{
+			Client: baseClient,
+			reader: baseReader,
+			depKey: depKey,
+			onFirstGet: func() {
+				if restoredMode {
+					return
+				}
+				restoredMode = true
+				gomega.Eventually(func() error {
+					var tun v1alpha1.CloudflareTunnel
+					if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+						return err
+					}
+					tun.Spec.Configuration.Mode = v1alpha1.CloudflareTunnelConfigurationModeGateway
+					tun.Spec.Configuration.Direct = nil
+					return f.direct.Update(f.ctx, &tun)
+				}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+			},
+		}
+		f.reconciler.Client = hook
+		f.reconciler.APIReader = hook
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		f.reconciler.APIReader = baseReader
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(restoredMode).To(gomega.BeTrue())
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"Tunnel mode restoring Gateway between ClearSnapshot and scale-down must requeue cleanly")
+
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0),
+			"stale Direct retraction must NOT scale Deployment to 0 once Tunnel returned to Gateway mode")
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		accCond := meta.FindStatusCondition(liveGW.Status.Conditions, string(gatewayv1.GatewayConditionAccepted))
+		gomega.Expect(accCond).NotTo(gomega.BeNil())
+		gomega.Expect(accCond.Status).To(gomega.Equal(metav1.ConditionTrue),
+			"stale Direct rejection must NOT overwrite Accepted=True once Tunnel returned to Gateway mode")
+	})
+
+	ginkgo.It("Finding 4D-27B: Tunnel block transitioning retractDataplane true->false aborts stale dataplane scale-down", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		depKey := types.NamespacedName{Namespace: liveGW.Namespace, Name: dataplane.ResourceName(&ir.Gateway{Key: f.gatewayKey})}
+		var dep appsv1.Deployment
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0))
+
+		// Set Tunnel to unverified owner (block.retractDataplane == true).
+		var tun v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tun)).To(gomega.Succeed())
+		tun.Status.OwnershipVerified = false
+		gomega.Expect(f.direct.Status().Update(f.ctx, &tun)).To(gomega.Succeed())
+
+		// Between resolveCloudflareContextWithOptions (1st APIReader Get) and
+		// validateGatewayTunnelUnprogrammed (2nd APIReader Get), flip Tunnel to
+		// OwnershipVerified=true with ConnectorTokenSecretRef=nil (retractDataplane == false).
+		flippedBlock := false
+		baseReader := f.reconciler.APIReader
+		f.reconciler.APIReader = &raceTunnelAPIReader{
+			Reader:    baseReader,
+			tunnelKey: f.tunnelKey,
+			onSecondGet: func() {
+				if flippedBlock {
+					return
+				}
+				flippedBlock = true
+				gomega.Eventually(func() error {
+					var cur v1alpha1.CloudflareTunnel
+					if err := f.direct.Get(f.ctx, f.tunnelKey, &cur); err != nil {
+						return err
+					}
+					cur.Status.OwnershipVerified = true
+					cur.Status.ConnectorTokenSecretRef = nil
+					return f.direct.Status().Update(f.ctx, &cur)
+				}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+			},
+		}
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.APIReader = baseReader
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(flippedBlock).To(gomega.BeTrue())
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond))
+
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0),
+			"live block with retractDataplane=false must NOT let stale retractDataplane=true scale Deployment to 0")
+	})
+
+	ginkgo.It("Finding 4D-27C: stale same-generation rejection after newer completion never overwrites Programmed=True when Deployment already at 0 replicas", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		gomega.Expect(liveGW.Generation).To(gomega.Equal(int64(1)))
+		depKey := types.NamespacedName{Namespace: liveGW.Namespace, Name: dataplane.ResourceName(&ir.Gateway{Key: f.gatewayKey})}
+
+		// Scale Deployment to 0 replicas and switch Tunnel to Direct mode so the
+		// older reconcile hits the 0-replica early return path in retractGatewayDataplane.
+		gomega.Eventually(func() error {
+			var dep appsv1.Deployment
+			if err := f.direct.Get(f.ctx, depKey, &dep); err != nil {
+				return err
+			}
+			zero := int32(0)
+			dep.Spec.Replicas = &zero
+			return f.direct.Update(f.ctx, &dep)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+		gomega.Eventually(func() error {
+			var tun v1alpha1.CloudflareTunnel
+			if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+				return err
+			}
+			tun.Spec.Configuration.Mode = v1alpha1.CloudflareTunnelConfigurationModeDirect
+			tun.Spec.Configuration.Direct = &v1alpha1.CloudflareTunnelDirectConfiguration{
+				Ingress: []v1alpha1.CloudflareTunnelIngressRule{{
+					Service: v1alpha1.CloudflareTunnelIngressService{
+						HTTPStatus: &v1alpha1.CloudflareTunnelHTTPStatusService{Code: 404},
+					},
+				}},
+			}
+			return f.direct.Update(f.ctx, &tun)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+
+		// Pause right when older pass reads 0-replica Deployment, restore Gateway mode,
+		// and converge a newer same-generation (gen 1) reconcile to Programmed=True!
+		convergedNewer := false
+		baseClient := f.reconciler.Client
+		baseReader := f.reconciler.APIReader
+		hook := &deploymentGetRaceClient{
+			Client: baseClient,
+			reader: baseReader,
+			depKey: depKey,
+			onAfterFirstGet: func() {
+				if convergedNewer {
+					return
+				}
+				convergedNewer = true
+				f.reconciler.Client = baseClient
+				f.reconciler.APIReader = baseReader
+				gomega.Eventually(func() error {
+					var tun v1alpha1.CloudflareTunnel
+					if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+						return err
+					}
+					tun.Spec.Configuration.Mode = v1alpha1.CloudflareTunnelConfigurationModeGateway
+					tun.Spec.Configuration.Direct = nil
+					return f.direct.Update(f.ctx, &tun)
+				}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+				f.converge()
+			},
+		}
+		f.reconciler.Client = hook
+		f.reconciler.APIReader = hook
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		f.reconciler.APIReader = baseReader
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(convergedNewer).To(gomega.BeTrue())
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond))
+
+		prog := f.gatewayProgrammed()
+		gomega.Expect(prog.Status).To(gomega.Equal(metav1.ConditionTrue),
+			"stale same-generation Direct rejection must NOT overwrite newer Programmed=True after 0-replica check; got %#v", prog)
+		gomega.Expect(prog.ObservedGeneration).To(gomega.Equal(int64(1)))
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		accCond := meta.FindStatusCondition(liveGW.Status.Conditions, string(gatewayv1.GatewayConditionAccepted))
+		gomega.Expect(accCond.Status).To(gomega.Equal(metav1.ConditionTrue))
+	})
+
+	ginkgo.It("Finding 4D-27D: cached GatewayClass NotFound with live GatewayClass present preserves xDS snapshot and Deployment replicas", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		depKey := types.NamespacedName{Namespace: liveGW.Namespace, Name: dataplane.ResourceName(&ir.Gateway{Key: f.gatewayKey})}
+		var dep appsv1.Deployment
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0))
+
+		baseClient := f.reconciler.Client
+		f.reconciler.Client = &cachedGatewayClassNotFoundClient{
+			Client:    baseClient,
+			className: string(liveGW.Spec.GatewayClassName),
+		}
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"cached GatewayClass NotFound with live GatewayClass present must requeue cleanly without withdrawing")
+
+		f.snapshots.publisher.mu.RLock()
+		snapAfterCachedClassMiss := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(snapAfterCachedClassMiss).NotTo(gomega.BeNil(),
+			"cached GatewayClass NotFound must NOT clear live xDS snapshot")
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0),
+			"cached GatewayClass NotFound must NOT scale live Deployment to 0")
+	})
 })
 
 type laggingTunnelGetClient struct {
@@ -6851,23 +7090,34 @@ func (p *recordingSnapshotPublisher) countFor(key string) int {
 
 type deploymentGetRaceClient struct {
 	client.Client
-	reader     client.Reader
-	depKey     types.NamespacedName
-	fired      bool
-	onFirstGet func()
+	reader          client.Reader
+	depKey          types.NamespacedName
+	fired           bool
+	onFirstGet      func()
+	onAfterFirstGet func()
 }
 
 func (c *deploymentGetRaceClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	runAfter := false
 	if _, ok := obj.(*appsv1.Deployment); ok && key == c.depKey && !c.fired {
 		c.fired = true
 		if c.onFirstGet != nil {
 			c.onFirstGet()
 		}
+		if c.onAfterFirstGet != nil {
+			runAfter = true
+		}
 	}
+	var err error
 	if c.reader != nil {
-		return c.reader.Get(ctx, key, obj, opts...)
+		err = c.reader.Get(ctx, key, obj, opts...)
+	} else {
+		err = c.Client.Get(ctx, key, obj, opts...)
 	}
-	return c.Client.Get(ctx, key, obj, opts...)
+	if runAfter {
+		c.onAfterFirstGet()
+	}
+	return err
 }
 
 type cachedGatewayNotFoundClient struct {
@@ -6878,6 +7128,18 @@ type cachedGatewayNotFoundClient struct {
 func (c *cachedGatewayNotFoundClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if _, ok := obj.(*gatewayv1.Gateway); ok && key == c.gatewayKey {
 		return apierrors.NewNotFound(schema.GroupResource{Group: gatewayv1.GroupVersion.Group, Resource: "gateways"}, key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+type cachedGatewayClassNotFoundClient struct {
+	client.Client
+	className string
+}
+
+func (c *cachedGatewayClassNotFoundClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*gatewayv1.GatewayClass); ok && key.Name == c.className {
+		return apierrors.NewNotFound(schema.GroupResource{Group: gatewayv1.GroupVersion.Group, Resource: "gatewayclasses"}, key.Name)
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
 }
