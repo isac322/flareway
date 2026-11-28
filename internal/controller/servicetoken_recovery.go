@@ -328,8 +328,7 @@ func (journal *serviceTokenJournal) matchesDeleteIdentity(object *v1alpha1.Servi
 	case serviceTokenJournalPhaseDispatched:
 		return journal.retiringID == "" && journal.retiringName == ""
 	case serviceTokenJournalPhaseRetiring:
-		prefix := serviceTokenAttemptPrefix(clusterID, object)
-		if !isValidServiceTokenAttemptName(prefix, journal.retiringName) {
+		if journal.retiringName != journal.attemptName {
 			return false
 		}
 		if journal.issuedID != "" && journal.retiringID != "" && journal.issuedID != journal.retiringID {
@@ -339,23 +338,6 @@ func (journal *serviceTokenJournal) matchesDeleteIdentity(object *v1alpha1.Servi
 	default:
 		return false
 	}
-}
-
-func isValidServiceTokenAttemptName(prefix, name string) bool {
-	if !strings.HasPrefix(name, prefix) || len(name) > serviceTokenAttemptNameMaxLength {
-		return false
-	}
-	rest := strings.TrimPrefix(name, prefix)
-	sep := strings.LastIndexByte(rest, '-')
-	if sep < 0 {
-		return false
-	}
-	nonce := rest[sep+1:]
-	if len(nonce) < 8 || len(nonce)%2 != 0 {
-		return false
-	}
-	_, err := hex.DecodeString(nonce)
-	return err == nil
 }
 
 // matchesCheckpointedToken reports whether the journal describes the exact
@@ -1107,6 +1089,9 @@ func (r *ServiceTokenReconciler) cleanupPendingServiceTokenJournal(ctx context.C
 		if journal.issuedID != "" && match.ID != journal.issuedID {
 			return fmt.Errorf("remote service token %q ID %q disagrees with journaled issued ID %q", journal.attemptName, match.ID, journal.issuedID)
 		}
+		if journal.retiringID != "" && match.ID != journal.retiringID {
+			return fmt.Errorf("remote service token %q ID %q disagrees with journaled retiring ID %q", journal.attemptName, match.ID, journal.retiringID)
+		}
 		if journal.issuedID == "" {
 			recoveredIssuedID = match.ID
 		}
@@ -1118,6 +1103,9 @@ func (r *ServiceTokenReconciler) cleanupPendingServiceTokenJournal(ctx context.C
 			}
 			if journal.retiringID != "" && match.ID != journal.retiringID {
 				return fmt.Errorf("remote service token %q ID %q disagrees with journaled retiring ID %q", journal.retiringName, match.ID, journal.retiringID)
+			}
+			if journal.issuedID != "" && match.ID != journal.issuedID {
+				return fmt.Errorf("remote service token %q ID %q disagrees with journaled issued ID %q", journal.retiringName, match.ID, journal.issuedID)
 			}
 			if journal.retiringID == "" {
 				recoveredRetiringID = match.ID

@@ -9928,13 +9928,10 @@ func TestServiceTokenJournalRecoveredIDPersistedBeforeDeleteEnvtest(t *testing.T
 			t.Fatal(err)
 		}
 		attemptName := string(j.Data[serviceTokenJournalKeyAttemptName])
-		clusterID := string(j.Data[serviceTokenJournalKeyClusterUID])
 		j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhaseRetiring)
 		j.Data[serviceTokenJournalKeyIssuedID] = nil
 		j.Data[serviceTokenJournalKeyRetiringID] = nil
 		j.Data[serviceTokenJournalKeyRetiringName] = []byte(attemptName)
-		j.Data[serviceTokenJournalKeyNonce] = []byte("0000000000000001")
-		j.Data[serviceTokenJournalKeyAttemptName] = []byte(serviceTokenAttemptName(clusterID, current, "0000000000000001"))
 		if err := direct.Update(ctx, &j); err != nil {
 			t.Fatal(err)
 		}
@@ -11089,11 +11086,20 @@ func TestServiceTokenPendingJournalPhaseRetirementProvenanceBlocksEnvtest(t *tes
 	})
 
 	t.Run("retiring_with_mismatched_issuedID_and_retiringID", func(t *testing.T) {
-		runCase(t, "retmismatch", true, func(clusterID string, st *v1alpha1.ServiceToken, j *corev1.Secret) {
+		runCase(t, "retmismatch", true, func(_ string, _ *v1alpha1.ServiceToken, j *corev1.Secret) {
 			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhaseRetiring)
-			j.Data[serviceTokenJournalKeyRetiringName] = []byte(serviceTokenAttemptName(clusterID, st, "0011223344556677"))
+			j.Data[serviceTokenJournalKeyRetiringName] = j.Data[serviceTokenJournalKeyAttemptName]
 			j.Data[serviceTokenJournalKeyIssuedID] = []byte("token-a")
 			j.Data[serviceTokenJournalKeyRetiringID] = []byte("token-b")
+		})
+	})
+
+	t.Run("retiring_with_other_attempt_retiringName", func(t *testing.T) {
+		runCase(t, "retotherattempt", true, func(clusterID string, st *v1alpha1.ServiceToken, j *corev1.Secret) {
+			j.Data[serviceTokenJournalKeyPhase] = []byte(serviceTokenJournalPhaseRetiring)
+			j.Data[serviceTokenJournalKeyRetiringID] = nil
+			j.Data[serviceTokenJournalKeyIssuedID] = nil
+			j.Data[serviceTokenJournalKeyRetiringName] = []byte(serviceTokenAttemptName(clusterID, st, "0011223344556677"))
 		})
 	})
 }
