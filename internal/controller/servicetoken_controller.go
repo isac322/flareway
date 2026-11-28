@@ -411,13 +411,17 @@ func rotationRequested(object *v1alpha1.ServiceToken) bool {
 		(object.Status.ObservedRotationRequest == nil || object.Spec.Rotation.RequestedAt.After(object.Status.ObservedRotationRequest.Time))
 }
 
+func normalizeZoneName(zone string) string {
+	return strings.ToLower(strings.TrimSuffix(zone, "."))
+}
+
 func serviceTokenScope(zoneName string, zones []v1alpha1.CloudflareVerifiedZone) (flarecloudflare.AccessScope, error) {
 	if zoneName == "" {
 		return flarecloudflare.AccessScope{}, nil
 	}
-	wanted := strings.ToLower(strings.TrimSuffix(zoneName, "."))
+	wanted := normalizeZoneName(zoneName)
 	for _, zone := range zones {
-		if strings.ToLower(strings.TrimSuffix(zone.Name, ".")) == wanted {
+		if normalizeZoneName(zone.Name) == wanted {
 			return flarecloudflare.AccessScope{ZoneID: zone.ID}, nil
 		}
 	}
@@ -719,7 +723,7 @@ func (r *ServiceTokenReconciler) persistIdentity(ctx context.Context, object *v1
 	persisted, err := persistIdentityWithDirectReader(ctx, r.Client, r.APIReader, object, func(live *v1alpha1.ServiceToken) error {
 		if live.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly ||
 			live.Spec.AccountRef.Name != object.Spec.AccountRef.Name ||
-			live.Spec.Zone != object.Spec.Zone {
+			normalizeZoneName(live.Spec.Zone) != normalizeZoneName(object.Spec.Zone) {
 			return errSkipStatusPatch
 		}
 		applyServiceTokenIdentityFields(live, scope, remote, update)

@@ -99,8 +99,9 @@ func (t LifetimeToken) UID() types.UID {
 }
 
 type guardState struct {
-	retired bool
-	touched bool
+	retired   bool
+	touched   bool
+	knownUIDs map[types.UID]struct{}
 }
 
 // PruneToken snapshots candidate stale UID slots and their active guards under
@@ -198,19 +199,24 @@ func (l *Latch) pruneNameUIDIfUnusedLocked(k latchKey) {
 	}
 }
 
-func (l *Latch) markGuardsTouchedLocked(k latchKey) {
+func (l *Latch) markGuardsTouchedLocked(k latchKey, skipKnownNameGuards bool) {
 	for _, st := range l.activeGuards[k] {
 		st.touched = true
 	}
 	if k.uid != "" {
 		nameKey := latchKey{kind: k.kind, namespace: k.namespace, name: k.name}
 		for _, st := range l.activeGuards[nameKey] {
+			if skipKnownNameGuards {
+				if _, known := st.knownUIDs[k.uid]; known {
+					continue
+				}
+			}
 			st.touched = true
 		}
 	}
 }
 
-func (l *Latch) registerGuardLocked(k latchKey) uint64 {
+func (l *Latch) registerGuardLocked(k latchKey, knownUIDs map[types.UID]struct{}) uint64 {
 	l.nextGuardID++
 	id := l.nextGuardID
 	if l.activeGuards == nil {
@@ -221,7 +227,7 @@ func (l *Latch) registerGuardLocked(k latchKey) uint64 {
 		guards = make(map[uint64]*guardState)
 		l.activeGuards[k] = guards
 	}
-	guards[id] = &guardState{}
+	guards[id] = &guardState{knownUIDs: knownUIDs}
 	l.recordNameUIDLocked(k)
 	return id
 }
@@ -249,11 +255,11 @@ func (l *Latch) beginLifetime(kind string, key types.NamespacedName, uid types.U
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	id := l.registerGuardLocked(latchKey{kind: kind, namespace: key.Namespace, name: key.Name, uid: uid})
 	var knownUIDs map[types.UID]struct{}
 	if uid == "" {
 		knownUIDs = l.collectKnownUIDsLocked(kind, key.Namespace, key.Name)
 	}
+	id := l.registerGuardLocked(latchKey{kind: kind, namespace: key.Namespace, name: key.Name, uid: uid}, knownUIDs)
 	return LifetimeToken{kind: kind, key: key, uid: uid, id: id, knownUIDs: knownUIDs}
 }
 
@@ -292,7 +298,7 @@ func (l *Latch) invalidateKey(k latchKey, reason string) {
 	delete(l.verified, k)
 	delete(l.confirmed, k)
 	l.recordNameUIDLocked(k)
-	l.markGuardsTouchedLocked(k)
+	l.markGuardsTouchedLocked(k, false)
 }
 
 // Invalidate closes the object's gate and records reason for observability.
@@ -376,7 +382,7 @@ func (l *Latch) completeVerificationKey(
 		l.baselines[k] = baseline{hash: hash, matches: matches}
 	}
 	l.pruneNameUIDIfUnusedLocked(k)
-	l.markGuardsTouchedLocked(k)
+	l.markGuardsTouchedLocked(k, requireGuardID != nil)
 	return true
 }
 
@@ -577,7 +583,7 @@ func (l *Latch) BeginPrune(kind string, key types.NamespacedName) PruneToken {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	ns, name := key.Namespace, key.Name
-	id := l.registerGuardLocked(latchKey{kind: kind, namespace: ns, name: name})
+	id := l.registerGuardLocked(latchKey{kind: kind, namespace: ns, name: name}, nil)
 	candidates := l.collectKnownUIDsLocked(kind, ns, name)
 	candidateGuards := make(map[latchKey]map[uint64]struct{})
 	for u := range candidates {
@@ -783,7 +789,7 @@ func (l *Latch) markVerifiedKey(k latchKey, hash string, at time.Time) {
 	}
 	l.verified[k] = verification{hash: hash, at: at}
 	l.recordNameUIDLocked(k)
-	l.markGuardsTouchedLocked(k)
+	l.markGuardsTouchedLocked(k, false)
 }
 
 // MarkVerified records that the object's remote state was confirmed to match

@@ -600,3 +600,124 @@ func TestLatchCompleteVerificationWithTokenAndNameUIDsIndex(t *testing.T) {
 		t.Fatalf("expected nameUIDs len 0 after ForgetForUID removed sole entry, got %d", len(latch.nameUIDs))
 	}
 }
+
+func TestLatchRemoveIfUntouchedWithKnownOldUIDCompleteVerification(t *testing.T) {
+	key := types.NamespacedName{Namespace: "tenant", Name: "edge"}
+	const oldUID = types.UID("uid-old")
+	const newUID = types.UID("uid-new")
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("known_old_uid_completes_verification_and_retires", func(t *testing.T) {
+		latch := NewLatch()
+		latch.InvalidateForUID("CloudflareTunnelConfig", key, oldUID, "drift")
+		oldEpoch := latch.InvalidationEpochForUID("CloudflareTunnelConfig", key, oldUID)
+		tokOld := latch.BeginLifetimeForUID("CloudflareTunnelConfig", key, oldUID)
+		defer latch.EndLifetime(tokOld)
+
+		// BeginLifetime snapshots oldUID in knownUIDs.
+		tokAbsent := latch.BeginLifetime("CloudflareTunnelConfig", key)
+		defer latch.EndLifetime(tokAbsent)
+
+		// oldUID completes in-flight verification before RemoveIfUntouched runs.
+		if !latch.CompleteVerificationWithToken(tokOld, oldEpoch, "h-old", now, nil) {
+			t.Fatal("expected oldUID CompleteVerificationWithToken to succeed")
+		}
+		if !latch.RemoveIfUntouched(tokAbsent) {
+			t.Fatal("expected RemoveIfUntouched to retire known oldUID even after CompleteVerificationWithToken")
+		}
+		if _, ok := latch.VerifiedAtForUID("CloudflareTunnelConfig", key, oldUID, "h-old"); ok {
+			t.Fatal("RemoveIfUntouched left oldUID verified state behind")
+		}
+		if latch.IsInvalidatedForUID("CloudflareTunnelConfig", key, oldUID) || latch.InvalidationEpochForUID("CloudflareTunnelConfig", key, oldUID) != 0 {
+			t.Fatal("RemoveIfUntouched left oldUID epoch/reason behind")
+		}
+		if latch.ForgetAndInvalidateIfUnretired(tokOld, "late-demote") {
+			t.Fatal("RemoveIfUntouched failed to retire tokOld")
+		}
+		if latch.CompleteVerificationWithToken(tokOld, 0, "h-old-2", now, nil) {
+			t.Fatal("retired tokOld accepted late CompleteVerificationWithToken")
+		}
+
+		latch.EndLifetime(tokOld)
+		if latch.HasOtherUIDs("CloudflareTunnelConfig", key, "other") {
+			t.Fatal("RemoveIfUntouched left oldUID in nameUIDs after EndLifetime")
+		}
+		latch.EndLifetime(tokAbsent)
+		if len(latch.activeGuards) != 0 || len(latch.nameUIDs) != 0 {
+			t.Fatalf("expected clean latch maps after EndLifetime, got activeGuards=%d nameUIDs=%d", len(latch.activeGuards), len(latch.nameUIDs))
+		}
+	})
+
+	t.Run("known_old_uid_and_unseen_new_uid_race_preserves_new_uid", func(t *testing.T) {
+		latch := NewLatch()
+		latch.InvalidateForUID("CloudflareTunnelConfig", key, oldUID, "drift")
+		oldEpoch := latch.InvalidationEpochForUID("CloudflareTunnelConfig", key, oldUID)
+		tokOld := latch.BeginLifetimeForUID("CloudflareTunnelConfig", key, oldUID)
+		defer latch.EndLifetime(tokOld)
+
+		// BeginLifetime snapshots oldUID only; newUID is unseen.
+		tokAbsent := latch.BeginLifetime("CloudflareTunnelConfig", key)
+		defer latch.EndLifetime(tokAbsent)
+
+		if !latch.CompleteVerificationWithToken(tokOld, oldEpoch, "h-old", now, nil) {
+			t.Fatal("expected oldUID CompleteVerificationWithToken to succeed")
+		}
+
+		tokNew := latch.BeginLifetimeForUID("CloudflareTunnelConfig", key, newUID)
+		defer latch.EndLifetime(tokNew)
+		if !latch.CompleteVerificationWithToken(tokNew, 0, "h-new", now, nil) {
+			t.Fatal("expected unseen newUID CompleteVerificationWithToken to succeed")
+		}
+
+		if latch.RemoveIfUntouched(tokAbsent) {
+			t.Fatal("RemoveIfUntouched must abort when unseen newUID completed verification after BeginLifetime")
+		}
+		if _, ok := latch.VerifiedAtForUID("CloudflareTunnelConfig", key, newUID, "h-new"); !ok {
+			t.Fatal("RemoveIfUntouched erased unseen newUID verified state")
+		}
+		if !latch.ForgetAndInvalidateIfUnretired(tokNew, "demoted") {
+			t.Fatal("RemoveIfUntouched retired unseen newUID guard")
+		}
+		if !latch.IsInvalidatedForUID("CloudflareTunnelConfig", key, newUID) {
+			t.Fatal("expected unseen newUID demotion to persist")
+		}
+
+		latch.EndLifetime(tokOld)
+		latch.EndLifetime(tokAbsent)
+		latch.EndLifetime(tokNew)
+		latch.Remove("CloudflareTunnelConfig", key)
+		if len(latch.activeGuards) != 0 || len(latch.nameUIDs) != 0 {
+			t.Fatalf("expected clean latch maps after Remove, got activeGuards=%d nameUIDs=%d", len(latch.activeGuards), len(latch.nameUIDs))
+		}
+	})
+
+	t.Run("known_old_uid_completes_and_unseen_new_uid_guard_stays_unretired", func(t *testing.T) {
+		latch := NewLatch()
+		latch.InvalidateForUID("CloudflareTunnelConfig", key, oldUID, "drift")
+		oldEpoch := latch.InvalidationEpochForUID("CloudflareTunnelConfig", key, oldUID)
+		tokOld := latch.BeginLifetimeForUID("CloudflareTunnelConfig", key, oldUID)
+		defer latch.EndLifetime(tokOld)
+
+		tokAbsent := latch.BeginLifetime("CloudflareTunnelConfig", key)
+		defer latch.EndLifetime(tokAbsent)
+
+		if !latch.CompleteVerificationWithToken(tokOld, oldEpoch, "h-old", now, nil) {
+			t.Fatal("expected oldUID CompleteVerificationWithToken to succeed")
+		}
+		tokNew := latch.BeginLifetimeForUID("CloudflareTunnelConfig", key, newUID)
+		defer latch.EndLifetime(tokNew)
+
+		if !latch.RemoveIfUntouched(tokAbsent) {
+			t.Fatal("expected RemoveIfUntouched to succeed and purge known oldUID while newUID only registered guard")
+		}
+		if _, ok := latch.VerifiedAtForUID("CloudflareTunnelConfig", key, oldUID, "h-old"); ok {
+			t.Fatal("expected oldUID verified state purged")
+		}
+		if latch.ForgetAndInvalidateIfUnretired(tokOld, "late-demote") {
+			t.Fatal("expected oldUID token retired")
+		}
+		if !latch.ForgetAndInvalidateIfUnretired(tokNew, "demoted") {
+			t.Fatal("expected unseen newUID guard preserved unretired")
+		}
+	})
+}

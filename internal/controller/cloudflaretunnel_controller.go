@@ -115,6 +115,8 @@ type CloudflareTunnelReconciler struct {
 	// SweepEvents carries drift wakeups from the sweep worker. When nil no
 	// raw source is registered in SetupWithManager.
 	SweepEvents <-chan event.GenericEvent
+
+	onSweepEnqueue func([]reconcile.Request)
 }
 
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflaretunnels;cloudflareaccounts,verbs=get;list;watch;create;update;patch;delete
@@ -3215,7 +3217,16 @@ func (r *CloudflareTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&v1alpha1.NetworkRoute{}, handler.EnqueueRequestsFromMapFunc(r.mapPrivateRouteToTunnel)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1})
 	if r.SweepEvents != nil {
-		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
+		b = b.WatchesRawSource(source.Channel(r.SweepEvents, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
+			if object == nil || object.GetNamespace() == "" || object.GetName() == "" {
+				return nil
+			}
+			reqs := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(object)}}
+			if r.onSweepEnqueue != nil {
+				r.onSweepEnqueue(reqs)
+			}
+			return reqs
+		})))
 	}
 	return b.Complete(observedReconciler("cloudflare-tunnel", r))
 }

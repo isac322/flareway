@@ -10191,3 +10191,234 @@ func TestServiceTokenMismatchedJournalAccountUIDBlocksBeforeSecretOrFactoryEnvte
 		runPath(t, "checkpointed", true)
 	})
 }
+
+func TestServiceTokenFormattingZoneEditPreservesCheckpointAndPendingCleanupEnvtest(t *testing.T) {
+	setup := func(t *testing.T, suffix string, commitThenFail bool) (client.Client, *serviceTokenFakeAPI, *ServiceTokenReconciler, *failingStatusClient, *v1alpha1.CloudflareAccount, client.ObjectKey, string) {
+		t.Helper()
+		_, mgr, direct, _ := startPR2EnvtestManager(t)
+		ctx := context.Background()
+		ns := "tenant-st-zonefmt-" + suffix
+		if err := direct.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{"tenant": "true"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "api-tok"}, Data: map[string][]byte{"token": []byte("tok")}}); err != nil {
+			t.Fatal(err)
+		}
+		account := &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "acct-st-zonefmt-" + suffix},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID:   "0123456789abcdef0123456789abcdef",
+				Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: ns, Name: "api-tok", Key: "token"}},
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+					Hostnames:         []string{"*"},
+					Zones:             []string{"*"},
+					Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+					PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				}},
+			},
+		}
+		if err := direct.Create(ctx, account); err != nil {
+			t.Fatal(err)
+		}
+		markAccountReady(ctx, t, direct, account, []v1alpha1.CloudflareVerifiedZone{{ID: "z1", Name: "z1.example.com"}})
+
+		api := &serviceTokenFakeAPI{
+			now:     time.Now,
+			tokens:  make(map[string]flarecloudflare.ServiceToken),
+			secrets: make(map[string]string),
+		}
+		if commitThenFail {
+			api.commitThenFailCreateAt = 1
+		}
+		apiReaderHook := &failingStatusClient{Client: direct}
+		reconciler := &ServiceTokenReconciler{
+			Client:    direct,
+			APIReader: apiReaderHook,
+			Scheme:    mgr.GetScheme(),
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+				return api, nil
+			},
+			Freshness:   freshness.DefaultPolicy(),
+			Invalidator: freshness.NewLatch(),
+		}
+		startManagerAndWait(t, mgr)
+		waitUntilTrue(t, 10*time.Second, "zonefmt test account ready", func() (bool, error) {
+			var cur v1alpha1.CloudflareAccount
+			if err := direct.Get(ctx, client.ObjectKeyFromObject(account), &cur); err != nil {
+				return false, nil
+			}
+			return assertConditionTrueForCurrentGen(cur.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted, cur.Generation), nil
+		})
+
+		st := &v1alpha1.ServiceToken{
+			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "st-zonefmt"},
+			Spec: v1alpha1.ServiceTokenSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: account.Name},
+				Zone:             "z1.example.com",
+				Name:             "st-zonefmt",
+				Enabled:          true,
+				Duration:         "8760h",
+				SecretRef:        corev1.LocalObjectReference{Name: "st-creds-v1"},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			},
+		}
+		if err := direct.Create(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+		return direct, api, reconciler, apiReaderHook, account, client.ObjectKeyFromObject(st), ns
+	}
+
+	t.Run("checkpoint_formatting_zone_edit_then_delete", func(t *testing.T) {
+		ctx := context.Background()
+		direct, api, reconciler, apiReaderHook, _, stKey, ns := setup(t, "ckpt", false)
+
+		var bumped atomic.Bool
+		var bumpErr error
+		apiReaderHook.onBeforeGet = func(key client.ObjectKey, obj client.Object) {
+			if _, ok := obj.(*v1alpha1.ServiceToken); !ok || key != stKey || bumped.Load() {
+				return
+			}
+			var latest v1alpha1.ServiceToken
+			if err := direct.Get(ctx, stKey, &latest); err != nil || latest.Status.TokenID != "" {
+				return
+			}
+			var secrets corev1.SecretList
+			if err := direct.List(ctx, &secrets, client.InNamespace(ns)); err != nil {
+				return
+			}
+			hasCreds, hasJournal := false, false
+			for i := range secrets.Items {
+				if secrets.Items[i].Name == "st-creds-v1" && len(secrets.Items[i].Data) > 0 {
+					hasCreds = true
+				}
+				if strings.HasPrefix(secrets.Items[i].Name, serviceTokenJournalPrefix) && len(secrets.Items[i].Data[serviceTokenJournalKeyIssuedID]) > 0 {
+					hasJournal = true
+				}
+			}
+			if !hasCreds || !hasJournal || bumped.Swap(true) {
+				return
+			}
+			latest.Spec.Zone = "Z1.EXAMPLE.COM."
+			bumpErr = direct.Update(ctx, &latest)
+		}
+
+		for i := 0; i < 4; i++ {
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err != nil {
+				t.Fatalf("checkpoint pass %d: %v", i, err)
+			}
+			if bumped.Load() {
+				break
+			}
+		}
+		if bumpErr != nil || !bumped.Load() {
+			t.Fatalf("expected formatting-only spec.zone bump: bumped=%v err=%v", bumped.Load(), bumpErr)
+		}
+
+		var current v1alpha1.ServiceToken
+		if err := direct.Get(ctx, stKey, &current); err != nil {
+			t.Fatal(err)
+		}
+		if current.Status.TokenID == "" || current.Status.ZoneID != "z1" || !current.Status.OwnershipVerified {
+			t.Fatalf("expected identity checkpoint preserved across formatting-only spec.zone edit, got status=%+v", current.Status)
+		}
+		if ready := serviceTokenCondition(current.Status.Conditions, "Ready"); ready != nil && ready.ObservedGeneration >= current.Generation {
+			t.Fatalf("expected Ready condition to stay generation-bound (ObservedGeneration < %d), got %+v", current.Generation, ready)
+		}
+
+		if err := direct.Delete(ctx, &current); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err != nil {
+			t.Fatalf("delete reconcile after formatting-only spec.zone edit failed: %v", err)
+		}
+		if len(api.tokens) != 0 {
+			t.Fatalf("expected remote token deleted, tokens=%v", api.tokens)
+		}
+		var gone v1alpha1.ServiceToken
+		if err := direct.Get(ctx, stKey, &gone); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected ServiceToken deleted, got err=%v finalizers=%v", err, gone.Finalizers)
+		}
+	})
+
+	t.Run("pending_journal_formatting_zone_edit_then_delete", func(t *testing.T) {
+		ctx := context.Background()
+		direct, api, reconciler, _, _, stKey, ns := setup(t, "pend", true)
+
+		var sawErr bool
+		for i := 0; i < 4; i++ {
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err != nil {
+				sawErr = true
+				break
+			}
+		}
+		if !sawErr {
+			t.Fatal("expected commitThenFailCreateAt error")
+		}
+
+		var current v1alpha1.ServiceToken
+		if err := direct.Get(ctx, stKey, &current); err != nil {
+			t.Fatal(err)
+		}
+		current.Spec.Zone = "Z1.EXAMPLE.COM."
+		if err := direct.Update(ctx, &current); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Delete(ctx, &current); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err != nil {
+			t.Fatalf("pending journal cleanup after formatting-only spec.zone edit failed: %v", err)
+		}
+		if len(api.tokens) != 0 {
+			t.Fatalf("expected pending remote token deleted, tokens=%v", api.tokens)
+		}
+		var j corev1.Secret
+		if err := direct.Get(ctx, types.NamespacedName{Namespace: ns, Name: serviceTokenJournalName(&current)}, &j); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected journal Secret deleted, got err=%v", err)
+		}
+		var gone v1alpha1.ServiceToken
+		if err := direct.Get(ctx, stKey, &gone); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected ServiceToken deleted, got err=%v finalizers=%v", err, gone.Finalizers)
+		}
+	})
+
+	t.Run("pending_journal_unverified_zone_fails_closed", func(t *testing.T) {
+		ctx := context.Background()
+		direct, api, reconciler, _, account, stKey, _ := setup(t, "unver", true)
+
+		var sawErr bool
+		for i := 0; i < 4; i++ {
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err != nil {
+				sawErr = true
+				break
+			}
+		}
+		if !sawErr {
+			t.Fatal("expected commitThenFailCreateAt error")
+		}
+
+		// Remove z1 from verified zones on live CloudflareAccount before delete.
+		markAccountReady(ctx, t, direct, account, []v1alpha1.CloudflareVerifiedZone{{ID: "z2", Name: "z2.example.com"}})
+
+		var current v1alpha1.ServiceToken
+		if err := direct.Get(ctx, stKey, &current); err != nil {
+			t.Fatal(err)
+		}
+		current.Spec.Zone = "Z1.EXAMPLE.COM."
+		if err := direct.Update(ctx, &current); err != nil {
+			t.Fatal(err)
+		}
+		if err := direct.Delete(ctx, &current); err != nil {
+			t.Fatal(err)
+		}
+		deletesBefore := api.deletes
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: stKey}); err == nil {
+			t.Fatal("expected CleanupBlocked when pending journal zoneID is no longer verified on CloudflareAccount")
+		}
+		if api.deletes != deletesBefore || len(api.tokens) != 1 {
+			t.Fatalf("expected fail-closed 0 remote deletes, deletes=%d->%d tokens=%v", deletesBefore, api.deletes, api.tokens)
+		}
+	})
+}

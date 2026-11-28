@@ -290,7 +290,7 @@ func (journal *serviceTokenJournal) matchesSpecIdentity(object *v1alpha1.Service
 		journal.accountName == object.Spec.AccountRef.Name &&
 		journal.accountUID == string(account.UID) &&
 		journal.accountID == account.Spec.AccountID &&
-		journal.specZone == object.Spec.Zone &&
+		normalizeZoneName(journal.specZone) == normalizeZoneName(object.Spec.Zone) &&
 		journal.specName == object.Spec.Name &&
 		journal.destination == object.Spec.SecretRef.Name
 }
@@ -999,7 +999,11 @@ func (r *ServiceTokenReconciler) cleanupPendingServiceTokenJournal(ctx context.C
 	if !journal.matchesIdentity(object, account, clusterID) {
 		return errors.New("service token journal identity does not match the live object or authoritative cluster")
 	}
-	api, err := accessClientForResolvedAccount(ctx, r.apiReader(), account, object.Namespace, authzRequestForJournal(journal), r.NewCloudflareClient)
+	authzReq, err := authzRequestForJournal(journal, account)
+	if err != nil {
+		return err
+	}
+	api, err := accessClientForResolvedAccount(ctx, r.apiReader(), account, object.Namespace, authzReq, r.NewCloudflareClient)
 	if err != nil {
 		return err
 	}
@@ -1151,8 +1155,18 @@ func (r *ServiceTokenReconciler) cleanupUntrackedServiceTokenAttempts(ctx contex
 	return nil
 }
 
-func authzRequestForJournal(journal *serviceTokenJournal) authz.Request {
-	return authz.Request{Zone: journal.specZone, PlatformObject: true}
+func authzRequestForJournal(journal *serviceTokenJournal, account *v1alpha1.CloudflareAccount) (authz.Request, error) {
+	if journal.zoneID != "" {
+		verifiedZoneName, err := serviceTokenVerifiedZoneName(journal.zoneID, account.Status.Verified.Zones)
+		if err != nil {
+			return authz.Request{}, err
+		}
+		return authz.Request{Zone: verifiedZoneName, PlatformObject: true}, nil
+	}
+	if journal.specZone != "" {
+		return authz.Request{}, errors.New("service token journal has specZone without zoneID")
+	}
+	return authz.Request{Zone: "", PlatformObject: true}, nil
 }
 
 type serviceTokenCreateBackoff struct {
