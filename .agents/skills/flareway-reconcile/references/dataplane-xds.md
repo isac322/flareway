@@ -113,9 +113,13 @@ Its checks run in order:
    promotion. Active `ShadowOnly` upgrade carve-outs are checkpointed in
    `status.legacyCarveOuts` at PUT time, kept through Step A (`patchTunnelGatewayDataValidated`),
    and cleared in Step C only after Step B (`patchTunnelGatewayConditionsValidated`)
-   commits `ConfigApplied=True` (so `tunnelPromotionCommitted` treats `legacyCarveOuts`
+   commits `ConfigApplied=True` (so `TunnelPromotionCommitted` treats `legacyCarveOuts`
    as active whenever `ConfigApplied != True` or `applied != desired`, even across
-   a newly persisted sibling listener or crashed rollback). On either
+   a newly persisted sibling listener or crashed rollback; and once committed,
+   `clearCommittedLegacyCarveOuts` clears any leftover `legacyCarveOuts` before
+   any demotion path or new desired-hash push, while `resolveCloudflareContextWithOptions`
+   reads via `directReader` and `tunnelTranslationStale` requeues before
+   `SetSnapshot` if status transitioned mid-pass). On either
    `errTunnelConvergenceLost` or `errTunnelGateObservation` during Step B,
    `ConfigApplied=False` (`Pending` or `GateError`) demotes first and
    pre-promotion `applied`, `hostnames`, and `listeners` (plus `legacyCarveOuts`)

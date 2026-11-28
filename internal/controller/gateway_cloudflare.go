@@ -342,7 +342,7 @@ func (r *GatewayReconciler) resolveCloudflareContextWithOptions(
 	}
 	key := types.NamespacedName{Namespace: gateway.Namespace, Name: tunnelName}
 	var tunnel v1alpha1.CloudflareTunnel
-	if err := r.Get(ctx, key, &tunnel); err != nil {
+	if err := r.directReader().Get(ctx, key, &tunnel); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return nil, nil, cfg, nil, fmt.Errorf("get CloudflareTunnel %s: %w", key, err)
 		}
@@ -893,10 +893,21 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 }
 
 func (r *GatewayReconciler) clearCommittedLegacyCarveOuts(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) error {
-	if (gateway != nil && gateway.ConformanceMode) || !gatewayapi.TunnelPromotionCommitted(tunnel) || len(tunnel.Status.LegacyCarveOuts) == 0 {
+	if tunnel == nil || tunnel.Name == "" || (gateway != nil && gateway.ConformanceMode) {
 		return nil
 	}
-	if err := r.patchTunnelGatewayData(ctx, gateway, tunnel, tunnel.Status.ConfigVersion, tunnel.Status.Hostnames, tunnel.Status.Listeners, nil); err != nil {
+	var live v1alpha1.CloudflareTunnel
+	if err := r.directReader().Get(ctx, client.ObjectKeyFromObject(tunnel), &live); err != nil {
+		return fmt.Errorf("read live CloudflareTunnel %s to clear LegacyCarveOuts: %w", client.ObjectKeyFromObject(tunnel), err)
+	}
+	if len(live.Status.LegacyCarveOuts) == 0 {
+		tunnel.Status.LegacyCarveOuts = nil
+		return nil
+	}
+	if !gatewayapi.TunnelPromotionCommitted(&live) {
+		return nil
+	}
+	if err := r.patchTunnelGatewayData(ctx, gateway, &live, live.Status.ConfigVersion, live.Status.Hostnames, live.Status.Listeners, nil); err != nil {
 		return err
 	}
 	tunnel.Status.LegacyCarveOuts = nil
@@ -919,8 +930,12 @@ func (r *GatewayReconciler) remoteConfigFailure(ctx context.Context, gateway *ir
 }
 
 // demoteTunnelConfigApplied commits ConfigApplied=False through the shared
-// conditions transaction. Ready is derived False in the same document.
+// conditions transaction after clearing any committed LegacyCarveOuts so
+// retired legacy shadow routes can never revive under ConfigApplied=False.
 func (r *GatewayReconciler) demoteTunnelConfigApplied(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel, now time.Time, reason, message string) error {
+	if err := r.clearCommittedLegacyCarveOuts(ctx, gateway, tunnel); err != nil {
+		return err
+	}
 	return r.patchTunnelGatewayConditions(ctx, gateway, tunnel, metav1.NewTime(now),
 		gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, reason, message, metav1.NewTime(now)))
 }

@@ -2634,7 +2634,13 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 	// Status.Listeners, keeps shadow on 18080 across pre-ACK passes, converges
 	// post-ACK with 0 extra Cloudflare PUTs, and >256 live domains fails pre-PUT
 	// with 0 remote UpdateTunnelConfiguration calls.
-	ginkgo.It("Finding 4B: 256 live-domain Case A boundary succeeds with 1 PUT and 257 domains blocks pre-PUT", func() {
+	type caseA256Setup struct {
+		f                  *qa92Fixture
+		tunnel             v1alpha1.CloudflareTunnel
+		protOnlyRoute      *gatewayv1.HTTPRoute
+		inspectS000On18080 func() (hasHealthRoute bool, has403Block bool)
+	}
+	setupCaseA256 := func() caseA256Setup {
 		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
 		ns := f.gatewayKey.Namespace
 
@@ -2864,6 +2870,16 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 			}
 			return hasHealthRoute, has403Block
 		}
+		return caseA256Setup{f: f, tunnel: tunnel, protOnlyRoute: protOnlyRoute, inspectS000On18080: inspectS000On18080}
+	}
+
+	ginkgo.It("Finding 4B: 256 live-domain Case A boundary succeeds with 1 PUT and 257 domains blocks pre-PUT", func() {
+		setup := setupCaseA256()
+		f := setup.f
+		ns := f.gatewayKey.Namespace
+		tunnel := setup.tunnel
+		protOnlyRoute := setup.protOnlyRoute
+		inspectS000On18080 := setup.inspectS000On18080
 
 		// Pre-Envoy-ACK pass emits 0 PUTs; then Reconcile 1 & 2 while connector holds v1:
 		// Must succeed without hitting 256 MaxItems rejection, emitting 1 Cloudflare PUT (Desired==2)
@@ -5499,7 +5515,332 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		cfgCond = meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
 		gomega.Expect(cfgCond.Status).To(gomega.Equal(metav1.ConditionTrue))
 	})
+
+	ginkgo.It("Finding 4D-16: failCloudflaredCompile clears committed LegacyCarveOuts before ConfigurationError demotion so revert never revives shadow", func() {
+		setup := setupCaseA256()
+		f := setup.f
+		ns := f.gatewayKey.Namespace
+		tunnel := setup.tunnel
+		protOnlyRoute := setup.protOnlyRoute
+		inspectS000On18080 := setup.inspectS000On18080
+
+		assertPreEnvoyACKShadowHold(f)
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+
+		// Converge Pod to v2, interrupt Step C clear so etcd holds ConfigApplied=True + Applied=Desired=2 + LegacyCarveOuts=1.
+		f.prober.version = 2
+		failStepCClear := true
+		baseClient := f.reconciler.Client
+		f.reconciler.Client = &tunnelApplyHookClient{
+			Client:     baseClient,
+			tunnelName: tunnel.Name,
+			failApply: func(statusMap map[string]any) error {
+				if !failStepCClear {
+					return nil
+				}
+				cv, hasCV := statusMap["configVersion"].(map[string]any)
+				lco, hasLCO := statusMap["legacyCarveOuts"].([]any)
+				if hasCV && configAppliedVersion(cv) == 2 && hasLCO && len(lco) == 0 {
+					failStepCClear = false
+					return fmt.Errorf("simulated Step C legacyCarveOuts clear failure")
+				}
+				return nil
+			},
+		}
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		gomega.Expect(err.Error()).To(gomega.ContainSubstring("simulated Step C legacyCarveOuts clear failure"))
+		f.reconciler.Client = baseClient
+
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		cfgCond := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgCond.Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.HaveLen(1))
+
+		// Add 257th domain -> triggers ConfigurationError path. First fail LegacyCarveOuts clear
+		// and verify ConfigApplied=True stays intact; then allow clear and verify LegacyCarveOuts=0
+		// before ConfigurationError demotes ConfigApplied=False.
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Namespace: ns, Name: "prot-only"}, protOnlyRoute)).To(gomega.Succeed())
+		protOnlyRoute.Spec.Hostnames = append(protOnlyRoute.Spec.Hostnames, "overflow-257.example.com")
+		gomega.Expect(f.direct.Update(f.ctx, protOnlyRoute)).To(gomega.Succeed())
+
+		failClearBeforeCompile := true
+		f.reconciler.Client = &tunnelApplyHookClient{
+			Client:     baseClient,
+			tunnelName: tunnel.Name,
+			failApply: func(statusMap map[string]any) error {
+				if !failClearBeforeCompile {
+					return nil
+				}
+				lco, hasLCO := statusMap["legacyCarveOuts"].([]any)
+				if hasLCO && len(lco) == 0 {
+					failClearBeforeCompile = false
+					return fmt.Errorf("simulated clear failure before ConfigurationError")
+				}
+				return nil
+			},
+		}
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		gomega.Expect(err.Error()).To(gomega.ContainSubstring("simulated clear failure before ConfigurationError"))
+		f.reconciler.Client = baseClient
+		gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		cfgCond = meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgCond.Status).To(gomega.Equal(metav1.ConditionTrue), "clear failure must abort before dropping ConfigApplied=True")
+		gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.HaveLen(1))
+
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("exceeds maximum 256")))
+		gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.BeEmpty(), "committed LegacyCarveOuts must be cleared before ConfigurationError demotion")
+		cfgCond = meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgCond.Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(cfgCond.Reason).To(gomega.Equal("ConfigurationError"))
+
+		// Revert to 256 domains with a finalizer-held terminating Pod -> recovered snapshot must enforce
+		// 403 and NEVER revive s000 /health on 18080, keeping 1 total PUT.
+		termPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "dataplane-4d16-term",
+				Namespace:  ns,
+				Finalizers: []string{"test.flareway.bhyoo.com/terminating"},
+				Labels: map[string]string{
+					dataplane.GatewayLabelKey:         dataplane.GatewayLabelValueForKey(ns, f.gatewayKey.Name),
+					dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(f.gatewayKey.Name),
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "envoy", Image: "envoyproxy/envoy:v1.32.0"}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, termPod)).To(gomega.Succeed())
+		termPod.Status.Phase = corev1.PodRunning
+		gomega.Expect(f.direct.Status().Update(f.ctx, termPod)).To(gomega.Succeed())
+		gomega.Expect(f.direct.Delete(f.ctx, termPod)).To(gomega.Succeed())
+
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Namespace: ns, Name: "prot-only"}, protOnlyRoute)).To(gomega.Succeed())
+		protOnlyRoute.Spec.Hostnames = []gatewayv1.Hostname{"ponly.example.com"}
+		gomega.Expect(f.direct.Update(f.ctx, protOnlyRoute)).To(gomega.Succeed())
+
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+		hasHealth, has403 := inspectS000On18080()
+		gomega.Expect(hasHealth).To(gomega.BeFalse(), "reverted 256-domain snapshot must NEVER revive s000 /health on 18080")
+		gomega.Expect(has403).To(gomega.BeTrue())
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.BeEmpty())
+	})
+
+	ginkgo.It("Finding 4D-17: lagging informer Client.Get or concurrent promotion race never publishes stale shadow or recreates retired LegacyCarveOuts", func() {
+		// Subcase A: Lagging Client.Get returns pre-promotion Tunnel while APIReader holds live committed state
+		// (both with Step C already succeeded and with Step C previously interrupted).
+		for _, stepCInterrupted := range []bool{false, true} {
+			f, tunnel, inspectPort18080 := setupWildcardLegacyUpgrade(false)
+			ns := f.gatewayKey.Namespace
+
+			assertPreEnvoyACKShadowHold(f)
+			_, err := f.reconciler.Reconcile(f.ctx, f.request)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+			gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+
+			var stalePrePromotion v1alpha1.CloudflareTunnel
+			gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &stalePrePromotion)).To(gomega.Succeed())
+			gomega.Expect(stalePrePromotion.Status.LegacyCarveOuts).To(gomega.HaveLen(1))
+
+			f.prober.version = 2
+			baseClient := f.reconciler.Client
+			if stepCInterrupted {
+				failStepCClear := true
+				f.reconciler.Client = &tunnelApplyHookClient{
+					Client:     baseClient,
+					tunnelName: tunnel.Name,
+					failApply: func(statusMap map[string]any) error {
+						if !failStepCClear {
+							return nil
+						}
+						cv, hasCV := statusMap["configVersion"].(map[string]any)
+						lco, hasLCO := statusMap["legacyCarveOuts"].([]any)
+						if hasCV && configAppliedVersion(cv) == 2 && hasLCO && len(lco) == 0 {
+							failStepCClear = false
+							return fmt.Errorf("simulated Step C clear failure")
+						}
+						return nil
+					},
+				}
+				_, err = f.reconciler.Reconcile(f.ctx, f.request)
+				gomega.Expect(err).To(gomega.HaveOccurred())
+				f.reconciler.Client = baseClient
+			} else {
+				_, err = f.reconciler.Reconcile(f.ctx, f.request)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			}
+
+			termPod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "dataplane-lag-term",
+					Namespace:  ns,
+					Finalizers: []string{"test.flareway.bhyoo.com/terminating"},
+					Labels: map[string]string{
+						dataplane.GatewayLabelKey:         dataplane.GatewayLabelValueForKey(ns, f.gatewayKey.Name),
+						dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(f.gatewayKey.Name),
+					},
+				},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "envoy", Image: "envoyproxy/envoy:v1.32.0"}},
+				},
+			}
+			gomega.Expect(f.direct.Create(f.ctx, termPod)).To(gomega.Succeed())
+			termPod.Status.Phase = corev1.PodRunning
+			gomega.Expect(f.direct.Status().Update(f.ctx, termPod)).To(gomega.Succeed())
+			gomega.Expect(f.direct.Delete(f.ctx, termPod)).To(gomega.Succeed())
+
+			// Wrap Client so Client.Get returns stalePrePromotion while APIReader (f.direct) holds committed state.
+			f.reconciler.Client = &laggingTunnelGetClient{
+				Client:    baseClient,
+				tunnelKey: f.tunnelKey,
+				stale:     stalePrePromotion.DeepCopy(),
+			}
+			_, err = f.reconciler.Reconcile(f.ctx, f.request)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+			_, err = f.reconciler.Reconcile(f.ctx, f.request)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			f.reconciler.Client = baseClient
+
+			gomega.Expect(f.remote.updates).To(gomega.Equal(1), "stepCInterrupted=%v must emit 0 extra PUTs", stepCInterrupted)
+			hasHealth, has403 := inspectPort18080()
+			gomega.Expect(hasHealth).To(gomega.BeFalse(), "stepCInterrupted=%v must never publish stale shadow /health on 18080", stepCInterrupted)
+			gomega.Expect(has403).To(gomega.BeTrue(), "stepCInterrupted=%v must keep 403 block on 18080", stepCInterrupted)
+			gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+			gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.BeEmpty())
+			cfgCond := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+			gomega.Expect(cfgCond.Status).To(gomega.Equal(metav1.ConditionTrue))
+			gomega.Expect(cfgCond.Reason).To(gomega.Equal("Applied"))
+		}
+
+		// Subcase B: Concurrent race without lagging Client (initial read sees pre-promotion v1 tunnel,
+		// then another worker commits ConfigApplied=True/Applied=2 before validateGatewayTunnelWriter runs).
+		f, tunnel, inspectPort18080 := setupWildcardLegacyUpgrade(false)
+		assertPreEnvoyACKShadowHold(f)
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+
+		// Reset snapshot publisher so we directly prove the raced pass never calls SetSnapshot with stale shadow.
+		f.snapshots.publisher = newFakeSnapshotPublisher()
+		f.prober.version = 2
+		racedCommitted := false
+		baseReader := f.reconciler.APIReader
+		f.reconciler.APIReader = &raceTunnelAPIReader{
+			Reader:    baseReader,
+			tunnelKey: f.tunnelKey,
+			onSecondGet: func() {
+				if racedCommitted {
+					return
+				}
+				racedCommitted = true
+				var gw gatewayv1.Gateway
+				gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+				var curTunnel v1alpha1.CloudflareTunnel
+				gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &curTunnel)).To(gomega.Succeed())
+				appPD := ""
+				appDigest := ""
+				pubNewPD := ""
+				for _, hs := range curTunnel.Status.Hostnames {
+					if hs.AccessApplication != "" {
+						appPD = hs.ProtectionDomain
+						appDigest = hs.AccessBinding
+					}
+				}
+				for _, ls := range curTunnel.Status.Listeners {
+					if ls.Name != "web" {
+						continue
+					}
+					for _, pd := range ls.ProtectionDomains {
+						if pd.Name != "web" && pd.Name != "web-public" && !pd.Protected {
+							pubNewPD = pd.Name
+						}
+					}
+				}
+				gomega.Expect(pubNewPD).NotTo(gomega.BeEmpty())
+				commitWriter := &GatewayReconciler{Client: f.direct, APIReader: f.direct, Scheme: f.direct.Scheme()}
+				commitIR := &ir.Gateway{Key: f.gatewayKey, UID: gw.UID}
+				v2Hostnames := []v1alpha1.CloudflareTunnelHostnameStatus{
+					{Hostname: "app.example.com", ProtectionDomain: pubNewPD, Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 2},
+					{Hostname: "app.example.com", ProtectionDomain: appPD, AccessApplication: f.gatewayKey.Namespace + "/app-a", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 2, AccessBinding: appDigest},
+					{Hostname: "other.example.com", ProtectionDomain: "web", Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 2},
+				}
+				v2Config := curTunnel.Status.ConfigVersion
+				v2Config.Applied = 2
+				gomega.Expect(commitWriter.patchTunnelGatewayData(f.ctx, commitIR, &curTunnel, v2Config, v2Hostnames, curTunnel.Status.Listeners, nil)).To(gomega.Succeed())
+				gomega.Expect(commitWriter.patchTunnelGatewayConditions(f.ctx, commitIR, &curTunnel, metav1.NewTime(f.clock),
+					gatewayTunnelCondition(&curTunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "promoted concurrently", metav1.NewTime(f.clock)))).To(gomega.Succeed())
+			},
+		}
+
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(racedCommitted).To(gomega.BeTrue())
+		f.reconciler.APIReader = baseReader
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond))
+
+		// Verify the raced pass NEVER published the stale shadow snapshot or re-wrote LegacyCarveOuts.
+		f.snapshots.publisher.mu.RLock()
+		publishedSnap := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(publishedSnap).To(gomega.BeNil(), "raced pass must requeue cleanly without publishing stale shadow snapshot")
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.BeEmpty())
+
+		// Follow-up reconcile translates from fresh currentTunnel without ShadowOnly and enforces 403 on 18080.
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+		hasHealth, has403 := inspectPort18080()
+		gomega.Expect(hasHealth).To(gomega.BeFalse())
+		gomega.Expect(has403).To(gomega.BeTrue())
+	})
 })
+
+type laggingTunnelGetClient struct {
+	client.Client
+	tunnelKey types.NamespacedName
+	stale     *v1alpha1.CloudflareTunnel
+}
+
+func (c *laggingTunnelGetClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if t, ok := obj.(*v1alpha1.CloudflareTunnel); ok && key == c.tunnelKey && c.stale != nil {
+		*t = *c.stale.DeepCopy()
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+type raceTunnelAPIReader struct {
+	client.Reader
+	tunnelKey   types.NamespacedName
+	gets        int
+	onSecondGet func()
+}
+
+func (r *raceTunnelAPIReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if key == r.tunnelKey {
+		r.gets++
+		if r.gets == 2 && r.onSecondGet != nil {
+			r.onSecondGet()
+		}
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
 
 func configAppliedVersion(cv map[string]any) int64 {
 	switch v := cv["applied"].(type) {

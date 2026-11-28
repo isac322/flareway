@@ -26,10 +26,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"testing"
 	"math/big"
 	"path/filepath"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
@@ -75,15 +75,15 @@ func TestGatewayStatusPreservesForeignConditionOnConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	foreignGateway := metav1.Condition{
-		Type: "example.net/ForeignGateway",
-		Status: metav1.ConditionTrue,
-		Reason: "ExternalController",
+		Type:    "example.net/ForeignGateway",
+		Status:  metav1.ConditionTrue,
+		Reason:  "ExternalController",
 		Message: "preserve this Gateway condition",
 	}
 	foreignListener := metav1.Condition{
-		Type: "example.net/ForeignListener",
-		Status: metav1.ConditionTrue,
-		Reason: "ExternalController",
+		Type:    "example.net/ForeignListener",
+		Status:  metav1.ConditionTrue,
+		Reason:  "ExternalController",
 		Message: "preserve this Listener condition",
 	}
 	gateway := &gatewayv1.Gateway{
@@ -1538,22 +1538,29 @@ type qa92GenerationRaceReader struct {
 	reader    client.Reader
 	direct    client.Client
 	tunnelKey types.NamespacedName
+	gets      int
 	fired     bool
 }
 
 func (r *qa92GenerationRaceReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	if _, ok := obj.(*v1alpha1.CloudflareTunnel); ok && key == r.tunnelKey && !r.fired {
-		r.fired = true
-		// Retry on conflict: a status write between the read and the update
-		// bumps the resourceVersion.
-		gomega.Eventually(func() error {
-			var current v1alpha1.CloudflareTunnel
-			if err := r.direct.Get(ctx, r.tunnelKey, &current); err != nil {
-				return err
-			}
-			current.Spec.DNS.RecordComment = "qa92 interposed spec change"
-			return r.direct.Update(ctx, &current)
-		}, 10*time.Second, 50*time.Millisecond).Should(gomega.Succeed())
+	if _, ok := obj.(*v1alpha1.CloudflareTunnel); ok && key == r.tunnelKey {
+		r.gets++
+		// Fire on the second direct read (writer revalidation in
+		// validateGatewayTunnelWriter) after resolveCloudflareContextWithOptions
+		// has observed the pre-mutation Tunnel snapshot.
+		if r.gets == 2 && !r.fired {
+			r.fired = true
+			// Retry on conflict: a status write between the read and the update
+			// bumps the resourceVersion.
+			gomega.Eventually(func() error {
+				var current v1alpha1.CloudflareTunnel
+				if err := r.direct.Get(ctx, r.tunnelKey, &current); err != nil {
+					return err
+				}
+				current.Spec.DNS.RecordComment = "qa92 interposed spec change"
+				return r.direct.Update(ctx, &current)
+			}, 10*time.Second, 50*time.Millisecond).Should(gomega.Succeed())
+		}
 	}
 	return r.reader.Get(ctx, key, obj, opts...)
 }

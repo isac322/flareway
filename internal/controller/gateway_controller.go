@@ -453,11 +453,21 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if !compiled.ConformanceMode {
+		translatedTunnel := tunnel
 		currentTunnel, err := r.validateGatewayTunnelWriter(ctx, compiled, tunnel)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		tunnel = currentTunnel
+		if tunnelTranslationStale(compiled, translatedTunnel, currentTunnel) {
+			if err := r.clearCommittedLegacyCarveOuts(ctx, compiled, tunnel); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+		}
+		if err := r.clearCommittedLegacyCarveOuts(ctx, compiled, tunnel); err != nil {
+			return ctrl.Result{}, err
+		}
 		if tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeGateway &&
 			tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
 			if err := validateDesiredGatewayCloudflareConfig(compiled, tunnel); err != nil {
@@ -1518,6 +1528,29 @@ func needsRejectedGatewayTunnelSync(compiled *ir.Gateway, tunnel *v1alpha1.Cloud
 		!apiequality.Semantic.DeepEqual(tunnel.Status.Listeners, desiredListeners)
 }
 
+func tunnelTranslationStale(compiled *ir.Gateway, translated, current *v1alpha1.CloudflareTunnel) bool {
+	if compiled == nil || translated == nil || current == nil {
+		return false
+	}
+	shadowCompiled := hasShadowOnlyDomains(compiled)
+	if shadowCompiled && gatewayapi.TunnelPromotionCommitted(current) {
+		return true
+	}
+	if gatewayapi.TunnelPromotionCommitted(translated) != gatewayapi.TunnelPromotionCommitted(current) {
+		return true
+	}
+	if !apiequality.Semantic.DeepEqual(translated.Status.LegacyCarveOuts, current.Status.LegacyCarveOuts) {
+		return true
+	}
+	if shadowCompiled || len(translated.Status.LegacyCarveOuts) > 0 || len(current.Status.LegacyCarveOuts) > 0 {
+		if translated.Status.ConfigVersion.Applied != current.Status.ConfigVersion.Applied ||
+			translated.Status.ConfigVersion.Desired != current.Status.ConfigVersion.Desired {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *GatewayReconciler) gatewayDataplaneDrained(ctx context.Context, gateway *gatewayv1.Gateway) (bool, error) {
 	if gateway == nil || gateway.UID == "" {
 		return false, nil
@@ -1631,13 +1664,20 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocation(
 		}
 		if cloudflareResult.pending != "" || cloudflareResult.held || cloudflareResult.version <= 0 {
 			if cloudflareResult.held {
+				if err := r.clearCommittedLegacyCarveOuts(ctx, compiled, currentTunnel); err != nil {
+					return 0, err
+				}
+				legacyCarveOuts := currentTunnel.Status.LegacyCarveOuts
+				if gatewayapi.TunnelPromotionCommitted(currentTunnel) {
+					legacyCarveOuts = nil
+				}
 				listeners := desiredTunnelListeners(compiled, currentTunnel)
 				conditions := []metav1.Condition{
 					gatewayTunnelCondition(currentTunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "DriftHold", cloudflareResult.message, now),
 					privateListenerCondition(compiled, privateState, now),
 					driftCondition,
 				}
-				if err := r.patchTunnelGatewayStatus(ctx, compiled, currentTunnel, config, currentTunnel.Status.Hostnames, listeners, currentTunnel.Status.LegacyCarveOuts, conditions...); err != nil {
+				if err := r.patchTunnelGatewayStatus(ctx, compiled, currentTunnel, config, currentTunnel.Status.Hostnames, listeners, legacyCarveOuts, conditions...); err != nil {
 					return 0, err
 				}
 			}
