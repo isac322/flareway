@@ -126,11 +126,17 @@ Its checks run in order:
    requeues before `SetSnapshot` whenever status or identity moved concurrently while
    still allowing converged `v0.5.0` Tunnels to start new migrations; at `Reconcile`
    entry `isGatewayIdentityOrGenerationStale` vetoes stale/deleted/UID-replaced
-   cached `Gateway` reads before provisioning default `CloudflareTunnel` objects;
-   `publishGatewaySnapshot` and `clearSnapshotForGateway` fence normal and
-   prevalidation deny-only `Snapshots.SetSnapshot`/`ClearSnapshot` under per-Gateway
-   in-process `publishMu` + monotonic sequence/generation watermarks and uncached
-   live `Gateway`/`CloudflareTunnel` revalidation immediately prior to cache write;
+   cached `Gateway` reads before provisioning default `CloudflareTunnel` objects, and
+   `clearSnapshotIfNotFound` clears `AUDRevocations` only on confirmed `NotFound` deletion
+   (with `clearAUDRevocationsForGateway` skipping latches owned by a live `GatewayUID`);
+   `publishGatewaySnapshot`, `clearSnapshotForGatewayValidated`, and
+   `retractGatewayDataplaneForGeneration` fence normal `SetSnapshot`, prevalidation deny-only
+   `SetSnapshot`, snapshot clearing, and Deployment scale-down under per-Gateway in-process
+   `publishMu` with UID-bound generation/sequence watermarks (retiring deleted/replaced UIDs
+   without rejecting a same-name replacement `Gateway` starting at generation `1`),
+   revalidating live `Gateway` and live Tunnel/Account preconditions (including Direct-mode,
+   missing-tunnel, and unprogrammed-block checks) via `directReader()` immediately prior to
+   cache/workload mutation and patching Deployment replicas with `MergeFromWithOptimisticLock{}`;
    `reconcileCloudflaredConfiguration` closes the freshness gate across `Applying` /
    `RemoteError` states and revalidates `Gateway` and `CloudflareTunnel` inside
    `WithTunnelLock` immediately before `UpdateTunnelConfiguration` (invalidating the

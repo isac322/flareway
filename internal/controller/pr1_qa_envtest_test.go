@@ -47,6 +47,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -6429,12 +6430,13 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(errors.Is(staleErr, errTunnelProjectionMoved)).To(gomega.BeTrue(),
 			"same-version Hostnames movement must trigger errTunnelProjectionMoved instead of clobbering newer Hostnames; got %v", staleErr)
 
-		// Also verify Listeners and LegacyCarveOuts individually trip validateTunnelProjectionBaseline.
-		liveWithListener := live.DeepCopy()
+		// Also verify Listeners and LegacyCarveOuts individually trip validateTunnelProjectionBaseline
+		// against identical baselines (no Hostnames delta masking the comparison).
+		liveWithListener := staleV2.DeepCopy()
 		liveWithListener.Status.Listeners = append(liveWithListener.Status.Listeners, v1alpha1.CloudflareTunnelListenerStatus{Name: "extra-listener"})
 		gomega.Expect(errors.Is(validateTunnelProjectionBaseline(&staleV2, liveWithListener), errTunnelProjectionMoved)).To(gomega.BeTrue())
 
-		liveWithCarveOut := live.DeepCopy()
+		liveWithCarveOut := staleV2.DeepCopy()
 		liveWithCarveOut.Status.LegacyCarveOuts = []v1alpha1.CloudflareTunnelLegacyCarveOutStatus{{
 			Hostname: "app.example.com", Listener: "web", ProtectionDomain: "web-public-abc", EnvoyPort: 19080,
 		}}
@@ -6497,6 +6499,268 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		getErr := f.direct.Get(f.ctx, implicitGWKey, &defaultTunnel)
 		gomega.Expect(apierrors.IsNotFound(getErr)).To(gomega.BeTrue(),
 			"stale gen-1 Gateway must stop before provisioning default CloudflareTunnel %s; err=%v", implicitGWKey, getErr)
+	})
+
+	ginkgo.It("Finding 4D-25: UID-bound watermarks admit replacement same-name Gateway at gen 1 while rejecting retired UID", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		var baseGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &baseGW)).To(gomega.Succeed())
+		ns := baseGW.Namespace
+
+		// Dedicated ConformanceMode GatewayClassConfig + GatewayClass so this test exercises
+		// pure Gateway lifecycle replacement cleanly on the same GatewayReconciler instance.
+		cfgName := "conf-replace-cfg"
+		className := "conf-replace-class"
+		gomega.Expect(f.direct.Create(f.ctx, &v1alpha1.GatewayClassConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: cfgName},
+			Spec:       v1alpha1.GatewayClassConfigSpec{ConformanceMode: true},
+		})).To(gomega.Succeed())
+		gomega.Expect(f.direct.Create(f.ctx, &gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: className},
+			Spec: gatewayv1.GatewayClassSpec{
+				ControllerName: gatewayapi.ControllerName,
+				ParametersRef: &gatewayv1.ParametersReference{
+					Group: v1alpha1.Group, Kind: "GatewayClassConfig", Name: cfgName,
+				},
+			},
+		})).To(gomega.Succeed())
+
+		gwName := "replace-same-name"
+		gwKey := types.NamespacedName{Namespace: ns, Name: gwName}
+		req := ctrl.Request{NamespacedName: gwKey}
+		host1 := gatewayv1.Hostname("rep-v1.example.com")
+		gw1 := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: ns},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: gatewayv1.ObjectName(className),
+				Listeners:        []gatewayv1.Listener{{Name: "http", Hostname: &host1, Port: 80, Protocol: gatewayv1.HTTPProtocolType}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, gw1)).To(gomega.Succeed())
+		_, err := f.reconciler.Reconcile(f.ctx, req)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		// Bump original Gateway to generation 2 and reconcile cleanly.
+		gomega.Eventually(func() error {
+			var cur gatewayv1.Gateway
+			if err := f.direct.Get(f.ctx, gwKey, &cur); err != nil {
+				return err
+			}
+			host2 := gatewayv1.Hostname("rep-v2.example.com")
+			cur.Spec.Listeners[0].Hostname = &host2
+			return f.direct.Update(f.ctx, &cur)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+		_, err = f.reconciler.Reconcile(f.ctx, req)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		var oldGen2 gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, gwKey, &oldGen2)).To(gomega.Succeed())
+		gomega.Expect(oldGen2.Generation).To(gomega.Equal(int64(2)))
+		oldUID := oldGen2.UID
+		acceptedOld := meta.FindStatusCondition(oldGen2.Status.Conditions, string(gatewayv1.GatewayConditionAccepted))
+		gomega.Expect(acceptedOld).NotTo(gomega.BeNil())
+		gomega.Expect(acceptedOld.Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(acceptedOld.ObservedGeneration).To(gomega.Equal(int64(2)))
+
+		// Delete old Gateway and run deletion reconcile on the same reconciler.
+		gomega.Expect(f.direct.Delete(f.ctx, &oldGen2)).To(gomega.Succeed())
+		gomega.Eventually(func() bool {
+			return apierrors.IsNotFound(f.direct.Get(f.ctx, gwKey, &gatewayv1.Gateway{}))
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+		_, err = f.reconciler.Reconcile(f.ctx, req)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		// Clear old owned dataplane objects (no kube-controller-manager GC in envtest) and
+		// reset publisher to observe replacement snapshot cleanly.
+		for _, spec := range []struct {
+			apiVersion, kind string
+		}{
+			{"apps/v1", "DeploymentList"},
+			{"v1", "ConfigMapList"},
+			{"v1", "ServiceList"},
+			{"policy/v1", "PodDisruptionBudgetList"},
+			{"networking.k8s.io/v1", "NetworkPolicyList"},
+			{"v1", "SecretList"},
+		} {
+			list := &unstructured.UnstructuredList{}
+			list.SetAPIVersion(spec.apiVersion)
+			list.SetKind(spec.kind)
+			gomega.Expect(f.direct.List(f.ctx, list, client.InNamespace(ns))).To(gomega.Succeed())
+			for i := range list.Items {
+				if owner := metav1.GetControllerOf(&list.Items[i]); owner != nil && owner.UID == oldUID {
+					gomega.Expect(client.IgnoreNotFound(f.direct.Delete(f.ctx, &list.Items[i]))).To(gomega.Succeed())
+				}
+			}
+		}
+		f.snapshots.publisher = newFakeSnapshotPublisher()
+
+		// Create replacement Gateway with the EXACT same namespace/name (generation 1, new UID).
+		hostRep := gatewayv1.Hostname("rep-new.example.com")
+		gw2 := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: ns},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: gatewayv1.ObjectName(className),
+				Listeners:        []gatewayv1.Listener{{Name: "http", Hostname: &hostRep, Port: 80, Protocol: gatewayv1.HTTPProtocolType}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, gw2)).To(gomega.Succeed())
+		var repGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, gwKey, &repGW)).To(gomega.Succeed())
+		gomega.Expect(repGW.UID).NotTo(gomega.Equal(oldUID))
+		gomega.Expect(repGW.Generation).To(gomega.Equal(int64(1)))
+
+		// Same reconciler MUST admit, publish xDS, and write Accepted=True/1 for replacement Gateway.
+		res, err := f.reconciler.Reconcile(f.ctx, req)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(res.RequeueAfter).NotTo(gomega.Equal(time.Millisecond))
+
+		f.snapshots.publisher.mu.RLock()
+		repSnap := f.snapshots.publisher.snapshots[gwKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(repSnap).NotTo(gomega.BeNil(),
+			"replacement same-name Gateway (gen 1, new UID) must publish xDS snapshot")
+
+		gomega.Expect(f.direct.Get(f.ctx, gwKey, &repGW)).To(gomega.Succeed())
+		acceptedNew := meta.FindStatusCondition(repGW.Status.Conditions, string(gatewayv1.GatewayConditionAccepted))
+		gomega.Expect(acceptedNew).NotTo(gomega.BeNil())
+		gomega.Expect(acceptedNew.Status).To(gomega.Equal(metav1.ConditionTrue),
+			"replacement same-name Gateway must commit Accepted=True at gen 1; got %#v", acceptedNew)
+		gomega.Expect(acceptedNew.ObservedGeneration).To(gomega.Equal(int64(1)))
+
+		// Retired old UID (gen 2) must STILL be rejected for both xDS publication and status writes.
+		pubErr := f.reconciler.publishGatewaySnapshot(f.ctx, gwKey, &oldGen2, &ir.Gateway{Key: gwKey, UID: oldUID, Generation: 2, ConformanceMode: true}, nil, repSnap, 0)
+		gomega.Expect(errors.Is(pubErr, errGatewayGenerationSuperseded)).To(gomega.BeTrue(),
+			"retired old UID must never regain xDS authority over replacement; got %v", pubErr)
+		statErr := f.reconciler.patchGatewayStatusForGeneration(f.ctx, gwKey, oldGen2.Generation, oldGen2.Status)
+		gomega.Expect(errors.Is(statErr, errGatewayGenerationSuperseded)).To(gomega.BeTrue())
+	})
+
+	ginkgo.It("Finding 4D-26A: cached Direct-mode Tunnel read on same Gateway generation/UID never clears live Gateway-mode dataplane", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		var liveTunnel v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &liveTunnel)).To(gomega.Succeed())
+		depKey := types.NamespacedName{Namespace: liveGW.Namespace, Name: dataplane.ResourceName(&ir.Gateway{Key: f.gatewayKey})}
+		var dep appsv1.Deployment
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(dep.Spec.Replicas).NotTo(gomega.BeNil())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0))
+
+		directCachedTunnel := liveTunnel.DeepCopy()
+		directCachedTunnel.Spec.Configuration.Mode = v1alpha1.CloudflareTunnelConfigurationModeDirect
+		baseClient := f.reconciler.Client
+		f.reconciler.Client = &laggingTunnelGetClient{
+			Client:    baseClient,
+			tunnelKey: f.tunnelKey,
+			stale:     directCachedTunnel,
+		}
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		f.snapshots.publisher.mu.RLock()
+		snapAfterCachedDirect := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(snapAfterCachedDirect).NotTo(gomega.BeNil(),
+			"cached Direct-mode Tunnel read must NOT clear live Gateway-mode xDS snapshot")
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0),
+			"cached Direct-mode Tunnel read must NOT scale live Gateway Deployment to 0")
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		accCond := meta.FindStatusCondition(liveGW.Status.Conditions, string(gatewayv1.GatewayConditionAccepted))
+		gomega.Expect(accCond).NotTo(gomega.BeNil())
+		gomega.Expect(accCond.Status).To(gomega.Equal(metav1.ConditionTrue))
+	})
+
+	ginkgo.It("Finding 4D-26B: late retractGatewayDataplane after clearSnapshotForGateway never scales down repaired newer generation", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		depKey := types.NamespacedName{Namespace: liveGW.Namespace, Name: dataplane.ResourceName(&ir.Gateway{Key: f.gatewayKey})}
+		var dep appsv1.Deployment
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0))
+
+		gomega.Eventually(func() error {
+			var gw gatewayv1.Gateway
+			if err := f.direct.Get(f.ctx, f.gatewayKey, &gw); err != nil {
+				return err
+			}
+			// Make Gateway top-level invalid (gen 2) so Reconcile clears xDS and enters retraction.
+			gw.Spec.Addresses = []gatewayv1.GatewaySpecAddress{{Type: new(gatewayv1.IPAddressType), Value: "192.0.2.99"}}
+			return f.direct.Update(f.ctx, &gw)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+
+		repairedDuringRetract := false
+		baseClient := f.reconciler.Client
+		baseReader := f.reconciler.APIReader
+		pausedDepClient := &deploymentGetRaceClient{
+			Client: baseClient,
+			reader: baseReader,
+			depKey: depKey,
+			onFirstGet: func() {
+				if repairedDuringRetract {
+					return
+				}
+				repairedDuringRetract = true
+				// Repair Gateway to valid gen 3 and converge it while gen-2 is paused at Deployment Get.
+				f.reconciler.Client = baseClient
+				f.reconciler.APIReader = baseReader
+				gomega.Eventually(func() error {
+					var gw gatewayv1.Gateway
+					if err := f.direct.Get(f.ctx, f.gatewayKey, &gw); err != nil {
+						return err
+					}
+					gw.Spec.Addresses = nil
+					return f.direct.Update(f.ctx, &gw)
+				}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+				f.converge()
+			},
+		}
+		f.reconciler.Client = pausedDepClient
+		f.reconciler.APIReader = pausedDepClient
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		f.reconciler.APIReader = baseReader
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(repairedDuringRetract).To(gomega.BeTrue())
+
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0),
+			"superseded gen-2 retraction must NOT scale repaired gen-3 Deployment replicas to 0")
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(f.gatewayProgrammed().ObservedGeneration).To(gomega.Equal(int64(3)))
+	})
+
+	ginkgo.It("Finding 4D-26C: cached Gateway NotFound at Reconcile entry preserves live Tunnel AUDRevocations latches", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var liveTunnel v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &liveTunnel)).To(gomega.Succeed())
+		liveTunnel.Status.AUDRevocations = []v1alpha1.CloudflareAUDRevocationLatch{{
+			Application: "app-a", ApplicationUID: "uid-a", Token: 1, LatchedAt: metav1.NewTime(f.clock),
+		}}
+		gomega.Expect(f.direct.Status().Update(f.ctx, &liveTunnel)).To(gomega.Succeed())
+
+		baseClient := f.reconciler.Client
+		f.reconciler.Client = &cachedGatewayNotFoundClient{Client: baseClient, gatewayKey: f.gatewayKey}
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &liveTunnel)).To(gomega.Succeed())
+		gomega.Expect(liveTunnel.Status.AUDRevocations).To(gomega.HaveLen(1),
+			"cached Gateway NotFound must NOT wipe live Tunnel AUDRevocations latches")
+		f.snapshots.publisher.mu.RLock()
+		snapAfterCachedNotFound := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(snapAfterCachedNotFound).NotTo(gomega.BeNil())
 	})
 })
 
@@ -6583,6 +6847,39 @@ func (p *recordingSnapshotPublisher) countFor(key string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.counts[key]
+}
+
+type deploymentGetRaceClient struct {
+	client.Client
+	reader     client.Reader
+	depKey     types.NamespacedName
+	fired      bool
+	onFirstGet func()
+}
+
+func (c *deploymentGetRaceClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*appsv1.Deployment); ok && key == c.depKey && !c.fired {
+		c.fired = true
+		if c.onFirstGet != nil {
+			c.onFirstGet()
+		}
+	}
+	if c.reader != nil {
+		return c.reader.Get(ctx, key, obj, opts...)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+type cachedGatewayNotFoundClient struct {
+	client.Client
+	gatewayKey types.NamespacedName
+}
+
+func (c *cachedGatewayNotFoundClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*gatewayv1.Gateway); ok && key == c.gatewayKey {
+		return apierrors.NewNotFound(schema.GroupResource{Group: gatewayv1.GroupVersion.Group, Resource: "gateways"}, key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }
 
 func configAppliedVersion(cv map[string]any) int64 {
