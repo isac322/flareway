@@ -7001,6 +7001,339 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0),
 			"cached GatewayClass NotFound must NOT scale live Deployment to 0")
 	})
+
+	ginkgo.It("Finding 4D-28A: same-retractDataplane Tunnel block change (ObserveOnly -> unverified Managed) aborts stale retraction/status and requeues 1ms", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		depKey := types.NamespacedName{Namespace: liveGW.Namespace, Name: dataplane.ResourceName(&ir.Gateway{Key: f.gatewayKey})}
+		var dep appsv1.Deployment
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0))
+
+		// Set Tunnel to ObserveOnly (retractDataplane=true, terminal=true).
+		gomega.Eventually(func() error {
+			var tun v1alpha1.CloudflareTunnel
+			if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+				return err
+			}
+			tun.Spec.ManagementPolicy = v1alpha1.ManagementPolicyObserveOnly
+			tun.Spec.Tunnel.ExternalRef = &v1alpha1.CloudflareTunnelExternalReference{TunnelID: tun.Status.TunnelID}
+			return f.direct.Update(f.ctx, &tun)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+
+		// Right on Deployment Get inside retractGatewayDataplane (AFTER ClearSnapshot ran),
+		// flip Tunnel back to Managed with OwnershipVerified=false (still retractDataplane=true,
+		// but terminal=false and message changed).
+		flipped := false
+		baseClient := f.reconciler.Client
+		baseReader := f.reconciler.APIReader
+		hook := &deploymentGetRaceClient{
+			Client: baseClient,
+			reader: baseReader,
+			depKey: depKey,
+			onFirstGet: func() {
+				if flipped {
+					return
+				}
+				flipped = true
+				gomega.Eventually(func() error {
+					var tun v1alpha1.CloudflareTunnel
+					if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+						return err
+					}
+					tun.Spec.ManagementPolicy = v1alpha1.ManagementPolicyManaged
+					tun.Spec.Tunnel.ExternalRef = nil
+					return f.direct.Update(f.ctx, &tun)
+				}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+				gomega.Eventually(func() error {
+					var tun v1alpha1.CloudflareTunnel
+					if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+						return err
+					}
+					tun.Status.OwnershipVerified = false
+					return f.direct.Status().Update(f.ctx, &tun)
+				}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+			},
+		}
+		f.reconciler.Client = hook
+		f.reconciler.APIReader = hook
+		res, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		f.reconciler.APIReader = baseReader
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(flipped).To(gomega.BeTrue())
+		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"live block transition from ObserveOnly to unverified Managed must abort and requeue 1ms")
+
+		gomega.Expect(f.direct.Get(f.ctx, depKey, &dep)).To(gomega.Succeed())
+		gomega.Expect(*dep.Spec.Replicas).To(gomega.BeNumerically(">", 0),
+			"stale ObserveOnly retraction must NOT scale Deployment to 0 after block transitioned")
+		prog := f.gatewayProgrammed()
+		gomega.Expect(prog.Message).NotTo(gomega.ContainSubstring("ObserveOnly"),
+			"stale ObserveOnly message must NOT be persisted after block changed to unverified Managed")
+	})
+
+	ginkgo.It("Finding 4D-28B: guarded Gateway status PATCH shares publishMu ordering with publishGatewaySnapshot and missing-GatewayClass clears", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		depKey := types.NamespacedName{Namespace: liveGW.Namespace, Name: dataplane.ResourceName(&ir.Gateway{Key: f.gatewayKey})}
+		f.snapshots.publisher.mu.RLock()
+		repSnap := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(repSnap).NotTo(gomega.BeNil())
+
+		// Put Deployment at 0 replicas and switch Tunnel to Direct mode so older rejector
+		// reaches rejectGatewayAdmission -> patchGatewayStatusWithOptions -> Status().Patch.
+		gomega.Eventually(func() error {
+			var dep appsv1.Deployment
+			if err := f.direct.Get(f.ctx, depKey, &dep); err != nil {
+				return err
+			}
+			zero := int32(0)
+			dep.Spec.Replicas = &zero
+			return f.direct.Update(f.ctx, &dep)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+		gomega.Eventually(func() error {
+			var tun v1alpha1.CloudflareTunnel
+			if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+				return err
+			}
+			tun.Spec.Configuration.Mode = v1alpha1.CloudflareTunnelConfigurationModeDirect
+			tun.Spec.Configuration.Direct = &v1alpha1.CloudflareTunnelDirectConfiguration{
+				Ingress: []v1alpha1.CloudflareTunnelIngressRule{{
+					Service: v1alpha1.CloudflareTunnelIngressService{
+						HTTPStatus: &v1alpha1.CloudflareTunnelHTTPStatusService{Code: 404},
+					},
+				}},
+			}
+			return f.direct.Update(f.ctx, &tun)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+
+		// Part 1: Right when Gateway Status().Patch is about to execute, launch a concurrent
+		// publishGatewaySnapshot advancing the fence watermark. Under strict publishMu exclusion
+		// across the final status check + PATCH window, the concurrent publish MUST block until
+		// the PATCH transaction releases publishMu rather than completing between check and PATCH.
+		baseClient := f.reconciler.Client
+		patchClient := &statusPatchRaceClient{
+			Client:     baseClient,
+			gatewayKey: f.gatewayKey,
+			onGatewayPatch: func(waitFinished chan struct{}) {
+				newerSeq := f.reconciler.gatewayFence(f.gatewayKey).nextPublishSeq()
+				go func() {
+					defer close(waitFinished)
+					_ = f.reconciler.publishGatewaySnapshot(
+						f.ctx,
+						f.gatewayKey,
+						&liveGW,
+						&ir.Gateway{Key: f.gatewayKey, UID: liveGW.UID, Generation: liveGW.Generation, ConformanceMode: true},
+						nil,
+						repSnap,
+						newerSeq,
+					)
+				}()
+			},
+		}
+		f.reconciler.Client = patchClient
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		if patchClient.waitFinished != nil {
+			<-patchClient.waitFinished
+		}
+		gomega.Expect(patchClient.sawPatch).To(gomega.BeTrue())
+		gomega.Expect(patchClient.pubFinishedBeforePatch).To(gomega.BeFalse(),
+			"publishGatewaySnapshot must NOT complete between final status check and Status().Patch")
+
+		// Part 2 (production missing-GatewayClass interleave before PATCH window):
+		// Re-converge on valid Gateway mode, switch to Direct, pause older Direct rejection
+		// at withGatewayStatusWriteLock's Tunnel read (before publishMu PATCH window), restore
+		// Gateway mode + delete GatewayClass + run newer production Reconcile advancing
+		// lastPublishedSeq with unchanged Gateway RV, then resume older pass -> 0 stale PATCHes.
+		gomega.Eventually(func() error {
+			var tun v1alpha1.CloudflareTunnel
+			if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+				return err
+			}
+			tun.Spec.Configuration.Mode = v1alpha1.CloudflareTunnelConfigurationModeGateway
+			tun.Spec.Configuration.Direct = nil
+			return f.direct.Update(f.ctx, &tun)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+		f.converge()
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		rvBeforeRace := liveGW.ResourceVersion
+
+		gomega.Eventually(func() error {
+			var dep appsv1.Deployment
+			if err := f.direct.Get(f.ctx, depKey, &dep); err != nil {
+				return err
+			}
+			zero := int32(0)
+			dep.Spec.Replicas = &zero
+			return f.direct.Update(f.ctx, &dep)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+		gomega.Eventually(func() error {
+			var tun v1alpha1.CloudflareTunnel
+			if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+				return err
+			}
+			tun.Spec.Configuration.Mode = v1alpha1.CloudflareTunnelConfigurationModeDirect
+			tun.Spec.Configuration.Direct = &v1alpha1.CloudflareTunnelDirectConfiguration{
+				Ingress: []v1alpha1.CloudflareTunnelIngressRule{{
+					Service: v1alpha1.CloudflareTunnelIngressService{
+						HTTPStatus: &v1alpha1.CloudflareTunnelHTTPStatusService{Code: 404},
+					},
+				}},
+			}
+			return f.direct.Update(f.ctx, &tun)
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+
+		racedMissingClass := false
+		baseReader := f.reconciler.APIReader
+		tunnelHook := &raceTunnelAPIReader{
+			Reader:    baseReader,
+			tunnelKey: f.tunnelKey,
+			onAfterThirdGet: func() {
+				if racedMissingClass {
+					return
+				}
+				racedMissingClass = true
+				f.reconciler.APIReader = baseReader
+				gomega.Eventually(func() error {
+					var tun v1alpha1.CloudflareTunnel
+					if err := f.direct.Get(f.ctx, f.tunnelKey, &tun); err != nil {
+						return err
+					}
+					tun.Spec.Configuration.Mode = v1alpha1.CloudflareTunnelConfigurationModeGateway
+					tun.Spec.Configuration.Direct = nil
+					return f.direct.Update(f.ctx, &tun)
+				}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+				var cls gatewayv1.GatewayClass
+				gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: string(liveGW.Spec.GatewayClassName)}, &cls)).To(gomega.Succeed())
+				gomega.Expect(f.direct.Delete(f.ctx, &cls)).To(gomega.Succeed())
+				gomega.Eventually(func() bool {
+					return apierrors.IsNotFound(f.direct.Get(f.ctx, types.NamespacedName{Name: string(liveGW.Spec.GatewayClassName)}, &cls))
+				}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+				_, newerErr := f.reconciler.Reconcile(f.ctx, f.request)
+				gomega.Expect(newerErr).NotTo(gomega.HaveOccurred())
+			},
+		}
+		f.reconciler.APIReader = tunnelHook
+		res2, err2 := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.APIReader = baseReader
+		gomega.Expect(err2).NotTo(gomega.HaveOccurred())
+		gomega.Expect(racedMissingClass).To(gomega.BeTrue())
+		gomega.Expect(res2.RequeueAfter).To(gomega.Equal(time.Duration(0)))
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		gomega.Expect(liveGW.ResourceVersion).To(gomega.Equal(rvBeforeRace),
+			"older Direct rejection must issue zero status PATCHes after newer missing-GatewayClass Reconcile advanced publication sequence")
+		prog2 := f.gatewayProgrammed()
+		gomega.Expect(prog2.Status).To(gomega.Equal(metav1.ConditionTrue))
+	})
+
+	ginkgo.It("Finding 4D-28C: live GatewayClassConfig deletion after admission read blocks xDS SetSnapshot and Cloudflare PUT", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		// Subcase A: delete GatewayClassConfig right after admission loadGatewayClassConfig read
+		// (when collectInputs starts listing Namespaces), then translate changed hostname.
+		f.setListenerHostname("edge-b.example.com")
+		var liveGW gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &liveGW)).To(gomega.Succeed())
+		var cls gatewayv1.GatewayClass
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: string(liveGW.Spec.GatewayClassName)}, &cls)).To(gomega.Succeed())
+		gomega.Expect(cls.Spec.ParametersRef).NotTo(gomega.BeNil())
+		cfgName := cls.Spec.ParametersRef.Name
+
+		snapRecorder := &recordingSnapshotPublisher{base: f.snapshots}
+		baseSnaps := f.reconciler.Snapshots
+		baseClient := f.reconciler.Client
+		deletedAfterAdmission := false
+		hook := &namespaceListRaceClient{
+			Client: baseClient,
+			onList: func() {
+				if deletedAfterAdmission {
+					return
+				}
+				deletedAfterAdmission = true
+				var cfgObj v1alpha1.GatewayClassConfig
+				if err := f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj); err == nil {
+					gomega.Expect(f.direct.Delete(f.ctx, &cfgObj)).To(gomega.Succeed())
+					gomega.Eventually(func() bool {
+						return apierrors.IsNotFound(f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj))
+					}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+				}
+			},
+		}
+		putsBeforeA := f.remote.updates
+		f.reconciler.Client = hook
+		f.reconciler.Snapshots = snapRecorder
+		resA, errA := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		f.reconciler.Snapshots = baseSnaps
+		gomega.Expect(errA).NotTo(gomega.HaveOccurred())
+		gomega.Expect(deletedAfterAdmission).To(gomega.BeTrue())
+		gomega.Expect(resA.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"GatewayClassConfig deleted after admission read must requeue cleanly without publishing")
+		gomega.Expect(snapRecorder.countFor(f.gatewayKey.String())).To(gomega.Equal(0),
+			"live GatewayClassConfig deletion must block xDS SetSnapshot")
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeA),
+			"live GatewayClassConfig deletion must block Cloudflare PUT")
+
+		// Recreate GatewayClassConfig, re-converge, and test Subcase B:
+		// delete GatewayClassConfig AFTER SetSnapshot, right when Applying demotion/tunnel read
+		// fires inside WithTunnelLock before UpdateTunnelConfiguration -> 0 Cloudflare PUTs.
+		recreatedCfg := &v1alpha1.GatewayClassConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: cfgName},
+			Spec:       clsParametersAccountSpec(f.ctx, f.direct, f.tunnelKey),
+		}
+		gomega.Expect(f.direct.Create(f.ctx, recreatedCfg)).To(gomega.Succeed())
+		f.converge()
+
+		f.setListenerHostname("edge-a.example.com")
+		putsBeforeB := f.remote.updates
+		deletedPrePUT := false
+		f.reconciler.Client = &tunnelApplyHookClient{
+			Client:     baseClient,
+			tunnelName: f.tunnelKey.Name,
+			failApply: func(statusMap map[string]any) error {
+				if deletedPrePUT || statusMap == nil {
+					return nil
+				}
+				if conditions, ok := statusMap["conditions"].([]any); ok {
+					for _, rawCond := range conditions {
+						if cond, ok := rawCond.(map[string]any); ok &&
+							cond["type"] == v1alpha1.CloudflareTunnelConditionConfigApplied &&
+							cond["reason"] == "Applying" {
+							deletedPrePUT = true
+							var cfgObj v1alpha1.GatewayClassConfig
+							if err := f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj); err == nil {
+								gomega.Expect(f.direct.Delete(f.ctx, &cfgObj)).To(gomega.Succeed())
+								gomega.Eventually(func() bool {
+									return apierrors.IsNotFound(f.direct.Get(f.ctx, types.NamespacedName{Name: cfgName}, &cfgObj))
+								}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+							}
+							return nil
+						}
+					}
+				}
+				return nil
+			},
+		}
+		resB, errB := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		gomega.Expect(errB).NotTo(gomega.HaveOccurred())
+		gomega.Expect(deletedPrePUT).To(gomega.BeTrue())
+		gomega.Expect(resB.RequeueAfter).To(gomega.Equal(time.Millisecond),
+			"GatewayClassConfig deleted before UpdateTunnelConfiguration must abort PUT and requeue 1ms")
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeB),
+			"live GatewayClassConfig deletion inside WithTunnelLock must emit 0 Cloudflare PUTs")
+	})
 })
 
 type laggingTunnelGetClient struct {
@@ -7019,13 +7352,15 @@ func (c *laggingTunnelGetClient) Get(ctx context.Context, key client.ObjectKey, 
 
 type raceTunnelAPIReader struct {
 	client.Reader
-	tunnelKey   types.NamespacedName
-	gets        int
-	onSecondGet func()
-	onThirdGet  func()
+	tunnelKey       types.NamespacedName
+	gets            int
+	onSecondGet     func()
+	onThirdGet      func()
+	onAfterThirdGet func()
 }
 
 func (r *raceTunnelAPIReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	runAfterThird := false
 	if key == r.tunnelKey {
 		r.gets++
 		if r.gets == 2 && r.onSecondGet != nil {
@@ -7034,8 +7369,15 @@ func (r *raceTunnelAPIReader) Get(ctx context.Context, key client.ObjectKey, obj
 		if r.gets == 3 && r.onThirdGet != nil {
 			r.onThirdGet()
 		}
+		if r.gets == 3 && r.onAfterThirdGet != nil {
+			runAfterThird = true
+		}
 	}
-	return r.Reader.Get(ctx, key, obj, opts...)
+	err := r.Reader.Get(ctx, key, obj, opts...)
+	if runAfterThird {
+		r.onAfterThirdGet()
+	}
+	return err
 }
 
 type xdsSecretRaceClient struct {
@@ -7142,6 +7484,63 @@ func (c *cachedGatewayClassNotFoundClient) Get(ctx context.Context, key client.O
 		return apierrors.NewNotFound(schema.GroupResource{Group: gatewayv1.GroupVersion.Group, Resource: "gatewayclasses"}, key.Name)
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+type statusPatchRaceClient struct {
+	client.Client
+	gatewayKey             types.NamespacedName
+	onGatewayPatch         func(waitFinished chan struct{})
+	sawPatch               bool
+	pubFinishedBeforePatch bool
+	waitFinished           chan struct{}
+}
+
+func (c *statusPatchRaceClient) Status() client.SubResourceWriter {
+	return &statusPatchRaceWriter{
+		SubResourceWriter: c.Client.Status(),
+		parent:            c,
+	}
+}
+
+type statusPatchRaceWriter struct {
+	client.SubResourceWriter
+	parent *statusPatchRaceClient
+}
+
+func (w *statusPatchRaceWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if gw, ok := obj.(*gatewayv1.Gateway); ok && client.ObjectKeyFromObject(gw) == w.parent.gatewayKey && !w.parent.sawPatch {
+		w.parent.sawPatch = true
+		if w.parent.onGatewayPatch != nil {
+			w.parent.waitFinished = make(chan struct{})
+			w.parent.onGatewayPatch(w.parent.waitFinished)
+			select {
+			case <-w.parent.waitFinished:
+				w.parent.pubFinishedBeforePatch = true
+			case <-time.After(75 * time.Millisecond):
+			}
+		}
+	}
+	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+}
+
+type namespaceListRaceClient struct {
+	client.Client
+	onList func()
+}
+
+func (c *namespaceListRaceClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*corev1.NamespaceList); ok && c.onList != nil {
+		c.onList()
+	}
+	return c.Client.List(ctx, list, opts...)
+}
+
+func clsParametersAccountSpec(ctx context.Context, direct client.Client, tunnelKey types.NamespacedName) v1alpha1.GatewayClassConfigSpec {
+	var tun v1alpha1.CloudflareTunnel
+	gomega.Expect(direct.Get(ctx, tunnelKey, &tun)).To(gomega.Succeed())
+	return v1alpha1.GatewayClassConfigSpec{
+		AccountRef: &corev1.LocalObjectReference{Name: tun.Spec.AccountRef.Name},
+	}
 }
 
 func configAppliedVersion(cv map[string]any) int64 {

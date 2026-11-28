@@ -758,6 +758,16 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 	tunnel *v1alpha1.CloudflareTunnel,
 	account *v1alpha1.CloudflareAccount,
 ) (cloudflareConfigResult, error) {
+	return r.reconcileCloudflaredConfigurationValidated(ctx, gateway, tunnel, account, nil)
+}
+
+func (r *GatewayReconciler) reconcileCloudflaredConfigurationValidated(
+	ctx context.Context,
+	gateway *ir.Gateway,
+	tunnel *v1alpha1.CloudflareTunnel,
+	account *v1alpha1.CloudflareAccount,
+	prePutGuard func() error,
+) (cloudflareConfigResult, error) {
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
 		return cloudflareConfigResult{}, errors.New("the Gateway reconciler cannot write a Direct-mode CloudflareTunnel")
 	}
@@ -820,6 +830,11 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 			remoteCreatedAt: tunnel.Status.ConfigVersion.CreatedAt,
 			requeue:         gate.Requeue,
 		}, nil
+	}
+	if prePutGuard != nil {
+		if guardErr := prePutGuard(); guardErr != nil {
+			return cloudflareConfigResult{}, guardErr
+		}
 	}
 	api, err := r.cloudflareClient(ctx, account)
 	if err != nil {
@@ -886,6 +901,11 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 		if err := r.clearCommittedLegacyCarveOutsVerified(ctx, gateway, tunnel); err != nil {
 			return err
 		}
+		if prePutGuard != nil {
+			if guardErr := prePutGuard(); guardErr != nil {
+				return guardErr
+			}
+		}
 		if err := r.demoteTunnelConfigApplied(ctx, gateway, tunnel, now, "Applying", fmt.Sprintf("Applying Cloudflare Tunnel configuration with desired hash %s", hash)); err != nil {
 			return err
 		}
@@ -895,6 +915,11 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 		}
 		if projErr := validateTunnelProjectionBaseline(tunnel, revalidated); projErr != nil {
 			return projErr
+		}
+		if prePutGuard != nil {
+			if guardErr := prePutGuard(); guardErr != nil {
+				return guardErr
+			}
 		}
 		r.Invalidator.Invalidate(configFreshnessKind, gateKey, "applying remote tunnel configuration")
 		updated, err := api.UpdateTunnelConfiguration(ctx, tunnel.Status.TunnelID, params)

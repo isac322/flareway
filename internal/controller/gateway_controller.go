@@ -343,6 +343,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{}, err
 	}
+	observedClass := gatewayClass.DeepCopy()
+	observedCfg := cfg.DeepCopy()
+	validateClassAndConfig := func() error {
+		return r.validateGatewayClassAndConfigLive(ctx, &gateway, observedClass, observedCfg)
+	}
 	if !cfg.Spec.ConformanceMode {
 		// Cloudflare mode never builds the listener Service. Remove a leftover
 		// before any readiness gate so Gateways still waiting on their tunnel
@@ -589,7 +594,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		var revocationRequeue time.Duration
 		if !compiled.ConformanceMode && tunnel != nil && block == nil {
 			var syncErr error
-			revocationRequeue, syncErr = r.syncRejectedGatewayTunnelRevocation(ctx, compiled, &gateway, tunnel, account, privateState)
+			revocationRequeue, syncErr = r.syncRejectedGatewayTunnelRevocationValidated(ctx, compiled, &gateway, tunnel, account, privateState, validateClassAndConfig)
 			if syncErr != nil {
 				if errors.Is(syncErr, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
@@ -636,7 +641,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 	if !compiled.ConformanceMode && block != nil {
-		if err := r.reportCloudflareUnprogrammed(ctx, req.NamespacedName, &gateway, cfg, routes, inputs.BackendTLSPolicies, &statuses, block.message, block.retractDataplane, reconcileSeq); err != nil {
+		if err := r.reportCloudflareUnprogrammed(ctx, req.NamespacedName, &gateway, cfg, routes, inputs.BackendTLSPolicies, &statuses, block, "", block.retractDataplane, reconcileSeq); err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
 			}
@@ -674,7 +679,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if !compiled.ConformanceMode && (tunnel == nil || account == nil || compiled.Cloudflare == nil) {
-		if err := r.reportCloudflareUnprogrammed(ctx, req.NamespacedName, &gateway, cfg, routes, inputs.BackendTLSPolicies, &statuses, "CloudflareTunnel and CloudflareAccount are required", true, reconcileSeq); err != nil {
+		if err := r.reportCloudflareUnprogrammed(ctx, req.NamespacedName, &gateway, cfg, routes, inputs.BackendTLSPolicies, &statuses, nil, "CloudflareTunnel and CloudflareAccount are required", true, reconcileSeq); err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
 			}
@@ -734,7 +739,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				if hasBlockedAccessDomain(compiled) {
 					publishedDeny := false
 					if denySnap, denyErr := snapshotBuilder(buildDenyOnlyGateway(compiled), cfg); denyErr == nil {
-						if setErr := r.publishGatewaySnapshot(ctx, req.NamespacedName, &gateway, compiled, translatedTunnel, denySnap, reconcileSeq); setErr == nil {
+						if setErr := r.publishGatewaySnapshotValidated(ctx, req.NamespacedName, &gateway, compiled, translatedTunnel, denySnap, reconcileSeq, validateClassAndConfig); setErr == nil {
 							publishedDeny = true
 						} else if errors.Is(setErr, errGatewayGenerationSuperseded) {
 							return ctrl.Result{}, nil
@@ -783,7 +788,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.ensureXDSClientCertificate(ctx, &gateway); err != nil {
 		return ctrl.Result{}, err
 	}
-	if setErr := r.publishGatewaySnapshot(ctx, req.NamespacedName, &gateway, compiled, translatedTunnel, snapshot, reconcileSeq); setErr != nil {
+	if setErr := r.publishGatewaySnapshotValidated(ctx, req.NamespacedName, &gateway, compiled, translatedTunnel, snapshot, reconcileSeq, validateClassAndConfig); setErr != nil {
 		if errors.Is(setErr, errGatewayGenerationSuperseded) {
 			return ctrl.Result{}, nil
 		}
@@ -883,7 +888,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			return ctrl.Result{}, err
 		}
-		cloudflareResult, err = r.reconcileCloudflaredConfiguration(ctx, compiled, tunnel, account)
+		cloudflareResult, err = r.reconcileCloudflaredConfigurationValidated(ctx, compiled, tunnel, account, validateClassAndConfig)
 		if err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
@@ -1507,6 +1512,50 @@ func (r *GatewayReconciler) validateGatewayClassConfigInvalid(ctx context.Contex
 	return nil
 }
 
+func (r *GatewayReconciler) validateGatewayClassAndConfigLive(
+	ctx context.Context,
+	gateway *gatewayv1.Gateway,
+	observedClass *gatewayv1.GatewayClass,
+	observedCfg *v1alpha1.GatewayClassConfig,
+) error {
+	if gateway == nil || observedClass == nil {
+		return nil
+	}
+	var liveClass gatewayv1.GatewayClass
+	className := string(gateway.Spec.GatewayClassName)
+	if err := r.directReader().Get(ctx, types.NamespacedName{Name: className}, &liveClass); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("%w: GatewayClass %s no longer exists", errTunnelProjectionMoved, className)
+		}
+		return err
+	}
+	if observedClass.UID != "" && liveClass.UID != "" && liveClass.UID != observedClass.UID {
+		return fmt.Errorf("%w: GatewayClass %s UID changed", errTunnelProjectionMoved, className)
+	}
+	if liveClass.Spec.ControllerName != gatewayapi.ControllerName {
+		return fmt.Errorf("%w: GatewayClass %s controllerName moved to %s", errTunnelProjectionMoved, className, liveClass.Spec.ControllerName)
+	}
+	if !reflect.DeepEqual(liveClass.Spec.ParametersRef, observedClass.Spec.ParametersRef) {
+		return fmt.Errorf("%w: GatewayClass %s parametersRef changed", errTunnelProjectionMoved, className)
+	}
+	liveCfg, cfgErr := r.loadGatewayClassConfigWithReader(ctx, r.directReader(), &liveClass)
+	if cfgErr != nil {
+		if isGatewayClassConfigInvalid(cfgErr) {
+			return fmt.Errorf("%w: %v", errTunnelProjectionMoved, cfgErr)
+		}
+		return cfgErr
+	}
+	if liveClass.Spec.ParametersRef != nil && observedCfg != nil {
+		if observedCfg.UID != "" && liveCfg.UID != "" && liveCfg.UID != observedCfg.UID {
+			return fmt.Errorf("%w: GatewayClassConfig %s UID changed", errTunnelProjectionMoved, liveCfg.Name)
+		}
+		if liveCfg.Generation != observedCfg.Generation || !reflect.DeepEqual(liveCfg.Spec, observedCfg.Spec) {
+			return fmt.Errorf("%w: GatewayClassConfig %s changed", errTunnelProjectionMoved, liveCfg.Name)
+		}
+	}
+	return nil
+}
+
 func defaultGatewayClassConfig() *v1alpha1.GatewayClassConfig {
 	replicas := int32(2)
 	concurrency := int32(1)
@@ -1997,6 +2046,29 @@ func (f *gatewayKeyFence) checkPublishedAuthorityLocked(live, observed *gatewayv
 	return nil
 }
 
+func (f *gatewayKeyFence) checkStatusAuthorityLocked(live *gatewayv1.Gateway, expectedUID types.UID, expectedGen int64, reconcileSeq uint64) error {
+	if expectedUID != "" {
+		if _, retired := f.retiredPublishedUIDs[expectedUID]; retired {
+			return fmt.Errorf("%w: Gateway UID %s was retired", errGatewayGenerationSuperseded, expectedUID)
+		}
+	}
+	if live != nil && live.UID != "" {
+		if _, retired := f.retiredPublishedUIDs[live.UID]; retired {
+			return fmt.Errorf("%w: Gateway %s/%s UID %s was retired", errGatewayGenerationSuperseded, live.Namespace, live.Name, live.UID)
+		}
+		if expectedUID != "" && f.lastPublishedUID != "" && f.lastPublishedUID != live.UID && expectedUID == f.lastPublishedUID {
+			return fmt.Errorf("%w: Gateway %s/%s UID %s superseded", errGatewayGenerationSuperseded, live.Namespace, live.Name, expectedUID)
+		}
+		if f.lastPublishedUID == live.UID && expectedGen > 0 && f.lastPublishedGen > expectedGen {
+			return fmt.Errorf("%w: Gateway %s/%s status generation %d behind published watermark %d", errGatewayGenerationSuperseded, live.Namespace, live.Name, expectedGen, f.lastPublishedGen)
+		}
+	}
+	if reconcileSeq > 0 && f.lastPublishedSeq > 0 && reconcileSeq < f.lastPublishedSeq {
+		return fmt.Errorf("%w: status sequence %d behind published watermark %d", errGatewayGenerationSuperseded, reconcileSeq, f.lastPublishedSeq)
+	}
+	return nil
+}
+
 func (f *gatewayKeyFence) recordPublishedLocked(live *gatewayv1.Gateway, reconcileSeq uint64) {
 	if live != nil && live.UID != "" {
 		if f.lastPublishedUID != "" && f.lastPublishedUID != live.UID {
@@ -2097,6 +2169,19 @@ func (r *GatewayReconciler) publishGatewaySnapshot(
 	snapshot *cachev3.Snapshot,
 	reconcileSeq uint64,
 ) error {
+	return r.publishGatewaySnapshotValidated(ctx, key, gateway, compiled, translatedTunnel, snapshot, reconcileSeq, nil)
+}
+
+func (r *GatewayReconciler) publishGatewaySnapshotValidated(
+	ctx context.Context,
+	key types.NamespacedName,
+	gateway *gatewayv1.Gateway,
+	compiled *ir.Gateway,
+	translatedTunnel *v1alpha1.CloudflareTunnel,
+	snapshot *cachev3.Snapshot,
+	reconcileSeq uint64,
+	prePublishGuard func() error,
+) error {
 	fence := r.gatewayFence(key)
 	fence.publishMu.Lock()
 	defer fence.publishMu.Unlock()
@@ -2115,6 +2200,11 @@ func (r *GatewayReconciler) publishGatewaySnapshot(
 		if !sameGatewayIdentity(gateway, &liveGateway) || !liveGateway.DeletionTimestamp.IsZero() ||
 			(gateway.Generation > 0 && liveGateway.Generation != gateway.Generation) {
 			return fmt.Errorf("%w: live Gateway %s moved before xDS publication", errGatewayGenerationSuperseded, key)
+		}
+	}
+	if prePublishGuard != nil {
+		if err := prePublishGuard(); err != nil {
+			return err
 		}
 	}
 
@@ -2388,13 +2478,14 @@ func (r *GatewayReconciler) gatewayDataplaneDrained(ctx context.Context, gateway
 	return true, nil
 }
 
-func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocation(
+func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocationValidated(
 	ctx context.Context,
 	compiled *ir.Gateway,
 	gateway *gatewayv1.Gateway,
 	tunnel *v1alpha1.CloudflareTunnel,
 	account *v1alpha1.CloudflareAccount,
 	privateState privatePrerequisiteResult,
+	prePutGuard func() error,
 ) (time.Duration, error) {
 	if !needsRejectedGatewayTunnelSync(compiled, tunnel, account) {
 		return 0, nil
@@ -2425,7 +2516,7 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocation(
 		if account == nil || compiled.Cloudflare == nil {
 			return programmedRequeue, nil
 		}
-		cloudflareResult, err := r.reconcileCloudflaredConfiguration(ctx, compiled, currentTunnel, account)
+		cloudflareResult, err := r.reconcileCloudflaredConfigurationValidated(ctx, compiled, currentTunnel, account, prePutGuard)
 		if err != nil {
 			return 0, err
 		}
@@ -2568,7 +2659,13 @@ func (r *GatewayReconciler) deploymentAvailable(ctx context.Context, gateway *ir
 	return false, nil
 }
 
-func (r *GatewayReconciler) validateGatewayTunnelUnprogrammed(ctx context.Context, liveGW *gatewayv1.Gateway, cfg *v1alpha1.GatewayClassConfig, checkRetract, requireRetract bool) error {
+func (r *GatewayReconciler) validateGatewayTunnelUnprogrammed(
+	ctx context.Context,
+	liveGW *gatewayv1.Gateway,
+	cfg *v1alpha1.GatewayClassConfig,
+	expectedBlock *tunnelProgrammingBlock,
+	checkRetract, requireRetract bool,
+) error {
 	if cfg == nil || cfg.Spec.ConformanceMode || liveGW == nil {
 		return nil
 	}
@@ -2583,7 +2680,7 @@ func (r *GatewayReconciler) validateGatewayTunnelUnprogrammed(ctx context.Contex
 	var liveTunnel v1alpha1.CloudflareTunnel
 	if err := r.directReader().Get(ctx, tunnelKey, &liveTunnel); err != nil {
 		if apierrors.IsNotFound(err) {
-			if checkRetract && !requireRetract {
+			if expectedBlock != nil || (checkRetract && !requireRetract) {
 				return fmt.Errorf("%w: CloudflareTunnel %s no longer exists", errTunnelProjectionMoved, tunnelKey)
 			}
 			return nil
@@ -2591,7 +2688,7 @@ func (r *GatewayReconciler) validateGatewayTunnelUnprogrammed(ctx context.Contex
 		return err
 	}
 	if tunnelConfigurationMode(&liveTunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
-		if checkRetract && !requireRetract {
+		if expectedBlock != nil || (checkRetract && !requireRetract) {
 			return fmt.Errorf("%w: CloudflareTunnel %s configuration mode moved to %s", errTunnelProjectionMoved, tunnelKey, liveTunnel.Spec.Configuration.Mode)
 		}
 		return nil
@@ -2601,11 +2698,19 @@ func (r *GatewayReconciler) validateGatewayTunnelUnprogrammed(ctx context.Contex
 		return err
 	}
 	liveBlock := gatewayTunnelProgrammingBlock(liveGW, &liveTunnel, selected, waitingForDrain)
-	if liveBlock != nil {
-		if checkRetract && liveBlock.retractDataplane != requireRetract {
-			return fmt.Errorf("%w: CloudflareTunnel %s dataplane retraction requirement changed (%v != %v)", errTunnelProjectionMoved, tunnelKey, liveBlock.retractDataplane, requireRetract)
+	if expectedBlock != nil {
+		if liveBlock == nil {
+			return fmt.Errorf("%w: CloudflareTunnel %s programming block cleared", errTunnelProjectionMoved, tunnelKey)
+		}
+		if liveBlock.retractDataplane != expectedBlock.retractDataplane ||
+			liveBlock.terminal != expectedBlock.terminal ||
+			liveBlock.message != expectedBlock.message {
+			return fmt.Errorf("%w: CloudflareTunnel %s programming block changed", errTunnelProjectionMoved, tunnelKey)
 		}
 		return nil
+	}
+	if liveBlock != nil {
+		return fmt.Errorf("%w: CloudflareTunnel %s now reports a programming block", errTunnelProjectionMoved, tunnelKey)
 	}
 	accountName := liveTunnel.Spec.AccountRef.Name
 	if accountName == "" {
@@ -2636,12 +2741,18 @@ func (r *GatewayReconciler) reportCloudflareUnprogrammed(
 	routes []gatewayv1.HTTPRoute,
 	policies []gatewayv1.BackendTLSPolicy,
 	statuses *gatewayapi.Statuses,
-	message string,
+	expectedBlock *tunnelProgrammingBlock,
+	fallbackMessage string,
 	retractDataplane bool,
 	reconcileSeq uint64,
 ) error {
+	message := fallbackMessage
+	if expectedBlock != nil {
+		message = expectedBlock.message
+		retractDataplane = expectedBlock.retractDataplane
+	}
 	validateUnprogrammed := func(liveGW *gatewayv1.Gateway) error {
-		return r.validateGatewayTunnelUnprogrammed(ctx, liveGW, cfg, true, retractDataplane)
+		return r.validateGatewayTunnelUnprogrammed(ctx, liveGW, cfg, expectedBlock, true, retractDataplane)
 	}
 	if clearErr := r.clearSnapshotForGatewayValidated(ctx, key, gateway, reconcileSeq, validateUnprogrammed); clearErr != nil {
 		return clearErr
@@ -3065,6 +3176,9 @@ func (r *GatewayReconciler) withGatewayStatusWriteLock(
 	statusGuard func(*gatewayv1.Gateway) error,
 	fn func() (types.UID, int64, error),
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fence := r.gatewayFence(key)
 	fence.statusWriteMu.Lock()
 	defer fence.statusWriteMu.Unlock()
@@ -3167,10 +3281,8 @@ func (r *GatewayReconciler) validateLiveGatewayForChildStatus(
 	if expectedGeneration > 0 && current.Generation != expectedGeneration {
 		return "", fmt.Errorf("%w: Gateway %s generation %d != %d", errGatewayGenerationSuperseded, gatewayKey, current.Generation, expectedGeneration)
 	}
-	if reconcileSeq > 0 {
-		if pubSeq := r.gatewayFence(gatewayKey).latestPublishedSeq.Load(); pubSeq > 0 && reconcileSeq < pubSeq {
-			return "", fmt.Errorf("%w: Gateway %s status sequence %d behind published watermark %d", errGatewayGenerationSuperseded, gatewayKey, reconcileSeq, pubSeq)
-		}
+	if err := r.gatewayFence(gatewayKey).checkStatusAuthorityLocked(&current, expectedUID, expectedGeneration, reconcileSeq); err != nil {
+		return "", err
 	}
 	if statusGuard != nil {
 		if err := statusGuard(&current); err != nil {
@@ -3202,7 +3314,17 @@ func (r *GatewayReconciler) patchGatewayStatusWithOptions(
 		if preserveGeneration > 0 || expectedGeneration > 0 || expectedUID != "" || reconcileSeq > 0 || statusGuard != nil {
 			reader = r.directReader()
 		}
+		fence := r.gatewayFence(key)
 		if retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			// Lock ordering invariant: statusWriteMu -> publishMu. Linearizing the
+			// final Gateway/authority/dependency validation with Status().Patch prevents
+			// a concurrent snapshot publication or withdrawal from advancing the
+			// watermark between validation and the optimistic API PATCH.
+			fence.publishMu.Lock()
+			defer fence.publishMu.Unlock()
 			var current gatewayv1.Gateway
 			if err := reader.Get(ctx, key, &current); err != nil {
 				if apierrors.IsNotFound(err) {
@@ -3223,10 +3345,8 @@ func (r *GatewayReconciler) patchGatewayStatusWithOptions(
 			if preserveGeneration > 0 && current.Generation > preserveGeneration {
 				return fmt.Errorf("%w: Gateway %s generation %d > %d", errGatewayGenerationSuperseded, key, current.Generation, preserveGeneration)
 			}
-			if reconcileSeq > 0 {
-				if pubSeq := r.gatewayFence(key).latestPublishedSeq.Load(); pubSeq > 0 && reconcileSeq < pubSeq {
-					return fmt.Errorf("%w: Gateway %s status sequence %d behind published watermark %d", errGatewayGenerationSuperseded, key, reconcileSeq, pubSeq)
-				}
+			if err := fence.checkStatusAuthorityLocked(&current, expectedUID, lockGen, reconcileSeq); err != nil {
+				return err
 			}
 			if statusGuard != nil {
 				if err := statusGuard(&current); err != nil {
@@ -3387,6 +3507,7 @@ func (r *GatewayReconciler) patchHTTPRouteStatusesForIdentity(
 ) error {
 	return r.withGatewayStatusWriteLock(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration, reconcileSeq, statusGuard, func() (types.UID, int64, error) {
 		var observedUID types.UID
+		fence := r.gatewayFence(gatewayKey)
 		for index := range routes {
 			route := &routes[index]
 			key := client.ObjectKeyFromObject(route)
@@ -3395,6 +3516,11 @@ func (r *GatewayReconciler) patchHTTPRouteStatusesForIdentity(
 				continue
 			}
 			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				fence.publishMu.Lock()
+				defer fence.publishMu.Unlock()
 				var current gatewayv1.HTTPRoute
 				if err := r.directReader().Get(ctx, key, &current); err != nil {
 					return client.IgnoreNotFound(err)
@@ -3471,6 +3597,7 @@ func (r *GatewayReconciler) patchBackendTLSPolicyStatusesForIdentity(
 ) error {
 	return r.withGatewayStatusWriteLock(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration, reconcileSeq, statusGuard, func() (types.UID, int64, error) {
 		var observedUID types.UID
+		fence := r.gatewayFence(gatewayKey)
 		for index := range policies {
 			policy := &policies[index]
 			key := client.ObjectKeyFromObject(policy)
@@ -3479,6 +3606,11 @@ func (r *GatewayReconciler) patchBackendTLSPolicyStatusesForIdentity(
 				continue
 			}
 			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				fence.publishMu.Lock()
+				defer fence.publishMu.Unlock()
 				var current gatewayv1.BackendTLSPolicy
 				if err := r.directReader().Get(ctx, key, &current); err != nil {
 					return client.IgnoreNotFound(err)

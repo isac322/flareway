@@ -112,16 +112,19 @@ connector scale-up, addresses, private routes, and further config writes.
 Config drift (both modes): the remote configuration is read under
 `WithTunnelLock`. If `desiredHash` matches the freshly compiled hash and the
 remote version equals `configVersion.desired`, no write happens (the Gateway
-freshness shortcut stays closed whenever `ConfigApplied=False` carries `Applying`
-or `RemoteError`). If the remote version differs from the recorded baseline
-(`applied`, else `desired`), the Direct writer records
-`Conflict=True`/`ConfigurationChanged`, whereas the Gateway writer records
+writer keeps that freshness shortcut closed whenever `ConfigApplied=False` carries
+`Applying` or `RemoteError`). When a write is needed, the Direct writer checks
+`configVersion.applied > 0 && remote.Version != configVersion.applied` to record
+`Conflict=True`/`ConfigurationChanged` and overwrites with the desired Direct
+configuration. The Gateway writer checks `remote.Version` against its recorded
+baseline (`applied`, else `desired`) to record
 `DriftDetected=True`/`OutOfBandChangeDetected` (and `ConfigApplied=False`/`DriftHold`
 when held by `DriftPolicyHold`), emits an `OutOfBandChange` warning Event,
-revalidates live `Gateway` and `CloudflareTunnel` baseline immediately before
+revalidates live `Gateway`, `GatewayClass` / `GatewayClassConfig`, and
+`CloudflareTunnel` baseline inside `WithTunnelLock` immediately before
 `UpdateTunnelConfiguration`, invalidates the freshness latch before mutating
-remote state, and overwrites with the desired config unless held. Never bump versions or clear the
-condition manually — fix the foreign writer.
+remote state, and overwrites with the desired config unless held. Never bump
+versions or clear the condition manually — fix the foreign writer.
 
 ## DNS lifecycle
 
