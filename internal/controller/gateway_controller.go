@@ -545,6 +545,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				}
 			}
 		}
+		if err := r.clearCommittedLegacyCarveOuts(ctx, compiled, tunnel); err != nil {
+			return ctrl.Result{}, err
+		}
 		cloudflareResult, err = r.reconcileCloudflaredConfiguration(ctx, compiled, tunnel, account)
 		if err != nil {
 			var compileErr *cloudflaredConfigCompileError

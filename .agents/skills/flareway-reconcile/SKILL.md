@@ -25,8 +25,12 @@ of the pipeline is stuck, in this order:
 2. **Read the Events.** Warning Events fire only on transitions into
    `Conflict`, `CleanupBlocked`, or `SecurityBlocked`. Their messages are
    sanitized; the condition message carries the detail.
-3. **Identify the owning writer.** `CloudflareTunnel` status is split between
-   two field managers. Check which half is stale before assuming a bug.
+3. **Identify the owning writer.** `CloudflareTunnel` status is split across
+   three SSA field managers (`flareway-tunnel-status` shared for all Flareway
+   conditions, `flareway-tunnel` for tunnel identity/data plus Direct-mode
+   `configVersion`, and `flareway-gateway` for Gateway-mode `configVersion`,
+   `hostnames`, `listeners`, and `legacyCarveOuts`). Check which manager's
+   fields are stale before assuming a bug.
 4. **Check the remote projection.** `status.tunnelId`, `status.configVersion`,
    `status.dnsRecords`, and `status.hostnames` are the controller's record of
    remote truth. Compare them against the desired state before touching spec.

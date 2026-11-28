@@ -842,6 +842,9 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 		// status.configVersion.desiredHash stays the hash of the last
 		// successful remote write until the checkpoint below records the
 		// provider-assigned version.
+		if err := r.clearCommittedLegacyCarveOuts(ctx, gateway, tunnel); err != nil {
+			return err
+		}
 		if err := r.demoteTunnelConfigApplied(ctx, gateway, tunnel, now, "Applying", fmt.Sprintf("Applying Cloudflare Tunnel configuration with desired hash %s", hash)); err != nil {
 			return err
 		}
@@ -889,12 +892,26 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 	return result, nil
 }
 
+func (r *GatewayReconciler) clearCommittedLegacyCarveOuts(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) error {
+	if (gateway != nil && gateway.ConformanceMode) || !gatewayapi.TunnelPromotionCommitted(tunnel) || len(tunnel.Status.LegacyCarveOuts) == 0 {
+		return nil
+	}
+	if err := r.patchTunnelGatewayData(ctx, gateway, tunnel, tunnel.Status.ConfigVersion, tunnel.Status.Hostnames, tunnel.Status.Listeners, nil); err != nil {
+		return err
+	}
+	tunnel.Status.LegacyCarveOuts = nil
+	return nil
+}
+
 // remoteConfigFailure records ConfigApplied=False before returning a remote
 // path error so a quiet True never masks a real failure. The demotion is
 // best-effort: a commit failure is reported alongside the original error, and
 // a writer-guard rejection (ownership lost mid-pass) leaves the original
 // error authoritative.
 func (r *GatewayReconciler) remoteConfigFailure(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel, now time.Time, cause error) error {
+	if clearErr := r.clearCommittedLegacyCarveOuts(ctx, gateway, tunnel); clearErr != nil {
+		return fmt.Errorf("%w (clearing committed LegacyCarveOuts before demotion also failed: %v)", cause, clearErr)
+	}
 	if demoteErr := r.demoteTunnelConfigApplied(ctx, gateway, tunnel, now, "RemoteError", "Cloudflare Tunnel remote operation failed; see controller logs"); demoteErr != nil {
 		return fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", cause, demoteErr)
 	}

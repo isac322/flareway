@@ -39,12 +39,16 @@ Conditions are built with `internal/gatewayapi/status`:
   moves only when `Status` flips, and stale-generation updates are ignored.
 - `ConditionTrue`/`ConditionFalse`/`ConditionUnknown` gate downstream logic.
 
-Status is patched with server-side apply under a dedicated field manager
-(`flareway-tunnel`, `flareway-gateway`), never `Update` on the whole object.
+Status is patched with server-side apply under three dedicated field managers
+(`flareway-tunnel-status` shared by both reconcilers for all Flareway
+conditions, `flareway-tunnel` for Tunnel data + Direct-mode `configVersion`, and
+`flareway-gateway` for Gateway-mode `configVersion`, `hostnames`, `listeners`,
+and `legacyCarveOuts`), never `Update` on the whole object.
 `patchOwnedStatus` converts the owned status struct to unstructured, deletes
-fields owned by the other writer, normalizes empty lists to `[]` (teardown
-needs explicit empties; `null` fails the non-nullable schema), and applies
-with `ForceOwnership`.
+fields owned by `flareway-gateway` and `flareway-tunnel-status` (including the
+entire `configVersion` key in Gateway mode), normalizes empty lists to `[]`
+(teardown needs explicit empties; `null` fails the non-nullable schema), and
+applies with `ForceOwnership`.
 
 ## CloudflareTunnel status split
 

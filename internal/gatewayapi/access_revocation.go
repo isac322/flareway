@@ -450,7 +450,9 @@ func buildPublicPortSpec(in Inputs, reserved map[int32]struct{}) *ir.PublicPortS
 	return spec
 }
 
-func tunnelPromotionCommitted(tunnel *v1alpha1.CloudflareTunnel) bool {
+// TunnelPromotionCommitted reports whether the latest desired Tunnel
+// configuration has been durably applied and committed (ConfigApplied=True).
+func TunnelPromotionCommitted(tunnel *v1alpha1.CloudflareTunnel) bool {
 	if tunnel == nil || tunnel.Status.DeletedAt != nil {
 		return false
 	}
@@ -465,7 +467,7 @@ func newPublicEnvoyPorts(in Inputs, reserved map[int32]struct{}, conformance boo
 	var legacyCarveOuts []v1alpha1.CloudflareTunnelLegacyCarveOutStatus
 	if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.DeletedAt == nil {
 		persisted = in.CloudflareTunnel.Status.Listeners
-		if !tunnelPromotionCommitted(in.CloudflareTunnel) {
+		if !TunnelPromotionCommitted(in.CloudflareTunnel) {
 			legacyCarveOuts = in.CloudflareTunnel.Status.LegacyCarveOuts
 		}
 	}
@@ -749,7 +751,7 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 		pd   string
 		port int32
 	}
-	if !tunnelPromotionCommitted(in.CloudflareTunnel) && len(in.CloudflareTunnel.Status.LegacyCarveOuts) > 0 {
+	if !TunnelPromotionCommitted(in.CloudflareTunnel) && len(in.CloudflareTunnel.Status.LegacyCarveOuts) > 0 {
 		matchedDurable := false
 		durableCandidates := make([]candidateMatch, 0, 1)
 		durableSeen := make(map[candidateMatch]struct{}, 1)

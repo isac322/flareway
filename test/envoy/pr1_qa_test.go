@@ -1472,15 +1472,15 @@ func TestEnvoyPublicWildcardLegacyCarveOutShadowTransition(t *testing.T) {
 		}
 		req, _ := http.NewRequest(http.MethodGet, addr18080+"/health", nil)
 		req.Host = "app.example.com"
-		return doEnvoyRequest(req)
+		return doFreshEnvoyRequest(req)
 	}, http.StatusForbidden); err != nil {
 		t.Fatalf("post-ACK 18080 app.example.com /health must return 403 Forbidden: %v\n%s", err, containerLogs(containerName))
 	}
 
-	if status, _, err := doEnvoyRequest(reqHealthNew); err != nil || status != http.StatusOK {
+	if status, _, err := doFreshEnvoyRequest(reqHealthNew); err != nil || status != http.StatusOK {
 		t.Fatalf("post-ACK newPubPort (%d) app.example.com /health = (%d, %v), want 200", newPubPort, status, err)
 	}
-	if status, _, err := doEnvoyRequest(reqOther18080); err != nil || status != http.StatusOK {
+	if status, _, err := doFreshEnvoyRequest(reqOther18080); err != nil || status != http.StatusOK {
 		t.Fatalf("post-ACK 18080 other.example.com / = (%d, %v), want 200", status, err)
 	}
 
@@ -1778,7 +1778,7 @@ func TestEnvoyPublicWildcardLegacyCarveOutWithNewSiblingSpecListener(t *testing.
 		}
 		req, _ := http.NewRequest(http.MethodGet, addr18080+"/health", nil)
 		req.Host = "app.example.com"
-		return doEnvoyRequest(req)
+		return doFreshEnvoyRequest(req)
 	}, http.StatusOK); err != nil {
 		t.Fatalf("post-PUT Reconcile 2 (connector still v1) 18080 app.example.com /health must remain 200 OK: %v\n%s", err, containerLogs(containerName))
 	}
@@ -1787,7 +1787,7 @@ func TestEnvoyPublicWildcardLegacyCarveOutWithNewSiblingSpecListener(t *testing.
 		time.Sleep(100 * time.Millisecond)
 		req, _ := http.NewRequest(http.MethodGet, addr18080+"/health", nil)
 		req.Host = "app.example.com"
-		if status, body, err := doEnvoyRequest(req); err != nil || status != http.StatusOK {
+		if status, body, err := doFreshEnvoyRequest(req); err != nil || status != http.StatusOK {
 			t.Fatalf("post-PUT Reconcile 2 settled 18080 app.example.com /health = (%d, %q, %v), want 200", status, body, err)
 		}
 	}
@@ -1819,7 +1819,7 @@ func TestEnvoyPublicWildcardLegacyCarveOutWithNewSiblingSpecListener(t *testing.
 		}
 		req, _ := http.NewRequest(http.MethodGet, addr18080+"/health", nil)
 		req.Host = "app.example.com"
-		return doEnvoyRequest(req)
+		return doFreshEnvoyRequest(req)
 	}, http.StatusForbidden); err != nil {
 		t.Fatalf("post-ACK 18080 app.example.com /health must return 403 Forbidden: %v\n%s", err, containerLogs(containerName))
 	}
@@ -1834,4 +1834,20 @@ func TestEnvoyPublicWildcardLegacyCarveOutWithNewSiblingSpecListener(t *testing.
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for xds server shutdown")
 	}
+}
+
+func doFreshEnvoyRequest(request *http.Request) (int, string, error) {
+	transport := &http.Transport{DisableKeepAlives: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, "", err
+	}
+	defer func() { _ = response.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+	if err != nil {
+		return response.StatusCode, "", err
+	}
+	return response.StatusCode, string(body), nil
 }

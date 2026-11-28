@@ -162,7 +162,7 @@ func translate(in Inputs, holds *accessRevocationHolds) (*ir.Gateway, Statuses) 
 	var persistedLegacyCarveOuts []v1alpha1.CloudflareTunnelLegacyCarveOutStatus
 	if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.DeletedAt == nil {
 		persistedListeners = in.CloudflareTunnel.Status.Listeners
-		if !tunnelPromotionCommitted(in.CloudflareTunnel) {
+		if !TunnelPromotionCommitted(in.CloudflareTunnel) {
 			persistedLegacyCarveOuts = in.CloudflareTunnel.Status.LegacyCarveOuts
 		}
 	}

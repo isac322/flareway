@@ -5381,6 +5381,124 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(hasListener).To(gomega.BeFalse())
 		gomega.Expect(hasHealth).To(gomega.BeFalse())
 	})
+
+	ginkgo.It("Finding 4D-15: interrupted Step C clears committed LegacyCarveOuts before later RemoteError demotion so shadow route never revives", func() {
+		f, tunnel, inspectPort18080 := setupWildcardLegacyUpgrade(false)
+		ns := f.gatewayKey.Namespace
+
+		assertPreEnvoyACKShadowHold(f)
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+
+		// Converge active Pod to v2, then reject Step C (the post-promotion data apply
+		// clearing LegacyCarveOuts after ConfigApplied=True commits).
+		f.prober.version = 2
+		failStepCClear := true
+		sawStepCReject := false
+		baseClient := f.reconciler.Client
+		f.reconciler.Client = &tunnelApplyHookClient{
+			Client:     baseClient,
+			tunnelName: tunnel.Name,
+			failApply: func(statusMap map[string]any) error {
+				if !failStepCClear {
+					return nil
+				}
+				cv, hasCV := statusMap["configVersion"].(map[string]any)
+				lco, hasLCO := statusMap["legacyCarveOuts"].([]any)
+				if hasCV && configAppliedVersion(cv) == 2 && hasLCO && len(lco) == 0 {
+					failStepCClear = false
+					sawStepCReject = true
+					return fmt.Errorf("simulated Step C legacyCarveOuts clear failure")
+				}
+				return nil
+			},
+		}
+
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		gomega.Expect(err.Error()).To(gomega.ContainSubstring("simulated Step C legacyCarveOuts clear failure"))
+		gomega.Expect(sawStepCReject).To(gomega.BeTrue())
+		f.reconciler.Client = baseClient
+
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		cfgCond := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgCond).NotTo(gomega.BeNil())
+		gomega.Expect(cfgCond.Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(tunnel.Status.ConfigVersion.Applied).To(gomega.Equal(int64(2)))
+		gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.HaveLen(1))
+
+		// Inject a terminating Running Pod and trigger a transient Cloudflare GET error
+		// (GetTunnelConfiguration) in the next reconcile. Committed LegacyCarveOuts must
+		// clear BEFORE RemoteError demotes ConfigApplied away from True.
+		termPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "dataplane-stepc-term",
+				Namespace:  ns,
+				Finalizers: []string{"test.flareway.bhyoo.com/terminating"},
+				Labels: map[string]string{
+					dataplane.GatewayLabelKey:         dataplane.GatewayLabelValueForKey(ns, f.gatewayKey.Name),
+					dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(f.gatewayKey.Name),
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "envoy", Image: "envoyproxy/envoy:v1.32.0"}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, termPod)).To(gomega.Succeed())
+		termPod.Status.Phase = corev1.PodRunning
+		gomega.Expect(f.direct.Status().Update(f.ctx, termPod)).To(gomega.Succeed())
+		gomega.Expect(f.direct.Delete(f.ctx, termPod)).To(gomega.Succeed())
+
+		f.clock = f.clock.Add(f.reconciler.Freshness.TTL(freshness.GradeTraffic) + time.Second)
+		f.remote.getConfigErr = fmt.Errorf("simulated Cloudflare GET error")
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		gomega.Expect(err.Error()).To(gomega.ContainSubstring("simulated Cloudflare GET error"))
+
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		cfgCond = meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgCond.Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(cfgCond.Reason).To(gomega.Equal("RemoteError"))
+		gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.BeEmpty(), "committed LegacyCarveOuts must be cleared before RemoteError demotion")
+
+		// Recover GetTunnelConfiguration while terminating Pod remains: recovered snapshot
+		// MUST NEVER restore /health on 18080, LegacyCarveOuts stays empty, and ConfigApplied
+		// is False/Pending awaiting xDS ACK (no shadow revival), with 1 total PUT.
+		f.remote.getConfigErr = nil
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+		hasHealth, has403 := inspectPort18080()
+		gomega.Expect(hasHealth).To(gomega.BeFalse(), "recovered snapshot must NEVER revive legacy /health on 18080")
+		gomega.Expect(has403).To(gomega.BeTrue())
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.BeEmpty())
+		cfgCond = meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgCond.Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(cfgCond.Reason).To(gomega.Equal("Pending"))
+
+		// ACK new xDS snapshot and finish Pod drain -> clean promotion with 1 total PUT.
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		gomega.Expect(f.direct.Get(f.ctx, client.ObjectKeyFromObject(termPod), termPod)).To(gomega.Succeed())
+		termPod.Finalizers = nil
+		gomega.Expect(f.direct.Update(f.ctx, termPod)).To(gomega.Succeed())
+		gomega.Eventually(func() bool {
+			return apierrors.IsNotFound(f.direct.Get(f.ctx, client.ObjectKeyFromObject(termPod), &corev1.Pod{}))
+		}, 10*time.Second, 50*time.Millisecond).Should(gomega.BeTrue())
+
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(1))
+		hasHealth, has403 = inspectPort18080()
+		gomega.Expect(hasHealth).To(gomega.BeFalse())
+		gomega.Expect(has403).To(gomega.BeTrue())
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		gomega.Expect(tunnel.Status.LegacyCarveOuts).To(gomega.BeEmpty())
+		cfgCond = meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgCond.Status).To(gomega.Equal(metav1.ConditionTrue))
+	})
 })
 
 func configAppliedVersion(cv map[string]any) int64 {
