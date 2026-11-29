@@ -943,6 +943,76 @@ func TestQA1B10_ExplicitNarrowerRouteOverlappingRejectedClaimFailsClosed(t *test
 	}
 }
 
+func TestQA1B11_InjectAccessDeniedRoutesPreservesGatewayAPIHostnamePrecedence(t *testing.T) {
+	in := accessInputs(true)
+	in.Gateway.Spec.Listeners = []gatewayv1.Listener{{
+		Name: "http", Hostname: new(gatewayv1.Hostname("app.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+	}}
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"app.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"app.example.com"}
+	in.Services = []corev1.Service{
+		service("default", "backend-exact", 8080, nil),
+		service("default", "backend-wild", 8080, nil),
+	}
+
+	exactRoute := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "exact-route", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("admin", "/admin", "backend-exact"),
+				namedRouteRule("health", "/admin/health", "backend-exact"),
+				namedRouteRule("open", "/open", "backend-exact"),
+			},
+		},
+	}
+	exactRoute.Spec.Rules[0].BackendRefs[0].Name = "backend-exact"
+	exactRoute.Spec.Rules[1].BackendRefs[0].Name = "backend-exact"
+	exactRoute.Spec.Rules[2].BackendRefs[0].Name = "backend-exact"
+
+	wildRoute := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "wild-route", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Hostnames:       []gatewayv1.Hostname{"*.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("special", "/open/special", "backend-wild"),
+			},
+		},
+	}
+	wildRoute.Spec.Rules[0].BackendRefs[0].Name = "backend-wild"
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{exactRoute, wildRoute}
+	// Waiting-AUD AccessApplication targeting exact host /admin.
+	in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("admin-app", "HTTPRoute", "exact-route", "admin")}
+
+	gateway, _ := Translate(in)
+	vh := findEnvoyPublicRouteConfig(t, gateway, "app.example.com")
+	var healthIdx, denyAdminIdx, exactOpenIdx, wildSpecialIdx = -1, -1, -1, -1
+	for i, r := range vh.GetRoutes() {
+		switch {
+		case r.GetMatch().GetPathSeparatedPrefix() == "/admin/health" && r.GetRoute() != nil:
+			healthIdx = i
+		case r.GetMatch().GetPathSeparatedPrefix() == "/admin" && r.GetDirectResponse().GetStatus() == 403:
+			denyAdminIdx = i
+		case r.GetMatch().GetPathSeparatedPrefix() == "/open" && r.GetRoute() != nil:
+			exactOpenIdx = i
+		case r.GetMatch().GetPathSeparatedPrefix() == "/open/special" && r.GetRoute() != nil:
+			wildSpecialIdx = i
+		}
+	}
+	if healthIdx < 0 || denyAdminIdx < 0 || exactOpenIdx < 0 || wildSpecialIdx < 0 {
+		t.Fatalf("missing expected routes in Envoy vhost: health=%d denyAdmin=%d exactOpen=%d wildSpecial=%d routes=%#v",
+			healthIdx, denyAdminIdx, exactOpenIdx, wildSpecialIdx, vh.GetRoutes())
+	}
+	if healthIdx > denyAdminIdx || denyAdminIdx > exactOpenIdx {
+		t.Fatalf("expected /admin/health (%d) < /admin 403 (%d) < exact /open (%d)", healthIdx, denyAdminIdx, exactOpenIdx)
+	}
+	if exactOpenIdx > wildSpecialIdx {
+		t.Fatalf("wildcard longer path /open/special (%d) jumped ahead of exact-host /open (%d)!", wildSpecialIdx, exactOpenIdx)
+	}
+}
+
 func TestQA1E1_PrivateUnprotectedGrantUsesPrivateExposure(t *testing.T) {
 	buildPrivateIR := func(allowPrivateUnprotected, allowPublicUnprotected bool) (*ir.Gateway, Statuses) {
 		in := accessInputs(false)

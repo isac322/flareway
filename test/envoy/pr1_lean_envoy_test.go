@@ -588,3 +588,154 @@ func mustTestTLSSecretData(t *testing.T) map[string][]byte {
 		corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
 	}
 }
+
+func TestEnvoyQA1B_WildcardLongerPathDoesNotBeatExactHostWhenAccessDeniedInjected(t *testing.T) {
+	startTagServer := func(tag string) int {
+		ln, err := net.Listen("tcp", "0.0.0.0:0")
+		if err != nil {
+			t.Fatalf("listen %s: %v", tag, err)
+		}
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tag + ":" + r.URL.Path))
+			}),
+		}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		})
+		return ln.Addr().(*net.TCPAddr).Port
+	}
+	exactOriginPort := startTagServer("exact")
+	wildOriginPort := startTagServer("wild")
+
+	pathType := gatewayv1.PathMatchPathPrefix
+	port := gatewayv1.PortNumber(8080)
+	adminPath, healthPath, openPath, specialPath := "/admin", "/admin/health", "/open", "/open/special"
+	adminRule, healthRule, openRule := gatewayv1.SectionName("admin"), gatewayv1.SectionName("health"), gatewayv1.SectionName("open")
+
+	in := wildcardAccessInputs(nil, types.NamespacedName{Namespace: "demo", Name: "wait-admin"})
+	in.Gateway.Spec.Listeners = []gatewayv1.Listener{{
+		Name: "web", Hostname: new(gatewayv1.Hostname("app.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+	}}
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"app.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"app.example.com"}
+	in.Services = []corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Name: "backend-exact", Namespace: "demo"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "backend-wild", Namespace: "demo"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}}},
+	}
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "exact-app", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+				Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{
+					{
+						Name:        &adminRule,
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &adminPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend-exact", Port: &port}}}},
+					},
+					{
+						Name:        &healthRule,
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &healthPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend-exact", Port: &port}}}},
+					},
+					{
+						Name:        &openRule,
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &openPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend-exact", Port: &port}}}},
+					},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "wild-app", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+				Hostnames:       []gatewayv1.Hostname{"*.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &specialPath}}},
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend-wild", Port: &port}}}},
+				}},
+			},
+		},
+	}
+	in.AccessApplications = []v1alpha1.AccessApplication{{
+		ObjectMeta: metav1.ObjectMeta{Name: "wait-admin", Namespace: "demo", UID: types.UID("wait-admin-uid"), CreationTimestamp: metav1.NewTime(time.Unix(10, 0))},
+		Spec: v1alpha1.AccessApplicationSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "account"},
+			Type:       v1alpha1.AccessApplicationTypeSelfHosted,
+			SelfHosted: &v1alpha1.AccessSelfHostedApplicationSpec{},
+			TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+				LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "exact-app"},
+				SectionName:                &adminRule,
+			}},
+			OriginJWT: v1alpha1.AccessOriginJWTSpec{Mode: v1alpha1.AccessOriginJWTModeRequired},
+		},
+	}}
+	in.AUDSecrets = nil
+
+	gateway, _ := gatewayapi.Translate(in)
+	snapshot, err := translator.Build(gateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build failed: %v", err)
+	}
+	bootstrap, err := staticBootstrap(snapshot)
+	if err != nil {
+		t.Fatalf("staticBootstrap: %v", err)
+	}
+	for _, listener := range bootstrap.StaticResources.Listeners {
+		listener.GetAddress().GetSocketAddress().Address = "0.0.0.0"
+	}
+	for _, cluster := range bootstrap.StaticResources.Clusters {
+		if strings.Contains(cluster.Name, "backend-wild") {
+			setClusterEndpoint(cluster, "host.docker.internal", wildOriginPort)
+		} else {
+			setClusterEndpoint(cluster, "host.docker.internal", exactOriginPort)
+		}
+	}
+
+	var pubPort int
+	for _, d := range gateway.Domains {
+		if d.Guard == ir.GuardUnprotected && len(d.VirtualHosts) > 0 && d.VirtualHosts[0].Hostname == "app.example.com" {
+			pubPort = int(d.EnvoyPort)
+			break
+		}
+	}
+	if pubPort == 0 {
+		t.Fatalf("missing unprotected Envoy port for app.example.com: %#v", gateway.Domains)
+	}
+
+	envoy := startEnvoy(t, writeBootstrap(t, bootstrap), pubPort)
+	reqPath := func(path string) (int, string, error) {
+		req, err := http.NewRequest(http.MethodGet, envoy.listenerURLs[pubPort]+path, nil)
+		if err != nil {
+			return 0, "", err
+		}
+		req.Host = "app.example.com"
+		return doEnvoyRequest(req)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if err := waitForHTTP(ctx, 250*time.Millisecond, func() (int, string, error) {
+		return reqPath("/admin/health")
+	}, http.StatusOK); err != nil {
+		t.Fatalf("Envoy did not become ready: %v\n%s", err, containerLogs(envoy.name))
+	}
+
+	if st, body, err := reqPath("/open/special"); err != nil || st != http.StatusOK || body != "exact:/open/special" {
+		t.Fatalf("app.example.com /open/special = %d %q err=%v, want 200 exact:/open/special", st, body, err)
+	}
+	if st, body, err := reqPath("/admin/health"); err != nil || st != http.StatusOK || body != "exact:/admin/health" {
+		t.Fatalf("app.example.com /admin/health = %d %q err=%v, want 200 exact:/admin/health", st, body, err)
+	}
+	for _, blocked := range []string{"/admin", "/admin/../admin/secret", "/admin//secret"} {
+		if st, body, err := reqPath(blocked); err != nil || st != http.StatusForbidden {
+			t.Fatalf("app.example.com %s = %d %q err=%v, want 403", blocked, st, body, err)
+		}
+	}
+}

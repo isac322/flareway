@@ -1048,25 +1048,35 @@ func injectAccessDeniedRoutes(publicDomain *ir.ProtectionDomain, blockedMatches 
 			AccessDenied: true,
 		})
 	}
-	routes := append(slices.Clone(publicDomain.VirtualHosts[0].Routes), denied...)
-	slices.SortStableFunc(routes, func(a, b ir.Route) int {
+	slices.SortStableFunc(denied, func(a, b ir.Route) int {
 		aLen, aRank := a.Match.Specificity()
 		bLen, bRank := b.Match.Specificity()
 		if aLen != bLen {
 			return bLen - aLen
 		}
-		if aRank != bRank {
-			return bRank - aRank
-		}
-		if a.AccessDenied != b.AccessDenied {
-			if a.AccessDenied {
-				return -1
-			}
-			return 1
-		}
-		return 0
+		return bRank - aRank
 	})
-	publicDomain.VirtualHosts[0].Routes = routes
+	// Preserve existing Gateway API route precedence (hostname > path > header/method/timestamp)
+	// while merging each denied route immediately ahead of the first existing route
+	// that is no more specific than it.
+	existing := publicDomain.VirtualHosts[0].Routes
+	merged := make([]ir.Route, 0, len(existing)+len(denied))
+	di := 0
+	for _, route := range existing {
+		rLen, rRank := route.Match.Specificity()
+		for di < len(denied) {
+			dLen, dRank := denied[di].Match.Specificity()
+			if dLen > rLen || (dLen == rLen && dRank >= rRank) {
+				merged = append(merged, denied[di])
+				di++
+				continue
+			}
+			break
+		}
+		merged = append(merged, route)
+	}
+	merged = append(merged, denied[di:]...)
+	publicDomain.VirtualHosts[0].Routes = merged
 }
 
 // accessHostSuffix distinguishes one application's per-host protection
