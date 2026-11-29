@@ -635,3 +635,216 @@ func TestQA2D_1_ExternalDNSPublicHostTunnelOpensFreshnessGate(t *testing.T) {
 		t.Fatal("tunnelConvergedForGate returned true when DNSReady ObservedGeneration was stale")
 	}
 }
+
+// QA-2C-2 (Direct Tunnel): When CloudflareAccount becomes unready or missing,
+// the Direct Tunnel demotes and must immediately forget its cached freshness
+// verification so restoring the account recovers cleanly.
+func TestQA2C_2_CloudflareTunnelAccountUnreadyInvalidatesFreshness(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: "0123456789abcdef0123456789abcdef",
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
+				Name: "cloudflare-token", Namespace: "apps", Key: "token",
+			}},
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "apps"}},
+				Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{Conditions: []metav1.Condition{
+			{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 1},
+		}},
+	}
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "direct", Namespace: "apps", UID: "tunnel-uid", Generation: 1,
+			Finalizers: []string{v1alpha1.CloudflareTunnelFinalizer},
+		},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: account.Name},
+			Tunnel:           v1alpha1.CloudflareTunnelRemoteSpec{Name: "direct"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			DNS:              v1alpha1.CloudflareTunnelDNSConfig{Mode: v1alpha1.DNSModeExternal},
+			Configuration: v1alpha1.CloudflareTunnelConfiguration{
+				Mode: v1alpha1.CloudflareTunnelConfigurationModeDirect,
+				Direct: &v1alpha1.CloudflareTunnelDirectConfiguration{Ingress: []v1alpha1.CloudflareTunnelIngressRule{{
+					Service: v1alpha1.CloudflareTunnelIngressService{HTTPStatus: &v1alpha1.CloudflareTunnelHTTPStatusService{Code: 404}},
+				}}},
+			},
+		},
+	}
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.CloudflareTunnel{}, &v1alpha1.CloudflareAccount{}).
+		WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-id")}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"tenant": "apps"}}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cloudflare-token", Namespace: "apps"}, Data: map[string][]byte{"token": []byte("api-token")}},
+			account, tunnel,
+		).
+		Build()
+	remote := newFakeTunnelCloudflareFactory()
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	latch := freshness.NewLatch()
+	reconciler := &CloudflareTunnelReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		NewCloudflareClient: remote.Client,
+		Now:                 func() time.Time { return now },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         latch,
+	}
+	key := client.ObjectKeyFromObject(tunnel)
+
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("converge: %v", err)
+	}
+	var converged v1alpha1.CloudflareTunnel
+	if err := kube.Get(ctx, key, &converged); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := latch.VerifiedAt("CloudflareTunnel", key, converged.Status.ConfigVersion.DesiredHash); !ok {
+		t.Fatal("converged tunnel did not record VerifiedAt")
+	}
+
+	// Demote CloudflareAccount -> tunnel demotes and must forget cached verification.
+	var storedAccount v1alpha1.CloudflareAccount
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(account), &storedAccount); err != nil {
+		t.Fatal(err)
+	}
+	meta.SetStatusCondition(&storedAccount.Status.Conditions, metav1.Condition{
+		Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse,
+		Reason: "InvalidCredentials", ObservedGeneration: storedAccount.Generation,
+	})
+	if err := kube.Status().Update(ctx, &storedAccount); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(5 * time.Second)
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("unready account reconcile: %v", err)
+	}
+	if _, ok := latch.VerifiedAt("CloudflareTunnel", key, converged.Status.ConfigVersion.DesiredHash); ok {
+		t.Fatal("QA-2C-2 FAIL: unready CloudflareAccount demotion kept cached VerifiedAt in latch")
+	}
+
+	// Restore CloudflareAccount -> tunnel must recover immediately.
+	meta.SetStatusCondition(&storedAccount.Status.Conditions, metav1.Condition{
+		Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue,
+		Reason: "Valid", ObservedGeneration: storedAccount.Generation,
+	})
+	if err := kube.Status().Update(ctx, &storedAccount); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	before := len(remote.Calls())
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("restore account reconcile: %v", err)
+	}
+	if !slices.Contains(remote.Calls()[before:], "GetTunnel") {
+		t.Fatalf("restored account did not re-read remote tunnel: %v", remote.Calls()[before:])
+	}
+	if err := kube.Get(ctx, key, &converged); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.IsStatusConditionTrue(converged.Status.Conditions, v1alpha1.CloudflareTunnelConditionReady) {
+		t.Fatalf("tunnel did not recover Ready=True: %+v", converged.Status.Conditions)
+	}
+}
+
+// QA-2C-1 (Gateway CloudflareTunnelConfig): When ConfigApplied is present and
+// either non-True (False/Unknown) or from an older tunnel generation, the
+// CloudflareTunnelConfig gate must stay closed.
+func TestQA2C_1_GatewayConfigGateBlocksDemotedOrStaleConfigApplied(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	const accountID = "0123456789abcdef0123456789abcdef"
+	gateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "apps", UID: "gateway-uid", Generation: 1},
+		Spec: gatewayv1.GatewaySpec{Infrastructure: &gatewayv1.GatewayInfrastructure{ParametersRef: &gatewayv1.LocalParametersReference{
+			Group: v1alpha1.Group, Kind: "CloudflareTunnel", Name: "shared",
+		}}},
+	}
+	compiled := &ir.Gateway{
+		Key:        client.ObjectKeyFromObject(gateway),
+		UID:        gateway.UID,
+		Cloudflare: &ir.Cloudflare{AccountID: accountID, TunnelID: "remote-id"},
+		Listeners:  []ir.Listener{{Name: "http", Hostname: "edge.example.com", Exposure: ir.ExposurePublic}},
+		Domains: []ir.ProtectionDomain{{
+			Name: "http", ListenerName: "http", EnvoyPort: 18080, Guard: ir.GuardUnprotected,
+			VirtualHosts: []ir.VirtualHost{{Hostname: "edge.example.com"}},
+		}},
+	}
+	_, hash, err := cloudflaredconfig.Compile(compiled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	appliedAt := metav1.NewTime(now.Add(-10 * time.Second))
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account"},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: accountID,
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
+				Name: "cloudflare-token", Namespace: "apps", Key: "token",
+			}},
+		},
+	}
+
+	runWithCondition := func(t *testing.T, cond metav1.Condition) []string {
+		t.Helper()
+		tunnel := &v1alpha1.CloudflareTunnel{
+			ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "apps", UID: "tunnel-uid", Generation: 2},
+			Spec:       v1alpha1.CloudflareTunnelSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}, ManagementPolicy: v1alpha1.ManagementPolicyManaged},
+			Status: v1alpha1.CloudflareTunnelStatus{
+				TunnelID: "remote-id", AccountID: accountID, OwnershipVerified: true,
+				ConnectorTokenSecretRef: &corev1.LocalObjectReference{Name: "tunnel-token"},
+				GatewayRef:              &corev1.LocalObjectReference{Name: gateway.Name}, GatewayUID: gateway.UID,
+				ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{
+					Desired: 5, DesiredHash: hash, Applied: 5, Remote: 5, AppliedAt: &appliedAt,
+				},
+				Conditions: []metav1.Condition{cond},
+			},
+		}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&gatewayv1.Gateway{}, &v1alpha1.CloudflareTunnel{}).
+			WithObjects(
+				gateway, tunnel, account,
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cloudflare-token", Namespace: "apps"}, Data: map[string][]byte{"token": []byte("tok")}},
+			).Build()
+		remote := &tunnelFreshnessGatewayAPI{accountID: accountID, remoteVersion: 5}
+		reconciler := &GatewayReconciler{
+			Client: kube, APIReader: kube, Scheme: scheme,
+			CloudflareFactory: gatewayCloudflareFactory{api: remote},
+			Now:               func() time.Time { return now },
+			Freshness:         freshness.DefaultPolicy(),
+			Invalidator:       freshness.NewLatch(),
+		}
+		if _, err := reconciler.reconcileCloudflaredConfiguration(ctx, compiled, tunnel, account); err != nil {
+			t.Fatalf("reconcileCloudflaredConfiguration: %v", err)
+		}
+		return remote.calls
+	}
+
+	if calls := runWithCondition(t, metav1.Condition{
+		Type: v1alpha1.CloudflareTunnelConditionConfigApplied, Status: metav1.ConditionUnknown,
+		Reason: "Pending", ObservedGeneration: 2,
+	}); len(calls) == 0 {
+		t.Fatal("QA-2C-1 FAIL: Gateway config gate opened while ConfigApplied=Unknown")
+	}
+	if calls := runWithCondition(t, metav1.Condition{
+		Type: v1alpha1.CloudflareTunnelConditionConfigApplied, Status: metav1.ConditionTrue,
+		Reason: "Applied", ObservedGeneration: 1,
+	}); len(calls) == 0 {
+		t.Fatal("QA-2C-1 FAIL: Gateway config gate opened with stale ConfigApplied.ObservedGeneration=1 on Generation=2")
+	}
+	if calls := runWithCondition(t, metav1.Condition{
+		Type: v1alpha1.CloudflareTunnelConditionConfigApplied, Status: metav1.ConditionTrue,
+		Reason: "Applied", ObservedGeneration: 2,
+	}); len(calls) != 0 {
+		t.Fatalf("converged Gateway config gate did not open: calls=%v", calls)
+	}
+}

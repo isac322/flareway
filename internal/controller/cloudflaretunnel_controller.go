@@ -305,6 +305,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 
 	var account v1alpha1.CloudflareAccount
 	if err := r.Get(ctx, types.NamespacedName{Name: tunnel.Spec.AccountRef.Name}, &account); err != nil {
+		forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
 		message := fmt.Sprintf("CloudflareAccount %q was not found", tunnel.Spec.AccountRef.Name)
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("get CloudflareAccount: %w", err)
@@ -327,6 +328,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 
 	namespace := &corev1.Namespace{}
 	if err := r.Get(ctx, types.NamespacedName{Name: tunnel.Namespace}, namespace); err != nil {
+		forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
 		return ctrl.Result{}, fmt.Errorf("get Tunnel namespace: %w", err)
 	}
 	// The namespace grant gates everything else: a denied tenant is told it
@@ -383,6 +385,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	if tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
 		clusterID, err = r.clusterID(ctx)
 		if err != nil {
+			forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
 			return ctrl.Result{}, err
 		}
 	}
@@ -2728,6 +2731,13 @@ type tunnelStatusClear struct {
 // conditions transaction carries non-authored Flareway entries verbatim from
 // the live object and derives Ready inside the same document.
 func (r *CloudflareTunnelReconciler) patchOwnedStatus(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel, status v1alpha1.CloudflareTunnelStatus, clearIntent tunnelStatusClear) error {
+	for _, condition := range status.Conditions {
+		_, isInput := tunnelReadyInputConditions[condition.Type]
+		if (isInput || condition.Type == v1alpha1.CloudflareTunnelConditionReady) && condition.Status != metav1.ConditionTrue {
+			forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
+			break
+		}
+	}
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeDirect {
 		for _, condition := range status.Conditions {
 			if condition.Type == v1alpha1.CloudflareTunnelConditionConfigApplied {

@@ -706,7 +706,8 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 	now := r.gatewayNow()
 	gateKey := client.ObjectKeyFromObject(tunnel)
 	appliedHash := tunnel.Status.ConfigVersion.DesiredHash
-	if configApplied := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied); configApplied != nil && configApplied.Status == metav1.ConditionFalse {
+	if configApplied := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied); configApplied != nil &&
+		(configApplied.Status != metav1.ConditionTrue || (configApplied.ObservedGeneration > 0 && configApplied.ObservedGeneration != tunnel.Generation)) {
 		appliedHash = ""
 	}
 	gate := evaluateGateWithHash(
