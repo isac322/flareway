@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -357,6 +358,53 @@ func TestQA1B2_PrivateHTTPSDistinctHostsKeepWorking(t *testing.T) {
 	}
 	if _, err := translator.Build(gateway, nil); err != nil {
 		t.Fatalf("translator.Build failed for distinct-host Private HTTPS: %v", err)
+	}
+}
+
+func TestQA1B3_PrivateHTTPSRejectedPerPathFailsClosedWithUnprotectedGrant(t *testing.T) {
+	in := privateWildcardInputs(t)
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com", "api.example.com", "open.example.com"}
+
+	apiRoute := privateWildcardRoute("api-route", "admin", "api.example.com")
+	apiRoute.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("https"))
+	openRoute := privateWildcardRoute("open-route", "open", "open.example.com")
+	openRoute.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("https"))
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{apiRoute, openRoute}
+
+	key := types.NamespacedName{Namespace: "default", Name: "api-path"}
+	app := accessApplicationTargeting(key.Name, "HTTPRoute", "api-route", "")
+	app.Spec.PathScope = &v1alpha1.AccessTargetPath{Type: gatewayv1.PathMatchPathPrefix, Value: "/admin"}
+	in.AccessApplications = []v1alpha1.AccessApplication{app}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{key: {AUD: "aud-api", ApplicationID: "id-api", Ready: true}}
+
+	gateway, statuses := Translate(in)
+	if compiled := statuses.AccessApplications[key]; compiled.Accepted {
+		t.Fatalf("expected per-path PathScope on Private HTTPS to be rejected: %#v", compiled)
+	}
+
+	snapshot, err := translator.Build(gateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build failed: %v", err)
+	}
+	var apiVHost, openVHost *routev3.VirtualHost
+	for _, resource := range snapshot.GetResources(resourcev3.RouteType) {
+		routeConfig := resource.(*routev3.RouteConfiguration)
+		for _, vhost := range routeConfig.VirtualHosts {
+			for _, domain := range vhost.Domains {
+				switch domain {
+				case "api.example.com":
+					apiVHost = vhost
+				case "open.example.com":
+					openVHost = vhost
+				}
+			}
+		}
+	}
+	if apiVHost == nil || len(apiVHost.Routes) == 0 || apiVHost.Routes[0].GetDirectResponse().GetStatus() != 403 {
+		t.Fatalf("api.example.com failed open instead of blocking 403 (G3): %#v", apiVHost)
+	}
+	if openVHost == nil || len(openVHost.Routes) == 0 || openVHost.Routes[0].GetRoute() == nil {
+		t.Fatalf("untargeted sibling open.example.com did not stay forwarding: %#v", openVHost)
 	}
 }
 

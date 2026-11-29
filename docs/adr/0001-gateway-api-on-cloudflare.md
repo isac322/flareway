@@ -61,8 +61,9 @@ Traffic follows one of two paths:
   private hostname and receives a synthetic IP. The edge resolves the hostname
   through the tunnel's virtual DNS service. `cloudflared` forwards that query
   to the Pod-local CoreDNS sidecar (`TUNNEL_DNS_RESOLVER_ADDRS=127.0.0.1:53`,
-  `internal/dataplane/deployment.go:240`), which answers `127.0.0.1`.
-  The edge then sends the L4 flow to `127.0.0.1:<listener port>`,
+  `internal/dataplane/deployment.go:240`), which answers `127.0.0.1` by default
+  (or `{$POD_IP}` for listeners recorded with Pod IP fallback).
+  The edge then sends the L4 flow to that listener's resolved address and port,
   `cloudflared` dials it, and Envoy terminates TLS on the port the Gateway
   listener declares and applies the same compiled routes.
 

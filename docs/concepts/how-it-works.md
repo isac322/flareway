@@ -29,7 +29,8 @@ listeners:
 - `cloudflared` opens outbound QUIC or HTTP/2 connections to Cloudflare's edge.
 - Envoy receives decrypted requests from `cloudflared` over loopback and
   applies the routing rules the controller streams to it.
-- The CoreDNS sidecar answers private hostnames with `127.0.0.1`, so WARP
+- The CoreDNS sidecar answers each private listener hostname with `127.0.0.1`
+  (or `{$POD_IP}` for listeners recorded with `PodIPFallback`), so WARP
   traffic also passes through Envoy.
 
 <picture>

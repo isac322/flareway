@@ -293,6 +293,35 @@ func TestQA1D1_PrivateDNSMixedPodIPAndLoopbackBindings(t *testing.T) {
 	}
 }
 
+func TestQA1D2_PrivateDNSWildcardPodIPDoesNotOverrideExactLoopback(t *testing.T) {
+	gw := testGateway(false)
+	gw.Listeners = []ir.Listener{
+		{Name: "pod-wild", Hostname: "*.internal.example", Port: 443, EnvoyPort: 443, Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingPodIP},
+		{Name: "loop-exact", Hostname: "admin.internal.example", Port: 8443, EnvoyPort: 8443, Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback},
+	}
+	corefile := BuildPrivateDNSConfigMap(gw).Data["Corefile"]
+
+	// Because CoreDNS executes `template` before `hosts` regardless of Corefile order,
+	// an exact loopback override must appear in a `template IN A` block BEFORE the
+	// overlapping PodIP wildcard `template IN A` block.
+	exactMatch := `match "^admin[.]internal[.]example[.]?$"`
+	exactAnswer := `answer "{{ .Name }} 30 IN A 127.0.0.1"`
+	wildMatch := `match "^[^.]+[.]internal[.]example[.]?$"`
+	wildAnswer := `answer "{{ .Name }} 30 IN A {$POD_IP}"`
+
+	exactIdx := strings.Index(corefile, exactMatch)
+	wildIdx := strings.Index(corefile, wildMatch)
+	if exactIdx < 0 || wildIdx < 0 || exactIdx >= wildIdx {
+		t.Fatalf("exact template override must appear before wildcard template:\n%s", corefile)
+	}
+	if !strings.Contains(corefile[exactIdx:wildIdx], exactAnswer) {
+		t.Fatalf("exact template override missing loopback answer:\n%s", corefile)
+	}
+	if !strings.Contains(corefile[wildIdx:], wildAnswer) {
+		t.Fatalf("wildcard template missing PodIP answer:\n%s", corefile)
+	}
+}
+
 func TestQA1REG5_PrivateDNSHomogeneousBindingsPreserved(t *testing.T) {
 	for _, binding := range []string{ir.ListenerBindingLoopback, ir.ListenerBindingPodIP} {
 		wantAddr := "127.0.0.1"

@@ -112,7 +112,8 @@ type AccessApplicationCompilation struct {
 	// compilation.
 	HasResolvedTargets bool
 
-	claims []accessClaim
+	claims              []accessClaim
+	blockedPrivateHosts []privateHostKey
 }
 
 // AccessTargetLoss identifies the platform object whose loss permanently
@@ -479,10 +480,14 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 		return strings.Compare(left.Namespace+"/"+left.Name, right.Namespace+"/"+right.Name)
 	})
 	acceptedClaims := make(map[string][]accessClaim)
+	blockedPrivateHosts := make(map[privateHostKey]struct{})
 	for index := range applications {
 		application := &applications[index]
 		key := types.NamespacedName{Namespace: application.Namespace, Name: application.Name}
 		compiled := compileAccessApplicationAgainstIR(in, gateway, application)
+		for _, blocked := range compiled.blockedPrivateHosts {
+			blockedPrivateHosts[blocked] = struct{}{}
+		}
 		if compiled.NoTargetsResolved && targetAttachmentRejected(in, gateway, statuses, application) {
 			compiled.NoTargetsResolved = false
 		}
@@ -538,7 +543,7 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 
 	for _, domain := range original {
 		for _, virtualHost := range domain.VirtualHosts {
-			partitionAccessVirtualHost(in, gateway, statuses, domain, virtualHost, publicPorts, dropped, remaining, droppedOnListener, remainingByListener)
+			partitionAccessVirtualHost(in, gateway, statuses, domain, virtualHost, publicPorts, blockedPrivateHosts, dropped, remaining, droppedOnListener, remainingByListener)
 		}
 	}
 	disambiguateDerivedDomainNames(gateway, statuses)
@@ -620,6 +625,7 @@ func partitionAccessVirtualHost(
 	base ir.ProtectionDomain,
 	host ir.VirtualHost,
 	publicPorts *publicEnvoyPorts,
+	blockedPrivateHosts map[privateHostKey]struct{},
 	dropped map[types.NamespacedName][]string,
 	remaining map[types.NamespacedName]int,
 	droppedOnListener map[string]map[types.NamespacedName]struct{},
@@ -685,6 +691,28 @@ func partitionAccessVirtualHost(
 	isPrivate := listener != nil && listener.Exposure == ir.ExposurePrivate
 
 	if len(claimed) == 0 && len(wholeHost) == 0 {
+		if isPrivate && isPrivateHTTPSListener(gateway, base.ListenerName) {
+			hostKey := privateHostKey{
+				listener: base.ListenerName,
+				hostname: strings.ToLower(strings.TrimSuffix(host.Hostname, ".")),
+			}
+			if _, blocked := blockedPrivateHosts[hostKey]; blocked {
+				// Fail closed (G3): never fall back to GuardUnprotected when an
+				// unsupported per-path AccessApplication targeted this host.
+				blockedDomain := base
+				blockedDomain.Name = base.Name + "-blocked-" + accessHostSuffix("blocked", host.Hostname)
+				blockedDomain.EnvoyPort = listener.Port
+				blockedDomain.Protected = true
+				blockedDomain.Access = nil
+				blockedDomain.AccessApplication = ""
+				blockedDomain.Guard = ir.GuardBlocked
+				blockedDomain.BlockReason = ir.BlockReasonAccessNotReady
+				blockedDomain.StripAccessHeaders = false
+				blockedDomain.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-blocked", Hostname: host.Hostname}}
+				gateway.Domains = append(gateway.Domains, blockedDomain)
+				return
+			}
+		}
 		base.StripAccessHeaders = base.Guard == ir.GuardUnprotected
 		if base.StripAccessHeaders {
 			routes := slices.Clone(host.Routes)
@@ -932,6 +960,7 @@ func validatePrivateHTTPSAccessClaims(gateway *ir.Gateway, claims []accessClaim,
 		}
 		if scoped {
 			failure := accessFailure("Invalid", fmt.Sprintf("Private HTTPS listener %q does not support per-path Access (pathScope) on hostname %s; use separate hostnames", claim.listener, claim.hostname))
+			failure.blockedPrivateHosts = privateHostKeysFromClaims(gateway, claims)
 			return &failure
 		}
 		key := privateHostKey{listener: claim.listener, hostname: claim.hostname}
@@ -948,10 +977,31 @@ func validatePrivateHTTPSAccessClaims(gateway *ir.Gateway, claims []accessClaim,
 	for key, routes := range claimedRoutes {
 		if !wholeHostCovered[key] || len(routes) < totalRoutes[key] {
 			failure := accessFailure("Invalid", fmt.Sprintf("Private HTTPS listener %q does not support per-path Access on hostname %s; use separate hostnames", key.listener, key.hostname))
+			failure.blockedPrivateHosts = privateHostKeysFromClaims(gateway, claims)
 			return &failure
 		}
 	}
 	return nil
+}
+
+func privateHostKeysFromClaims(gateway *ir.Gateway, claims []accessClaim) []privateHostKey {
+	seen := make(map[privateHostKey]struct{}, len(claims))
+	out := make([]privateHostKey, 0, len(claims))
+	for _, claim := range claims {
+		if !isPrivateHTTPSListener(gateway, claim.listener) || claim.hostname == "" {
+			continue
+		}
+		key := privateHostKey{
+			listener: claim.listener,
+			hostname: strings.ToLower(strings.TrimSuffix(claim.hostname, ".")),
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	return out
 }
 
 func accessApplicationReady(in Inputs, applicationKey types.NamespacedName) bool {
