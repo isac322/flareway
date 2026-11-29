@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -186,6 +187,7 @@ func cleanupDevicePostureIntegrationFixture(namespaceName, accountName string) {
 
 type fakeDevicePostureIntegrationCloudflare struct {
 	flarecloudflare.AccessAPI
+	mu           sync.Mutex
 	integrations map[string]flarecloudflare.DevicePostureIntegration
 	creates      int
 	updates      int
@@ -194,6 +196,8 @@ type fakeDevicePostureIntegrationCloudflare struct {
 }
 
 func (f *fakeDevicePostureIntegrationCloudflare) CreateDevicePostureIntegration(_ context.Context, input flarecloudflare.DevicePostureIntegrationInput) (flarecloudflare.DevicePostureIntegration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.creates++
 	f.lastInput = input
 	integration := fakeDevicePostureIntegration(fmt.Sprintf("integration-%d", f.creates), input)
@@ -202,6 +206,8 @@ func (f *fakeDevicePostureIntegrationCloudflare) CreateDevicePostureIntegration(
 }
 
 func (f *fakeDevicePostureIntegrationCloudflare) UpdateDevicePostureIntegration(_ context.Context, id string, input flarecloudflare.DevicePostureIntegrationInput) (flarecloudflare.DevicePostureIntegration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.updates++
 	f.lastInput = input
 	integration := fakeDevicePostureIntegration(id, input)
@@ -210,6 +216,8 @@ func (f *fakeDevicePostureIntegrationCloudflare) UpdateDevicePostureIntegration(
 }
 
 func (f *fakeDevicePostureIntegrationCloudflare) GetDevicePostureIntegration(_ context.Context, id string) (flarecloudflare.DevicePostureIntegration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	integration, ok := f.integrations[id]
 	if !ok {
 		return integration, fmt.Errorf("device posture integration %q not found", id)
@@ -218,6 +226,8 @@ func (f *fakeDevicePostureIntegrationCloudflare) GetDevicePostureIntegration(_ c
 }
 
 func (f *fakeDevicePostureIntegrationCloudflare) ListDevicePostureIntegrations(context.Context) ([]flarecloudflare.DevicePostureIntegration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	integrations := make([]flarecloudflare.DevicePostureIntegration, 0, len(f.integrations))
 	for _, integration := range f.integrations {
 		integrations = append(integrations, integration)
@@ -226,6 +236,8 @@ func (f *fakeDevicePostureIntegrationCloudflare) ListDevicePostureIntegrations(c
 }
 
 func (f *fakeDevicePostureIntegrationCloudflare) DeleteDevicePostureIntegration(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	delete(f.integrations, id)
 	f.deletes = append(f.deletes, id)
 	return nil
