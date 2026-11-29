@@ -549,8 +549,20 @@ func TestQA1B5_MixedPrivateAndPublicRejectedAccessFailsClosedOnBoth(t *testing.T
 	if pubBlocked == nil || pubBlocked.Guard != ir.GuardBlocked {
 		t.Fatalf("pub.example.com targeted rule failed open instead of blocking (G3): pubBlocked=%#v pubOpen=%#v", pubBlocked, pubOpen)
 	}
-	if pubOpen == nil || len(pubOpen.VirtualHosts[0].Routes) != 1 || pubOpen.VirtualHosts[0].Routes[0].Source.RuleName != "open" {
+	if pubOpen == nil {
 		t.Fatalf("pub.example.com unclaimed /open rule did not keep forwarding: %#v", pubOpen)
+	}
+	var hasOpenRoute, hasDeniedAdmin bool
+	for _, r := range pubOpen.VirtualHosts[0].Routes {
+		if r.Source.RuleName == "open" && !r.AccessDenied {
+			hasOpenRoute = true
+		}
+		if r.AccessDenied && r.Match.Value == "/admin" {
+			hasDeniedAdmin = true
+		}
+	}
+	if !hasOpenRoute || !hasDeniedAdmin {
+		t.Fatalf("pub.example.com public domain expected /open forwarding and /admin AccessDenied: %#v", pubOpen.VirtualHosts[0].Routes)
 	}
 	if otherOpen == nil || otherOpen.Guard != ir.GuardUnprotected || len(otherOpen.VirtualHosts[0].Routes) != 1 {
 		t.Fatalf("unrelated other.example.com was disrupted: %#v", otherOpen)
@@ -705,12 +717,229 @@ func TestQA1B7_RejectedPathScopeDoesNotBlockDisjointSiblingRuleOnSameHTTPRoute(t
 		len(pubBlocked.IngressPaths) != 1 || pubBlocked.IngressPaths[0].Value != "/admin" {
 		t.Fatalf("pub.example.com /admin was not blocked fail-closed: %#v", pubBlocked)
 	}
-	if pubOpen == nil || !pubOpen.StripAccessHeaders || len(pubOpen.VirtualHosts) != 1 ||
-		len(pubOpen.VirtualHosts[0].Routes) != 1 || pubOpen.VirtualHosts[0].Routes[0].Source.RuleName != "open" {
+	if pubOpen == nil || !pubOpen.StripAccessHeaders || len(pubOpen.VirtualHosts) != 1 {
 		t.Fatalf("disjoint /open rule on same HTTPRoute was wrongly blocked instead of forwarding: %#v", pubOpen)
+	}
+	var hasOpenRoute, hasDeniedAdmin bool
+	for _, r := range pubOpen.VirtualHosts[0].Routes {
+		if r.Source.RuleName == "open" && !r.AccessDenied {
+			hasOpenRoute = true
+		}
+		if r.AccessDenied && r.Match.Value == "/admin" {
+			hasDeniedAdmin = true
+		}
+	}
+	if !hasOpenRoute || !hasDeniedAdmin {
+		t.Fatalf("disjoint /open rule expected forwarding + /admin AccessDenied: %#v", pubOpen.VirtualHosts[0].Routes)
 	}
 	if _, err := translator.Build(gateway, nil); err != nil {
 		t.Fatalf("translator.Build failed: %v", err)
+	}
+}
+
+func findEnvoyPublicRouteConfig(t *testing.T, gateway *ir.Gateway, host string) *routev3.VirtualHost {
+	t.Helper()
+	snapshot, err := translator.Build(gateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build failed: %v", err)
+	}
+	var routeName string
+	for _, d := range gateway.Domains {
+		if d.Guard == ir.GuardUnprotected && len(d.VirtualHosts) > 0 && d.VirtualHosts[0].Hostname == host {
+			routeName = d.Name
+			break
+		}
+	}
+	if routeName == "" {
+		t.Fatalf("missing GuardUnprotected domain for %s: %#v", host, gateway.Domains)
+	}
+	for _, res := range snapshot.GetResources(resourcev3.RouteType) {
+		rc, ok := res.(*routev3.RouteConfiguration)
+		if !ok || rc.GetName() != routeName {
+			continue
+		}
+		for _, vh := range rc.GetVirtualHosts() {
+			for _, dom := range vh.GetDomains() {
+				if dom == host {
+					return vh
+				}
+			}
+		}
+	}
+	t.Fatalf("missing Envoy VirtualHost %q for %s", routeName, host)
+	return nil
+}
+
+func TestQA1B8_EnvoyPublicVirtualHostBlocksPendingAUDPathAndPreservesCarveOut(t *testing.T) {
+	in := accessInputs(true)
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Hostnames:       []gatewayv1.Hostname{"api.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("admin", "/admin", "backend"),
+				namedRouteRule("health", "/admin/health", "backend"),
+				namedRouteRule("open", "/open", "backend"),
+			},
+		},
+	}}
+	// Accepted AccessApplication protecting /admin without AUD secret yet (waiting-AUD -> GuardBlocked).
+	in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("admin-app", "HTTPRoute", "app", "admin")}
+
+	gateway, statuses := Translate(in)
+	key := types.NamespacedName{Namespace: "default", Name: "admin-app"}
+	if !statuses.AccessApplications[key].Accepted {
+		t.Fatalf("expected admin-app to be accepted: %#v", statuses.AccessApplications[key])
+	}
+
+	vh := findEnvoyPublicRouteConfig(t, gateway, "api.example.com")
+	var healthIdx, denyIdx, openIdx = -1, -1, -1
+	for i, r := range vh.GetRoutes() {
+		if r.GetMatch().GetPathSeparatedPrefix() == "/admin/health" && r.GetRoute() != nil {
+			healthIdx = i
+		}
+		if r.GetMatch().GetPathSeparatedPrefix() == "/admin" && r.GetDirectResponse().GetStatus() == 403 {
+			denyIdx = i
+		}
+		if r.GetMatch().GetPathSeparatedPrefix() == "/open" && r.GetRoute() != nil {
+			openIdx = i
+		}
+	}
+	if healthIdx < 0 || denyIdx < 0 || openIdx < 0 || healthIdx > denyIdx {
+		t.Fatalf("expected /admin/health (200) before /admin (403) and /open (200) in Envoy public vhost, got healthIdx=%d denyIdx=%d openIdx=%d routes=%#v",
+			healthIdx, denyIdx, openIdx, vh.GetRoutes())
+	}
+}
+
+func TestQA1B9_BroadPublicRootWithNarrowerRejectedAccessKeepsOpenAndBlocksAdminInCloudflaredAndEnvoy(t *testing.T) {
+	in := privateWildcardInputs(t)
+	in.CloudflareTunnel.Status = v1alpha1.CloudflareTunnelStatus{
+		TunnelID:                "11111111-1111-1111-1111-111111111111",
+		OwnershipVerified:       true,
+		ConnectorTokenSecretRef: &corev1.LocalObjectReference{Name: "flareway-tunnel-edge"},
+		GatewayRef:              &corev1.LocalObjectReference{Name: in.Gateway.Name},
+		GatewayUID:              in.Gateway.UID,
+	}
+	in.Gateway.Spec.Listeners = append(in.Gateway.Spec.Listeners,
+		gatewayv1.Listener{Name: "public", Hostname: new(gatewayv1.Hostname("pub.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+	)
+	in.CloudflareAccount.Spec.Grants[0].Exposures = []v1alpha1.Exposure{v1alpha1.ExposurePrivate, v1alpha1.ExposurePublic}
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com", "pub.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com", "priv.example.com", "pub.example.com"}
+
+	privRoute := privateWildcardRoute("priv-route", "priv", "priv.example.com")
+	privRoute.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("https"))
+	pubRoute := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "pub-route", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("public"))}}},
+			Hostnames:       []gatewayv1.Hostname{"pub.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("root", "/", "backend"),
+			},
+		},
+	}
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{privRoute, pubRoute}
+
+	// Gateway-wide target with PathScope /admin fails on Private HTTPS, leaving broad "/" route
+	// strictly containing /admin on pub.example.com.
+	key := types.NamespacedName{Namespace: "default", Name: "mixed-app"}
+	app := accessApplicationTargeting(key.Name, "Gateway", "gateway", "")
+	app.Spec.TargetRefs[0].SectionName = nil
+	app.Spec.PathScope = &v1alpha1.AccessTargetPath{Type: gatewayv1.PathMatchPathPrefix, Value: "/admin"}
+	in.AccessApplications = []v1alpha1.AccessApplication{app}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{key: {AUD: "aud-mixed", ApplicationID: "id-mixed", Ready: true}}
+
+	gateway, statuses := Translate(in)
+	if statuses.AccessApplications[key].Accepted {
+		t.Fatalf("expected mixed-target AccessApplication with PathScope on Private HTTPS to be rejected")
+	}
+
+	vh := findEnvoyPublicRouteConfig(t, gateway, "pub.example.com")
+	if len(vh.GetRoutes()) < 3 ||
+		vh.GetRoutes()[0].GetMatch().GetPathSeparatedPrefix() != "/admin" ||
+		vh.GetRoutes()[0].GetDirectResponse().GetStatus() != 403 ||
+		vh.GetRoutes()[1].GetMatch().GetPrefix() != "/" ||
+		vh.GetRoutes()[1].GetRoute() == nil {
+		t.Fatalf("Envoy public vhost must place /admin (403) ahead of / forwarding: %#v", vh.GetRoutes())
+	}
+
+	params, _, err := cloudflared.Compile(gateway)
+	if err != nil {
+		t.Fatalf("cloudflared.Compile failed: %v", err)
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatalf("marshal cloudflared params: %v", err)
+	}
+	var req struct {
+		Config struct {
+			Ingress []struct {
+				Hostname string `json:"hostname"`
+				Path     string `json:"path"`
+				Service  string `json:"service"`
+			} `json:"ingress"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("unmarshal cloudflared params: %v", err)
+	}
+	var pubRules []struct{ Path, Service string }
+	for _, r := range req.Config.Ingress {
+		if r.Hostname == "pub.example.com" {
+			pubRules = append(pubRules, struct{ Path, Service string }{r.Path, r.Service})
+		}
+	}
+	if len(pubRules) < 2 || pubRules[0].Path != "^/admin(/|$)" || pubRules[0].Service != "http_status:403" ||
+		pubRules[1].Path != "" || !strings.HasPrefix(pubRules[1].Service, "http://127.0.0.1:") {
+		t.Fatalf("cloudflared pub.example.com ingress = %#v, want ^/admin(/|$) -> 403 before / forwarding", pubRules)
+	}
+}
+
+func TestQA1B10_ExplicitNarrowerRouteOverlappingRejectedClaimFailsClosed(t *testing.T) {
+	in := privateWildcardInputs(t)
+	in.Gateway.Spec.Listeners = append(in.Gateway.Spec.Listeners,
+		gatewayv1.Listener{Name: "public", Hostname: new(gatewayv1.Hostname("pub.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+	)
+	in.CloudflareAccount.Spec.Grants[0].Exposures = []v1alpha1.Exposure{v1alpha1.ExposurePrivate, v1alpha1.ExposurePublic}
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com", "pub.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com", "priv.example.com", "pub.example.com"}
+
+	privRoute := privateWildcardRoute("priv-route", "priv", "priv.example.com")
+	privRoute.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("https"))
+	pubRoute := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "pub-route", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("public"))}}},
+			Hostnames:       []gatewayv1.Hostname{"pub.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("admin", "/admin", "backend"),
+				namedRouteRule("health", "/admin/health", "backend"),
+			},
+		},
+	}
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{privRoute, pubRoute}
+
+	key := types.NamespacedName{Namespace: "default", Name: "mixed-app"}
+	app := accessApplicationTargeting(key.Name, "HTTPRoute", "priv-route", "")
+	app.Spec.TargetRefs = append(app.Spec.TargetRefs, gatewayv1.LocalPolicyTargetReferenceWithSectionName{
+		LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "pub-route"},
+		SectionName:                new(gatewayv1.SectionName("admin")),
+	})
+	app.Spec.PathScope = &v1alpha1.AccessTargetPath{Type: gatewayv1.PathMatchPathPrefix, Value: "/admin"}
+	in.AccessApplications = []v1alpha1.AccessApplication{app}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{key: {AUD: "aud-mixed", ApplicationID: "id-mixed", Ready: true}}
+
+	gateway, _ := Translate(in)
+	for _, d := range gateway.Domains {
+		if d.Guard == ir.GuardUnprotected {
+			for _, vh := range d.VirtualHosts {
+				if vh.Hostname == "pub.example.com" {
+					t.Fatalf("explicit /admin/health route overlapping rejected /admin claim leaked into GuardUnprotected: %#v", d)
+				}
+			}
+		}
 	}
 }
 

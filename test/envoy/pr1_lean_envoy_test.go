@@ -20,9 +20,14 @@ package envoy_test
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"net"
 	"net/http"
 	"strings"
@@ -337,5 +342,249 @@ func TestEnvoyQA1E_UnprotectedStripsSpoofedAccessHeadersWithAccessAppPresent(t *
 	}
 	if protHeaders["cf-access-jwt-assertion"] != token {
 		t.Fatalf("protected route stripped Access JWT header: %v", protHeaders)
+	}
+}
+
+func TestEnvoyQA1B_PublicPathNormalizationBlocksRejectedAndPendingAUDBeforeRoot(t *testing.T) {
+	originListener, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen for echo origin: %v", err)
+	}
+	originServer := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("ok:" + r.URL.Path))
+		}),
+	}
+	go func() { _ = originServer.Serve(originListener) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = originServer.Shutdown(ctx)
+	})
+	originPort := originListener.Addr().(*net.TCPAddr).Port
+
+	pathType := gatewayv1.PathMatchPathPrefix
+	port := gatewayv1.PortNumber(8080)
+	rootPath, adminPath, healthPath := "/", "/admin", "/admin/health"
+	adminRule, healthRule := gatewayv1.SectionName("admin"), gatewayv1.SectionName("health")
+	privCert := gatewayv1.SecretObjectReference{Name: "private-cert"}
+
+	in := wildcardAccessInputs(nil, types.NamespacedName{Namespace: "demo", Name: "mixed-rej"})
+	in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+		{
+			Name: "https", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: 443, Protocol: gatewayv1.HTTPSProtocolType,
+			TLS: &gatewayv1.ListenerTLSConfig{CertificateRefs: []gatewayv1.SecretObjectReference{privCert}},
+		},
+		{Name: "rej-pub", Hostname: new(gatewayv1.Hostname("rej.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		{Name: "wait-pub", Hostname: new(gatewayv1.Hostname("wait.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+	}
+	in.Secrets = []corev1.Secret{{
+		ObjectMeta: metav1.ObjectMeta{Name: "private-cert", Namespace: "demo"},
+		Type:       corev1.SecretTypeTLS,
+		Data:       mustTestTLSSecretData(t),
+	}}
+	in.CloudflareTunnel.Spec.AccountRef = corev1.LocalObjectReference{Name: "account"}
+	in.CloudflareTunnel.Spec.Listeners = []v1alpha1.CloudflareTunnelListener{{
+		Name: "https", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "vnet"},
+	}}
+	in.VirtualNetworks = []v1alpha1.VirtualNetwork{{
+		ObjectMeta: metav1.ObjectMeta{Name: "vnet", Namespace: "demo"},
+		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}},
+		Status: v1alpha1.VirtualNetworkStatus{
+			VirtualNetworkID: "vnet-1",
+			Conditions:       []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionTrue}},
+		},
+	}}
+	in.CloudflareAccount.Spec.Grants[0].Exposures = []v1alpha1.Exposure{v1alpha1.ExposurePrivate, v1alpha1.ExposurePublic}
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com", "rej.example.com", "wait.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"rej.example.com", "wait.example.com"}
+
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "priv-route", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("https"))}}},
+				Hostnames:       []gatewayv1.Hostname{"priv.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &rootPath}}},
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+				}},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "rej-route", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("rej-pub"))}}},
+				Hostnames:       []gatewayv1.Hostname{"rej.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{
+					{
+						Name:        &adminRule,
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &adminPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+					},
+					{
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &rootPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+					},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "wait-route", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(3, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("wait-pub"))}}},
+				Hostnames:       []gatewayv1.Hostname{"wait.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{
+					{
+						Name:        &adminRule,
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &adminPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+					},
+					{
+						Name:        &healthRule,
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &healthPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+					},
+				},
+			},
+		},
+	}
+
+	// Rejected mixed-target app scoping /admin across rej-pub's broad "/" route;
+	// Accepted pending-AUD app protecting /admin on wait-pub while /admin/health stays carved out.
+	in.AccessApplications = []v1alpha1.AccessApplication{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "mixed-rej", Namespace: "demo", UID: types.UID("mixed-rej-uid"), CreationTimestamp: metav1.NewTime(time.Unix(10, 0))},
+			Spec: v1alpha1.AccessApplicationSpec{
+				AccountRef: corev1.LocalObjectReference{Name: "account"},
+				Type:       v1alpha1.AccessApplicationTypeSelfHosted,
+				SelfHosted: &v1alpha1.AccessSelfHostedApplicationSpec{},
+				PathScope:  &v1alpha1.AccessTargetPath{Type: gatewayv1.PathMatchPathPrefix, Value: "/admin"},
+				TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{
+					{LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "priv-route"}},
+					{
+						LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "rej-route"},
+						SectionName:                &adminRule,
+					},
+				},
+				OriginJWT: v1alpha1.AccessOriginJWTSpec{Mode: v1alpha1.AccessOriginJWTModeRequired, AssumeGatewayTLSDecryption: true},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "wait-app", Namespace: "demo", UID: types.UID("wait-app-uid"), CreationTimestamp: metav1.NewTime(time.Unix(11, 0))},
+			Spec: v1alpha1.AccessApplicationSpec{
+				AccountRef: corev1.LocalObjectReference{Name: "account"},
+				Type:       v1alpha1.AccessApplicationTypeSelfHosted,
+				SelfHosted: &v1alpha1.AccessSelfHostedApplicationSpec{},
+				TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+					LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "wait-route"},
+					SectionName:                &adminRule,
+				}},
+				OriginJWT: v1alpha1.AccessOriginJWTSpec{Mode: v1alpha1.AccessOriginJWTModeRequired, AssumeGatewayTLSDecryption: true},
+			},
+		},
+	}
+	in.AUDSecrets = map[types.NamespacedName]gatewayapi.AUDSecret{
+		{Namespace: "demo", Name: "mixed-rej"}: {AUD: jwtAudience, ApplicationID: "app-mixed", Ready: true},
+	}
+
+	gateway, statuses := gatewayapi.Translate(in)
+	if st := statuses.AccessApplications[types.NamespacedName{Namespace: "demo", Name: "mixed-rej"}]; st.Accepted {
+		t.Fatalf("expected mixed-rej to be rejected, got %#v", st)
+	}
+	if st := statuses.AccessApplications[types.NamespacedName{Namespace: "demo", Name: "wait-app"}]; !st.Accepted {
+		t.Fatalf("expected wait-app to be accepted, got %#v", st)
+	}
+	snapshot, err := translator.Build(gateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build failed: %v", err)
+	}
+	bootstrap, err := staticBootstrap(snapshot)
+	if err != nil {
+		t.Fatalf("staticBootstrap: %v", err)
+	}
+	for _, listener := range bootstrap.StaticResources.Listeners {
+		listener.GetAddress().GetSocketAddress().Address = "0.0.0.0"
+	}
+	for _, cluster := range bootstrap.StaticResources.Clusters {
+		setClusterEndpoint(cluster, "host.docker.internal", originPort)
+	}
+
+	var rejPort, waitPort int
+	for _, d := range gateway.Domains {
+		if d.Guard == ir.GuardUnprotected && len(d.VirtualHosts) > 0 {
+			switch d.VirtualHosts[0].Hostname {
+			case "rej.example.com":
+				rejPort = int(d.EnvoyPort)
+			case "wait.example.com":
+				waitPort = int(d.EnvoyPort)
+			}
+		}
+	}
+	if rejPort == 0 || waitPort == 0 {
+		t.Fatalf("expected unprotected Envoy ports for rej (%d) and wait (%d)", rejPort, waitPort)
+	}
+
+	envoy := startEnvoy(t, writeBootstrap(t, bootstrap), rejPort, waitPort)
+	reqPath := func(port int, host, path string) (int, string, error) {
+		req, err := http.NewRequest(http.MethodGet, envoy.listenerURLs[port]+path, nil)
+		if err != nil {
+			return 0, "", err
+		}
+		req.Host = host
+		return doEnvoyRequest(req)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if err := waitForHTTP(ctx, 250*time.Millisecond, func() (int, string, error) {
+		return reqPath(rejPort, "rej.example.com", "/open")
+	}, http.StatusOK); err != nil {
+		t.Fatalf("Envoy did not become ready: %v\n%s", err, containerLogs(envoy.name))
+	}
+
+	for _, blocked := range []string{"/admin", "/admin/secret", "/admin/../admin/secret", "/admin//secret"} {
+		if st, body, err := reqPath(rejPort, "rej.example.com", blocked); err != nil || st != http.StatusForbidden {
+			t.Fatalf("rej.example.com %s = %d %q err=%v, want 403", blocked, st, body, err)
+		}
+	}
+	if st, body, err := reqPath(rejPort, "rej.example.com", "/open"); err != nil || st != http.StatusOK || body != "ok:/open" {
+		t.Fatalf("rej.example.com /open = %d %q err=%v, want 200 ok:/open", st, body, err)
+	}
+
+	if st, body, err := reqPath(waitPort, "wait.example.com", "/admin/health"); err != nil || st != http.StatusOK || body != "ok:/admin/health" {
+		t.Fatalf("wait.example.com /admin/health = %d %q err=%v, want 200 ok:/admin/health", st, body, err)
+	}
+	for _, blocked := range []string{"/admin", "/admin/secret", "/admin/../admin/secret", "/admin//secret", "/admin/health/../secret"} {
+		if st, body, err := reqPath(waitPort, "wait.example.com", blocked); err != nil || st != http.StatusForbidden {
+			t.Fatalf("wait.example.com %s = %d %q err=%v, want 403", blocked, st, body, err)
+		}
+	}
+}
+
+func mustTestTLSSecretData(t *testing.T) map[string][]byte {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ECDSA key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		DNSNames:     []string{"*.example.com"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create self-signed cert: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal EC key: %v", err)
+	}
+	return map[string][]byte{
+		corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
 	}
 }

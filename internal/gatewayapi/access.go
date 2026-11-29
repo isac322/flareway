@@ -711,16 +711,14 @@ func partitionAccessVirtualHost(
 		}
 	} else {
 		for _, route := range unclaimed {
-			matched := false
-			for _, claim := range rejectedClaims {
-				if claim.listener == base.ListenerName && claim.hostname == normalizedHost &&
-					rejectedClaimMatchesRoute(claim, route) {
-					matched = true
-					rejectedWholeHost = rejectedWholeHost || claim.wholeHost
-					rejectedRegions = appendUniqueAccessRegion(rejectedRegions, claim.region)
-				}
+			denied, wholeHostClaim, regionsForRoute := partitionRejectedRoute(route, base.ListenerName, normalizedHost, rejectedClaims)
+			for _, region := range regionsForRoute {
+				rejectedRegions = appendUniqueAccessRegion(rejectedRegions, region)
 			}
-			if matched {
+			if wholeHostClaim {
+				rejectedWholeHost = true
+			}
+			if denied {
 				rejectedRoutes = append(rejectedRoutes, route)
 			} else {
 				public = append(public, route)
@@ -736,7 +734,7 @@ func partitionAccessVirtualHost(
 		}
 	}
 
-	if len(claimed) == 0 && len(wholeHost) == 0 && len(rejectedRoutes) == 0 && !rejectedWholeHost {
+	if len(claimed) == 0 && len(wholeHost) == 0 && len(rejectedRoutes) == 0 && !rejectedWholeHost && len(rejectedRegions) == 0 {
 		base.StripAccessHeaders = base.Guard == ir.GuardUnprotected
 		if base.StripAccessHeaders {
 			routes := slices.Clone(host.Routes)
@@ -791,6 +789,13 @@ func partitionAccessVirtualHost(
 		case !publicAllowed:
 			message = "public carve-out requires unprotected grant for " + host.Hostname
 		default:
+			rejectedOverlap := false
+			for _, p := range rejectedRegions {
+				if accessRegionContains(p, q) || (accessRegionsOverlap(p, q) && !accessRegionContains(q, p)) {
+					rejectedOverlap = true
+					break
+				}
+			}
 			containers := make([]string, 0)
 			overlaps := false
 			bestSpecificity := -1
@@ -813,7 +818,7 @@ func partitionAccessVirtualHost(
 				}
 			}
 			containers = uniqueStrings(containers)
-			if overlaps && len(containers) != 1 {
+			if rejectedOverlap || (overlaps && len(containers) != 1) {
 				message = "split hostname: use separate hostnames"
 			} else if len(containers) == 1 {
 				key := parseNamespacedName(containers[0])
@@ -841,6 +846,7 @@ func partitionAccessVirtualHost(
 		publicIngress = append(publicIngress, accessRegionsToMatches([]accessRegion{q})...)
 	}
 
+	publicDomainIdx := -1
 	if len(keptPublic) > 0 {
 		publicDomain := base
 		publicDomain.Name = base.Name + "-public"
@@ -860,8 +866,9 @@ func partitionAccessVirtualHost(
 		publicDomain.StripAccessHeaders = true
 		publicDomain.IngressPaths = publicIngress
 		publicDomain.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-public", Hostname: host.Hostname, Routes: keptPublic}}
+		publicDomainIdx = len(gateway.Domains)
 		gateway.Domains = append(gateway.Domains, publicDomain)
-	} else if !publicAllowed && !accessRegionsCoverWholeHost(protectedRegions) && len(rejectedRoutes) == 0 && !rejectedWholeHost {
+	} else if !publicAllowed && !accessRegionsCoverWholeHost(protectedRegions) && len(rejectedRoutes) == 0 && !rejectedWholeHost && len(rejectedRegions) == 0 {
 		blocked := base
 		blocked.Name = base.Name + "-blocked"
 		switch {
@@ -880,7 +887,7 @@ func partitionAccessVirtualHost(
 		blocked.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-blocked", Hostname: host.Hostname}}
 		gateway.Domains = append(gateway.Domains, blocked)
 	}
-	if len(rejectedRoutes) > 0 || rejectedWholeHost {
+	if len(rejectedRoutes) > 0 || rejectedWholeHost || len(rejectedRegions) > 0 {
 		blockedRejected := base
 		blockedRejected.Name = base.Name + "-blocked-" + accessHostSuffix("rejected", host.Hostname)
 		if isPrivate {
@@ -897,6 +904,11 @@ func partitionAccessVirtualHost(
 		blockedRejected.IngressPaths = accessRegionsToMatches(rejectedRegions)
 		blockedRejected.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-rejected", Hostname: host.Hostname, Routes: rejectedRoutes}}
 		gateway.Domains = append(gateway.Domains, blockedRejected)
+	}
+
+	var blockedMatches []ir.PathMatch
+	if len(rejectedRegions) > 0 {
+		blockedMatches = append(blockedMatches, accessRegionsToMatches(rejectedRegions)...)
 	}
 
 	owners := make([]string, 0, len(regions))
@@ -960,6 +972,9 @@ func partitionAccessVirtualHost(
 				protected.BlockReason = ir.BlockReasonAccessNotReady
 			}
 		}
+		if protected.Guard == ir.GuardBlocked {
+			blockedMatches = append(blockedMatches, protected.IngressPaths...)
+		}
 		gateway.Domains = append(gateway.Domains, protected)
 		compilation.DataPlanes = append(compilation.DataPlanes, AccessDataPlane{
 			Tunnel: func() string {
@@ -972,24 +987,86 @@ func partitionAccessVirtualHost(
 		})
 		statuses.AccessApplications[key] = compilation
 	}
+
+	if publicDomainIdx >= 0 && len(blockedMatches) > 0 {
+		injectAccessDeniedRoutes(&gateway.Domains[publicDomainIdx], blockedMatches)
+	}
 }
 
-// rejectedClaimMatchesRoute reports whether a claim from a rejected
-// AccessApplication covers route. Whole-host claims match every route on the
-// host; scoped or route-level claims match only when route overlaps the
-// claimed region so disjoint sibling rules stay publicly served.
-func rejectedClaimMatchesRoute(claim accessClaim, route ir.Route) bool {
-	if claim.wholeHost {
-		return true
+// partitionRejectedRoute evaluates route against claims from rejected
+// AccessApplications on (listener, normalizedHost). Routes contained in a
+// claim (or matching a whole-host / unanalyzable claim) are removed from
+// public forwarding (`denied = true`). Broader routes (such as "/") that
+// overlap a narrower scoped claim without being contained stay publicly served,
+// while returning claim.region so cloudflared and Envoy still return 403 for
+// the claimed subpath.
+func partitionRejectedRoute(route ir.Route, listener, normalizedHost string, rejectedClaims []accessClaim) (denied, wholeHost bool, regions []accessRegion) {
+	routeRegion, routeErr := accessRegionForRoute(route)
+	for _, claim := range rejectedClaims {
+		if claim.listener != listener || claim.hostname != normalizedHost {
+			continue
+		}
+		if claim.wholeHost {
+			denied = true
+			wholeHost = true
+			regions = appendUniqueAccessRegion(regions, claim.region)
+			continue
+		}
+		if claim.routeName != route.Name {
+			continue
+		}
+		if routeErr != nil || accessRegionContains(claim.region, routeRegion) {
+			denied = true
+			regions = appendUniqueAccessRegion(regions, claim.region)
+			continue
+		}
+		if accessRegionsOverlap(routeRegion, claim.region) {
+			regions = appendUniqueAccessRegion(regions, claim.region)
+		}
 	}
-	if claim.routeName != route.Name {
-		return false
+	return denied, wholeHost, regions
+}
+
+// injectAccessDeniedRoutes mirrors path-scoped blocked/pending-AUD Access
+// paths into a host's public Envoy VirtualHost so Envoy path normalization
+// cannot bypass cloudflared's un-normalized ingress regexes into a broader
+// public route.
+func injectAccessDeniedRoutes(publicDomain *ir.ProtectionDomain, blockedMatches []ir.PathMatch) {
+	if publicDomain == nil || len(publicDomain.VirtualHosts) == 0 || len(blockedMatches) == 0 {
+		return
 	}
-	routeRegion, err := accessRegionForRoute(route)
-	if err != nil {
-		return true
+	seen := make(map[ir.PathMatch]struct{}, len(blockedMatches))
+	denied := make([]ir.Route, 0, len(blockedMatches))
+	for _, match := range blockedMatches {
+		if _, exists := seen[match]; exists {
+			continue
+		}
+		seen[match] = struct{}{}
+		denied = append(denied, ir.Route{
+			Name:         fmt.Sprintf("%s-access-denied-%d", publicDomain.Name, len(denied)),
+			Match:        match,
+			AccessDenied: true,
+		})
 	}
-	return accessRegionsOverlap(routeRegion, claim.region)
+	routes := append(slices.Clone(publicDomain.VirtualHosts[0].Routes), denied...)
+	slices.SortStableFunc(routes, func(a, b ir.Route) int {
+		aLen, aRank := a.Match.Specificity()
+		bLen, bRank := b.Match.Specificity()
+		if aLen != bLen {
+			return bLen - aLen
+		}
+		if aRank != bRank {
+			return bRank - aRank
+		}
+		if a.AccessDenied != b.AccessDenied {
+			if a.AccessDenied {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	publicDomain.VirtualHosts[0].Routes = routes
 }
 
 // accessHostSuffix distinguishes one application's per-host protection

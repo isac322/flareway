@@ -20,6 +20,7 @@ package ir
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -265,17 +266,18 @@ type VirtualHost struct {
 
 // Route is one precedence-sorted HTTP route compiled from a Gateway API rule match.
 type Route struct {
-	Name     string        `json:"name"`
-	Source   RouteSource   `json:"-"`
-	Match    PathMatch     `json:"match"`
-	Headers  []HeaderMatch `json:"headers,omitempty"`
-	Query    []QueryMatch  `json:"query,omitempty"`
-	Method   *string       `json:"method,omitempty"`
-	Filters  Filters       `json:"filters,omitempty"`
-	Backends []BackendRef  `json:"backends,omitempty"`
-	Timeouts Timeouts      `json:"timeouts,omitempty"`
-	Retry    *Retry        `json:"retry,omitempty"`
-	Invalid  *Reason       `json:"invalid,omitempty"`
+	Name         string        `json:"name"`
+	Source       RouteSource   `json:"-"`
+	Match        PathMatch     `json:"match"`
+	Headers      []HeaderMatch `json:"headers,omitempty"`
+	Query        []QueryMatch  `json:"query,omitempty"`
+	Method       *string       `json:"method,omitempty"`
+	Filters      Filters       `json:"filters,omitempty"`
+	Backends     []BackendRef  `json:"backends,omitempty"`
+	Timeouts     Timeouts      `json:"timeouts,omitempty"`
+	Retry        *Retry        `json:"retry,omitempty"`
+	Invalid      *Reason       `json:"invalid,omitempty"`
+	AccessDenied bool          `json:"accessDenied,omitempty"`
 }
 
 // RouteSource identifies the HTTPRoute rule that produced a flattened route.
@@ -296,6 +298,27 @@ type RouteSource struct {
 type PathMatch struct {
 	Type  string `json:"type"`
 	Value string `json:"value"`
+}
+
+// PathMatch rank values for specificity comparisons (Exact > RegularExpression > PathPrefix).
+const (
+	PathRankPrefix = 0
+	PathRankRegex  = 1
+	PathRankExact  = 2
+)
+
+// Specificity returns semantic path length (excluding regex wrapper syntax and
+// trailing slashes on PathPrefix) and match rank (Exact > RegularExpression > PathPrefix).
+func (match PathMatch) Specificity() (length, rank int) {
+	switch match.Type {
+	case PathMatchExact:
+		return len(match.Value), PathRankExact
+	case PathMatchRegularExpression:
+		return len(match.Value), PathRankRegex
+	default:
+		trimmed := strings.TrimRight(match.Value, "/")
+		return len(trimmed), PathRankPrefix
+	}
 }
 
 // HeaderMatch matches one HTTP header.

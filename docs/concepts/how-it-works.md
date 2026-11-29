@@ -30,7 +30,8 @@ listeners:
 - Envoy receives decrypted requests from `cloudflared` over loopback and
   applies the routing rules the controller streams to it.
 - The CoreDNS sidecar answers each private listener hostname with `127.0.0.1`
-  (or `{$POD_IP}` for listeners recorded with `PodIPFallback`), so WARP
+  (or `{$POD_IP}` for listeners recorded with `PodIPFallback`, unless an
+  overlapping loopback listener or wildcard takes precedence), so WARP
   traffic also passes through Envoy.
 
 <picture>

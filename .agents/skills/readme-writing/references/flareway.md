@@ -83,7 +83,8 @@ description (keep it ≤ 155 characters, plain prose, not a list or image).
   - Envoy — L7 routing streamed over xDS (Delta ADS).
   - CoreDNS sidecar (private listeners only) — resolves each private listener
     hostname to `127.0.0.1` (or `{$POD_IP}` for listeners recorded with
-    `PodIPFallback`) so WARP traffic flows through Envoy.
+    `PodIPFallback`, unless an overlapping loopback listener or wildcard takes
+    precedence) so WARP traffic flows through Envoy.
 - Public listeners get proxied CNAMEs to the tunnel hostname with an
   ownership comment; private listeners terminate TLS at Envoy and are reached
   over Cloudflare private network routes.

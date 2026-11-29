@@ -248,12 +248,6 @@ type compiledPath struct {
 	pathRank int
 }
 
-const (
-	pathRankPrefix = 0
-	pathRankRegex  = 1
-	pathRankExact  = 2
-)
-
 func forwardingMatchPaths(matches []ir.PathMatch) []compiledPath {
 	routes := make([]ir.Route, 0, len(matches))
 	for _, match := range matches {
@@ -268,28 +262,29 @@ func forwardingPaths(routes []ir.Route) []compiledPath {
 	}
 	paths := make([]compiledPath, 0, len(routes))
 	for _, route := range routes {
+		length, rank := route.Match.Specificity()
 		switch route.Match.Type {
 		case ir.PathMatchExact:
 			paths = append(paths, compiledPath{
 				pattern:  "^" + regexp.QuoteMeta(route.Match.Value) + "$",
-				pathLen:  len(route.Match.Value),
-				pathRank: pathRankExact,
+				pathLen:  length,
+				pathRank: rank,
 			})
 		case ir.PathMatchRegularExpression:
 			paths = append(paths, compiledPath{
 				pattern:  route.Match.Value,
-				pathLen:  len(route.Match.Value),
-				pathRank: pathRankRegex,
+				pathLen:  length,
+				pathRank: rank,
 			})
 		case ir.PathMatchPathPrefix:
-			trimmed := strings.TrimRight(route.Match.Value, "/")
-			if trimmed == "" {
+			if length == 0 {
 				return []compiledPath{{}}
 			}
+			trimmed := strings.TrimRight(route.Match.Value, "/")
 			paths = append(paths, compiledPath{
 				pattern:  "^" + regexp.QuoteMeta(trimmed) + "(/|$)",
-				pathLen:  len(trimmed),
-				pathRank: pathRankPrefix,
+				pathLen:  length,
+				pathRank: rank,
 			})
 		}
 	}

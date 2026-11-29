@@ -159,6 +159,10 @@ func buildRoutes(in ir.Route) ([]*routev3.Route, error) {
 		}
 		base.TypedPerFilterConfig = map[string]*anypb.Any{corsFilterName: cors}
 	}
+	if in.AccessDenied {
+		base.Action = directResponse(403)
+		return []*routev3.Route{base}, nil
+	}
 	if in.Invalid != nil {
 		base.Action = directResponse(500)
 		return []*routev3.Route{base}, nil

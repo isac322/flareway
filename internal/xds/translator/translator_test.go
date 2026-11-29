@@ -1433,3 +1433,22 @@ func TestBuildRotatesEndpointVersionWhenClusterTLSChangesWithSameEndpoints(t *te
 			updated.GetVersionMap(resourcev3.EndpointType)["k8s://default/svc:443"])
 	}
 }
+
+func TestBuildRoutesAccessDeniedReturns403BeforeInvalidRedirectAndForwarding(t *testing.T) {
+	invalidReason := ir.Reason{Code: "InvalidBackend", Message: "invalid"}
+	routes, err := buildRoutes(ir.Route{
+		Name:         "denied-admin",
+		Match:        ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/admin"},
+		AccessDenied: true,
+		Invalid:      &invalidReason,
+		Filters:      ir.Filters{Redirect: &ir.Redirect{StatusCode: 302}},
+		Backends:     []ir.BackendRef{{ClusterName: "k8s://default/svc:80", Weight: 1}},
+	})
+	if err != nil {
+		t.Fatalf("buildRoutes failed: %v", err)
+	}
+	if len(routes) != 1 || routes[0].GetDirectResponse().GetStatus() != 403 ||
+		routes[0].GetMatch().GetPathSeparatedPrefix() != "/admin" {
+		t.Fatalf("AccessDenied route = %#v, want single 403 DirectResponse on PathSeparatedPrefix /admin", routes)
+	}
+}

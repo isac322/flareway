@@ -268,7 +268,7 @@ spec:
 
 ## How resolution works
 
-A Gateway with private listeners gets a CoreDNS sidecar in its data-plane Pod. The sidecar answers each private listener hostname with `127.0.0.1` (or `{$POD_IP}` for listeners recorded with `PodIPFallback`), so WARP traffic that arrives through `cloudflared` goes to Envoy on that listener's bind address. Envoy terminates TLS with your certificate and applies the `HTTPRoute` rules.
+A Gateway with private listeners gets a CoreDNS sidecar in its data-plane Pod. The sidecar answers each private listener hostname with `127.0.0.1` (or `{$POD_IP}` for listeners recorded with `PodIPFallback`, unless an overlapping loopback listener or wildcard takes precedence), so WARP traffic that arrives through `cloudflared` goes to Envoy on that listener's bind address. Envoy terminates TLS with your certificate and applies the `HTTPRoute` rules.
 
 The tunnel's `PrivateListenerDegraded` condition reports how the listener is bound:
 
@@ -402,6 +402,6 @@ spec:
 
 ## What is not verified live
 
-Tests measure the CoreDNS sidecar answering `127.0.0.1` locally. No run against a live Cloudflare account has verified that the Cloudflare edge and WARP accept that answer for a private hostname. The design's fallback, in which the sidecar answers with the Pod IP and NetworkPolicy isolates Envoy, is reported as `PrivateListenerDegraded=True`. [Limits](../concepts/limits.md#private-listeners) lists this with the other boundaries.
+Tests measure the CoreDNS sidecar answering `127.0.0.1` locally. No run against a live Cloudflare account has verified that the Cloudflare edge and WARP accept that answer for a private hostname. The design's fallback, in which the sidecar answers with the Pod IP (unless an overlapping loopback listener or wildcard takes precedence) and NetworkPolicy isolates Envoy, is reported as `PrivateListenerDegraded=True`. [Limits](../concepts/limits.md#private-listeners) lists this with the other boundaries.
 
 Next: [Direct tunnels for TCP, SSH, and RDP origins](direct-tunnels.md).
