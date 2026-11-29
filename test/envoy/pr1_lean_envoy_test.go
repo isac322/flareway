@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -187,25 +186,34 @@ func TestEnvoyQA1E_UnprotectedStripsSpoofedAccessHeadersWithAccessAppPresent(t *
 	}
 	jwksJSON := mustJWKS(t, &key.PublicKey)
 
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/jwks" {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(jwksJSON)
-			return
-		}
-		headers := map[string]string{}
-		for k, v := range r.Header {
-			headers[strings.ToLower(k)] = strings.Join(v, ",")
-		}
-		_ = json.NewEncoder(w).Encode(headers)
-	}))
-	t.Cleanup(origin.Close)
-	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(origin.URL, "http://"))
-	var originPort int
-	_, _ = net.LookupPort("tcp", portStr)
-	for _, ch := range portStr {
-		originPort = originPort*10 + int(ch-'0')
+	originListener, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listen for local JWKS/header-echo server: %v", err)
 	}
+	originServer := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/jwks" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(jwksJSON)
+				return
+			}
+			headers := map[string]string{}
+			for k, v := range r.Header {
+				headers[strings.ToLower(k)] = strings.Join(v, ",")
+			}
+			_ = json.NewEncoder(w).Encode(headers)
+		}),
+	}
+	go func() {
+		_ = originServer.Serve(originListener)
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = originServer.Shutdown(ctx)
+	})
+	originPort := originListener.Addr().(*net.TCPAddr).Port
 
 	app := types.NamespacedName{Namespace: "demo", Name: "prot"}
 	in := wildcardAccessInputs([]string{"protected.example.com"}, app)

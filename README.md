@@ -51,8 +51,9 @@ with no annotations.
   each hostname to Envoy over loopback. It carries transport only.
 - Envoy runs the `HTTPRoute` rules that the controller streams to it over xDS
   (Delta ADS).
-- For a Gateway with private listeners, a CoreDNS sidecar answers private
-  hostnames with `127.0.0.1`, so WARP traffic also passes through Envoy.
+- For a Gateway with private listeners, a CoreDNS sidecar answers each private
+  listener hostname with `127.0.0.1` (or `{$POD_IP}` for listeners recorded
+  with `PodIPFallback`), so WARP traffic also passes through Envoy.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture/layers-dark.svg">

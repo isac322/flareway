@@ -477,6 +477,86 @@ func TestQA1B4_MultiHostRejectedAccessFailsClosedOnSiblingTarget(t *testing.T) {
 	}
 }
 
+func TestQA1B5_MixedPrivateAndPublicRejectedAccessFailsClosedOnBoth(t *testing.T) {
+	in := privateWildcardInputs(t)
+	in.Gateway.Spec.Listeners = append(in.Gateway.Spec.Listeners,
+		gatewayv1.Listener{Name: "public", Hostname: new(gatewayv1.Hostname("pub.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		gatewayv1.Listener{Name: "other", Hostname: new(gatewayv1.Hostname("other.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+	)
+	in.CloudflareAccount.Spec.Grants[0].Exposures = []v1alpha1.Exposure{v1alpha1.ExposurePrivate, v1alpha1.ExposurePublic}
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com", "pub.example.com", "other.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com", "priv.example.com", "pub.example.com", "other.example.com"}
+
+	privRoute := privateWildcardRoute("priv-route", "priv", "priv.example.com")
+	privRoute.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("https"))
+	pubRoute := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "pub-route", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("public"))}}},
+			Hostnames:       []gatewayv1.Hostname{"pub.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("admin", "/admin", "backend"),
+				namedRouteRule("open", "/open", "backend"),
+			},
+		},
+	}
+	otherRoute := routeWithBackend("other-route", "backend", 8080)
+	otherRoute.Spec.Hostnames = []gatewayv1.Hostname{"other.example.com"}
+	otherRoute.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("other"))
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{privRoute, pubRoute, otherRoute}
+
+	// Mixed-target AccessApplication targeting both Private HTTPS and Public pub-route/admin,
+	// rejected due to PathScope on Private HTTPS.
+	key := types.NamespacedName{Namespace: "default", Name: "mixed-app"}
+	app := accessApplicationTargeting(key.Name, "HTTPRoute", "priv-route", "")
+	app.Spec.TargetRefs = append(app.Spec.TargetRefs, gatewayv1.LocalPolicyTargetReferenceWithSectionName{
+		LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "pub-route"},
+		SectionName:                new(gatewayv1.SectionName("admin")),
+	})
+	app.Spec.PathScope = &v1alpha1.AccessTargetPath{Type: gatewayv1.PathMatchPathPrefix, Value: "/admin"}
+	in.AccessApplications = []v1alpha1.AccessApplication{app}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{key: {AUD: "aud-mixed", ApplicationID: "id-mixed", Ready: true}}
+
+	gateway, statuses := Translate(in)
+	if statuses.AccessApplications[key].Accepted {
+		t.Fatalf("expected mixed-target AccessApplication with PathScope on Private HTTPS to be rejected")
+	}
+
+	var privBlocked, pubBlocked, pubOpen, otherOpen *ir.ProtectionDomain
+	for i := range gateway.Domains {
+		d := &gateway.Domains[i]
+		for _, vh := range d.VirtualHosts {
+			switch vh.Hostname {
+			case "priv.example.com":
+				privBlocked = d
+			case "pub.example.com":
+				if d.Guard == ir.GuardBlocked {
+					pubBlocked = d
+				} else if d.Guard == ir.GuardUnprotected {
+					pubOpen = d
+				}
+			case "other.example.com":
+				otherOpen = d
+			}
+		}
+	}
+	if privBlocked == nil || privBlocked.Guard != ir.GuardBlocked {
+		t.Fatalf("priv.example.com did not fail closed (GuardBlocked): %#v", privBlocked)
+	}
+	if pubBlocked == nil || pubBlocked.Guard != ir.GuardBlocked {
+		t.Fatalf("pub.example.com targeted rule failed open instead of blocking (G3): pubBlocked=%#v pubOpen=%#v", pubBlocked, pubOpen)
+	}
+	if pubOpen == nil || len(pubOpen.VirtualHosts[0].Routes) != 1 || pubOpen.VirtualHosts[0].Routes[0].Source.RuleName != "open" {
+		t.Fatalf("pub.example.com unclaimed /open rule did not keep forwarding: %#v", pubOpen)
+	}
+	if otherOpen == nil || otherOpen.Guard != ir.GuardUnprotected || len(otherOpen.VirtualHosts[0].Routes) != 1 {
+		t.Fatalf("unrelated other.example.com was disrupted: %#v", otherOpen)
+	}
+	if _, err := translator.Build(gateway, nil); err != nil {
+		t.Fatalf("translator.Build failed: %v", err)
+	}
+}
+
 func TestQA1E1_PrivateUnprotectedGrantUsesPrivateExposure(t *testing.T) {
 	buildPrivateIR := func(allowPrivateUnprotected, allowPublicUnprotected bool) (*ir.Gateway, Statuses) {
 		in := accessInputs(false)
