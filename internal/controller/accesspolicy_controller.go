@@ -145,6 +145,9 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			Spec  any `json:"spec"`
 			Input any `json:"input"`
 		}{Spec: object.Spec, Input: input},
+		Generation:         object.Generation,
+		ObservedGeneration: object.Status.ObservedGeneration,
+		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
 	if decision.Open {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -523,6 +526,9 @@ func (r *AccessPolicyReconciler) reconcileDelete(ctx context.Context, object *v1
 	return r.Patch(ctx, object, base)
 }
 func (r *AccessPolicyReconciler) patchAccessPolicyStatus(ctx context.Context, object *v1alpha1.AccessPolicy, remote *flarecloudflare.AccessPolicy, owned bool, wouldApply *v1alpha1.AccessPolicyObservedState, status metav1.ConditionStatus, reason, message string) error {
+	if status != metav1.ConditionTrue {
+		forgetGate(r.Invalidator, "AccessPolicy", client.ObjectKeyFromObject(object))
+	}
 	generation := object.Generation
 	persistIdentity := remote != nil && remote.ID != "" && (status == metav1.ConditionTrue || owned || object.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly)
 	if status == metav1.ConditionTrue && remote != nil && remote.ID == "" {

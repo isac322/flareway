@@ -110,6 +110,7 @@ func (r *DevicePostureRuleReconciler) Reconcile(ctx context.Context, request ctr
 
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
+		forgetGate(r.Invalidator, "DevicePostureRule", request.NamespacedName)
 		return ctrl.Result{}, err
 	}
 	description := object.Spec.Description
@@ -133,6 +134,9 @@ func (r *DevicePostureRuleReconciler) Reconcile(ctx context.Context, request ctr
 			Spec  any `json:"spec"`
 			Input any `json:"input"`
 		}{Spec: object.Spec, Input: input},
+		Generation:         object.Generation,
+		ObservedGeneration: object.Status.ObservedGeneration,
+		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
 	if decision.Open {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -547,6 +551,9 @@ func (r *DevicePostureRuleReconciler) reconcileDelete(ctx context.Context, objec
 }
 
 func (r *DevicePostureRuleReconciler) patchStatus(ctx context.Context, object *v1alpha1.DevicePostureRule, remote *flarecloudflare.DevicePostureRule, id string, status metav1.ConditionStatus, reason, message string) error {
+	if status != metav1.ConditionTrue {
+		forgetGate(r.Invalidator, "DevicePostureRule", client.ObjectKeyFromObject(object))
+	}
 	baseObject := object.DeepCopy()
 	if remote != nil {
 		object.Status.RuleID = id
@@ -567,6 +574,7 @@ func (r *DevicePostureRuleReconciler) patchStatus(ctx context.Context, object *v
 // temporary Cloudflare outage. The remote argument stays nil so a failed call
 // never stamps ownership or changes the recorded ID.
 func (r *DevicePostureRuleReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.DevicePostureRule, err error) (ctrl.Result, error) {
+	forgetGate(r.Invalidator, "DevicePostureRule", client.ObjectKeyFromObject(object))
 	reason := "CloudflareError"
 	if flarecloudflare.IsNotFound(err) {
 		reason = "RemoteMissing"

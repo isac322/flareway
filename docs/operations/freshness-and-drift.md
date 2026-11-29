@@ -6,6 +6,10 @@ Flareway skips Cloudflare reads for converged objects and runs one periodic swee
 
 Flareway gives up detection speed to save Cloudflare reads. Changes made through Kubernetes apply at once, because they bump the object's generation and force a fresh read. Out-of-band changes, meaning any edit made outside Flareway in the Cloudflare dashboard, through Terraform, by another operator, or by a person, are detected after a bounded delay.
 
+The gate opens only when the resource has converged at its current generation (`status.observedGeneration` matches `metadata.generation` and Flareway's expected readiness conditions—`Accepted` and `Ready`, or `Accepted` and `Programmed` for `AccessApplication`—are `True` at that generation). Third-party conditions on `status.conditions` do not block the gate and are preserved across status updates. If a pre-gate dependency, credential, or remote check fails or demotes a resource (`Ready=False`, `Accepted=False`, or `Programmed=False`), Flareway discards its cached verification and sweep baseline (`Forget`) so restoring the dependency or secret recovers on the next reconcile without waiting for the TTL.
+
+For `CloudflareTunnel`, a `dns.mode: External` tunnel with public hostnames converges once `Ready=True` and `DNSReady=True` at the current generation with an empty `status.dnsRecords` list, making it eligible for the T2 freshness gate without managed DNS record checkpoints.
+
 The delay depends on the kind's freshness grade and on whether the sweep is running; the [detection bounds](#content-confirmation) are listed below. Conditions, events, ownership rules, and fail-closed rules are unaffected.
 
 ## What `status.appliedAt` means
@@ -44,7 +48,7 @@ Under the default profile, an externally deleted or replaced Flareway CNAME is a
 
 ## The drift sweep
 
-A single leader-elected worker lists each enabled sweep target once per grade period and compares the result against cluster state. It filters targets by controller group before starting the target loops.
+A single leader-elected worker lists each enabled sweep target once per grade period and compares the result against cluster state. It filters targets by controller group before starting the target loops, and fans out drift wakeups per target kind (`EventsForKind`) so every controller subscribed to a kind receives its wakeups without cross-kind contention or sibling starvation (for example, both the `CloudflareTunnel` and `Gateway` controllers receive `CloudflareTunnel` and DNS drift wakeups).
 
 | Case | Meaning | Action |
 |---|---|---|

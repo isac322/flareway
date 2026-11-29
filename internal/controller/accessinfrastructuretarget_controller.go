@@ -126,6 +126,9 @@ func (r *AccessInfrastructureTargetReconciler) Reconcile(ctx context.Context, re
 			Spec  any `json:"spec"`
 			Input any `json:"input"`
 		}{Spec: object.Spec, Input: input},
+		Generation:         object.Generation,
+		ObservedGeneration: object.Status.ObservedGeneration,
+		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
 	if decision.Open {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -306,6 +309,9 @@ func (r *AccessInfrastructureTargetReconciler) finishObserved(ctx context.Contex
 }
 
 func (r *AccessInfrastructureTargetReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, remote flarecloudflare.AccessInfrastructureTarget, owned bool, wouldApply *v1alpha1.AccessInfrastructureTargetObservedState, accepted, ready metav1.ConditionStatus, reason, message, appliedHash string, appliedAt *metav1.Time) error {
+	if accepted != metav1.ConditionTrue || ready != metav1.ConditionTrue {
+		forgetGate(r.Invalidator, "AccessInfrastructureTarget", client.ObjectKeyFromObject(object))
+	}
 	base := client.MergeFrom(object.DeepCopy())
 	object.Status.AppliedHash = appliedHash
 	object.Status.AppliedAt = appliedAt

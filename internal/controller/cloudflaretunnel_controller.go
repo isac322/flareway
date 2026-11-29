@@ -369,6 +369,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 
 	cf, err := r.cloudflareClient(ctx, &account)
 	if err != nil {
+		forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "CredentialsInvalid", err.Error(), tunnel.Generation, now))
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "Pending", "Waiting for valid Cloudflare credentials", tunnel.Generation, now))
 		status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
@@ -1552,6 +1553,10 @@ func tunnelConvergedForGate(tunnel *v1alpha1.CloudflareTunnel, account *v1alpha1
 	if ready == nil || ready.Status != metav1.ConditionTrue || ready.ObservedGeneration != tunnel.Generation {
 		return false
 	}
+	if tunnel.Spec.DNS.Mode == v1alpha1.DNSModeExternal {
+		dnsReady := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
+		return dnsReady != nil && dnsReady.Status == metav1.ConditionTrue && dnsReady.ObservedGeneration == tunnel.Generation && len(tunnel.Status.DNSRecords) == 0
+	}
 	desired := make(map[string]string, len(hosts))
 	for _, host := range hosts {
 		normalized, err := flarecloudflare.NormalizeDNSHostname(host.Hostname)
@@ -2625,6 +2630,7 @@ func (r *CloudflareTunnelReconciler) activeFailure(
 	reason string,
 	err error,
 ) (ctrl.Result, error) {
+	forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
 	now := r.now()
 	status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, conditions)
 	setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, reason, err.Error(), tunnel.Generation, now), now)

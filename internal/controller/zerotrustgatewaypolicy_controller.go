@@ -122,6 +122,9 @@ func (r *ZeroTrustGatewayPolicyReconciler) Reconcile(ctx context.Context, reques
 			Spec  any `json:"spec"`
 			Input any `json:"input"`
 		}{Spec: object.Spec, Input: input},
+		Generation:         object.Generation,
+		ObservedGeneration: object.Status.ObservedGeneration,
+		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
 	if decision.Open {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -590,6 +593,9 @@ func (r *ZeroTrustGatewayPolicyReconciler) finishRemoteOrValidationError(ctx con
 }
 
 func (r *ZeroTrustGatewayPolicyReconciler) patchStatus(ctx context.Context, object *v1alpha1.ZeroTrustGatewayPolicy, remote flarecloudflare.GatewayRule, owned bool, wouldApply *v1alpha1.ZeroTrustGatewayPolicyDesiredState, status metav1.ConditionStatus, reason, message string) error {
+	if status != metav1.ConditionTrue {
+		forgetGate(r.Invalidator, "ZeroTrustGatewayPolicy", client.ObjectKeyFromObject(object))
+	}
 	base := client.MergeFrom(object.DeepCopy())
 	if remote.ID != "" {
 		object.Status.RuleID = remote.ID

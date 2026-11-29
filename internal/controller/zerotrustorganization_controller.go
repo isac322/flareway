@@ -128,6 +128,9 @@ func (r *ZeroTrustOrganizationReconciler) Reconcile(ctx context.Context, request
 				DOH   any `json:"doh"`
 				Scope any `json:"scope"`
 			}{Spec: object.Spec, Input: input, DOH: desiredDOH, Scope: scope},
+			Generation:         object.Generation,
+			ObservedGeneration: object.Status.ObservedGeneration,
+			Conditions:         object.Status.Conditions,
 		}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
 		if decision.Open {
 			return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -658,6 +661,9 @@ func (r *ZeroTrustOrganizationReconciler) finishRemoteError(ctx context.Context,
 }
 
 func (r *ZeroTrustOrganizationReconciler) patchStatus(ctx context.Context, object *v1alpha1.ZeroTrustOrganization, remote flarecloudflare.Organization, doh *flarecloudflare.OrganizationDOHSettings, wouldApply *v1alpha1.ZeroTrustOrganizationValues, observedRevocation *metav1.Time, status metav1.ConditionStatus, reason, message string) error {
+	if status != metav1.ConditionTrue {
+		forgetGate(r.Invalidator, "ZeroTrustOrganization", client.ObjectKeyFromObject(object))
+	}
 	base := client.MergeFrom(object.DeepCopy())
 	if status == metav1.ConditionTrue {
 		object.Status.AuthDomain = remote.AuthDomain

@@ -142,9 +142,11 @@ type AccountSweeperOptions struct {
 	// Targets defaults to all sweepable kinds only when nil. A non-nil empty
 	// selection starts no target loops.
 	Targets []TargetDescriptor
-	// Events is the shared wakeup channel owned by Sweeper.
+	// Events is an optional wakeup channel used directly in unit tests.
 	Events chan event.GenericEvent
-	Logger logr.Logger
+	// EventSink dispatches drift wakeups to per-kind subscribers when owned by Sweeper.
+	EventSink func(targetKind string, object *unstructured.Unstructured)
+	Logger    logr.Logger
 }
 
 // AccountSweeper runs every target loop for one Cloudflare account.
@@ -161,6 +163,7 @@ type AccountSweeper struct {
 	limiter           *rate.Limiter
 	targets           []TargetDescriptor
 	events            chan event.GenericEvent
+	eventSink         func(targetKind string, object *unstructured.Unstructured)
 	logger            logr.Logger
 
 	cancel context.CancelFunc
@@ -202,6 +205,7 @@ func NewAccountSweeper(opts AccountSweeperOptions) *AccountSweeper {
 		limiter:           rate.NewLimiter(rate.Limit(opts.RateLimit), opts.RateBurst),
 		targets:           opts.Targets,
 		events:            opts.Events,
+		eventSink:         opts.EventSink,
 		logger:            opts.Logger,
 	}
 }
@@ -383,7 +387,7 @@ func contentCheckWith[R any](ctx context.Context, as *AccountSweeper, observe fu
 // buffer drops the event: the latch keeps the gate closed and the next
 // pass re-emits while the drift persists.
 func (as *AccountSweeper) emitEvent(item DriftItem) {
-	if as.events == nil {
+	if as.eventSink == nil && as.events == nil {
 		return
 	}
 	object := &unstructured.Unstructured{}
@@ -392,6 +396,10 @@ func (as *AccountSweeper) emitEvent(item DriftItem) {
 	}
 	object.SetNamespace(item.NamespacedName.Namespace)
 	object.SetName(item.NamespacedName.Name)
+	if as.eventSink != nil {
+		as.eventSink(item.TargetKind, object)
+		return
+	}
 	select {
 	case as.events <- event.GenericEvent{Object: object}:
 	default:

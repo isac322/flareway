@@ -21,8 +21,8 @@ limitations under the License.
 // ready CloudflareAccount it lists each selected target from the enabled
 // controller groups once per freshness grade period and compares the remote listing against the cached
 // Kubernetes objects. Detected drift closes the object's desired-hash gate
-// through the Invalidator latch and emits a GenericEvent on Events() so the
-// owning controller reconciles promptly.
+// through the Invalidator latch and emits a GenericEvent per target kind
+// (EventsForKind) so every subscribed controller for that kind reconciles promptly.
 //
 // # Rate budget
 //
@@ -38,12 +38,12 @@ limitations under the License.
 //
 // # Trigger channel semantics
 //
-// The Invalidator latch is the source of truth; Events() is only a fast
-// wakeup optimization. The channel is bounded and sends never block: when
-// the buffer is full the event is dropped and the item is re-evaluated on
-// the next pass, which re-sends it while the latch is still set. A lost
-// event therefore degrades to the latch + TTL-expiry path, never to a lost
-// invalidation.
+// The Invalidator latch is the source of truth; EventsForKind() (and Events())
+// are only a fast wakeup optimization. Each subscriber channel is bounded and
+// sends never block: when a subscriber's buffer is full the event is dropped
+// for that subscriber and the item is re-evaluated on the next pass, which
+// re-sends it while the latch is still set. A lost event therefore degrades
+// to the latch + TTL-expiry path, never to a lost invalidation.
 //
 // # Partial failure is fail-closed
 //

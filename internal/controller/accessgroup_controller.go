@@ -108,6 +108,7 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
 		name, err = accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 		if err != nil {
+			forgetGate(r.Invalidator, "AccessGroup", request.NamespacedName)
 			return ctrl.Result{}, err
 		}
 	}
@@ -149,6 +150,9 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 			Spec  any `json:"spec"`
 			Input any `json:"input"`
 		}{Spec: object.Spec, Input: input},
+		Generation:         object.Generation,
+		ObservedGeneration: object.Status.ObservedGeneration,
+		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
 	if decision.Open {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -380,6 +384,9 @@ func (r *AccessGroupReconciler) patchStatus(ctx context.Context, object *v1alpha
 		if err != nil {
 			return err
 		}
+	}
+	if status != metav1.ConditionTrue {
+		forgetGate(r.Invalidator, "AccessGroup", client.ObjectKeyFromObject(object))
 	}
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		current := new(v1alpha1.AccessGroup)
