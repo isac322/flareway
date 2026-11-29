@@ -8136,6 +8136,227 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		}
 	})
 
+	ginkgo.It("Finding PRRT-2C: higher-priority redirect or direct-response ahead of catch-all forwarding stops stale forwarding under 256-row cap failure", func() {
+		runPrecedenceCase := func(name, matchPath string, precedenceRule gatewayv1.HTTPRouteRule) {
+			f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+			ns := f.gatewayKey.Namespace
+
+			var tunnel v1alpha1.CloudflareTunnel
+			gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+			var acct v1alpha1.CloudflareAccount
+			gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: tunnel.Spec.AccountRef.Name}, &acct)).To(gomega.Succeed())
+			acct.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+			acct.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+			acct.Spec.Grants[0].Backends = &v1alpha1.CloudflareBackendGrant{
+				Namespaces: v1alpha1.BackendNamespaceSame,
+				Kinds:      []v1alpha1.BackendKind{v1alpha1.BackendKindService},
+			}
+			gomega.Expect(f.direct.Update(f.ctx, &acct)).To(gomega.Succeed())
+
+			svc := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: ns},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}},
+			}
+			gomega.Expect(f.direct.Create(f.ctx, svc)).To(gomega.Succeed())
+
+			svcPort := gatewayv1.PortNumber(8080)
+			prefixType := gatewayv1.PathMatchPathPrefix
+			catchAllPath := "/"
+			catchAllRoute := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-catch-all", Namespace: ns},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(f.gatewayKey.Name)}}},
+					Hostnames:       []gatewayv1.Hostname{"edge-a.example.com"},
+					Rules: []gatewayv1.HTTPRouteRule{{
+						Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &prefixType, Value: &catchAllPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+							BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+						}}},
+					}},
+				},
+			}
+			gomega.Expect(f.direct.Create(f.ctx, catchAllRoute)).To(gomega.Succeed())
+			f.converge()
+
+			countForwarding := func(snap *cachev3.Snapshot) int {
+				if snap == nil {
+					return 0
+				}
+				n := 0
+				for _, res := range snap.GetResources(resourcev3.RouteType) {
+					rc := res.(*routev3.RouteConfiguration)
+					for _, vh := range rc.GetVirtualHosts() {
+						for _, r := range vh.GetRoutes() {
+							if r.GetRoute() != nil {
+								n++
+							}
+						}
+					}
+				}
+				return n
+			}
+			f.snapshots.publisher.mu.RLock()
+			snapBefore := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+			f.snapshots.publisher.mu.RUnlock()
+			gomega.Expect(countForwarding(snapBefore)).To(gomega.Equal(1), "%s: initial catch-all must forward", name)
+
+			// Trigger 256-hostname cap on sibling overflow listener without touching edge-a.example.com.
+			var gw gatewayv1.Gateway
+			gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+			wildHost := gatewayv1.Hostname("*.example.com")
+			gw.Spec.Listeners = append(gw.Spec.Listeners, gatewayv1.Listener{
+				Name: "overflow", Hostname: &wildHost, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+			})
+			gomega.Expect(f.direct.Update(f.ctx, &gw)).To(gomega.Succeed())
+			overflowSec := gatewayv1.SectionName("overflow")
+			for routeIdx := range 17 {
+				hosts := make([]gatewayv1.Hostname, 0, 16)
+				for hostIdx := range 16 {
+					hosts = append(hosts, gatewayv1.Hostname(fmt.Sprintf("prec-%02d-%02d.example.com", routeIdx, hostIdx)))
+				}
+				overflowRoute := &gatewayv1.HTTPRoute{
+					ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("prec-overflow-%02d", routeIdx), Namespace: ns},
+					Spec: gatewayv1.HTTPRouteSpec{
+						CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
+							Name: gatewayv1.ObjectName(gw.Name), SectionName: &overflowSec,
+						}}},
+						Hostnames: hosts,
+						Rules: []gatewayv1.HTTPRouteRule{{
+							BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+								BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+							}}},
+						}},
+					},
+				}
+				gomega.Expect(f.direct.Create(f.ctx, overflowRoute)).To(gomega.Succeed())
+			}
+
+			putsBeforeCtrl := f.remote.updates
+			_, errCtrl := f.reconciler.Reconcile(f.ctx, f.request)
+			gomega.Expect(errCtrl).To(gomega.HaveOccurred())
+			gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeCtrl))
+			f.snapshots.publisher.mu.RLock()
+			snapCtrl := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+			f.snapshots.publisher.mu.RUnlock()
+			gomega.Expect(countForwarding(snapCtrl)).To(gomega.Equal(1),
+				"%s: pure capacity cap error without route precedence change must preserve catch-all forwarding", name)
+
+			// Add higher-priority route on exact same hostname & listener ahead of catch-all forwarding.
+			exactType := gatewayv1.PathMatchExact
+			precedenceRule.Matches = []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &exactType, Value: &matchPath}}}
+			precedenceRoute := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-precedence", Namespace: ns},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(f.gatewayKey.Name)}}},
+					Hostnames:       []gatewayv1.Hostname{"edge-a.example.com"},
+					Rules:           []gatewayv1.HTTPRouteRule{precedenceRule},
+				},
+			}
+			gomega.Expect(f.direct.Create(f.ctx, precedenceRoute)).To(gomega.Succeed())
+
+			putsBeforePrec := f.remote.updates
+			_, errPrec := f.reconciler.Reconcile(f.ctx, f.request)
+			gomega.Expect(errPrec).To(gomega.HaveOccurred())
+			gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforePrec))
+			f.snapshots.publisher.mu.RLock()
+			snapAfter := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+			f.snapshots.publisher.mu.RUnlock()
+			gomega.Expect(countForwarding(snapAfter)).To(gomega.Equal(0),
+				"%s: higher-priority route taking traffic from catch-all must publish fail-closed deny-only xDS even under 256-row cap error", name)
+		}
+
+		status302 := 302
+		redirectHost := gatewayv1.PreciseHostname("login.example.com")
+		runPrecedenceCase("redirect-precedence", "/login", gatewayv1.HTTPRouteRule{
+			Filters: []gatewayv1.HTTPRouteFilter{{
+				Type: gatewayv1.HTTPRouteFilterRequestRedirect,
+				RequestRedirect: &gatewayv1.HTTPRequestRedirectFilter{
+					Hostname:   &redirectHost,
+					StatusCode: &status302,
+				},
+			}},
+		})
+
+		missingPort := gatewayv1.PortNumber(8080)
+		runPrecedenceCase("direct-response-precedence", "/admin", gatewayv1.HTTPRouteRule{
+			BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+				BackendObjectReference: gatewayv1.BackendObjectReference{Name: "missing-backend", Port: &missingPort},
+			}}},
+		})
+	})
+
+	ginkgo.It("Finding PR1-fence-delete: confirmed Gateway NotFound deletion clears route checkpoint while preserving bounded retired UID", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		ns := f.gatewayKey.Namespace
+
+		var tunnel v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		var acct v1alpha1.CloudflareAccount
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: tunnel.Spec.AccountRef.Name}, &acct)).To(gomega.Succeed())
+		acct.Spec.Grants[0].Backends = &v1alpha1.CloudflareBackendGrant{
+			Namespaces: v1alpha1.BackendNamespaceSame,
+			Kinds:      []v1alpha1.BackendKind{v1alpha1.BackendKindService},
+		}
+		gomega.Expect(f.direct.Update(f.ctx, &acct)).To(gomega.Succeed())
+
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: ns},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, svc)).To(gomega.Succeed())
+
+		svcPort := gatewayv1.PortNumber(8080)
+		route := &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: ns},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(f.gatewayKey.Name)}}},
+				Hostnames:       []gatewayv1.Hostname{"edge-a.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+						BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+					}}},
+				}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, route)).To(gomega.Succeed())
+		f.converge()
+
+		var gw gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+		fence := f.reconciler.gatewayFence(f.gatewayKey)
+		fence.publishMu.Lock()
+		uidBefore := fence.lastPublishedRoutesUID
+		routesBefore := len(fence.lastPublishedForwardingRoutes)
+		fence.publishMu.Unlock()
+		gomega.Expect(uidBefore).To(gomega.Equal(gw.UID))
+		gomega.Expect(routesBefore).To(gomega.BeNumerically(">", 0))
+
+		// Remove Gateway cleanly so Reconcile hits NotFound -> clearSnapshotIfNotFound.
+		gw.Finalizers = nil
+		gomega.Expect(f.direct.Update(f.ctx, &gw)).To(gomega.Succeed())
+		gomega.Expect(f.direct.Delete(f.ctx, &gw)).To(gomega.Succeed())
+		gomega.Eventually(func() bool {
+			return apierrors.IsNotFound(f.direct.Get(f.ctx, f.gatewayKey, &gw))
+		}, 10*time.Second, 10*time.Millisecond).Should(gomega.BeTrue())
+
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		f.snapshots.publisher.mu.RLock()
+		snapAfter := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(snapAfter).To(gomega.BeNil())
+
+		fence.publishMu.Lock()
+		uidAfter := fence.lastPublishedRoutesUID
+		routesAfter := len(fence.lastPublishedForwardingRoutes)
+		_, uidRetired := fence.retiredPublishedUIDs[uidBefore]
+		fence.publishMu.Unlock()
+		gomega.Expect(uidAfter).To(gomega.BeEmpty(), "NotFound Gateway clear must discard lastPublishedRoutesUID")
+		gomega.Expect(routesAfter).To(gomega.Equal(0), "NotFound Gateway clear must discard lastPublishedForwardingRoutes")
+		gomega.Expect(uidRetired).To(gomega.BeTrue(), "NotFound Gateway clear must preserve bounded retired UID tracking")
+	})
+
 	ginkgo.It("Finding PRRT-5: idle reconcile skips uncached child Gets and Status.Patch for unchanged HTTPRoutes and BackendTLSPolicies", func() {
 		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
 		ns := f.gatewayKey.Namespace

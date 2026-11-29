@@ -157,7 +157,7 @@ type gatewayKeyFence struct {
 	lastPublishedGen              int64
 	retiredPublishedUIDs          map[types.UID]struct{}
 	lastPublishedRoutesUID        types.UID
-	lastPublishedForwardingRoutes map[string]struct{}
+	lastPublishedForwardingRoutes map[string]int
 	lastStatusSeq                 uint64
 	lastStatusUID                 types.UID
 	lastStatusGen                 int64
@@ -2100,6 +2100,25 @@ func (f *gatewayKeyFence) recordPublishedLocked(live *gatewayv1.Gateway, reconci
 	}
 }
 
+func (f *gatewayKeyFence) clearPublishedSnapshotLocked(r *GatewayReconciler, key types.NamespacedName, live *gatewayv1.Gateway, reconcileSeq uint64, retireCurrent bool) {
+	r.clearSnapshot(key)
+	f.lastPublishedRoutesUID = ""
+	f.lastPublishedForwardingRoutes = nil
+	if retireCurrent {
+		if f.lastPublishedUID != "" {
+			recordRetiredFenceUID(&f.retiredPublishedUIDs, f.lastPublishedUID)
+		}
+		f.lastPublishedUID = ""
+		f.lastPublishedGen = 0
+		f.lastPublishedSeq = 0
+		f.latestPublishedSeq.Store(0)
+		return
+	}
+	if live != nil {
+		f.recordPublishedLocked(live, reconcileSeq)
+	}
+}
+
 func (r *GatewayReconciler) clearSnapshotIfNotFound(ctx context.Context, key types.NamespacedName) (bool, error) {
 	fence := r.gatewayFence(key)
 	fence.publishMu.Lock()
@@ -2110,14 +2129,7 @@ func (r *GatewayReconciler) clearSnapshotIfNotFound(ctx context.Context, key typ
 	} else if !apierrors.IsNotFound(err) {
 		return false, err
 	}
-	r.clearSnapshot(key)
-	if fence.lastPublishedUID != "" {
-		recordRetiredFenceUID(&fence.retiredPublishedUIDs, fence.lastPublishedUID)
-	}
-	fence.lastPublishedUID = ""
-	fence.lastPublishedGen = 0
-	fence.lastPublishedSeq = 0
-	fence.latestPublishedSeq.Store(0)
+	fence.clearPublishedSnapshotLocked(r, key, nil, 0, true)
 	return true, nil
 }
 
@@ -2143,16 +2155,7 @@ func (r *GatewayReconciler) clearSnapshotForGatewayValidated(
 	var live gatewayv1.Gateway
 	if err := r.directReader().Get(ctx, key, &live); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.clearSnapshot(key)
-			if fence.lastPublishedUID != "" {
-				recordRetiredFenceUID(&fence.retiredPublishedUIDs, fence.lastPublishedUID)
-			}
-			fence.lastPublishedUID = ""
-			fence.lastPublishedGen = 0
-			fence.lastPublishedSeq = 0
-			fence.latestPublishedSeq.Store(0)
-			fence.lastPublishedRoutesUID = ""
-			fence.lastPublishedForwardingRoutes = nil
+			fence.clearPublishedSnapshotLocked(r, key, nil, 0, true)
 			return nil
 		}
 		return err
@@ -2168,10 +2171,7 @@ func (r *GatewayReconciler) clearSnapshotForGatewayValidated(
 			return err
 		}
 	}
-	r.clearSnapshot(key)
-	fence.recordPublishedLocked(&live, reconcileSeq)
-	fence.lastPublishedRoutesUID = ""
-	fence.lastPublishedForwardingRoutes = nil
+	fence.clearPublishedSnapshotLocked(r, key, &live, reconcileSeq, false)
 	return nil
 }
 
@@ -2186,8 +2186,8 @@ func (r *GatewayReconciler) hasWithdrawnPublishedRoutes(key types.NamespacedName
 		return false
 	}
 	desiredRoutes := snapshotForwardingTargetKeys(desiredSnapshot)
-	for priorKey := range fence.lastPublishedForwardingRoutes {
-		if _, ok := desiredRoutes[priorKey]; !ok {
+	for priorKey, priorCount := range fence.lastPublishedForwardingRoutes {
+		if desiredRoutes[priorKey] < priorCount {
 			return true
 		}
 	}

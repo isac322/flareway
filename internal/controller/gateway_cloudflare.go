@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -2738,13 +2739,15 @@ func hasWithdrawnServedTargets(compiled *ir.Gateway, tunnel *v1alpha1.Cloudflare
 	return false
 }
 
-// snapshotForwardingTargetKeys extracts a canonical key for every active
-// forwarding route action (Route_Route) in an xDS snapshot. Keying by sorted
-// virtual host domains, route name, canonical Match digest, and canonical
-// RouteAction digest preserves stability across ProtectionDomain/port renames
-// during pure capacity errors while detecting any route-level withdrawal or
-// narrowing even when sibling routes remain on the same host and listener.
-func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]struct{} {
+// snapshotForwardingTargetKeys extracts a multiset of canonical ordered
+// route-precedence prefix keys for every VirtualHost containing at least one
+// forwarding route action (Route_Route) in an xDS snapshot. Hashes every route
+// in order up through the last forwarding route (including Redirect and
+// DirectResponse rules ahead of it) keyed by sorted VirtualHost domains, so
+// pure unrelated capacity errors preserve the prior snapshot while any route
+// deletion, narrowing, or higher-priority rule taking precedence ahead of a
+// forwarding route triggers fail-closed deny-only xDS publication.
+func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]int {
 	if snapshot == nil {
 		return nil
 	}
@@ -2752,8 +2755,9 @@ func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]struct{
 	if len(routesByName) == 0 {
 		return nil
 	}
-	out := make(map[string]struct{})
+	out := make(map[string]int)
 	canonicalMarshal := proto.MarshalOptions{Deterministic: true}
+	var lenBuf [8]byte
 	for _, res := range routesByName {
 		rc, ok := res.(*routev3.RouteConfiguration)
 		if !ok || rc == nil {
@@ -2763,26 +2767,40 @@ func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]struct{
 			if vh == nil {
 				continue
 			}
+			routes := vh.GetRoutes()
+			lastFwdIdx := -1
+			for idx, route := range routes {
+				if route != nil && route.GetRoute() != nil {
+					lastFwdIdx = idx
+				}
+			}
+			if lastFwdIdx < 0 {
+				continue
+			}
 			domains := append([]string(nil), vh.GetDomains()...)
 			sort.Strings(domains)
 			domainKey := strings.Join(domains, ",")
-			for _, route := range vh.GetRoutes() {
-				if route == nil || route.GetRoute() == nil {
+
+			hasher := sha256.New()
+			marshalOK := true
+			for _, route := range routes[:lastFwdIdx+1] {
+				if route == nil {
 					continue
 				}
-				matchBytes, err := canonicalMarshal.Marshal(route.GetMatch())
+				raw, err := canonicalMarshal.Marshal(route)
 				if err != nil {
-					continue
+					marshalOK = false
+					break
 				}
-				actionBytes, err := canonicalMarshal.Marshal(route.GetRoute())
-				if err != nil {
-					continue
-				}
-				matchDigest := sha256.Sum256(matchBytes)
-				actionDigest := sha256.Sum256(actionBytes)
-				key := domainKey + "|" + route.GetName() + "|" + hex.EncodeToString(matchDigest[:]) + "|" + hex.EncodeToString(actionDigest[:])
-				out[key] = struct{}{}
+				binary.BigEndian.PutUint64(lenBuf[:], uint64(len(raw)))
+				_, _ = hasher.Write(lenBuf[:])
+				_, _ = hasher.Write(raw)
 			}
+			if !marshalOK {
+				continue
+			}
+			key := domainKey + "|" + hex.EncodeToString(hasher.Sum(nil))
+			out[key]++
 		}
 	}
 	return out
