@@ -1,0 +1,333 @@
+//go:build envoy
+
+/*
+Copyright 2026 The Flareway Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package envoy_test
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/gatewayapi"
+	"github.com/isac322/flareway/internal/ir"
+	"github.com/isac322/flareway/internal/xds/translator"
+)
+
+func TestEnvoyQA1A_WildcardPublicPerPathAccessAndBlockedRemainder(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	originPort, _ := startJWTOrigin(t, &key.PublicKey)
+
+	wildcard := gatewayv1.Hostname("*.example.com")
+	port := gatewayv1.PortNumber(8080)
+	pathType := gatewayv1.PathMatchPathPrefix
+	adminPath, publicPath, rootPath := "/admin", "/public", "/"
+	adminRule := gatewayv1.SectionName("admin")
+	app1 := types.NamespacedName{Namespace: "demo", Name: "app1-admin"}
+
+	in := wildcardAccessInputs([]string{"other.example.com"}, app1)
+	in.Gateway.Spec.Listeners = []gatewayv1.Listener{{
+		Name: "web", Hostname: &wildcard, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+	}}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"open.example.com", "other.example.com"}
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "open", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+				Hostnames:       []gatewayv1.Hostname{"open.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{
+					{
+						Name:        &adminRule,
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &adminPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+					},
+					{
+						Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &publicPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+					},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+				Hostnames:       []gatewayv1.Hostname{"other.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &rootPath}}},
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+				}},
+			},
+		},
+	}
+	in.AccessApplications = []v1alpha1.AccessApplication{{
+		ObjectMeta: metav1.ObjectMeta{Name: app1.Name, Namespace: "demo", UID: types.UID("app1-uid"), CreationTimestamp: metav1.NewTime(time.Unix(10, 0))},
+		Spec: v1alpha1.AccessApplicationSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "account"},
+			Type:       v1alpha1.AccessApplicationTypeSelfHosted,
+			SelfHosted: &v1alpha1.AccessSelfHostedApplicationSpec{},
+			TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+				LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "open"},
+				SectionName:                &adminRule,
+			}},
+			OriginJWT: v1alpha1.AccessOriginJWTSpec{Mode: v1alpha1.AccessOriginJWTModeRequired},
+		},
+	}}
+
+	gateway, _ := gatewayapi.Translate(in)
+	snapshot, err := translator.Build(gateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build failed: %v", err)
+	}
+	bootstrap, err := staticBootstrap(snapshot)
+	if err != nil {
+		t.Fatalf("staticBootstrap: %v", err)
+	}
+	uri := localOriginURI(originPort)
+	for _, listener := range bootstrap.StaticResources.Listeners {
+		listener.GetAddress().GetSocketAddress().Address = "0.0.0.0"
+		if err := rewriteJWTFilter(listener, uri); err != nil && !strings.Contains(err.Error(), "not found") {
+			t.Fatal(err)
+		}
+	}
+	for _, cluster := range bootstrap.StaticResources.Clusters {
+		setClusterEndpoint(cluster, "host.docker.internal", originPort)
+		if strings.HasPrefix(cluster.Name, "flareway-jwks-") {
+			cluster.TransportSocket = nil
+		}
+	}
+
+	var basePort, openPublicPort, openAdminPort int
+	for _, domain := range gateway.Domains {
+		switch {
+		case domain.Name == "web":
+			basePort = int(domain.EnvoyPort)
+		case domain.Guard == ir.GuardUnprotected && len(domain.VirtualHosts) > 0 && domain.VirtualHosts[0].Hostname == "open.example.com":
+			openPublicPort = int(domain.EnvoyPort)
+		case domain.AccessApplication == app1.String():
+			openAdminPort = int(domain.EnvoyPort)
+		}
+	}
+	if basePort == 0 || openPublicPort == 0 || openAdminPort == 0 ||
+		basePort == openPublicPort || basePort == openAdminPort || openPublicPort == openAdminPort {
+		t.Fatalf("expected 3 distinct ports, got base=%d openPublic=%d openAdmin=%d", basePort, openPublicPort, openAdminPort)
+	}
+
+	envoy := startEnvoy(t, writeBootstrap(t, bootstrap), basePort, openPublicPort, openAdminPort)
+	token := signJWT(t, key, jwtAudience, time.Now().Add(5*time.Minute))
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if err := waitForHTTP(ctx, 250*time.Millisecond, func() (int, string, error) {
+		return hostRequest(envoy.listenerURLs[openPublicPort], "open.example.com", "")
+	}, http.StatusNotFound); err != nil {
+		t.Fatalf("Envoy did not become ready: %v\n%s", err, containerLogs(envoy.name))
+	}
+
+	reqPath := func(baseURL, host, path, tok string) (int, string, error) {
+		req, err := http.NewRequest(http.MethodGet, baseURL+path, nil)
+		if err != nil {
+			return 0, "", err
+		}
+		req.Host = host
+		if tok != "" {
+			req.Header.Set("Cf-Access-Jwt-Assertion", tok)
+		}
+		return doEnvoyRequest(req)
+	}
+
+	if st, body, err := reqPath(envoy.listenerURLs[openPublicPort], "open.example.com", "/public", ""); err != nil || st != http.StatusOK || body != "backend-ok" {
+		t.Fatalf("open.example.com /public = %d %q err=%v, want 200 backend-ok", st, body, err)
+	}
+	if st, _, err := reqPath(envoy.listenerURLs[openAdminPort], "open.example.com", "/admin", ""); err != nil || st != http.StatusUnauthorized {
+		t.Fatalf("open.example.com /admin unauthenticated = %d err=%v, want 401", st, err)
+	}
+	if st, body, err := reqPath(envoy.listenerURLs[openAdminPort], "open.example.com", "/admin", token); err != nil || st != http.StatusOK || body != "backend-ok" {
+		t.Fatalf("open.example.com /admin authenticated = %d %q err=%v, want 200 backend-ok", st, body, err)
+	}
+	if st, _, err := reqPath(envoy.listenerURLs[basePort], "other.example.com", "/", ""); err != nil || st != http.StatusForbidden {
+		t.Fatalf("other.example.com / = %d err=%v, want 403", st, err)
+	}
+}
+
+func TestEnvoyQA1E_UnprotectedStripsSpoofedAccessHeadersWithAccessAppPresent(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	jwksJSON := mustJWKS(t, &key.PublicKey)
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/jwks" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(jwksJSON)
+			return
+		}
+		headers := map[string]string{}
+		for k, v := range r.Header {
+			headers[strings.ToLower(k)] = strings.Join(v, ",")
+		}
+		_ = json.NewEncoder(w).Encode(headers)
+	}))
+	t.Cleanup(origin.Close)
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(origin.URL, "http://"))
+	var originPort int
+	_, _ = net.LookupPort("tcp", portStr)
+	for _, ch := range portStr {
+		originPort = originPort*10 + int(ch-'0')
+	}
+
+	app := types.NamespacedName{Namespace: "demo", Name: "prot"}
+	in := wildcardAccessInputs([]string{"protected.example.com"}, app)
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"open.example.com"}
+	in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+		{Name: "protected", Hostname: new(gatewayv1.Hostname("protected.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		{Name: "open", Hostname: new(gatewayv1.Hostname("open.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+	}
+	port := gatewayv1.PortNumber(8080)
+	pathType := gatewayv1.PathMatchPathPrefix
+	root := "/"
+	spoofFilter := []gatewayv1.HTTPRouteFilter{{
+		Type: gatewayv1.HTTPRouteFilterRequestHeaderModifier,
+		RequestHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+			Set: []gatewayv1.HTTPHeader{
+				{Name: "Cf-Access-Authenticated-User-Email", Value: "spoofed@example.com"},
+				{Name: "Cf-Access-Custom-Header", Value: "forged"},
+				{Name: "X-Safe", Value: "yes"},
+			},
+		},
+	}}
+	protSection := gatewayv1.SectionName("protected")
+	openSection := gatewayv1.SectionName("open")
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "prot", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: &protSection}}},
+				Hostnames:       []gatewayv1.Hostname{"protected.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &root}}},
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+				}},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "open", Namespace: "demo", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: &openSection}}},
+				Hostnames:       []gatewayv1.Hostname{"open.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &root}}},
+					Filters:     spoofFilter,
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+				}},
+			},
+		},
+	}
+	in.AccessApplications[0].Spec.TargetRefs[0].SectionName = &protSection
+
+	gateway, _ := gatewayapi.Translate(in)
+	snapshot, err := translator.Build(gateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build: %v", err)
+	}
+	bootstrap, err := staticBootstrap(snapshot)
+	if err != nil {
+		t.Fatalf("staticBootstrap: %v", err)
+	}
+	uri := localOriginURI(originPort)
+	for _, listener := range bootstrap.StaticResources.Listeners {
+		listener.GetAddress().GetSocketAddress().Address = "0.0.0.0"
+		if err := rewriteJWTFilter(listener, uri); err != nil && !strings.Contains(err.Error(), "not found") {
+			t.Fatal(err)
+		}
+	}
+	for _, cluster := range bootstrap.StaticResources.Clusters {
+		setClusterEndpoint(cluster, "host.docker.internal", originPort)
+		if strings.HasPrefix(cluster.Name, "flareway-jwks-") {
+			cluster.TransportSocket = nil
+		}
+	}
+
+	var protPort, openPort int
+	for _, domain := range gateway.Domains {
+		if domain.ListenerName == "protected" {
+			protPort = int(domain.EnvoyPort)
+		} else if domain.ListenerName == "open" {
+			openPort = int(domain.EnvoyPort)
+		}
+	}
+	envoy := startEnvoy(t, writeBootstrap(t, bootstrap), protPort, openPort)
+	token := signJWT(t, key, jwtAudience, time.Now().Add(5*time.Minute))
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if err := waitForHTTP(ctx, 250*time.Millisecond, func() (int, string, error) {
+		return hostRequest(envoy.listenerURLs[protPort], "protected.example.com", token)
+	}, http.StatusOK); err != nil {
+		t.Fatalf("Envoy protected route not ready: %v\n%s", err, containerLogs(envoy.name))
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, envoy.listenerURLs[openPort]+"/", nil)
+	req.Host = "open.example.com"
+	req.Header.Set("Cf-Access-Authenticated-User-Email", "client-spoof@example.com")
+	req.Header.Set("Cf-Access-Jwt-Assertion", "client-forged-jwt")
+	status, body, err := doEnvoyRequest(req)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("open.example.com status=%d body=%q err=%v", status, body, err)
+	}
+	var gotHeaders map[string]string
+	if err := json.Unmarshal([]byte(body), &gotHeaders); err != nil {
+		t.Fatalf("unmarshal echoed headers %q: %v", body, err)
+	}
+	for k := range gotHeaders {
+		if strings.HasPrefix(k, "cf-access-") {
+			t.Fatalf("unprotected route leaked %s=%q to upstream: %v", k, gotHeaders[k], gotHeaders)
+		}
+	}
+	if gotHeaders["x-safe"] != "yes" {
+		t.Fatalf("unprotected route dropped safe header: %v", gotHeaders)
+	}
+
+	// Protected route MUST still forward the validated Access JWT header.
+	_, protBody, err := hostRequest(envoy.listenerURLs[protPort], "protected.example.com", token)
+	if err != nil {
+		t.Fatalf("protected request err: %v", err)
+	}
+	var protHeaders map[string]string
+	if err := json.Unmarshal([]byte(protBody), &protHeaders); err != nil {
+		t.Fatalf("unmarshal protected headers %q: %v", protBody, err)
+	}
+	if protHeaders["cf-access-jwt-assertion"] != token {
+		t.Fatalf("protected route stripped Access JWT header: %v", protHeaders)
+	}
+}

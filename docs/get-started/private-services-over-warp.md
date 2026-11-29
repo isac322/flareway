@@ -268,7 +268,7 @@ spec:
 
 ## How resolution works
 
-A Gateway with private listeners gets a CoreDNS sidecar in its data-plane Pod. The sidecar answers private hostnames with `127.0.0.1`, so WARP traffic that arrives through `cloudflared` goes to Envoy on loopback. Envoy terminates TLS with your certificate and applies the `HTTPRoute` rules.
+A Gateway with private listeners gets a CoreDNS sidecar in its data-plane Pod. The sidecar answers each private listener hostname with `127.0.0.1` (or `{$POD_IP}` for listeners recorded with `PodIPFallback`), so WARP traffic that arrives through `cloudflared` goes to Envoy on that listener's bind address. Envoy terminates TLS with your certificate and applies the `HTTPRoute` rules.
 
 The tunnel's `PrivateListenerDegraded` condition reports how the listener is bound:
 

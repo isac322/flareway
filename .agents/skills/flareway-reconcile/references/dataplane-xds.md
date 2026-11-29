@@ -24,9 +24,12 @@ the per-Pod probes, and the Envoy Delta xDS ACK gate. Apply
   "namespace/name"`; `--service-node` carries the Pod identity. Admin is
   loopback-only on `127.0.0.1:19000`; a static health listener answers
   `/healthz` on `:19001`.
-- **dns sidecar** (private listeners only): pod-local CoreDNS answering
-  private hostnames; cloudflared is pointed at `127.0.0.1:53` via
-  `TUNNEL_DNS_RESOLVER_ADDRS`.
+- **dns sidecar** (private listeners only): pod-local CoreDNS answering each
+  private listener hostname with `127.0.0.1` or `{$POD_IP}` according to its
+  recorded binding (`Loopback` vs `PodIPFallback`); cloudflared is pointed at
+  `127.0.0.1:53` via `TUNNEL_DNS_RESOLVER_ADDRS`. Pod-internal ports (`53`,
+  `2000`, `18000`, `19000`, `19001`) are reserved and rejected on Private
+  listeners in Cloudflare mode (`PortUnavailable`).
 
 `internal/dataplane/` builds the Deployment (cloudflared + envoy [+ dns]),
 bootstrap ConfigMap, Service, PDB, NetworkPolicy, and the private-DNS

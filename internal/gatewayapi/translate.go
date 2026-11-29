@@ -32,7 +32,7 @@ import (
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
-
+	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/gatewayapi/status"
 	"github.com/isac322/flareway/internal/ir"
 )
@@ -189,7 +189,8 @@ func translate(in Inputs, holds *accessRevocationHolds) (*ir.Gateway, Statuses) 
 	}
 
 	compileHTTPRoutes(in, out, listeners, &outStatuses, now)
-	applyAccessApplications(in, out, &outStatuses, now, holds, publicPorts)
+	droppedAll, droppedByListener := applyAccessApplications(in, out, &outStatuses, now, holds, publicPorts)
+	pruneAccessDroppedAttachedRoutes(listeners, droppedAll, droppedByListener)
 	populateBackendTLSPolicyStatuses(in, out, &outStatuses, now)
 	out.Clusters = buildClusters(in, out)
 	finalizeIR(out)
@@ -436,6 +437,10 @@ func validateListener(in Inputs, translated *listenerTranslation, conformance bo
 			((listener.Protocol == gatewayv1.HTTPProtocolType && listener.Port != 80) ||
 				(listener.Protocol == gatewayv1.HTTPSProtocolType && listener.Port != 443)) {
 			invalidateListener(translated, gatewayv1.ListenerReasonPortUnavailable, "public HTTP and HTTPS listeners require ports 80 and 443")
+			return
+		}
+		if translated.exposure == v1alpha1.ExposurePrivate && dataplane.IsReservedPodInternalPort(int32(listener.Port)) {
+			invalidateListener(translated, gatewayv1.ListenerReasonPortUnavailable, fmt.Sprintf("private listener port %d is reserved for pod-internal services", listener.Port))
 			return
 		}
 	}
@@ -738,6 +743,17 @@ func listenerByName(listeners []ir.Listener, name string) *ir.Listener {
 		}
 	}
 	return nil
+}
+
+func pruneAccessDroppedAttachedRoutes(listeners []*listenerTranslation, droppedAll map[types.NamespacedName]struct{}, droppedByListener map[string]map[types.NamespacedName]struct{}) {
+	for _, listener := range listeners {
+		for key := range droppedAll {
+			delete(listener.attachedRoutes, key)
+		}
+		for key := range droppedByListener[string(listener.spec.Name)] {
+			delete(listener.attachedRoutes, key)
+		}
+	}
 }
 
 func hasVirtualHost(hosts []ir.VirtualHost, hostname string) bool {

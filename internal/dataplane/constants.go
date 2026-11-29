@@ -45,6 +45,17 @@ const (
 	StandardGatewayLabelKey = "gateway.networking.k8s.io/gateway-name"
 )
 
+// IsReservedPodInternalPort reports whether port is reserved by a pod-local
+// service in the Gateway data-plane Pod.
+func IsReservedPodInternalPort(port int32) bool {
+	switch port {
+	case PrivateDNSPort, CloudflaredMetricsPort, XDSPort, EnvoyAdminPort, EnvoyHealthPort:
+		return true
+	default:
+		return false
+	}
+}
+
 // ResourceName returns the common name for a Gateway's dataplane resources.
 func ResourceName(gw *ir.Gateway) string {
 	return dnsLabelName("flareway-gw-", gw.Key.Name, "")

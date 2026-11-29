@@ -241,18 +241,17 @@ unverified.
 
 **D13. Private hostnames resolve through a Pod-local DNS sidecar.** A
 Gateway with at least one private listener runs a CoreDNS sidecar in its
-data-plane Pod, bound to `127.0.0.1:53`. It answers private listener
-hostnames (exact and single-label wildcard) with `127.0.0.1` and
-forwards everything else to the Pod's resolver
-(`internal/dataplane/dns.go:79-113`). If the edge does not accept a loopback
-answer, a private listener can fall back to Pod IP binding. The sidecar then
-answers with the Pod IP, Envoy binds the listener on `0.0.0.0`, a
-NetworkPolicy restricts access, and the tunnel reports
-`PrivateListenerDegraded=True` with reason `PodIPFallback`
-(`internal/controller/gateway_private.go:394-406`). Rationale: `cloudflared`
-dials the IP the edge sends and resolves hostnames through its DNS resolver
-setting. `hostAliases` is invisible to that path, and changing cluster DNS
-would affect every workload.
+data-plane Pod, bound to `127.0.0.1:53`. It answers each private listener
+hostname (exact and single-label wildcard) per listener binding—with `127.0.0.1`
+for loopback listeners and `{$POD_IP}` for listeners recorded with Pod IP
+fallback—and forwards everything else to the Pod's resolver
+(`internal/dataplane/dns.go`). When a private listener falls back to Pod IP
+binding, Envoy binds that listener on `0.0.0.0`, a NetworkPolicy restricts
+access, and the tunnel reports `PrivateListenerDegraded=True` with reason
+`PodIPFallback` (`internal/controller/gateway_private.go`). Rationale:
+`cloudflared` dials the IP the edge sends and resolves hostnames through its
+DNS resolver setting. `hostAliases` is invisible to that path, and changing
+cluster DNS would affect every workload.
 
 **D14. Conformance mode relaxes the Cloudflare constraints.** With
 `conformanceMode: true`, listeners may use any hostname and port, HTTPS

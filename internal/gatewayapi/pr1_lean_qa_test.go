@@ -1,0 +1,698 @@
+/*
+Copyright 2026 The Flareway Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package gatewayapi
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/ir"
+	"github.com/isac322/flareway/internal/xds/translator"
+)
+
+func TestQA1A1_WildcardPublicPerPathAccessDistinctEnvoyPorts(t *testing.T) {
+	in := accessInputs(true)
+	wildcard := gatewayv1.Hostname("*.example.com")
+	in.Gateway.Spec.Listeners = []gatewayv1.Listener{{
+		Name: "web", Hostname: &wildcard, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+	}}
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com", "app1.example.com", "app2.example.com"}
+
+	route1 := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "app1", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Hostnames:       []gatewayv1.Hostname{"app1.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("admin", "/admin", "backend"),
+				namedRouteRule("public", "/public", "backend"),
+			},
+		},
+	}
+	route2 := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "app2", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Hostnames:       []gatewayv1.Hostname{"app2.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("admin", "/admin", "backend"),
+				namedRouteRule("public", "/public", "backend"),
+			},
+		},
+	}
+	other := routeWithBackend("other", "backend", 8080)
+	other.Spec.Hostnames = []gatewayv1.Hostname{"other.example.com"}
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{route1, route2, other}
+
+	app1 := accessApplication("app1-admin", "HTTPRoute", "app1", "admin")
+	app2 := accessApplication("app2-admin", "HTTPRoute", "app2", "admin")
+	in.AccessApplications = []v1alpha1.AccessApplication{app1, app2}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+		{Namespace: "default", Name: "app1-admin"}: {AUD: "aud-1", ApplicationID: "id-1", Ready: true},
+		{Namespace: "default", Name: "app2-admin"}: {AUD: "aud-2", ApplicationID: "id-2", Ready: true},
+	}
+
+	gateway, statuses := Translate(in)
+	for _, name := range []string{"app1-admin", "app2-admin"} {
+		if c := statuses.AccessApplications[types.NamespacedName{Namespace: "default", Name: name}]; !c.Accepted {
+			t.Fatalf("%s rejected: %#v", name, c)
+		}
+	}
+
+	// Distinct non-base domains must have distinct EnvoyPorts and distinct Names.
+	seenPorts := map[int32]string{}
+	seenNames := map[string]int32{}
+	for _, domain := range gateway.Domains {
+		if prev, ok := seenPorts[domain.EnvoyPort]; ok && prev != domain.Name {
+			t.Fatalf("EnvoyPort %d shared by domains %q and %q", domain.EnvoyPort, prev, domain.Name)
+		}
+		seenPorts[domain.EnvoyPort] = domain.Name
+		if prevPort, ok := seenNames[domain.Name]; ok && prevPort != domain.EnvoyPort {
+			t.Fatalf("domain Name %q has conflicting EnvoyPorts %d and %d", domain.Name, prevPort, domain.EnvoyPort)
+		}
+		seenNames[domain.Name] = domain.EnvoyPort
+	}
+
+	snapshot, err := translator.Build(gateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build failed on wildcard per-path Access split: %v", err)
+	}
+	portHosts := routedHostsByPort(t, snapshot.GetResources(resourcev3.ListenerType), snapshot.GetResources(resourcev3.RouteType))
+	for _, domain := range gateway.Domains {
+		if domain.Guard != ir.GuardUnprotected || len(domain.VirtualHosts) == 0 {
+			continue
+		}
+		host := domain.VirtualHosts[0].Hostname
+		if isWildcardHostname(host) {
+			continue
+		}
+		if !slices.Contains(portHosts[domain.EnvoyPort], host) {
+			t.Fatalf("unprotected domain %q (port %d) routes %v, want %s", domain.Name, domain.EnvoyPort, portHosts[domain.EnvoyPort], host)
+		}
+	}
+}
+
+func TestQA1A2_WildcardPublicPerPathAccessBlockedRemainderDistinctPorts(t *testing.T) {
+	in := accessInputs(false)
+	wildcard := gatewayv1.Hostname("*.example.com")
+	in.Gateway.Spec.Listeners = []gatewayv1.Listener{{
+		Name: "web", Hostname: &wildcard, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+	}}
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+	// UnprotectedHostnames intentionally omits app.example.com and *.example.com
+	// so the split host produces a carved-out blocked remainder alongside base.
+	route := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+			Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("admin", "/admin", "backend")},
+		},
+	}
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{route}
+	app := accessApplication("app-admin", "HTTPRoute", "app", "admin")
+	in.AccessApplications = []v1alpha1.AccessApplication{app}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+		{Namespace: "default", Name: "app-admin"}: {AUD: "aud-1", ApplicationID: "id-1", Ready: true},
+	}
+
+	gateway, _ := Translate(in)
+	var basePort, blockedPort, protectedPort int32
+	for _, domain := range gateway.Domains {
+		switch {
+		case domain.Name == "web":
+			basePort = domain.EnvoyPort
+		case domain.Guard == ir.GuardBlocked && !domain.Protected:
+			blockedPort = domain.EnvoyPort
+		case domain.Protected && domain.AccessApplication == "default/app-admin":
+			protectedPort = domain.EnvoyPort
+		}
+	}
+	if basePort == 0 || blockedPort == 0 || protectedPort == 0 {
+		t.Fatalf("missing expected domains in %#v", gateway.Domains)
+	}
+	if blockedPort == basePort || blockedPort == protectedPort {
+		t.Fatalf("blocked remainder port %d collides with base=%d or protected=%d", blockedPort, basePort, protectedPort)
+	}
+	if _, err := translator.Build(gateway, nil); err != nil {
+		t.Fatalf("translator.Build failed on wildcard blocked remainder: %v", err)
+	}
+}
+
+func TestQA1REG1_SplitPublicAndBlockedDomainPortsRemainStable(t *testing.T) {
+	in := accessInputs(true)
+	wildcard := gatewayv1.Hostname("*.example.com")
+	in.Gateway.Spec.Listeners = []gatewayv1.Listener{{
+		Name: "web", Hostname: &wildcard, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+	}}
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"open.example.com"}
+
+	openRoute := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "open", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Hostnames:       []gatewayv1.Hostname{"open.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("admin", "/admin", "backend"),
+				namedRouteRule("public", "/public", "backend"),
+			},
+		},
+	}
+	lockedRoute := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "locked", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Hostnames:       []gatewayv1.Hostname{"locked.example.com"},
+			Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("admin", "/admin", "backend")},
+		},
+	}
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{openRoute, lockedRoute}
+	in.AccessApplications = []v1alpha1.AccessApplication{
+		accessApplication("open-admin", "HTTPRoute", "open", "admin"),
+		accessApplication("locked-admin", "HTTPRoute", "locked", "admin"),
+	}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+		{Namespace: "default", Name: "open-admin"}:   {AUD: "aud-open", ApplicationID: "id-open", Ready: true},
+		{Namespace: "default", Name: "locked-admin"}: {AUD: "aud-locked", ApplicationID: "id-locked", Ready: true},
+	}
+
+	initial, _ := Translate(in)
+	recorded := make([]v1alpha1.CloudflareProtectionDomainStatus, 0)
+	portsByName := make(map[string]int32)
+	for _, domain := range initial.Domains {
+		if prev, ok := portsByName[domain.Name]; ok && prev != domain.EnvoyPort {
+			t.Fatalf("duplicate domain %q had differing ports %d vs %d", domain.Name, prev, domain.EnvoyPort)
+		}
+		if _, ok := portsByName[domain.Name]; ok {
+			continue
+		}
+		portsByName[domain.Name] = domain.EnvoyPort
+		recorded = append(recorded, v1alpha1.CloudflareProtectionDomainStatus{
+			Name: domain.Name, EnvoyPort: domain.EnvoyPort, Protected: domain.Protected,
+		})
+	}
+	in.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{{
+		Name: "web", Exposure: v1alpha1.ExposurePublic, ProtectionDomains: recorded,
+	}}
+
+	// Re-translate with persisted status AND an added sibling listener: all split domain ports must stay identical.
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com", "extra.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"open.example.com", "extra.example.com"}
+	in.Gateway.Spec.Listeners = append([]gatewayv1.Listener{{
+		Name: "extra", Hostname: new(gatewayv1.Hostname("extra.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+	}}, in.Gateway.Spec.Listeners...)
+	afterAdd, _ := Translate(in)
+	for _, domain := range afterAdd.Domains {
+		if domain.ListenerName != "web" {
+			continue
+		}
+		if want, ok := portsByName[domain.Name]; !ok || domain.EnvoyPort != want {
+			t.Fatalf("split domain %q shifted port: got %d, want %d (ok=%t)", domain.Name, domain.EnvoyPort, want, ok)
+		}
+	}
+}
+
+func TestQA1B1_PrivateHTTPSRejectsSameHostPerPathAndMultiAccess(t *testing.T) {
+	t.Run("per-path PathScope rejected while sibling stays routable", func(t *testing.T) {
+		in := privateWildcardInputs(t)
+		// Add a healthy sibling public listener.
+		in.Gateway.Spec.Listeners = append(in.Gateway.Spec.Listeners, gatewayv1.Listener{
+			Name: "public", Hostname: new(gatewayv1.Hostname("edge.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+		})
+		in.CloudflareAccount.Spec.Grants[0].Exposures = []v1alpha1.Exposure{v1alpha1.ExposurePrivate, v1alpha1.ExposurePublic}
+		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com", "edge.example.com"}
+		in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"edge.example.com"}
+
+		privRoute := privateWildcardRoute("priv-route", "priv", "api.example.com")
+		privRoute.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("https"))
+		pubRoute := routeWithBackend("pub-route", "backend", 8080)
+		pubRoute.Spec.Hostnames = []gatewayv1.Hostname{"edge.example.com"}
+		pubRoute.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("public"))
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{privRoute, pubRoute}
+
+		key := types.NamespacedName{Namespace: "default", Name: "priv-path"}
+		app := accessApplicationTargeting(key.Name, "HTTPRoute", "priv-route", "")
+		app.Spec.PathScope = &v1alpha1.AccessTargetPath{Type: gatewayv1.PathMatchPathPrefix, Value: "/admin"}
+		in.AccessApplications = []v1alpha1.AccessApplication{app}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{key: {AUD: "aud-priv", ApplicationID: "id-priv", Ready: true}}
+
+		compiledStandalone := CompileAccessApplication(in, &app)
+		if compiledStandalone.Accepted {
+			t.Fatalf("CompileAccessApplication accepted per-path PathScope on Private HTTPS: %#v", compiledStandalone)
+		}
+
+		gateway, statuses := Translate(in)
+		if compiled := statuses.AccessApplications[key]; compiled.Accepted {
+			t.Fatalf("Translate accepted per-path PathScope on Private HTTPS: %#v", compiled)
+		}
+		if _, err := translator.Build(gateway, nil); err != nil {
+			t.Fatalf("translator.Build failed and broke sibling listener: %v", err)
+		}
+	})
+
+	t.Run("per-path rule split on Private HTTPS rejected while sibling stays routable", func(t *testing.T) {
+		in := privateWildcardInputs(t)
+		in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"api.example.com"}
+		route := gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "priv-split", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("https"))}}},
+				Hostnames:       []gatewayv1.Hostname{"api.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{
+					namedRouteRule("admin", "/admin", "backend"),
+					namedRouteRule("public", "/public", "backend"),
+				},
+			},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{route}
+		key := types.NamespacedName{Namespace: "default", Name: "priv-rule"}
+		app := accessApplicationTargeting(key.Name, "HTTPRoute", "priv-split", "admin")
+		app.Spec.TargetRefs[0].SectionName = new(gatewayv1.SectionName("admin"))
+		in.AccessApplications = []v1alpha1.AccessApplication{app}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{key: {AUD: "aud-priv", ApplicationID: "id-priv", Ready: true}}
+
+		gateway, statuses := Translate(in)
+		if compiled := statuses.AccessApplications[key]; compiled.Accepted {
+			t.Fatalf("Translate accepted per-path rule split on Private HTTPS: %#v", compiled)
+		}
+		if _, err := translator.Build(gateway, nil); err != nil {
+			t.Fatalf("translator.Build failed on rejected rule split: %v", err)
+		}
+	})
+
+	t.Run("multiple AccessApplications on same Private HTTPS host rejected cleanly", func(t *testing.T) {
+		in := privateWildcardInputs(t)
+		route := privateWildcardRoute("priv-route", "root", "api.example.com")
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{route}
+		key1 := types.NamespacedName{Namespace: "default", Name: "app-first"}
+		key2 := types.NamespacedName{Namespace: "default", Name: "app-second"}
+		app1 := accessApplicationTargeting(key1.Name, "Gateway", "gateway", "https")
+		app1.CreationTimestamp = metav1.NewTime(time.Unix(1, 0))
+		app2 := accessApplicationTargeting(key2.Name, "HTTPRoute", "priv-route", "")
+		app2.CreationTimestamp = metav1.NewTime(time.Unix(2, 0))
+		in.AccessApplications = []v1alpha1.AccessApplication{app2, app1}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+			key1: {AUD: "aud-1", ApplicationID: "id-1", Ready: true},
+			key2: {AUD: "aud-2", ApplicationID: "id-2", Ready: true},
+		}
+
+		gateway, statuses := Translate(in)
+		if !statuses.AccessApplications[key1].Accepted {
+			t.Fatalf("older whole-host Private HTTPS app-first rejected: %#v", statuses.AccessApplications[key1])
+		}
+		if statuses.AccessApplications[key2].Accepted {
+			t.Fatalf("conflicting same-host Private HTTPS app-second was accepted: %#v", statuses.AccessApplications[key2])
+		}
+		if _, err := translator.Build(gateway, nil); err != nil {
+			t.Fatalf("translator.Build failed on conflicting Private HTTPS AccessApplications: %v", err)
+		}
+	})
+}
+
+func TestQA1B2_PrivateHTTPSDistinctHostsKeepWorking(t *testing.T) {
+	in := privateWildcardInputs(t)
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{
+		privateWildcardRoute("route-b", "rule-b", "b.example.com"),
+		privateWildcardRoute("route-c", "rule-c", "c.example.com"),
+	}
+	keyB := types.NamespacedName{Namespace: "default", Name: "app-b"}
+	keyC := types.NamespacedName{Namespace: "default", Name: "app-c"}
+	in.AccessApplications = []v1alpha1.AccessApplication{
+		accessApplicationTargeting(keyB.Name, "HTTPRoute", "route-b", ""),
+		accessApplicationTargeting(keyC.Name, "HTTPRoute", "route-c", ""),
+	}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+		keyB: {AUD: "aud-b", ApplicationID: "id-b", Ready: true},
+		keyC: {AUD: "aud-c", ApplicationID: "id-c", Ready: true},
+	}
+
+	gateway, statuses := Translate(in)
+	if !statuses.AccessApplications[keyB].Accepted || !statuses.AccessApplications[keyC].Accepted {
+		t.Fatalf("distinct-host Private HTTPS apps rejected: %#v", statuses.AccessApplications)
+	}
+	if _, err := translator.Build(gateway, nil); err != nil {
+		t.Fatalf("translator.Build failed for distinct-host Private HTTPS: %v", err)
+	}
+}
+
+func TestQA1E1_PrivateUnprotectedGrantUsesPrivateExposure(t *testing.T) {
+	buildPrivateIR := func(allowPrivateUnprotected, allowPublicUnprotected bool) (*ir.Gateway, Statuses) {
+		in := accessInputs(false)
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{{
+			Name: "priv", Hostname: new(gatewayv1.Hostname("internal.example.com")), Port: 8443, Protocol: gatewayv1.HTTPProtocolType,
+		}}
+		in.CloudflareTunnel.Spec.Listeners = []v1alpha1.CloudflareTunnelListener{{
+			Name: "priv", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "private"},
+		}}
+		in.CloudflareTunnel.Spec.AccountRef = corev1.LocalObjectReference{Name: "account"}
+		in.VirtualNetworks = []v1alpha1.VirtualNetwork{{
+			ObjectMeta: metav1.ObjectMeta{Name: "private", Namespace: "default"},
+			Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}},
+			Status: v1alpha1.VirtualNetworkStatus{
+				VirtualNetworkID: "vnet-private",
+				Conditions:       []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionTrue}},
+			},
+		}}
+		grants := []v1alpha1.CloudflareAccountGrant{{
+			NamespaceSelector: metav1.LabelSelector{},
+			Hostnames:         []string{"internal.example.com"},
+			Zones:             []string{"example.com"},
+			Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePrivate},
+			Backends:          &v1alpha1.CloudflareBackendGrant{Namespaces: v1alpha1.BackendNamespaceSame, Kinds: []v1alpha1.BackendKind{v1alpha1.BackendKindService}},
+		}}
+		if allowPrivateUnprotected {
+			grants[0].UnprotectedHostnames = []string{"internal.example.com"}
+		}
+		if allowPublicUnprotected {
+			grants = append(grants, v1alpha1.CloudflareAccountGrant{
+				NamespaceSelector:    metav1.LabelSelector{},
+				Hostnames:            []string{"internal.example.com"},
+				Zones:                []string{"example.com"},
+				Exposures:            []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+				UnprotectedHostnames: []string{"internal.example.com"},
+			})
+		}
+		in.CloudflareAccount.Spec.Grants = grants
+
+		gw := &ir.Gateway{
+			Key: types.NamespacedName{Namespace: "default", Name: "gateway"},
+			Listeners: []ir.Listener{{
+				Name: "priv", Hostname: "internal.example.com", Port: 8443, EnvoyPort: 8443, Protocol: "HTTP", Exposure: ir.ExposurePrivate,
+			}},
+			Domains: []ir.ProtectionDomain{{
+				Name: "priv", ListenerName: "priv", EnvoyPort: 8443, Guard: ir.GuardBlocked,
+				VirtualHosts: []ir.VirtualHost{{
+					Name: "priv-vh", Hostname: "internal.example.com",
+					Routes: []ir.Route{
+						{Name: "admin", Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/admin"}, Source: ir.RouteSource{Namespace: "default", Name: "r", RuleName: "admin"}},
+						{Name: "open", Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/open"}, Source: ir.RouteSource{Namespace: "default", Name: "r", RuleName: "open"}},
+					},
+				}},
+			}},
+		}
+		statuses := Statuses{
+			HTTPRoutes: map[types.NamespacedName]gatewayv1.HTTPRouteStatus{
+				{Namespace: "default", Name: "r"}: {Parents: []gatewayv1.RouteParentStatus{{ControllerName: ControllerName}}},
+			},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{{ObjectMeta: metav1.ObjectMeta{Name: "r", Namespace: "default"}}}
+		in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("priv-app", "HTTPRoute", "r", "admin")}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{{Namespace: "default", Name: "priv-app"}: {AUD: "aud", ApplicationID: "app", Ready: true}}
+		applyAccessApplications(in, gw, &statuses, metav1.NewTime(time.Unix(100, 0)), nil, nil)
+		return gw, statuses
+	}
+
+	// Private unprotected grant (without Public grant) MUST allow the private unprotected carve-out.
+	gwAllowed, _ := buildPrivateIR(true, false)
+	if findDomain(gwAllowed.Domains, false, ir.GuardUnprotected) == nil {
+		t.Fatalf("private unprotected grant denied private carve-out: %#v", gwAllowed.Domains)
+	}
+	// Public-only unprotected grant (without Private unprotected grant) MUST deny the private unprotected carve-out.
+	gwDenied, _ := buildPrivateIR(false, true)
+	if findDomain(gwDenied.Domains, false, ir.GuardUnprotected) != nil {
+		t.Fatalf("public-only unprotected grant leaked to private carve-out: %#v", gwDenied.Domains)
+	}
+}
+
+func TestQA1E2_AccessHeaderSanitizationAppliesToAllUnprotectedRoutesEvenWithAccessApps(t *testing.T) {
+	in := privateWildcardInputs(t)
+	in.CloudflareAccount.Spec.Grants[0].Exposures = []v1alpha1.Exposure{v1alpha1.ExposurePrivate, v1alpha1.ExposurePublic}
+	in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com", "protected.example.com", "open.example.com", "priv-open.example.com"}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"open.example.com", "priv-open.example.com"}
+
+	in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+		{Name: "protected", Hostname: new(gatewayv1.Hostname("protected.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		{Name: "pub-open", Hostname: new(gatewayv1.Hostname("open.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		{
+			Name: "priv-open", Hostname: new(gatewayv1.Hostname("priv-open.example.com")), Port: 443, Protocol: gatewayv1.HTTPSProtocolType,
+			TLS: &gatewayv1.ListenerTLSConfig{CertificateRefs: []gatewayv1.SecretObjectReference{{Name: "private-cert"}}},
+		},
+	}
+	in.CloudflareTunnel.Spec.Listeners = []v1alpha1.CloudflareTunnelListener{{
+		Name: "priv-open", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "private"},
+	}}
+
+	spoofFilters := []gatewayv1.HTTPRouteFilter{{
+		Type: gatewayv1.HTTPRouteFilterRequestHeaderModifier,
+		RequestHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+			Set: []gatewayv1.HTTPHeader{
+				{Name: "Cf-Access-Authenticated-User-Email", Value: "spoof@example.com"},
+				{Name: "Cf-Access-Custom-Claim", Value: "forged"},
+				{Name: "X-Safe-Header", Value: "keep"},
+			},
+			Add: []gatewayv1.HTTPHeader{
+				{Name: "cf-access-jwt-assertion", Value: "forged-jwt"},
+			},
+		},
+	}}
+
+	rProtected := routeWithBackend("r-protected", "backend", 8080)
+	rProtected.Spec.Hostnames = []gatewayv1.Hostname{"protected.example.com"}
+	rProtected.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("protected"))
+	rProtected.Spec.Rules[0].Filters = spoofFilters
+
+	rPubOpen := routeWithBackend("r-pub-open", "backend", 8080)
+	rPubOpen.Spec.Hostnames = []gatewayv1.Hostname{"open.example.com"}
+	rPubOpen.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("pub-open"))
+	rPubOpen.Spec.Rules[0].Filters = spoofFilters
+
+	rPrivOpen := routeWithBackend("r-priv-open", "backend", 8080)
+	rPrivOpen.Spec.Hostnames = []gatewayv1.Hostname{"priv-open.example.com"}
+	rPrivOpen.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("priv-open"))
+	rPrivOpen.Spec.Rules[0].Filters = spoofFilters
+
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{rProtected, rPubOpen, rPrivOpen}
+	key := types.NamespacedName{Namespace: "default", Name: "prot"}
+	in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("prot", "Gateway", "gateway", "protected")}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{key: {AUD: "aud-prot", ApplicationID: "id-prot", Ready: true}}
+
+	gateway, _ := Translate(in)
+	for _, listener := range []string{"pub-open", "priv-open"} {
+		var found *ir.ProtectionDomain
+		for i := range gateway.Domains {
+			if gateway.Domains[i].ListenerName == listener {
+				found = &gateway.Domains[i]
+				break
+			}
+		}
+		if found == nil || !found.StripAccessHeaders {
+			t.Fatalf("unprotected listener %q domain = %#v, want StripAccessHeaders=true", listener, found)
+		}
+		headers := found.VirtualHosts[0].Routes[0].Filters.RequestHeaders
+		if headers == nil {
+			t.Fatalf("listener %q missing RequestHeaders modifier", listener)
+		}
+		for _, h := range headers.Set {
+			if strings.HasPrefix(strings.ToLower(h.Name), "cf-access-") {
+				t.Fatalf("listener %q failed to strip Set header %q", listener, h.Name)
+			}
+		}
+		for _, h := range headers.Add {
+			if strings.HasPrefix(strings.ToLower(h.Name), "cf-access-") {
+				t.Fatalf("listener %q failed to strip Add header %q", listener, h.Name)
+			}
+		}
+		if !containsStringFold(headers.Remove, "cf-access-authenticated-user-email") {
+			t.Fatalf("listener %q missing reserved Access header removal: %#v", listener, headers.Remove)
+		}
+	}
+}
+
+func TestQA1REG3_ProtectedAndConformancePreserveAccessHeaders(t *testing.T) {
+	in := accessInputs(false)
+	route := routeWithBackend("r-prot", "backend", 8080)
+	route.Spec.Rules[0].Filters = []gatewayv1.HTTPRouteFilter{{
+		Type: gatewayv1.HTTPRouteFilterRequestHeaderModifier,
+		RequestHeaderModifier: &gatewayv1.HTTPHeaderFilter{
+			Set: []gatewayv1.HTTPHeader{{Name: "Cf-Access-Authenticated-User-Email", Value: "kept@example.com"}},
+		},
+	}}
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{route}
+	key := types.NamespacedName{Namespace: "default", Name: "prot"}
+	in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("prot", "Gateway", "gateway", "http")}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{key: {AUD: "aud-prot", ApplicationID: "id-prot", Ready: true}}
+
+	gateway, _ := Translate(in)
+	protected := findAccessDomain(gateway.Domains, key.String())
+	if protected == nil || protected.StripAccessHeaders {
+		t.Fatalf("protected domain unexpectedly strips Access headers: %#v", protected)
+	}
+	if len(protected.VirtualHosts[0].Routes[0].Filters.RequestHeaders.Set) != 1 {
+		t.Fatalf("protected route headers stripped: %#v", protected.VirtualHosts[0].Routes[0].Filters.RequestHeaders)
+	}
+
+	// ConformanceMode=true must leave RequestHeaderModifier untouched.
+	conf := baseInputs()
+	conf.GatewayClassConfig.Spec.ConformanceMode = true
+	conf.Services = []corev1.Service{service("default", "backend", 8080, nil)}
+	conf.HTTPRoutes = []gatewayv1.HTTPRoute{route}
+	confGateway, _ := Translate(conf)
+	if confGateway.Domains[0].StripAccessHeaders {
+		t.Fatalf("conformance mode enabled StripAccessHeaders")
+	}
+	if len(confGateway.Domains[0].VirtualHosts[0].Routes[0].Filters.RequestHeaders.Set) != 1 {
+		t.Fatalf("conformance mode stripped RequestHeaderModifier headers")
+	}
+}
+
+func TestQA1F1_AttachedRoutesExcludesFullyDroppedPreservesPartialDrop(t *testing.T) {
+	t.Run("fully dropped HTTPRoute excluded from AttachedRoutes", func(t *testing.T) {
+		in := accessInputs(false)
+		regexType := gatewayv1.PathMatchRegularExpression
+		badRule := namedRouteRule("only-regex", "/unused", "backend")
+		badRule.Matches[0].Path = &gatewayv1.HTTPPathMatch{Type: &regexType, Value: new("^/v1/.*$")}
+		droppedRoute := gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "dropped-route", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+				Rules:           []gatewayv1.HTTPRouteRule{badRule},
+			},
+		}
+		keptRoute := gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "kept-route", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+				Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("dashboard", "/", "backend")},
+			},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{droppedRoute, keptRoute}
+		app := accessApplication("dashboard", "HTTPRoute", "kept-route", "dashboard")
+		in.AccessApplications = []v1alpha1.AccessApplication{app}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+			{Namespace: "default", Name: "dashboard"}: {AUD: "aud", ApplicationID: "app", Ready: true},
+		}
+
+		_, statuses := Translate(in)
+		droppedStatus := statuses.HTTPRoutes[types.NamespacedName{Namespace: "default", Name: "dropped-route"}]
+		accepted := findRouteCondition(droppedStatus, gatewayv1.RouteConditionAccepted)
+		if accepted == nil || accepted.Status != metav1.ConditionFalse {
+			t.Fatalf("dropped-route Accepted = %#v, want False", accepted)
+		}
+		if got := statuses.Gateway.Listeners[0].AttachedRoutes; got != 1 {
+			t.Fatalf("Listener AttachedRoutes = %d, want 1 (excluding fully-dropped route)", got)
+		}
+	})
+
+	t.Run("partial rule drop keeps HTTPRoute in AttachedRoutes", func(t *testing.T) {
+		in := accessInputs(false)
+		regexType := gatewayv1.PathMatchRegularExpression
+		badRule := namedRouteRule("bad-regex", "/unused", "backend")
+		badRule.Matches[0].Path = &gatewayv1.HTTPPathMatch{Type: &regexType, Value: new("^/v1/.*$")}
+		mixedRoute := gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "mixed-route", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+				Rules: []gatewayv1.HTTPRouteRule{
+					namedRouteRule("dashboard", "/", "backend"),
+					badRule,
+				},
+			},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{mixedRoute}
+		app := accessApplication("dashboard", "HTTPRoute", "mixed-route", "dashboard")
+		in.AccessApplications = []v1alpha1.AccessApplication{app}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+			{Namespace: "default", Name: "dashboard"}: {AUD: "aud", ApplicationID: "app", Ready: true},
+		}
+
+		_, statuses := Translate(in)
+		mixedStatus := statuses.HTTPRoutes[types.NamespacedName{Namespace: "default", Name: "mixed-route"}]
+		accepted := findRouteCondition(mixedStatus, gatewayv1.RouteConditionAccepted)
+		if accepted == nil || accepted.Status != metav1.ConditionTrue {
+			t.Fatalf("mixed-route Accepted = %#v, want True", accepted)
+		}
+		if got := statuses.Gateway.Listeners[0].AttachedRoutes; got != 1 {
+			t.Fatalf("Listener AttachedRoutes = %d, want 1 for partial drop", got)
+		}
+	})
+}
+
+func TestQA1G1_PrivateListenerRejectsReservedPodInternalPorts(t *testing.T) {
+	reservedPorts := []gatewayv1.PortNumber{53, 2000, 18000, 19000, 19001}
+	for _, port := range reservedPorts {
+		in := privateWildcardInputs(t)
+		in.CloudflareAccount.Spec.Grants[0].Exposures = []v1alpha1.Exposure{v1alpha1.ExposurePrivate, v1alpha1.ExposurePublic}
+		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com", "edge.example.com"}
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{
+				Name: "https", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: port, Protocol: gatewayv1.HTTPSProtocolType,
+				TLS: &gatewayv1.ListenerTLSConfig{CertificateRefs: []gatewayv1.SecretObjectReference{{Name: "private-cert"}}},
+			},
+			{
+				Name: "public", Hostname: new(gatewayv1.Hostname("edge.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+			},
+		}
+
+		gateway, statuses := Translate(in)
+		accepted := findListenerCondition(statuses.Gateway, "https", gatewayv1.ListenerConditionAccepted)
+		if accepted == nil || accepted.Status != metav1.ConditionFalse || accepted.Reason != string(gatewayv1.ListenerReasonPortUnavailable) {
+			t.Fatalf("port %d Accepted = %#v, want False/PortUnavailable", port, accepted)
+		}
+		for _, listener := range gateway.Listeners {
+			if listener.Name == "https" {
+				t.Fatalf("reserved port %d leaked into IR listeners: %#v", port, listener)
+			}
+		}
+		pubAccepted := findListenerCondition(statuses.Gateway, "public", gatewayv1.ListenerConditionAccepted)
+		if pubAccepted == nil || pubAccepted.Status != metav1.ConditionTrue {
+			t.Fatalf("sibling listener rejected alongside port %d: %#v", port, pubAccepted)
+		}
+		if _, err := translator.Build(gateway, nil); err != nil {
+			t.Fatalf("translator.Build failed with reserved port %d listener excluded: %v", port, err)
+		}
+	}
+}
+
+func TestQA1REG4_PrivateListenerAllows18080AndConformanceModePreservesReservedPorts(t *testing.T) {
+	in := privateWildcardInputs(t)
+	in.Gateway.Spec.Listeners[0].Port = 18080
+	gateway, statuses := Translate(in)
+	accepted := findListenerCondition(statuses.Gateway, "https", gatewayv1.ListenerConditionAccepted)
+	if accepted == nil || accepted.Status != metav1.ConditionTrue {
+		t.Fatalf("Private listener port 18080 rejected: %#v", accepted)
+	}
+	if len(gateway.Listeners) != 1 || gateway.Listeners[0].EnvoyPort != 18080 {
+		t.Fatalf("Private listener port 18080 IR = %#v", gateway.Listeners)
+	}
+
+	for _, port := range []gatewayv1.PortNumber{53, 2000, 18000, 19000, 19001} {
+		conf := baseInputs()
+		conf.GatewayClassConfig.Spec.ConformanceMode = true
+		conf.Gateway.Spec.Listeners = []gatewayv1.Listener{{
+			Name: "http", Port: port, Protocol: gatewayv1.HTTPProtocolType,
+		}}
+		confGW, confStatuses := Translate(conf)
+		confAccepted := findListenerCondition(confStatuses.Gateway, "http", gatewayv1.ListenerConditionAccepted)
+		if confAccepted == nil || confAccepted.Status != metav1.ConditionTrue {
+			t.Fatalf("conformanceMode=true rejected port %d: %#v", port, confAccepted)
+		}
+		if len(confGW.Listeners) != 1 || confGW.Listeners[0].EnvoyPort != int32(port)+10000 {
+			t.Fatalf("conformanceMode=true EnvoyPort for %d = %#v", port, confGW.Listeners)
+		}
+	}
+}
