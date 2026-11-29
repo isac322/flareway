@@ -145,18 +145,25 @@ Its checks run in order:
    `RemoteError` states while running `prePutGuard` before returning on an open freshness path (0 remote reads), before `cloudflareClient`, and inside `WithTunnelLock` on locked matching-version confirmations as well as before `Applying` demotion and `UpdateTunnelConfiguration` (with `ShadowOnly` hash transitions also rechecking `checkShadowDataplaneWait` via `directReader().List` for live uncached terminating Pods and active Envoy ACK node sets inside `WithTunnelLock` before `Applying` and `UpdateTunnelConfiguration`, returning `*shadowDataplaneWaitError` -> `holdForShadowDataplaneWait` instead of issuing a PUT or setting `RemoteError`, and invalidating the
    freshness latch before the remote push); all Tunnel Gateway-owned data/condition
    writes guard `configVersion`, promotion commitment, `hostnames`, `listeners`, and
-   `legacyCarveOuts` via `validateTunnelProjectionBaseline` while `gatewayPromotionGuardValidated`
-   and `patchTunnelGatewayDataValidated` enforce `validateClassAndConfig` **after** all Pod,
-   xDS ACK, and connector readiness/`ConfigVersion` probes immediately before each Step A data
-   and Step B condition promotion SSA Apply on every retry; and
+   `legacyCarveOuts` via `validateTunnelProjectionBaseline`; Step A data writes
+   (`patchTunnelGatewayDataValidated`) revalidate `validateClassAndConfig` on every retry and
+   record the `applied` version observed by the outer convergence gate for ordinary rollouts
+   (`shadowMigration == false`, without re-running Pod/xDS/connector probes), running the full
+   `gatewayPromotionGuardValidated` convergence check inside Step A only when `shadowMigration`
+   is `true`, while Step B condition writes (`patchTunnelGatewayConditionsValidated`) always run
+   `gatewayPromotionGuardValidated` (fresh Pod, xDS ACK, and connector readiness/`ConfigVersion`
+   probes followed by `validateClassAndConfig`) on every retry for both paths; and
    `withGatewayStatusWriteLock` serializes Gateway, `HTTPRoute`, and `BackendTLSPolicy`
    status writes per Gateway under strict `statusWriteMu -> publishMu` ordering (with child status writers pre-filtering unchanged `HTTPRoute.Status.Parents` / `BackendTLSPolicy.Status.Ancestors` via `mergeHTTPRouteParents` / `mergeBackendTLSPolicyAncestors` before entering `withGatewayStatusWriteLock`, `RetryOnConflict`, `publishMu`, or uncached `directReader().Get`, and mutated children still enforcing `lastStatusSeq`, `latestPublishedSeq`,
    `checkStatusAuthorityLocked`, and `statusGuard`—including `validateClassAndConfig` on positive writes—inside `publishMu` together with `Status().Patch`
    on every retry in `patchGatewayStatusWithOptions` and child status writers after re-reading each child via `directReader()`, with `patchGatewayAdmissionStatus` preserving same-generation `Programmed`/`Addresses`). Because in-process locks do not serialize external Kubernetes edits across objects, concurrent `GatewayClass`/`GatewayClassConfig` changes after the final uncached read immediately prior to `SetSnapshot` or `Status().Patch` converge on the subsequent watch reconcile. Also when `validateDesiredGatewayCloudflareConfig` fails, `hasBlockedAccessDomain(compiled)`, `hasWithdrawnServedTargets(compiled, tunnel)`, and `hasWithdrawnPublishedRoutes(key, gateway, snapshot)` (catching moved or withdrawn physical Listener sockets, deleted, narrowed, same-VirtualHost precedence-shadowed routes, and same-`Listener` overlapping or exact-over-wildcard shadowing VirtualHosts—including redirect-only, direct-response, local-only, and blocked hosts—while clearing those route checkpoints on every snapshot clear including `NotFound` deletion) trigger fail-closed deny-only xDS publication when domains remain (or `clearSnapshotForGateway` + `retractGatewayDataplaneForGeneration` when `len(compiled.Domains) == 0` or publishing fails). On either
    `errTunnelConvergenceLost` or `errTunnelGateObservation` during Step B,
-   `ConfigApplied=False` (`Pending` or `GateError`) demotes first and
-   pre-promotion `applied`, `hostnames`, and `listeners` (plus `legacyCarveOuts`)
-   are restored (preserving `desired`/`desiredHash`). A Pod with no IP, a failed probe, or a
+   `ConfigApplied=False` (`Pending` or `GateError`) demotes (`Ready=False`, `Programmed=False`)
+   on both paths; when `shadowMigration` is `true`, pre-promotion `applied`, `hostnames`, and
+   `listeners` (plus `legacyCarveOuts`) are restored (preserving `desired`/`desiredHash`),
+   whereas on ordinary rollouts (`shadowMigration == false`), `applied` retains the outer gate's
+   last observed version while `ConfigApplied=False`, `Ready=False`, and `Programmed=False`
+   hold until convergence recovers. A Pod with no IP, a failed probe, or a
    stale version is listed by name in the gate message.
 4. `Snapshots.IsACKedForNodes(gatewayKey, snapshotVersion, nodeIDs)` — the per-Pod
    Envoy ACK gate across active dataplane Pods, annotated with
