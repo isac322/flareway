@@ -322,6 +322,27 @@ func TestQA1D2_PrivateDNSWildcardPodIPDoesNotOverrideExactLoopback(t *testing.T)
 	}
 }
 
+func TestQA1D3_PrivateDNSReverseOverlapLoopbackWildcardBeatsExactPodIP(t *testing.T) {
+	gw := testGateway(false)
+	gw.Listeners = []ir.Listener{
+		{Name: "loop-wild", Hostname: "*.internal.example", Port: 443, EnvoyPort: 443, Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback},
+		{Name: "pod-exact", Hostname: "admin.internal.example", Port: 8443, EnvoyPort: 8443, Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingPodIP},
+	}
+	corefile := BuildPrivateDNSConfigMap(gw).Data["Corefile"]
+
+	// A Loopback wildcard binds strictly to 127.0.0.1, whereas a PodIP listener binds
+	// 0.0.0.0 (which also accepts 127.0.0.1). CoreDNS must NOT return {$POD_IP} for
+	// admin.internal.example; 127.0.0.1 must take precedence.
+	if strings.Contains(corefile, "{$POD_IP}") {
+		t.Fatalf("exact PodIP host leaked {$POD_IP} despite overlapping loopback wildcard:\n%s", corefile)
+	}
+	if !strings.Contains(corefile, `match "^[^.]+[.]internal[.]example[.]?$"`) ||
+		!strings.Contains(corefile, `answer "{{ .Name }} 30 IN A 127.0.0.1"`) ||
+		!strings.Contains(corefile, "127.0.0.1 admin.internal.example") {
+		t.Fatalf("loopback wildcard/exact Corefile missing expected 127.0.0.1 answers:\n%s", corefile)
+	}
+}
+
 func TestQA1REG5_PrivateDNSHomogeneousBindingsPreserved(t *testing.T) {
 	for _, binding := range []string{ir.ListenerBindingLoopback, ir.ListenerBindingPodIP} {
 		wantAddr := "127.0.0.1"

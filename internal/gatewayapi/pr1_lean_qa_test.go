@@ -408,6 +408,75 @@ func TestQA1B3_PrivateHTTPSRejectedPerPathFailsClosedWithUnprotectedGrant(t *tes
 	}
 }
 
+func TestQA1B4_MultiHostRejectedAccessFailsClosedOnSiblingTarget(t *testing.T) {
+	in := privateWildcardInputs(t)
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com", "a.example.com", "b.example.com", "open.example.com"}
+
+	routeA := privateWildcardRoute("route-a", "a", "a.example.com")
+	routeA.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("https"))
+	routeB := privateWildcardRoute("route-b", "b", "b.example.com")
+	routeB.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("https"))
+	routeOpen := privateWildcardRoute("route-open", "open", "open.example.com")
+	routeOpen.Spec.ParentRefs[0].SectionName = new(gatewayv1.SectionName("https"))
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{routeA, routeB, routeOpen}
+
+	key1 := types.NamespacedName{Namespace: "default", Name: "app-a"}
+	app1 := accessApplicationTargeting(key1.Name, "HTTPRoute", "route-a", "")
+	app1.CreationTimestamp = metav1.NewTime(time.Unix(1, 0))
+
+	// app2 targets BOTH route-a (conflicts with app1) and route-b (otherwise unclaimed).
+	key2 := types.NamespacedName{Namespace: "default", Name: "app-multi"}
+	app2 := accessApplicationTargeting(key2.Name, "HTTPRoute", "route-a", "")
+	app2.Spec.TargetRefs = append(app2.Spec.TargetRefs, gatewayv1.LocalPolicyTargetReferenceWithSectionName{
+		LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "route-b"},
+	})
+	app2.CreationTimestamp = metav1.NewTime(time.Unix(2, 0))
+
+	in.AccessApplications = []v1alpha1.AccessApplication{app2, app1}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+		key1: {AUD: "aud-a", ApplicationID: "id-a", Ready: true},
+		key2: {AUD: "aud-multi", ApplicationID: "id-multi", Ready: true},
+	}
+
+	gateway, statuses := Translate(in)
+	if !statuses.AccessApplications[key1].Accepted {
+		t.Fatalf("app-a unexpectedly rejected: %#v", statuses.AccessApplications[key1])
+	}
+	if statuses.AccessApplications[key2].Accepted {
+		t.Fatalf("conflicting app-multi unexpectedly accepted: %#v", statuses.AccessApplications[key2])
+	}
+
+	snapshot, err := translator.Build(gateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build failed: %v", err)
+	}
+	var aVHost, bVHost, openVHost *routev3.VirtualHost
+	for _, resource := range snapshot.GetResources(resourcev3.RouteType) {
+		routeConfig := resource.(*routev3.RouteConfiguration)
+		for _, vhost := range routeConfig.VirtualHosts {
+			for _, domain := range vhost.Domains {
+				switch domain {
+				case "a.example.com":
+					aVHost = vhost
+				case "b.example.com":
+					bVHost = vhost
+				case "open.example.com":
+					openVHost = vhost
+				}
+			}
+		}
+	}
+	if aVHost == nil || len(aVHost.Routes) == 0 || aVHost.Routes[0].GetRoute() == nil {
+		t.Fatalf("a.example.com lost its valid app-a protection: %#v", aVHost)
+	}
+	if bVHost == nil || len(bVHost.Routes) == 0 || bVHost.Routes[0].GetDirectResponse().GetStatus() != 403 {
+		t.Fatalf("b.example.com failed open instead of blocking 403 after app-multi conflict (G3): %#v", bVHost)
+	}
+	if openVHost == nil || len(openVHost.Routes) == 0 || openVHost.Routes[0].GetRoute() == nil {
+		t.Fatalf("untargeted sibling open.example.com did not stay forwarding: %#v", openVHost)
+	}
+}
+
 func TestQA1E1_PrivateUnprotectedGrantUsesPrivateExposure(t *testing.T) {
 	buildPrivateIR := func(allowPrivateUnprotected, allowPublicUnprotected bool) (*ir.Gateway, Statuses) {
 		in := accessInputs(false)

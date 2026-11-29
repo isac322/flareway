@@ -104,9 +104,9 @@ func wildcardMatchesExact(wildcardSuffix, exactHostname string) bool {
 	return label != "" && !strings.Contains(label, ".")
 }
 
-func exactOverlapsWildcard(exactHostname string, wildcards []privateDNSHost) bool {
+func exactOverlapsWildcardWithBinding(exactHostname string, wildcards []privateDNSHost, podIP bool) bool {
 	for _, wildcard := range wildcards {
-		if wildcardMatchesExact(wildcard.hostname, exactHostname) {
+		if wildcard.podIP == podIP && wildcardMatchesExact(wildcard.hostname, exactHostname) {
 			return true
 		}
 	}
@@ -127,18 +127,26 @@ func renderPrivateCorefile(hosts []privateDNSHost) string {
 		}
 	}
 
+	// Loopback (127.0.0.1) reaches both 127.0.0.1-bound and 0.0.0.0-bound
+	// sockets, whereas PodIP cannot reach a 127.0.0.1-bound wildcard listener.
+	for i := range exact {
+		if exact[i].podIP && exactOverlapsWildcardWithBinding(exact[i].hostname, wildcards, false) {
+			exact[i].podIP = false
+		}
+	}
+
 	var builder strings.Builder
 	builder.WriteString(".:53 {\n    bind 127.0.0.1\n")
 	// CoreDNS runs `template` before `hosts` regardless of Corefile order, so
-	// emit exact template overrides ahead of overlapping wildcard templates.
+	// emit exact 127.0.0.1 overrides ahead of overlapping PodIP wildcards.
 	for _, host := range exact {
-		if !exactOverlapsWildcard(host.hostname, wildcards) {
+		if host.podIP || !exactOverlapsWildcardWithBinding(host.hostname, wildcards, true) {
 			continue
 		}
 		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(host.hostname), `\.`, "[.]") + "[.]?$"
 		builder.WriteString("    template IN A {\n")
 		fmt.Fprintf(&builder, "        match %q\n", pattern)
-		fmt.Fprintf(&builder, "        answer \"{{ .Name }} 30 IN A %s\"\n", dnsAnswerAddress(host.podIP))
+		builder.WriteString("        answer \"{{ .Name }} 30 IN A 127.0.0.1\"\n")
 		builder.WriteString("        fallthrough\n    }\n")
 	}
 	for _, wildcard := range wildcards {

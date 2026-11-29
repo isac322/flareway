@@ -328,6 +328,7 @@ func compileAccessApplicationAgainstIR(in Inputs, gateway *ir.Gateway, applicati
 		if hasResolved {
 			declared.TargetLoss = AccessTargetLossNone
 		}
+		declared.blockedPrivateHosts = privateHostKeysFromClaims(gateway, result.claims)
 		return declared
 	}
 	for _, destination := range declared.Destinations {
@@ -492,6 +493,7 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 			compiled.NoTargetsResolved = false
 		}
 		if compiled.Accepted {
+			priorClaims := compiled.claims
 			for _, claim := range compiled.claims {
 				for _, existing := range acceptedClaims[claim.hostname] {
 					if existing.listener == claim.listener && isPrivateHTTPSListener(gateway, claim.listener) {
@@ -505,6 +507,11 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 				}
 				if !compiled.Accepted {
 					break
+				}
+			}
+			if !compiled.Accepted {
+				for _, blocked := range privateHostKeysFromClaims(gateway, priorClaims) {
+					blockedPrivateHosts[blocked] = struct{}{}
 				}
 			}
 		}
