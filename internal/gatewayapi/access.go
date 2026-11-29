@@ -714,7 +714,7 @@ func partitionAccessVirtualHost(
 			matched := false
 			for _, claim := range rejectedClaims {
 				if claim.listener == base.ListenerName && claim.hostname == normalizedHost &&
-					(claim.wholeHost || claim.routeName == route.Name) {
+					rejectedClaimMatchesRoute(claim, route) {
 					matched = true
 					rejectedWholeHost = rejectedWholeHost || claim.wholeHost
 					rejectedRegions = appendUniqueAccessRegion(rejectedRegions, claim.region)
@@ -972,6 +972,24 @@ func partitionAccessVirtualHost(
 		})
 		statuses.AccessApplications[key] = compilation
 	}
+}
+
+// rejectedClaimMatchesRoute reports whether a claim from a rejected
+// AccessApplication covers route. Whole-host claims match every route on the
+// host; scoped or route-level claims match only when route overlaps the
+// claimed region so disjoint sibling rules stay publicly served.
+func rejectedClaimMatchesRoute(claim accessClaim, route ir.Route) bool {
+	if claim.wholeHost {
+		return true
+	}
+	if claim.routeName != route.Name {
+		return false
+	}
+	routeRegion, err := accessRegionForRoute(route)
+	if err != nil {
+		return true
+	}
+	return accessRegionsOverlap(routeRegion, claim.region)
 }
 
 // accessHostSuffix distinguishes one application's per-host protection

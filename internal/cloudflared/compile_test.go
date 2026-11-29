@@ -718,3 +718,48 @@ func testGateway() *ir.Gateway {
 		},
 	}
 }
+
+func TestCompileBlockedPathScopedRuleEvaluatesBeforePublicForwarding(t *testing.T) {
+	gateway := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "account-id"},
+		Listeners:  []ir.Listener{{Name: "public", Exposure: ir.ExposurePublic}},
+		Domains: []ir.ProtectionDomain{
+			{
+				Name: "public", ListenerName: "public", EnvoyPort: 18080, Guard: ir.GuardUnprotected,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "pub.example.com", Routes: []ir.Route{{Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"}}}}},
+			},
+			{
+				Name: "blocked", ListenerName: "public", EnvoyPort: 18081, Protected: true, Guard: ir.GuardBlocked,
+				IngressPaths: []ir.PathMatch{
+					{Type: ir.PathMatchPathPrefix, Value: "/admin"},
+					{Type: ir.PathMatchPathPrefix, Value: "/admin/secrets"},
+				},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "pub.example.com"}},
+			},
+		},
+	}
+
+	config := compileConfig(gateway)
+	if len(config.Ingress) != 4 {
+		t.Fatalf("ingress = %#v, want 4 rules", config.Ingress)
+	}
+	if config.Ingress[0].Path != "^/admin/secrets(/|$)" || config.Ingress[0].Service != "http_status:403" {
+		t.Fatalf("ingress[0] = %#v, want ^/admin/secrets(/|$) -> http_status:403", config.Ingress[0])
+	}
+	if config.Ingress[1].Path != "^/admin(/|$)" || config.Ingress[1].Service != "http_status:403" {
+		t.Fatalf("ingress[1] = %#v, want ^/admin(/|$) -> http_status:403", config.Ingress[1])
+	}
+	if config.Ingress[2].Path != "" || config.Ingress[2].Service != "http://127.0.0.1:18080" {
+		t.Fatalf("ingress[2] = %#v, want catch-all / -> http://127.0.0.1:18080", config.Ingress[2])
+	}
+	if config.Ingress[3].Service != "http_status:404" {
+		t.Fatalf("ingress[3] = %#v, want http_status:404", config.Ingress[3])
+	}
+
+	gateway.Cloudflare.Teardown = true
+	teardownConfig := compileConfig(gateway)
+	if len(teardownConfig.Ingress) != 2 || teardownConfig.Ingress[0].Path != "" || teardownConfig.Ingress[0].Service != "http_status:403" {
+		t.Fatalf("teardown ingress = %#v, want whole-host http_status:403", teardownConfig.Ingress)
+	}
+}

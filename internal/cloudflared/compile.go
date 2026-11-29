@@ -119,6 +119,17 @@ func compileConfig(gateway *ir.Gateway) configBody {
 			}
 			if gateway.Cloudflare.Teardown || domain.Guard == ir.GuardBlocked ||
 				(domain.Protected && !domain.OriginJWTDisabled && len(audiences) == 0) {
+				if !gateway.Cloudflare.Teardown && len(domain.IngressPaths) > 0 {
+					for _, path := range forwardingMatchPaths(domain.IngressPaths) {
+						category := -1
+						if path == "" {
+							category = 2
+						}
+						rules = append(rules, domainRule{category: category, order: order, hostname: hostname, path: path, service: "http_status:403"})
+						order++
+					}
+					continue
+				}
 				rules = append(rules, domainRule{category: 2, order: order, hostname: hostname, service: "http_status:403"})
 				order++
 				continue
@@ -160,8 +171,9 @@ func compileConfig(gateway *ir.Gateway) configBody {
 
 	// Hostname specificity is the outer ordering boundary: an exact hostname
 	// must always beat a wildcard, regardless of public/protected category.
-	// Within one hostname, approved public carve-outs precede their enclosing
-	// protected paths, and more-specific paths precede broader paths.
+	// Within one hostname, fail-closed path blocks (-1) precede approved public
+	// carve-outs (0), which precede enclosing protected paths (1) and whole-host
+	// blocks (2), with more-specific paths preceding broader paths.
 	slices.SortStableFunc(rules, func(a, b domainRule) int {
 		if compared := compareIngressHostnames(a.hostname, b.hostname); compared != 0 {
 			return compared
