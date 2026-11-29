@@ -125,7 +125,7 @@ recorded baseline (`applied`, else `desired`) to record
 when held by `DriftPolicyHold`), emits an `OutOfBandChange` warning Event,
 revalidates live `Gateway`, `GatewayClass` / `GatewayClassConfig`, and
 `CloudflareTunnel` baseline inside `WithTunnelLock` immediately before
-`UpdateTunnelConfiguration` (plus live terminating dataplane Pods and Envoy xDS ACK when `ShadowOnly` transitions change `desiredHash`, reverting to `Pending` with zero PUTs if Pods restart or ACK drops), invalidates the freshness latch before mutating
+`UpdateTunnelConfiguration` (plus live uncached terminating dataplane Pods and Envoy xDS ACK derived from `directReader().List` when `ShadowOnly` transitions change `desiredHash`, reverting to `Pending` with zero PUTs if Pods join, restart, terminate, or lose ACK), invalidates the freshness latch before mutating
 remote state, and overwrites with the desired config unless held. Never bump
 versions or clear the condition manually — fix the foreign writer.
 

@@ -4956,7 +4956,8 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 			}
 
 			baseClient := f.reconciler.Client
-			f.reconciler.Client = &tunnelApplyHookClient{
+			baseReader := f.reconciler.APIReader
+			hookClient := &tunnelApplyHookClient{
 				Client:     baseClient,
 				tunnelName: tunnel.Name,
 				onPodList: func() {
@@ -4970,12 +4971,15 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 					}
 				},
 			}
+			f.reconciler.Client = hookClient
+			f.reconciler.APIReader = hookClient
 
 			res, err := f.reconciler.Reconcile(f.ctx, f.request)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(res.RequeueAfter).To(gomega.BeNumerically(">", 0))
 			gomega.Expect(injected).To(gomega.BeTrue(), "expected late-terminating-Pod hook to trigger (window injectAfterDataWrite=%v)", injectAfterDataWrite)
 			f.reconciler.Client = baseClient
+			f.reconciler.APIReader = baseReader
 
 			gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
 			gomega.Expect(tunnel.Status.ConfigVersion.Desired).To(gomega.Equal(int64(2)))
@@ -5136,7 +5140,8 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 			failNextTunnelApply := false
 
 			baseClient := f.reconciler.Client
-			f.reconciler.Client = &tunnelApplyHookClient{
+			baseReader := f.reconciler.APIReader
+			hookClient := &tunnelApplyHookClient{
 				Client:     baseClient,
 				tunnelName: tunnel.Name,
 				failPodList: func() error {
@@ -5173,12 +5178,15 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 					return nil
 				},
 			}
+			f.reconciler.Client = hookClient
+			f.reconciler.APIReader = hookClient
 
 			_, err = f.reconciler.Reconcile(f.ctx, f.request)
 			gomega.Expect(err).To(gomega.HaveOccurred())
 			gomega.Expect(err.Error()).To(gomega.ContainSubstring("simulated apiserver PodList timeout"))
 			gomega.Expect(armedGuardErr).To(gomega.BeTrue())
 			f.reconciler.Client = baseClient
+			f.reconciler.APIReader = baseReader
 
 			gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
 			gomega.Expect(tunnel.Status.LegacyCarveOuts).NotTo(gomega.BeEmpty(), "LegacyCarveOuts must remain durably stored when Step B fails (failCompensating=%v)", failCompensatingWrite)
@@ -5292,7 +5300,8 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		sawCompensatingDataRejection := false
 
 		baseClient := f.reconciler.Client
-		f.reconciler.Client = &tunnelApplyHookClient{
+		baseReader := f.reconciler.APIReader
+		hookClient := &tunnelApplyHookClient{
 			Client:     baseClient,
 			tunnelName: tunnel.Name,
 			failPodList: func() error {
@@ -5326,6 +5335,8 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 				return nil
 			},
 		}
+		f.reconciler.Client = hookClient
+		f.reconciler.APIReader = hookClient
 
 		_, err = f.reconciler.Reconcile(f.ctx, f.request)
 		gomega.Expect(err).To(gomega.HaveOccurred())
@@ -5333,6 +5344,7 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(armedDualFault).To(gomega.BeTrue())
 		gomega.Expect(sawCompensatingDataRejection).To(gomega.BeTrue(), "expected selective rejection of compensating Applied=1 data apply")
 		f.reconciler.Client = baseClient
+		f.reconciler.APIReader = baseReader
 
 		// Verify etcd now holds ConfigApplied=False/GateError, Applied=Desired=2, 256 tentative Hostnames, 256 Listeners, 1 LegacyCarveOuts.
 		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
@@ -6274,22 +6286,33 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		f.reconciler.Client = pausedClient
 		f.reconciler.Snapshots = recSnapshots
 
+		g1Ctx, g1Cancel := context.WithCancel(f.ctx)
 		g1Done := make(chan struct{})
 		ginkgo.DeferCleanup(func() {
 			closeRelease()
-			f.reconciler.Client = baseClient2
 			timer := time.NewTimer(10 * time.Second)
 			defer timer.Stop()
 			select {
 			case <-g1Done:
 			case <-timer.C:
+				g1Cancel()
+				cancelTimer := time.NewTimer(5 * time.Second)
+				defer cancelTimer.Stop()
+				select {
+				case <-g1Done:
+				case <-cancelTimer.C:
+					ginkgo.Fail("timed out waiting for paused Finding 4D-21 reconcile goroutine to exit before cleanup")
+				}
 			}
+			g1Cancel()
+			f.reconciler.Client = baseClient2
 		})
 
 		var g1Err error
 		go func() {
+			defer ginkgo.GinkgoRecover()
 			defer close(g1Done)
-			_, g1Err = f.reconciler.Reconcile(f.ctx, f.request)
+			_, g1Err = f.reconciler.Reconcile(g1Ctx, f.request)
 		}()
 
 		enteredTimer := time.NewTimer(10 * time.Second)
@@ -7586,7 +7609,7 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(deletedInInnerProbe).To(gomega.BeTrue())
 		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
 			"GatewayClassConfig deleted during inner ConfigVersion probe must requeue 1ms")
-		gomega.Expect(f.remote.locks).To(gomega.Equal(locksBefore + 1),
+		gomega.Expect(f.remote.locks).To(gomega.Equal(locksBefore+1),
 			"unconverged Tunnel closes freshness gate and performs 1 locked matching-version confirmation read")
 		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBefore))
 		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionFalse),
@@ -7721,6 +7744,140 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeB + 1))
 	})
 
+	ginkgo.It("Finding PRRT-1B: pre-PUT shadow guard observes live uncached Pods via APIReader when cached Client lags", func() {
+		f, _, _ := setupWildcardLegacyUpgrade(false)
+		assertPreEnvoyACKShadowHold(f)
+
+		// Snapshot the current cached Pod list (dataplane-0 only) so Client stays frozen
+		// at pre-lock informer state while APIReader (f.direct) sees newly created/terminating Pods.
+		var frozenPods corev1.PodList
+		gomega.Expect(f.direct.List(f.ctx, &frozenPods, client.InNamespace(f.gatewayKey.Namespace))).To(gomega.Succeed())
+		gomega.Expect(frozenPods.Items).To(gomega.HaveLen(1))
+
+		baseClient := f.reconciler.Client
+		baseReader := f.reconciler.APIReader
+		gomega.Expect(baseReader).NotTo(gomega.BeNil())
+
+		// Subcase A: terminating Pod created & deleted in Applying hook on f.direct (hidden from frozen Client).
+		injectedTerm := false
+		putsBeforeA := f.remote.updates
+		termPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "dataplane-lagging-term",
+				Namespace:  f.gatewayKey.Namespace,
+				Labels:     map[string]string{dataplane.StandardGatewayLabelKey: f.gatewayKey.Name},
+				Finalizers: []string{"test.flareway.bhyoo.com/hold"},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "envoy", Image: "example.invalid/envoy:latest"}}},
+		}
+		f.reconciler.Client = &tunnelApplyHookClient{
+			Client:        baseClient,
+			tunnelName:    f.tunnelKey.Name,
+			frozenPodList: &frozenPods,
+			failApply: func(statusMap map[string]any) error {
+				if injectedTerm || statusMap == nil {
+					return nil
+				}
+				if conditions, ok := statusMap["conditions"].([]any); ok {
+					for _, rawCond := range conditions {
+						if cond, ok := rawCond.(map[string]any); ok &&
+							cond["type"] == v1alpha1.CloudflareTunnelConditionConfigApplied &&
+							cond["reason"] == "Applying" {
+							injectedTerm = true
+							gomega.Expect(f.direct.Create(f.ctx, termPod)).To(gomega.Succeed())
+							termPod.Status.Phase = corev1.PodRunning
+							gomega.Expect(f.direct.Status().Update(f.ctx, termPod)).To(gomega.Succeed())
+							gomega.Expect(f.direct.Delete(f.ctx, termPod)).To(gomega.Succeed())
+							return nil
+						}
+					}
+				}
+				return nil
+			},
+		}
+		resA, errA := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		gomega.Expect(errA).NotTo(gomega.HaveOccurred())
+		gomega.Expect(injectedTerm).To(gomega.BeTrue())
+		gomega.Expect(resA.RequeueAfter).To(gomega.Equal(programmedRequeue))
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeA),
+			"live terminating Pod visible only via APIReader must block UpdateTunnelConfiguration (0 PUTs)")
+		cfgA := f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgA.Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(cfgA.Reason).To(gomega.Equal("Pending"))
+		gomega.Expect(cfgA.Message).To(gomega.ContainSubstring("dataplane-lagging-term"))
+
+		// Drain termPod cleanly.
+		var curTerm corev1.Pod
+		gomega.Expect(f.direct.Get(f.ctx, client.ObjectKeyFromObject(termPod), &curTerm)).To(gomega.Succeed())
+		curTerm.Finalizers = nil
+		gomega.Expect(f.direct.Update(f.ctx, &curTerm)).To(gomega.Succeed())
+		gomega.Eventually(func() bool {
+			return apierrors.IsNotFound(f.direct.Get(f.ctx, client.ObjectKeyFromObject(termPod), &curTerm))
+		}, 10*time.Second, 10*time.Millisecond).Should(gomega.BeTrue())
+
+		// Subcase B: Re-ACK dataplane-0, then join a brand-new Running unacked Pod in Applying hook on f.direct
+		// (hidden from frozen Client). Note fake ACK map tracks nodeIDs when ACKed; make snapshots enforce nodeIDs.
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		f.reconciler.Snapshots = &nodeStrictSnapshotPublisher{
+			base:       f.snapshots,
+			ackedNodes: map[string]struct{}{dataplane.EnvoyNodeID(f.gatewayKey.Namespace, f.gatewayKey.Name, string(frozenPods.Items[0].UID)): {}},
+		}
+		injectedUnacked := false
+		putsBeforeB := f.remote.updates
+		newPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "dataplane-lagging-new",
+				Namespace: f.gatewayKey.Namespace,
+				Labels:    map[string]string{dataplane.StandardGatewayLabelKey: f.gatewayKey.Name},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "envoy", Image: "example.invalid/envoy:latest"}}},
+		}
+		f.reconciler.Client = &tunnelApplyHookClient{
+			Client:        baseClient,
+			tunnelName:    f.tunnelKey.Name,
+			frozenPodList: &frozenPods,
+			failApply: func(statusMap map[string]any) error {
+				if injectedUnacked || statusMap == nil {
+					return nil
+				}
+				if conditions, ok := statusMap["conditions"].([]any); ok {
+					for _, rawCond := range conditions {
+						if cond, ok := rawCond.(map[string]any); ok &&
+							cond["type"] == v1alpha1.CloudflareTunnelConditionConfigApplied &&
+							cond["reason"] == "Applying" {
+							injectedUnacked = true
+							gomega.Expect(f.direct.Create(f.ctx, newPod)).To(gomega.Succeed())
+							newPod.Status.Phase = corev1.PodRunning
+							newPod.Status.PodIP = "10.0.0.8"
+							gomega.Expect(f.direct.Status().Update(f.ctx, newPod)).To(gomega.Succeed())
+							return nil
+						}
+					}
+				}
+				return nil
+			},
+		}
+		resB, errB := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		f.reconciler.Snapshots = f.snapshots
+		gomega.Expect(errB).NotTo(gomega.HaveOccurred())
+		gomega.Expect(injectedUnacked).To(gomega.BeTrue())
+		gomega.Expect(resB.RequeueAfter).To(gomega.Equal(programmedRequeue))
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeB),
+			"newly joined unacked Pod visible only via APIReader must block UpdateTunnelConfiguration (0 PUTs)")
+		cfgB := f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgB.Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(cfgB.Reason).To(gomega.Equal("Pending"))
+		gomega.Expect(cfgB.Message).To(gomega.ContainSubstring("Waiting for Envoy dataplane to acknowledge xDS snapshot"))
+
+		// Positive control: once both Pods have ACKed, the next reconcile performs 1 PUT cleanly.
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		_, errC := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(errC).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeB + 1))
+	})
+
 	ginkgo.It("Finding PRRT-2: compile/limit failure after withdrawing a served listener or route stops serving the withdrawn target in xDS", func() {
 		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
 		ns := f.gatewayKey.Namespace
@@ -7827,6 +7984,153 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 						gomega.Expect(r.GetRoute()).To(gomega.BeNil(),
 							"fallback deny-only snapshot must contain zero forwarding routes, found %#v", r)
 					}
+				}
+			}
+		}
+	})
+
+	ginkgo.It("Finding PRRT-2B: compile/limit failure after deleting one route under a still-served host stops forwarding the withdrawn route in xDS", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		ns := f.gatewayKey.Namespace
+
+		var tunnel v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		var acct v1alpha1.CloudflareAccount
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: tunnel.Spec.AccountRef.Name}, &acct)).To(gomega.Succeed())
+		acct.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+		acct.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+		acct.Spec.Grants[0].Backends = &v1alpha1.CloudflareBackendGrant{
+			Namespaces: v1alpha1.BackendNamespaceSame,
+			Kinds:      []v1alpha1.BackendKind{v1alpha1.BackendKindService},
+		}
+		gomega.Expect(f.direct.Update(f.ctx, &acct)).To(gomega.Succeed())
+
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: ns},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, svc)).To(gomega.Succeed())
+
+		svcPort := gatewayv1.PortNumber(8080)
+		withdrawnPrefix := gatewayv1.PathMatchPathPrefix
+		withdrawnPath := "/withdrawn"
+		keepPath := "/keep"
+		withdrawnRoute := &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "route-withdrawn", Namespace: ns},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(f.gatewayKey.Name)}}},
+				Hostnames:       []gatewayv1.Hostname{"edge-a.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &withdrawnPrefix, Value: &withdrawnPath}}},
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+						BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+					}}},
+				}},
+			},
+		}
+		keepRoute := &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "route-keep", Namespace: ns},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(f.gatewayKey.Name)}}},
+				Hostnames:       []gatewayv1.Hostname{"edge-a.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &withdrawnPrefix, Value: &keepPath}}},
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+						BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+					}}},
+				}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, withdrawnRoute)).To(gomega.Succeed())
+		gomega.Expect(f.direct.Create(f.ctx, keepRoute)).To(gomega.Succeed())
+		f.converge()
+
+		// Confirm both /withdrawn and /keep forwarding routes exist in published xDS output.
+		hasForwardingPath := func(snap *cachev3.Snapshot, prefix string) bool {
+			if snap == nil {
+				return false
+			}
+			for _, res := range snap.GetResources(resourcev3.RouteType) {
+				rc := res.(*routev3.RouteConfiguration)
+				for _, vh := range rc.GetVirtualHosts() {
+					for _, r := range vh.GetRoutes() {
+						if r.GetRoute() == nil {
+							continue
+						}
+						if r.GetMatch().GetPathSeparatedPrefix() == prefix || r.GetMatch().GetPrefix() == prefix {
+							return true
+						}
+					}
+				}
+			}
+			return false
+		}
+		f.snapshots.publisher.mu.RLock()
+		snapBefore := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(hasForwardingPath(snapBefore, withdrawnPath)).To(gomega.BeTrue())
+		gomega.Expect(hasForwardingPath(snapBefore, keepPath)).To(gomega.BeTrue())
+
+		// Control: Trigger 256-row cap WITHOUT removing /withdrawn or /keep -> existing snapshot preserved.
+		var gw gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+		wildHost := gatewayv1.Hostname("*.example.com")
+		gw.Spec.Listeners = append(gw.Spec.Listeners, gatewayv1.Listener{
+			Name: "overflow", Hostname: &wildHost, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+		})
+		gomega.Expect(f.direct.Update(f.ctx, &gw)).To(gomega.Succeed())
+		overflowSec := gatewayv1.SectionName("overflow")
+		for routeIdx := range 17 {
+			hosts := make([]gatewayv1.Hostname, 0, 16)
+			for hostIdx := range 16 {
+				hosts = append(hosts, gatewayv1.Hostname(fmt.Sprintf("cap-%02d-%02d.example.com", routeIdx, hostIdx)))
+			}
+			overflowRoute := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cap-overflow-%02d", routeIdx), Namespace: ns},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
+						Name: gatewayv1.ObjectName(gw.Name), SectionName: &overflowSec,
+					}}},
+					Hostnames: hosts,
+					Rules: []gatewayv1.HTTPRouteRule{{
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+							BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+						}}},
+					}},
+				},
+			}
+			gomega.Expect(f.direct.Create(f.ctx, overflowRoute)).To(gomega.Succeed())
+		}
+
+		putsBeforeControl := f.remote.updates
+		_, errCtrl := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(errCtrl).To(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeControl))
+		f.snapshots.publisher.mu.RLock()
+		snapControl := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(hasForwardingPath(snapControl, withdrawnPath)).To(gomega.BeTrue(),
+			"pure capacity cap error without route withdrawals must preserve prior xDS snapshot")
+		gomega.Expect(hasForwardingPath(snapControl, keepPath)).To(gomega.BeTrue())
+
+		// Now delete route-withdrawn while keeping route-keep on the exact same host & listener
+		// under the active 256-row cap error -> xDS must stop forwarding /withdrawn.
+		gomega.Expect(f.direct.Delete(f.ctx, withdrawnRoute)).To(gomega.Succeed())
+		putsBeforeWithdrawn := f.remote.updates
+		_, errWithdrawn := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(errWithdrawn).To(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeWithdrawn))
+		f.snapshots.publisher.mu.RLock()
+		snapAfter := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(hasForwardingPath(snapAfter, withdrawnPath)).To(gomega.BeFalse(),
+			"deleting /withdrawn under a still-served host must stop forwarding /withdrawn even on 256-row cap failure")
+		for _, res := range snapAfter.GetResources(resourcev3.RouteType) {
+			rc := res.(*routev3.RouteConfiguration)
+			for _, vh := range rc.GetVirtualHosts() {
+				for _, r := range vh.GetRoutes() {
+					gomega.Expect(r.GetRoute()).To(gomega.BeNil(),
+						"fallback deny-only snapshot must contain zero forwarding routes, found %#v", r)
 				}
 			}
 		}
@@ -8223,11 +8527,12 @@ func configAppliedVersion(cv map[string]any) int64 {
 
 type tunnelApplyHookClient struct {
 	client.Client
-	tunnelName  string
-	onPodList   func()
-	failPodList func() error
-	onApplyData func()
-	failApply   func(statusMap map[string]any) error
+	tunnelName    string
+	frozenPodList *corev1.PodList
+	onPodList     func()
+	failPodList   func() error
+	onApplyData   func()
+	failApply     func(statusMap map[string]any) error
 }
 
 func (c *tunnelApplyHookClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
@@ -8236,6 +8541,13 @@ func (c *tunnelApplyHookClient) List(ctx context.Context, list client.ObjectList
 			return fErr
 		}
 	}
+	if outPods, isPodList := list.(*corev1.PodList); isPodList && c.frozenPodList != nil {
+		*outPods = *c.frozenPodList.DeepCopy()
+		if c.onPodList != nil {
+			c.onPodList()
+		}
+		return nil
+	}
 	err := c.Client.List(ctx, list, opts...)
 	if err == nil {
 		if _, isPodList := list.(*corev1.PodList); isPodList && c.onPodList != nil {
@@ -8243,6 +8555,39 @@ func (c *tunnelApplyHookClient) List(ctx context.Context, list client.ObjectList
 		}
 	}
 	return err
+}
+
+type nodeStrictSnapshotPublisher struct {
+	base       *qa92SnapshotPublisher
+	ackedNodes map[string]struct{}
+}
+
+func (p *nodeStrictSnapshotPublisher) SetSnapshot(ctx context.Context, key string, snapshot *cachev3.Snapshot) error {
+	return p.base.SetSnapshot(ctx, key, snapshot)
+}
+
+func (p *nodeStrictSnapshotPublisher) ClearSnapshot(key string) {
+	p.base.ClearSnapshot(key)
+}
+
+func (p *nodeStrictSnapshotPublisher) IsACKed(key, version string) bool {
+	return p.base.IsACKed(key, version)
+}
+
+func (p *nodeStrictSnapshotPublisher) IsACKedForNodes(key, version string, nodeIDs []string) bool {
+	if !p.base.IsACKedForNodes(key, version, nodeIDs) {
+		return false
+	}
+	for _, id := range nodeIDs {
+		if _, ok := p.ackedNodes[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *nodeStrictSnapshotPublisher) LastNACK(key string) (string, string, bool) {
+	return p.base.LastNACK(key)
 }
 
 func (c *tunnelApplyHookClient) Status() client.SubResourceWriter {

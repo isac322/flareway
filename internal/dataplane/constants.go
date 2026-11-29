@@ -85,7 +85,6 @@ func TunnelTokenSecretName(gw *ir.Gateway) string {
 	return dnsLabelName("flareway-tunnel-", gw.Key.Name, "")
 }
 
-
 // StandardGatewayLabelValue returns a Gateway name safe for a Kubernetes label value.
 func StandardGatewayLabelValue(gatewayName string) string {
 	return labelValue(gatewayName)

@@ -147,19 +147,21 @@ type GatewayReconciler struct {
 }
 
 type gatewayKeyFence struct {
-	publishMu            sync.Mutex
-	statusWriteMu        sync.Mutex
-	seqMu                sync.Mutex
-	nextSeq              uint64
-	lastPublishedSeq     uint64
-	latestPublishedSeq   atomic.Uint64
-	lastPublishedUID     types.UID
-	lastPublishedGen     int64
-	retiredPublishedUIDs map[types.UID]struct{}
-	lastStatusSeq        uint64
-	lastStatusUID        types.UID
-	lastStatusGen        int64
-	retiredStatusUIDs    map[types.UID]struct{}
+	publishMu                     sync.Mutex
+	statusWriteMu                 sync.Mutex
+	seqMu                         sync.Mutex
+	nextSeq                       uint64
+	lastPublishedSeq              uint64
+	latestPublishedSeq            atomic.Uint64
+	lastPublishedUID              types.UID
+	lastPublishedGen              int64
+	retiredPublishedUIDs          map[types.UID]struct{}
+	lastPublishedRoutesUID        types.UID
+	lastPublishedForwardingRoutes map[string]struct{}
+	lastStatusSeq                 uint64
+	lastStatusUID                 types.UID
+	lastStatusGen                 int64
+	retiredStatusUIDs             map[types.UID]struct{}
 }
 
 const maxRetiredFenceUIDs = 16
@@ -747,7 +749,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeGateway &&
 			tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
 			if err := validateDesiredGatewayCloudflareConfig(compiled, tunnel); err != nil {
-				if hasBlockedAccessDomain(compiled) || hasWithdrawnServedTargets(compiled, tunnel) {
+				if hasBlockedAccessDomain(compiled) || hasWithdrawnServedTargets(compiled, tunnel) || r.hasWithdrawnPublishedRoutes(req.NamespacedName, &gateway, snapshot) {
 					publishedDeny := false
 					if len(compiled.Domains) > 0 {
 						if denySnap, denyErr := snapshotBuilder(buildDenyOnlyGateway(compiled), cfg); denyErr == nil {
@@ -2149,6 +2151,8 @@ func (r *GatewayReconciler) clearSnapshotForGatewayValidated(
 			fence.lastPublishedGen = 0
 			fence.lastPublishedSeq = 0
 			fence.latestPublishedSeq.Store(0)
+			fence.lastPublishedRoutesUID = ""
+			fence.lastPublishedForwardingRoutes = nil
 			return nil
 		}
 		return err
@@ -2166,7 +2170,28 @@ func (r *GatewayReconciler) clearSnapshotForGatewayValidated(
 	}
 	r.clearSnapshot(key)
 	fence.recordPublishedLocked(&live, reconcileSeq)
+	fence.lastPublishedRoutesUID = ""
+	fence.lastPublishedForwardingRoutes = nil
 	return nil
+}
+
+func (r *GatewayReconciler) hasWithdrawnPublishedRoutes(key types.NamespacedName, gateway *gatewayv1.Gateway, desiredSnapshot *cachev3.Snapshot) bool {
+	if gateway == nil || gateway.UID == "" {
+		return false
+	}
+	fence := r.gatewayFence(key)
+	fence.publishMu.Lock()
+	defer fence.publishMu.Unlock()
+	if fence.lastPublishedRoutesUID != gateway.UID || len(fence.lastPublishedForwardingRoutes) == 0 {
+		return false
+	}
+	desiredRoutes := snapshotForwardingTargetKeys(desiredSnapshot)
+	for priorKey := range fence.lastPublishedForwardingRoutes {
+		if _, ok := desiredRoutes[priorKey]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 // publishGatewaySnapshot serializes per-Gateway xDS snapshot writes in process
@@ -2251,6 +2276,8 @@ func (r *GatewayReconciler) publishGatewaySnapshotValidated(
 		return err
 	}
 	fence.recordPublishedLocked(&liveGateway, reconcileSeq)
+	fence.lastPublishedRoutesUID = liveGateway.UID
+	fence.lastPublishedForwardingRoutes = snapshotForwardingTargetKeys(snapshot)
 	return nil
 }
 

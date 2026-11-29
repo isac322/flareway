@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"math/big"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -36,17 +37,20 @@ import (
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1252,6 +1256,44 @@ var _ = ginkgo.Describe("Gateway tunnel status consistency (issue 92)", func() {
 		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesAfterGen3+2),
 			"subsequent gen-5 converge must repair drift from gen-4 PUT rather than trusting stale gen-4 DesiredHash")
 	})
+
+	ginkgo.It("Finding PR1-cleanup: managerless qa92Fixture cleanup removes PDB, ConfigMap, and finalizes namespace cleanly", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		f.converge()
+
+		ns := f.gatewayKey.Namespace
+		var pdbs policyv1.PodDisruptionBudgetList
+		gomega.Expect(f.direct.List(f.ctx, &pdbs, client.InNamespace(ns))).To(gomega.Succeed())
+		gomega.Expect(pdbs.Items).NotTo(gomega.BeEmpty(), "converged fixture must have a PodDisruptionBudget before cleanup")
+
+		var cms corev1.ConfigMapList
+		gomega.Expect(f.direct.List(f.ctx, &cms, client.InNamespace(ns))).To(gomega.Succeed())
+		gomega.Expect(cms.Items).NotTo(gomega.BeEmpty(), "converged fixture must have a bootstrap ConfigMap before cleanup")
+
+		var tunnel v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		var gw gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+		var cls gatewayv1.GatewayClass
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: string(gw.Spec.GatewayClassName)}, &cls)).To(gomega.Succeed())
+		cfgName := ""
+		if cls.Spec.ParametersRef != nil {
+			cfgName = cls.Spec.ParametersRef.Name
+		}
+
+		cleanupQA92Fixture(f.direct, ns, tunnel.Spec.AccountRef.Name, cfgName, cls.Name)
+
+		gomega.Expect(f.direct.List(f.ctx, &pdbs, client.InNamespace(ns))).To(gomega.Succeed())
+		gomega.Expect(pdbs.Items).To(gomega.BeEmpty(), "cleanupQA92Fixture must leave 0 PodDisruptionBudgets")
+
+		gomega.Expect(f.direct.List(f.ctx, &cms, client.InNamespace(ns))).To(gomega.Succeed())
+		gomega.Expect(cms.Items).To(gomega.BeEmpty(), "cleanupQA92Fixture must leave 0 ConfigMaps")
+
+		var nsObj corev1.Namespace
+		err := f.direct.Get(f.ctx, types.NamespacedName{Name: ns}, &nsObj)
+		gomega.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(),
+			"cleanupQA92Fixture must finalize and remove namespace %q (got err=%v phase=%q)", ns, err, nsObj.Status.Phase)
+	})
 })
 
 // qa92FixtureOptions selects fixture variations per spec.
@@ -1297,10 +1339,13 @@ type qa92Fixture struct {
 }
 
 var (
-	qa92EnvOnce sync.Once
-	qa92Env     *envtest.Environment
-	qa92EnvCfg  *rest.Config
-	qa92EnvErr  error
+	qa92EnvOnce        sync.Once
+	qa92Env            *envtest.Environment
+	qa92EnvCfg         *rest.Config
+	qa92EnvErr         error
+	qa92Clientset      kubernetes.Interface
+	qa92DynClient      dynamic.Interface
+	qa92NamespacedGVRs []schema.GroupVersionResource
 )
 
 func sharedQA92Envtest() (*envtest.Environment, *rest.Config, error) {
@@ -1317,74 +1362,161 @@ func sharedQA92Envtest() (*envtest.Environment, *rest.Config, error) {
 			qa92EnvErr = err
 			return
 		}
+		clientset, err := kubernetes.NewForConfig(cfg)
+		if err != nil {
+			qa92EnvErr = fmt.Errorf("build QA92 clientset: %w", err)
+			return
+		}
+		dyn, err := dynamic.NewForConfig(cfg)
+		if err != nil {
+			qa92EnvErr = fmt.Errorf("build QA92 dynamic client: %w", err)
+			return
+		}
+		disc, err := discovery.NewDiscoveryClientForConfig(cfg)
+		if err != nil {
+			qa92EnvErr = fmt.Errorf("build QA92 discovery client: %w", err)
+			return
+		}
+		lists, err := disc.ServerPreferredNamespacedResources()
+		if err != nil {
+			qa92EnvErr = fmt.Errorf("discover QA92 namespaced resources: %w", err)
+			return
+		}
+		filtered := discovery.FilteredBy(discovery.SupportsAllVerbs{Verbs: []string{"list", "delete"}}, lists)
+		var gvrs []schema.GroupVersionResource
+		for _, list := range filtered {
+			gv, parseErr := schema.ParseGroupVersion(list.GroupVersion)
+			if parseErr != nil {
+				qa92EnvErr = fmt.Errorf("parse GV %q: %w", list.GroupVersion, parseErr)
+				return
+			}
+			for _, res := range list.APIResources {
+				if strings.Contains(res.Name, "/") {
+					continue
+				}
+				gvrs = append(gvrs, gv.WithResource(res.Name))
+			}
+		}
 		qa92Env = env
 		qa92EnvCfg = cfg
+		qa92Clientset = clientset
+		qa92DynClient = dyn
+		qa92NamespacedGVRs = gvrs
 	})
 	return qa92Env, qa92EnvCfg, qa92EnvErr
 }
 
-func deleteQA92Object(ctx context.Context, direct client.Client, obj client.Object) {
-	if len(obj.GetFinalizers()) > 0 {
-		obj.SetFinalizers(nil)
-		_ = direct.Update(ctx, obj)
+func deleteQA92ClusterObject(ctx context.Context, direct client.Client, key types.NamespacedName, obj client.Object) {
+	err := direct.Get(ctx, key, obj)
+	if apierrors.IsNotFound(err) {
+		return
 	}
-	_ = direct.Delete(ctx, obj)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	if len(obj.GetFinalizers()) > 0 {
+		err = direct.Patch(ctx, obj, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`)))
+		if err != nil && !apierrors.IsNotFound(err) {
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		}
+	}
+	err = direct.Delete(ctx, obj, client.GracePeriodSeconds(0))
+	if err != nil && !apierrors.IsNotFound(err) {
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	}
+	gomega.Eventually(func() bool {
+		return apierrors.IsNotFound(direct.Get(ctx, key, obj))
+	}, 10*time.Second, 10*time.Millisecond).Should(gomega.BeTrue(), "expected cluster object %T %s to be deleted", obj, key.Name)
 }
 
 func cleanupQA92Fixture(direct client.Client, namespaceName, accountName, configName, className string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	nsOpt := client.InNamespace(namespaceName)
-	var routes gatewayv1.HTTPRouteList
-	if direct.List(ctx, &routes, nsOpt) == nil {
-		for i := range routes.Items {
-			deleteQA92Object(ctx, direct, &routes.Items[i])
+	// Delete every fixture-owned namespaced object (including PDBs, ConfigMaps,
+	// Deployments, NetworkPolicies, VirtualNetworks, HostnameRoutes, CRs, etc.)
+	// after clearing metadata finalizers and verify 0 items remain.
+	delOpts := metav1.DeleteOptions{GracePeriodSeconds: ptr.To(int64(0))}
+	for _, gvr := range qa92NamespacedGVRs {
+		nsRI := qa92DynClient.Resource(gvr).Namespace(namespaceName)
+		list, err := nsRI.List(ctx, metav1.ListOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
 		}
-	}
-	var apps v1alpha1.AccessApplicationList
-	if direct.List(ctx, &apps, nsOpt) == nil {
-		for i := range apps.Items {
-			deleteQA92Object(ctx, direct, &apps.Items[i])
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "list %s in %s", gvr.String(), namespaceName)
+		for i := range list.Items {
+			item := &list.Items[i]
+			if len(item.GetFinalizers()) > 0 {
+				_, patchErr := nsRI.Patch(ctx, item.GetName(), types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+				if patchErr != nil && !apierrors.IsNotFound(patchErr) {
+					gomega.Expect(patchErr).NotTo(gomega.HaveOccurred(), "clear finalizers on %s %s/%s", gvr.String(), namespaceName, item.GetName())
+				}
+			}
+			delErr := nsRI.Delete(ctx, item.GetName(), delOpts)
+			if delErr != nil && !apierrors.IsNotFound(delErr) {
+				gomega.Expect(delErr).NotTo(gomega.HaveOccurred(), "delete %s %s/%s", gvr.String(), namespaceName, item.GetName())
+			}
 		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			rem, remErr := nsRI.List(ctx, metav1.ListOptions{})
+			if apierrors.IsNotFound(remErr) {
+				return
+			}
+			g.Expect(remErr).NotTo(gomega.HaveOccurred())
+			g.Expect(rem.Items).To(gomega.BeEmpty(), "expected 0 %s left in %s", gvr.String(), namespaceName)
+		}, 10*time.Second, 10*time.Millisecond).Should(gomega.Succeed())
 	}
-	var policies gatewayv1.BackendTLSPolicyList
-	if direct.List(ctx, &policies, nsOpt) == nil {
-		for i := range policies.Items {
-			deleteQA92Object(ctx, direct, &policies.Items[i])
-		}
-	}
-	var tunnels v1alpha1.CloudflareTunnelList
-	if direct.List(ctx, &tunnels, nsOpt) == nil {
-		for i := range tunnels.Items {
-			deleteQA92Object(ctx, direct, &tunnels.Items[i])
-		}
-	}
-	var gateways gatewayv1.GatewayList
-	if direct.List(ctx, &gateways, nsOpt) == nil {
-		for i := range gateways.Items {
-			deleteQA92Object(ctx, direct, &gateways.Items[i])
-		}
-	}
-	_ = direct.DeleteAllOf(ctx, &appsv1.Deployment{}, nsOpt)
-	_ = direct.DeleteAllOf(ctx, &networkingv1.NetworkPolicy{}, nsOpt)
-	_ = direct.DeleteAllOf(ctx, &corev1.Service{}, nsOpt)
-	_ = direct.DeleteAllOf(ctx, &corev1.Pod{}, nsOpt)
-	_ = direct.DeleteAllOf(ctx, &corev1.Secret{}, nsOpt)
 
-	var class gatewayv1.GatewayClass
-	if direct.Get(ctx, types.NamespacedName{Name: className}, &class) == nil {
-		deleteQA92Object(ctx, direct, &class)
+	deleteQA92ClusterObject(ctx, direct, types.NamespacedName{Name: className}, &gatewayv1.GatewayClass{})
+	deleteQA92ClusterObject(ctx, direct, types.NamespacedName{Name: configName}, &v1alpha1.GatewayClassConfig{})
+	deleteQA92ClusterObject(ctx, direct, types.NamespacedName{Name: accountName}, &v1alpha1.CloudflareAccount{})
+
+	// Managerless envtest lacks kube-controller-manager's namespace controller,
+	// so strip metadata/spec finalizers and call /finalize on the now-empty
+	// test namespace until Get returns IsNotFound.
+	nsClient := qa92Clientset.CoreV1().Namespaces()
+	cur, err := nsClient.Get(ctx, namespaceName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return
 	}
-	var cfg v1alpha1.GatewayClassConfig
-	if direct.Get(ctx, types.NamespacedName{Name: configName}, &cfg) == nil {
-		deleteQA92Object(ctx, direct, &cfg)
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
+	if len(cur.Finalizers) > 0 {
+		_, patchErr := nsClient.Patch(ctx, namespaceName, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+		if patchErr != nil && !apierrors.IsNotFound(patchErr) {
+			gomega.Expect(patchErr).NotTo(gomega.HaveOccurred())
+		}
 	}
-	var account v1alpha1.CloudflareAccount
-	if direct.Get(ctx, types.NamespacedName{Name: accountName}, &account) == nil {
-		deleteQA92Object(ctx, direct, &account)
+	if cur.DeletionTimestamp.IsZero() {
+		delErr := nsClient.Delete(ctx, namespaceName, delOpts)
+		if delErr != nil && !apierrors.IsNotFound(delErr) {
+			gomega.Expect(delErr).NotTo(gomega.HaveOccurred())
+		}
 	}
-	_ = direct.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}})
+	gomega.Eventually(func(g gomega.Gomega) {
+		liveNS, getErr := nsClient.Get(ctx, namespaceName, metav1.GetOptions{})
+		if apierrors.IsNotFound(getErr) {
+			return
+		}
+		g.Expect(getErr).NotTo(gomega.HaveOccurred())
+		if len(liveNS.Finalizers) > 0 {
+			_, patchErr := nsClient.Patch(ctx, namespaceName, types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`), metav1.PatchOptions{})
+			if patchErr != nil && !apierrors.IsNotFound(patchErr) {
+				g.Expect(patchErr).NotTo(gomega.HaveOccurred())
+			}
+			liveNS, getErr = nsClient.Get(ctx, namespaceName, metav1.GetOptions{})
+			if apierrors.IsNotFound(getErr) {
+				return
+			}
+			g.Expect(getErr).NotTo(gomega.HaveOccurred())
+		}
+		if len(liveNS.Spec.Finalizers) > 0 {
+			liveNS.Spec.Finalizers = nil
+			_, finErr := nsClient.Finalize(ctx, liveNS, metav1.UpdateOptions{})
+			if finErr != nil && !apierrors.IsNotFound(finErr) && !apierrors.IsConflict(finErr) {
+				g.Expect(finErr).NotTo(gomega.HaveOccurred())
+			}
+		}
+		_, checkErr := nsClient.Get(ctx, namespaceName, metav1.GetOptions{})
+		g.Expect(apierrors.IsNotFound(checkErr)).To(gomega.BeTrue())
+	}, 10*time.Second, 10*time.Millisecond).Should(gomega.Succeed(), "expected namespace %q to finalize and disappear", namespaceName)
 }
 
 func newQA92Fixture(t ginkgo.GinkgoTInterface, opts qa92FixtureOptions) *qa92Fixture {

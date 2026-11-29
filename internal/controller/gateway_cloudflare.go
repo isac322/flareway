@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,10 @@ import (
 	"strings"
 	"time"
 
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
+	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+	"google.golang.org/protobuf/proto"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -2112,7 +2117,7 @@ func isActiveDataplanePod(pod *corev1.Pod, skipUnscheduledPending bool) bool {
 
 func (r *GatewayReconciler) listDataplanePods(ctx context.Context, gateway *ir.Gateway) ([]corev1.Pod, error) {
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(gateway.Key.Namespace), client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gateway.Key.Name)}); err != nil {
+	if err := r.directReader().List(ctx, &pods, client.InNamespace(gateway.Key.Namespace), client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gateway.Key.Name)}); err != nil {
 		return nil, fmt.Errorf("list dataplane Pods: %w", err)
 	}
 	return pods.Items, nil
@@ -2717,6 +2722,56 @@ func hasWithdrawnServedTargets(compiled *ir.Gateway, tunnel *v1alpha1.Cloudflare
 		}
 	}
 	return false
+}
+
+// snapshotForwardingTargetKeys extracts a canonical key for every active
+// forwarding route action (Route_Route) in an xDS snapshot. Keying by sorted
+// virtual host domains, route name, canonical Match digest, and canonical
+// RouteAction digest preserves stability across ProtectionDomain/port renames
+// during pure capacity errors while detecting any route-level withdrawal or
+// narrowing even when sibling routes remain on the same host and listener.
+func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]struct{} {
+	if snapshot == nil {
+		return nil
+	}
+	routesByName := snapshot.GetResources(resourcev3.RouteType)
+	if len(routesByName) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{})
+	canonicalMarshal := proto.MarshalOptions{Deterministic: true}
+	for _, res := range routesByName {
+		rc, ok := res.(*routev3.RouteConfiguration)
+		if !ok || rc == nil {
+			continue
+		}
+		for _, vh := range rc.GetVirtualHosts() {
+			if vh == nil {
+				continue
+			}
+			domains := append([]string(nil), vh.GetDomains()...)
+			sort.Strings(domains)
+			domainKey := strings.Join(domains, ",")
+			for _, route := range vh.GetRoutes() {
+				if route == nil || route.GetRoute() == nil {
+					continue
+				}
+				matchBytes, err := canonicalMarshal.Marshal(route.GetMatch())
+				if err != nil {
+					continue
+				}
+				actionBytes, err := canonicalMarshal.Marshal(route.GetRoute())
+				if err != nil {
+					continue
+				}
+				matchDigest := sha256.Sum256(matchBytes)
+				actionDigest := sha256.Sum256(actionBytes)
+				key := domainKey + "|" + route.GetName() + "|" + hex.EncodeToString(matchDigest[:]) + "|" + hex.EncodeToString(actionDigest[:])
+				out[key] = struct{}{}
+			}
+		}
+	}
+	return out
 }
 
 func buildDenyOnlyGateway(compiled *ir.Gateway) *ir.Gateway {

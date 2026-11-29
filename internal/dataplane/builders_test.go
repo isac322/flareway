@@ -39,10 +39,10 @@ func TestLongGatewayAndTunnelNamesFitBounds(t *testing.T) {
 	gw.Key.Name = strings.Repeat("g", 253)
 
 	for name, value := range map[string]string{
-		"dataplane Deployment":     ResourceName(gw),
+		"dataplane Deployment":      ResourceName(gw),
 		"Envoy bootstrap ConfigMap": BootstrapConfigMapName(gw),
-		"xDS client Secret":        XDSClientSecretName(gw),
-		"Tunnel token Secret":      TunnelTokenSecretName(gw),
+		"xDS client Secret":         XDSClientSecretName(gw),
+		"Tunnel token Secret":       TunnelTokenSecretName(gw),
 	} {
 		if len(value) > 253 {
 			t.Errorf("%s name length = %d, want at most 253: %q", name, len(value), value)
