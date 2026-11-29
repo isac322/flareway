@@ -2744,16 +2744,36 @@ func hasWithdrawnServedTargets(compiled *ir.Gateway, tunnel *v1alpha1.Cloudflare
 // snapshotForwardingTargetKeys extracts a multiset of canonical keys for every
 // VirtualHost containing at least one forwarding route action (Route_Route) in
 // an xDS snapshot. Each key hashes:
-//  1. the sorted VirtualHost domains,
-//  2. the ordered route-precedence prefix through the last forwarding route
+//  1. the owning Envoy Listener's canonical physical socket (address + port,
+//     falling back to pipe path or listener name),
+//  2. the sorted VirtualHost domains,
+//  3. the ordered route-precedence prefix through the last forwarding route
 //     (including preceding Redirect and DirectResponse rules), and
-//  3. all overlapping/higher-precedence sibling VirtualHosts within the same
-//     Envoy Listener (across all FilterChains and RouteConfigurations, including
-//     redirect-only, direct-response, local-only, and Access-blocked hosts).
+//  4. all overlapping/higher-precedence sibling VirtualHosts sharing that same
+//     physical socket (across all FilterChains and RouteConfigurations,
+//     including redirect-only, direct-response, local-only, and Access-blocked
+//     hosts).
 //
-// Grouping by Listener socket scope keeps unrelated overflow listeners on their
-// own ports completely independent while catching exact-over-wildcard shadowing
-// and same-VirtualHost precedence withdrawals during capacity errors.
+// Binding each key to its physical Listener socket keeps unrelated overflow
+// listeners on separate ports independent while catching moved/withdrawn
+// listener sockets, exact-over-wildcard shadowing, and same-VirtualHost
+// precedence withdrawals during capacity errors.
+func listenerSocketScope(listener *listenerv3.Listener) string {
+	if listener == nil {
+		return ""
+	}
+	if sa := listener.GetAddress().GetSocketAddress(); sa != nil {
+		if port := sa.GetPortValue(); port != 0 || sa.GetNamedPort() == "" {
+			return "sock:" + net.JoinHostPort(sa.GetAddress(), strconv.FormatUint(uint64(port), 10))
+		}
+		return "sock:" + net.JoinHostPort(sa.GetAddress(), sa.GetNamedPort())
+	}
+	if pipe := listener.GetAddress().GetPipe(); pipe != nil && pipe.GetPath() != "" {
+		return "pipe:" + pipe.GetPath()
+	}
+	return "listener:" + listener.GetName()
+}
+
 func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]int {
 	if snapshot == nil {
 		return nil
@@ -2805,13 +2825,18 @@ func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]int {
 		lastFwdIdx       int
 	}
 
-	// Map RouteConfigurations to their owning Envoy Listener name so filter
-	// chains sharing one socket evaluate cross-VirtualHost shadowing together,
-	// while RouteConfigurations on separate sockets remain isolated.
+	// Map RouteConfigurations to their owning Envoy Listener physical socket so
+	// filter chains sharing one socket evaluate cross-VirtualHost shadowing
+	// together, while moving or withdrawing a physical listener socket changes
+	// the emitted key and RouteConfigurations on separate sockets stay isolated.
 	rcScope := make(map[string]string, len(routesByName))
 	for _, res := range snapshot.GetResources(resourcev3.ListenerType) {
 		listener, ok := res.(*listenerv3.Listener)
 		if !ok || listener == nil {
+			continue
+		}
+		scope := listenerSocketScope(listener)
+		if scope == "" {
 			continue
 		}
 		chains := append([]*listenerv3.FilterChain(nil), listener.GetFilterChains()...)
@@ -2831,7 +2856,10 @@ func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]int {
 					continue
 				}
 				if rds := hcm.GetRds(); rds != nil && rds.GetRouteConfigName() != "" {
-					rcScope[rds.GetRouteConfigName()] = "listener:" + listener.GetName()
+					rcName := rds.GetRouteConfigName()
+					if cur, exists := rcScope[rcName]; !exists || scope < cur {
+						rcScope[rcName] = scope
+					}
 				}
 			}
 		}
@@ -2911,7 +2939,7 @@ func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]int {
 				}
 			}
 			sort.Strings(shadowers)
-			key := fwd.domainKey + "|" + fwd.prefixDigest + "|" + strings.Join(shadowers, ";")
+			key := fwd.scope + "|" + fwd.domainKey + "|" + fwd.prefixDigest + "|" + strings.Join(shadowers, ";")
 			out[key]++
 		}
 	}

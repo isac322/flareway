@@ -8444,6 +8444,198 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		})
 	})
 
+	ginkgo.It("Finding PRRT-2E: moving a Private HTTPS listener port during 256-row Public overflow withdraws stale port 443 forwarding in xDS", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{
+			privateListener: true,
+			beforeProvision: func(f *qa92Fixture) {
+				var acct v1alpha1.CloudflareAccount
+				gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: f.tunnel().Spec.AccountRef.Name}, &acct)).To(gomega.Succeed())
+				acct.Spec.Grants[0].Hostnames = []string{"*.example.com", "private.internal.example"}
+				acct.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com", "private.internal.example"}
+				acct.Spec.Grants[0].Backends = &v1alpha1.CloudflareBackendGrant{
+					Namespaces: v1alpha1.BackendNamespaceSame,
+					Kinds:      []v1alpha1.BackendKind{v1alpha1.BackendKindService},
+				}
+				gomega.Expect(f.direct.Update(f.ctx, &acct)).To(gomega.Succeed())
+			},
+		})
+		ns := f.gatewayKey.Namespace
+
+		var tunnel v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		vnet := &v1alpha1.VirtualNetwork{
+			ObjectMeta: metav1.ObjectMeta{Name: "missing-vnet", Namespace: ns},
+			Spec:       v1alpha1.VirtualNetworkSpec{Name: "missing-vnet", AccountRef: corev1.LocalObjectReference{Name: tunnel.Spec.AccountRef.Name}},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, vnet)).To(gomega.Succeed())
+		vnet.Status.VirtualNetworkID = "vnet-prrt2e"
+		vnet.Status.ObservedGeneration = vnet.Generation
+		vnet.Status.Conditions = []metav1.Condition{{
+			Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionTrue,
+			Reason: "Accepted", ObservedGeneration: vnet.Generation, LastTransitionTime: metav1.Now(),
+		}}
+		gomega.Expect(f.direct.Status().Update(f.ctx, vnet)).To(gomega.Succeed())
+
+		hr := &v1alpha1.HostnameRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "hr-private-prrt2e", Namespace: ns},
+			Spec: v1alpha1.HostnameRouteSpec{
+				AccountRef: corev1.LocalObjectReference{Name: tunnel.Spec.AccountRef.Name},
+				Hostname:   "private.internal.example",
+				TunnelRef:  v1alpha1.TunnelReference{Name: tunnel.Name},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, hr)).To(gomega.Succeed())
+		hr.Status = v1alpha1.HostnameRouteStatus{
+			RouteID:            "route-private-prrt2e",
+			Hostname:           "private.internal.example",
+			TunnelID:           tunnel.Status.TunnelID,
+			ObservedGeneration: hr.Generation,
+			Applied: v1alpha1.HostnameRouteAppliedStatus{
+				Hostname:           "private.internal.example",
+				TunnelID:           tunnel.Status.TunnelID,
+				ObservedGeneration: hr.Generation,
+			},
+			Conditions: []metav1.Condition{{
+				Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionTrue,
+				Reason: "Accepted", ObservedGeneration: hr.Generation, LastTransitionTime: metav1.Now(),
+			}},
+		}
+		gomega.Expect(f.direct.Status().Update(f.ctx, hr)).To(gomega.Succeed())
+
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: ns},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, svc)).To(gomega.Succeed())
+
+		svcPort := gatewayv1.PortNumber(8080)
+		privSec := gatewayv1.SectionName("private")
+		privRoute := &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "priv-route", Namespace: ns},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
+					Name: gatewayv1.ObjectName(f.gatewayKey.Name), SectionName: &privSec,
+				}}},
+				Hostnames: []gatewayv1.Hostname{"private.internal.example"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+						BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+					}}},
+				}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, privRoute)).To(gomega.Succeed())
+		f.converge()
+
+		hasForwardingListenerPort := func(snap *cachev3.Snapshot, port uint32) bool {
+			if snap == nil {
+				return false
+			}
+			routeMap := snap.GetResources(resourcev3.RouteType)
+			for _, res := range snap.GetResources(resourcev3.ListenerType) {
+				l := res.(*listenerv3.Listener)
+				sa := l.GetAddress().GetSocketAddress()
+				if sa == nil || sa.GetPortValue() != port {
+					continue
+				}
+				chains := append([]*listenerv3.FilterChain(nil), l.GetFilterChains()...)
+				if l.GetDefaultFilterChain() != nil {
+					chains = append(chains, l.GetDefaultFilterChain())
+				}
+				for _, fc := range chains {
+					if fc == nil {
+						continue
+					}
+					for _, flt := range fc.GetFilters() {
+						var hcm hcmv3.HttpConnectionManager
+						if flt.GetTypedConfig() == nil || flt.GetTypedConfig().UnmarshalTo(&hcm) != nil {
+							continue
+						}
+						rcName := hcm.GetRds().GetRouteConfigName()
+						if rcRes, ok := routeMap[rcName]; ok {
+							rc := rcRes.(*routev3.RouteConfiguration)
+							for _, vh := range rc.GetVirtualHosts() {
+								for _, r := range vh.GetRoutes() {
+									if r.GetRoute() != nil {
+										return true
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			return false
+		}
+		f.snapshots.publisher.mu.RLock()
+		snapBefore := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(hasForwardingListenerPort(snapBefore, 443)).To(gomega.BeTrue(),
+			"converged Private HTTPS listener must actively forward on port 443")
+
+		// Add unrelated Public overflow listener (>256 hostnames) while keeping Private listener on port 443 ->
+		// prior snapshot (including 443 forwarding) must be preserved with 0 PUTs.
+		var gw gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+		wildHost := gatewayv1.Hostname("*.example.com")
+		gw.Spec.Listeners = append(gw.Spec.Listeners, gatewayv1.Listener{
+			Name: "overflow", Hostname: &wildHost, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+		})
+		gomega.Expect(f.direct.Update(f.ctx, &gw)).To(gomega.Succeed())
+		overflowSec := gatewayv1.SectionName("overflow")
+		for routeIdx := range 17 {
+			hosts := make([]gatewayv1.Hostname, 0, 16)
+			for hostIdx := range 16 {
+				hosts = append(hosts, gatewayv1.Hostname(fmt.Sprintf("p2e-%02d-%02d.example.com", routeIdx, hostIdx)))
+			}
+			overflowRoute := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("p2e-overflow-%02d", routeIdx), Namespace: ns},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
+						Name: gatewayv1.ObjectName(gw.Name), SectionName: &overflowSec,
+					}}},
+					Hostnames: hosts,
+					Rules: []gatewayv1.HTTPRouteRule{{
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+							BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+						}}},
+					}},
+				},
+			}
+			gomega.Expect(f.direct.Create(f.ctx, overflowRoute)).To(gomega.Succeed())
+		}
+
+		putsBeforeCtrl := f.remote.updates
+		_, errCtrl := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(errCtrl).To(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeCtrl))
+		f.snapshots.publisher.mu.RLock()
+		snapCtrl := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(hasForwardingListenerPort(snapCtrl, 443)).To(gomega.BeTrue(),
+			"pure unrelated overflow without moving Private listener port must preserve port 443 forwarding")
+
+		// Move Private HTTPS listener from port 443 -> 8443 under active 256-row cap error ->
+		// stale port 443 forwarding must stop in xDS with 0 PUTs.
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+		for i := range gw.Spec.Listeners {
+			if gw.Spec.Listeners[i].Name == "private" {
+				gw.Spec.Listeners[i].Port = 8443
+			}
+		}
+		gomega.Expect(f.direct.Update(f.ctx, &gw)).To(gomega.Succeed())
+
+		putsBeforeMove := f.remote.updates
+		_, errMove := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(errMove).To(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeMove))
+		f.snapshots.publisher.mu.RLock()
+		snapAfter := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(hasForwardingListenerPort(snapAfter, 443)).To(gomega.BeFalse(),
+			"moving Private listener from 443 to 8443 under capacity error must withdraw port 443 forwarding in xDS")
+	})
+
 	ginkgo.It("Finding PR1-fence-delete: confirmed Gateway NotFound deletion clears route checkpoint while preserving bounded retired UID", func() {
 		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
 		ns := f.gatewayKey.Namespace
