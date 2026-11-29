@@ -530,9 +530,10 @@ func TestQA1B5_MixedPrivateAndPublicRejectedAccessFailsClosedOnBoth(t *testing.T
 			case "priv.example.com":
 				privBlocked = d
 			case "pub.example.com":
-				if d.Guard == ir.GuardBlocked {
+				switch d.Guard {
+				case ir.GuardBlocked:
 					pubBlocked = d
-				} else if d.Guard == ir.GuardUnprotected {
+				case ir.GuardUnprotected:
 					pubOpen = d
 				}
 			case "other.example.com":
