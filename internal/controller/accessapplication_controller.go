@@ -230,6 +230,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		return ctrl.Result{}, err
 	}
 	if applicationProgrammed(application) && !handoffReady {
+		forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
 		if err := r.latchRevocation(ctx, application); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -289,6 +290,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				PrivateTunnels any                                     `json:"privateTunnels"`
 				Forwarding     bool                                    `json:"forwarding"`
 			}{Compilation: resolved.compilation, Gateways: resolved.gateways, PrivateTunnels: desiredPrivateTunnels, Forwarding: forwarding}},
+			Generation:         application.Generation,
+			ObservedGeneration: application.Status.ObservedGeneration,
+			Conditions:         application.Status.Conditions,
 		}, application.Status.AppliedHash, application.Status.AppliedAt, r.now())
 		if decision.Open {
 			return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -343,6 +347,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		return ctrl.Result{}, err
 	}
 	if !programmed {
+		forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
 		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 	}
 	stamp := newGateStamp(desiredHash, r.now())
@@ -376,6 +381,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 }
 
 func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context, application *v1alpha1.AccessApplication, invalid gatewayapi.AccessApplicationCompilation) (ctrl.Result, error) {
+	forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
 	retained := invalid
 	if application.Status.ApplicationID != "" || len(application.Status.DataPlanes) > 0 || len(application.Status.Destinations) > 0 {
 		retained = statusCompilation(application, invalid)

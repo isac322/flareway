@@ -125,6 +125,9 @@ func (r *AccessCustomPageReconciler) Reconcile(ctx context.Context, request ctrl
 			Spec  any `json:"spec"`
 			Input any `json:"input"`
 		}{Spec: object.Spec, Input: input},
+		Generation:         object.Generation,
+		ObservedGeneration: object.Status.ObservedGeneration,
+		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
 	if decision.Open {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -318,6 +321,9 @@ func customPageDeletionPolicy(policy v1alpha1.DeletionPolicy) v1alpha1.DeletionP
 }
 
 func (r *AccessCustomPageReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessCustomPage, remote flarecloudflare.AccessCustomPage, owned bool, status metav1.ConditionStatus, reason, message string, drift []string, warnings []flarecloudflare.AccessCustomPageWarning, warningsObserved bool, appliedHash string, appliedAt *metav1.Time) error {
+	if status != metav1.ConditionTrue {
+		forgetGate(r.Invalidator, "AccessCustomPage", client.ObjectKeyFromObject(object))
+	}
 	base := client.MergeFrom(object.DeepCopy())
 	object.Status.AppliedHash = appliedHash
 	object.Status.AppliedAt = appliedAt

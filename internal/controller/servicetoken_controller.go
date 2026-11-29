@@ -181,14 +181,17 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
+		forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
 		return ctrl.Result{}, err
 	}
 	input := flarecloudflare.ServiceTokenInput{Name: name, Duration: object.Spec.Duration, Enabled: object.Spec.Enabled}
 	if rejected, rejectErr := r.rejectServiceTokenSecretCollision(ctx, object, scope, flarecloudflare.ServiceToken{}); rejected || rejectErr != nil {
+		forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
 		return ctrl.Result{}, rejectErr
 	}
 	clusterID, err := r.authoritativeClusterID(ctx)
 	if err != nil {
+		forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
 		return ctrl.Result{}, err
 	}
 	if journal != nil {
@@ -196,12 +199,15 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			// The status checkpoint already landed: a lingering journal is
 			// reap-only and never grounds resume or rotation.
 			if err := r.deleteServiceTokenJournalSecret(ctx, journalSecret); err != nil {
+				forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
 				return ctrl.Result{}, err
 			}
 			if err := r.removeServiceTokenAttemptFinalizer(ctx, object); err != nil {
+				forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
 				return ctrl.Result{}, err
 			}
 		} else {
+			forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
 			return r.recoverServiceToken(ctx, object, api, account, scope, input, clusterID, journalSecret, journal)
 		}
 	}
@@ -213,6 +219,9 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			Spec  any `json:"spec"`
 			Input any `json:"input"`
 		}{Spec: object.Spec, Input: input},
+		Generation:         object.Generation,
+		ObservedGeneration: object.Status.ObservedGeneration,
+		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
 	if decision.Open {
 		requeue := decision.Requeue
@@ -651,6 +660,9 @@ func (r *ServiceTokenReconciler) patchStatus(ctx context.Context, object *v1alph
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), accessCondition(object.Generation, "Accepted", status, reason, message), accessCondition(object.Generation, "Ready", status, reason, message))
+	if status != metav1.ConditionTrue {
+		forgetGate(r.Invalidator, "ServiceToken", client.ObjectKeyFromObject(object))
+	}
 	if err := r.Status().Patch(ctx, object, base); err != nil {
 		return err
 	}
@@ -712,6 +724,7 @@ func (r *ServiceTokenReconciler) patchRemoteErrorForAttempt(ctx context.Context,
 }
 
 func (r *ServiceTokenReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.ServiceToken, err error) error {
+	forgetGate(r.Invalidator, "ServiceToken", client.ObjectKeyFromObject(object))
 	if patchErr := r.patchRemoteError(ctx, object, err); patchErr != nil {
 		return errors.Join(err, patchErr)
 	}
@@ -719,6 +732,7 @@ func (r *ServiceTokenReconciler) finishRemoteError(ctx context.Context, object *
 }
 
 func (r *ServiceTokenReconciler) finishRemoteErrorForAttempt(ctx context.Context, object *v1alpha1.ServiceToken, err error, attemptedUID types.UID, attemptedGeneration int64) error {
+	forgetGate(r.Invalidator, "ServiceToken", client.ObjectKeyFromObject(object))
 	if patchErr := r.patchRemoteErrorForAttempt(ctx, object, err, attemptedUID, attemptedGeneration); patchErr != nil {
 		return errors.Join(err, patchErr)
 	}

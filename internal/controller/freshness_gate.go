@@ -22,6 +22,7 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	kubeclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -58,6 +59,13 @@ type gateInput struct {
 	// Spec is the spec-derived desired state. Callers pass the object's spec or
 	// the compiled input they are about to send to Cloudflare.
 	Spec any
+
+	// Current-generation convergence evidence. An object whose status has not
+	// observed the live generation or whose expected convergence conditions are
+	// not True at that generation must never short-circuit reconciliation.
+	Generation         int64
+	ObservedGeneration int64
+	Conditions         []metav1.Condition
 }
 
 // gateDecision carries the freshness verdict together with the desired hash the
@@ -118,11 +126,32 @@ func evaluateGate(
 		return gateDecision{}
 	}
 
+	if !gateConvergedForKind(input.Kind, input.Generation, input.ObservedGeneration, input.Conditions) {
+		appliedHash = ""
+	}
+
 	return evaluateGateWithHash(
 		policy, latch, grade, input.Kind,
 		types.NamespacedName{Namespace: input.Namespace, Name: input.Name},
 		appliedHash, desired, appliedAt, now,
 	)
+}
+
+func gateConvergedForKind(kind string, generation, observedGeneration int64, conditions []metav1.Condition) bool {
+	if observedGeneration != generation {
+		return false
+	}
+	if kind == "AccessApplication" {
+		return conditionTrueAtGeneration(conditions, accessApplicationConditionAccepted, generation) &&
+			conditionTrueAtGeneration(conditions, accessApplicationConditionProgrammed, generation)
+	}
+	return conditionTrueAtGeneration(conditions, "Accepted", generation) &&
+		conditionTrueAtGeneration(conditions, "Ready", generation)
+}
+
+func conditionTrueAtGeneration(conditions []metav1.Condition, condType string, generation int64) bool {
+	condition := meta.FindStatusCondition(conditions, condType)
+	return condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == generation
 }
 
 // evaluateGateWithHash is evaluateGate for callers that already hold an
@@ -194,6 +223,13 @@ func evaluateGateWithHash(
 // converged, so the next pass is judged on hash and age alone.
 func clearGate(latch *freshness.Latch, kind string, key types.NamespacedName) {
 	latch.Clear(kind, key)
+}
+
+// forgetGate discards cached verification, content baseline, and sweep
+// confirmations when an object fails a pre-gate check or is demoted, preventing
+// stale freshness records from re-opening the gate on recovery.
+func forgetGate(latch *freshness.Latch, kind string, key types.NamespacedName) {
+	latch.Forget(kind, key)
 }
 
 // releaseGoneObject is the NotFound branch of every gated reconciler's

@@ -121,6 +121,7 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 	credentialsChanged := r.credentialsRevisionChanged(object, revision)
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
+		forgetGate(r.Invalidator, "DevicePostureIntegration", request.NamespacedName)
 		return ctrl.Result{}, err
 	}
 	input := flarecloudflare.DevicePostureIntegrationInput{Name: name, Type: object.Spec.Type, Interval: object.Spec.Interval, Config: object.Spec.Config, ClientSecret: credentials.clientSecret, ClientKey: credentials.clientKey, AccessClientID: credentials.accessClientID, AccessClientSecret: credentials.accessClientSecret}
@@ -134,6 +135,9 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 			Spec  any `json:"spec"`
 			Input any `json:"input"`
 		}{Spec: object.Spec, Input: input},
+		Generation:         object.Generation,
+		ObservedGeneration: object.Status.ObservedGeneration,
+		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
 	if decision.Open {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -350,6 +354,9 @@ func (r *DevicePostureIntegrationReconciler) reconcileDelete(ctx context.Context
 }
 
 func (r *DevicePostureIntegrationReconciler) patchStatus(ctx context.Context, object *v1alpha1.DevicePostureIntegration, remote *flarecloudflare.DevicePostureIntegration, id string, status metav1.ConditionStatus, reason, message string) error {
+	if status != metav1.ConditionTrue {
+		forgetGate(r.Invalidator, "DevicePostureIntegration", client.ObjectKeyFromObject(object))
+	}
 	baseObject := object.DeepCopy()
 	if remote != nil {
 		object.Status.IntegrationID = id
@@ -370,6 +377,7 @@ func (r *DevicePostureIntegrationReconciler) patchStatus(ctx context.Context, ob
 // temporary Cloudflare outage. The remote argument stays nil so a failed call
 // never stamps ownership or changes the recorded ID.
 func (r *DevicePostureIntegrationReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.DevicePostureIntegration, err error) (ctrl.Result, error) {
+	forgetGate(r.Invalidator, "DevicePostureIntegration", client.ObjectKeyFromObject(object))
 	reason := "CloudflareError"
 	if flarecloudflare.IsNotFound(err) {
 		reason = "RemoteMissing"

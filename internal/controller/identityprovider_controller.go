@@ -125,6 +125,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 	}
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
+		forgetGate(r.Invalidator, "IdentityProvider", request.NamespacedName)
 		return ctrl.Result{}, err
 	}
 	input := flarecloudflare.IdentityProviderInput{Name: name, Type: object.Spec.Type, Config: object.Spec.Config, SCIMConfig: object.Spec.SCIMConfig, ClientSecret: secretValue}
@@ -137,6 +138,9 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 			Spec  any `json:"spec"`
 			Input any `json:"input"`
 		}{Spec: object.Spec, Input: input},
+		Generation:         object.Generation,
+		ObservedGeneration: object.Status.ObservedGeneration,
+		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
 	if decision.Open {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -929,6 +933,9 @@ func (r *IdentityProviderReconciler) reconcileDelete(ctx context.Context, object
 	return r.Patch(ctx, object, base)
 }
 func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1alpha1.IdentityProvider, remote flarecloudflare.IdentityProvider, directory *v1alpha1.IdentityProviderSCIMDirectoryStatus, status metav1.ConditionStatus, reason, message string) error {
+	if status != metav1.ConditionTrue {
+		forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
+	}
 	beforeStatus := object.Status
 	base := client.MergeFrom(object.DeepCopy())
 	if status == metav1.ConditionTrue {
@@ -961,6 +968,7 @@ func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1
 // failure is transient, so the existing Accepted condition and the recorded
 // remote identifiers are preserved while Ready flips to False.
 func (r *IdentityProviderReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.IdentityProvider, err error) error {
+	forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
 	conditions := []metav1.Condition{
 		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "RemoteError", err.Error()),
 	}

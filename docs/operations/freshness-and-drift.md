@@ -6,6 +6,10 @@ Flareway skips Cloudflare reads for converged objects and runs one periodic swee
 
 Flareway gives up detection speed to save Cloudflare reads. Changes made through Kubernetes apply at once, because they bump the object's generation and force a fresh read. Out-of-band changes, meaning any edit made outside Flareway in the Cloudflare dashboard, through Terraform, by another operator, or by a person, are detected after a bounded delay.
 
+For the gated CRD controllers, the gate opens only when the resource has converged at its current generation (`status.observedGeneration` matches `metadata.generation` and Flareway's expected readiness conditions—`Accepted` and `Ready`, or `Accepted` and `Programmed` for `AccessApplication`—are `True` at that generation). For `CloudflareTunnel`, the gate requires verified ownership on the expected account, `Ready=True` at `metadata.generation`, and matching checkpointed `status.dnsRecords` (or `DNSReady=True` at `metadata.generation` with empty `status.dnsRecords` when `dns.mode: External`, including tunnels with public hostnames). For the Gateway-mode `CloudflareTunnelConfig` gate, the gate requires matching `status.configVersion.desiredHash` and `appliedAt`, and stays closed whenever `ConfigApplied` is present with a status other than `True` or a non-zero `observedGeneration` older than `CloudflareTunnel.metadata.generation`.
+
+Third-party conditions on `status.conditions` do not block any gate and are preserved across status updates. If a pre-gate dependency, credential, or remote check fails or demotes a resource (`Ready=False`, `Accepted=False`, `Programmed=False`, or `ConfigApplied=False`), Flareway discards its cached verification and sweep baseline (`Forget`) so restoring the dependency or secret recovers on the next reconcile without waiting for the TTL.
+
 The delay depends on the kind's freshness grade and on whether the sweep is running; the [detection bounds](#content-confirmation) are listed below. Conditions, events, ownership rules, and fail-closed rules are unaffected.
 
 ## What `status.appliedAt` means
@@ -44,7 +48,7 @@ Under the default profile, an externally deleted or replaced Flareway CNAME is a
 
 ## The drift sweep
 
-A single leader-elected worker lists each enabled sweep target once per grade period and compares the result against cluster state. It filters targets by controller group before starting the target loops.
+A single leader-elected worker lists each enabled sweep target once per grade period and compares the result against cluster state. It filters targets by controller group before starting the target loops, and fans out drift wakeups per target kind (`EventsForKind`) so every controller subscribed to a kind receives its wakeups without cross-kind contention or sibling starvation (for example, both the `CloudflareTunnel` and `Gateway` controllers receive `CloudflareTunnel` and DNS drift wakeups).
 
 | Case | Meaning | Action |
 |---|---|---|

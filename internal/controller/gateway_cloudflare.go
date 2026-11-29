@@ -705,13 +705,18 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 	const configFreshnessKind = "CloudflareTunnelConfig"
 	now := r.gatewayNow()
 	gateKey := client.ObjectKeyFromObject(tunnel)
+	appliedHash := tunnel.Status.ConfigVersion.DesiredHash
+	if configApplied := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied); configApplied != nil &&
+		(configApplied.Status != metav1.ConditionTrue || (configApplied.ObservedGeneration > 0 && configApplied.ObservedGeneration != tunnel.Generation)) {
+		appliedHash = ""
+	}
 	gate := evaluateGateWithHash(
 		r.Freshness,
 		r.Invalidator,
 		freshness.GradeTraffic,
 		configFreshnessKind,
 		gateKey,
-		tunnel.Status.ConfigVersion.DesiredHash,
+		appliedHash,
 		hash,
 		tunnel.Status.ConfigVersion.AppliedAt,
 		now,
@@ -840,6 +845,7 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 // a writer-guard rejection (ownership lost mid-pass) leaves the original
 // error authoritative.
 func (r *GatewayReconciler) remoteConfigFailure(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel, now time.Time, cause error) error {
+	forgetGate(r.Invalidator, "CloudflareTunnelConfig", client.ObjectKeyFromObject(tunnel))
 	if demoteErr := r.demoteTunnelConfigApplied(ctx, gateway, tunnel, now, "RemoteError", "Cloudflare Tunnel remote operation failed; see controller logs"); demoteErr != nil {
 		return fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", cause, demoteErr)
 	}
@@ -1180,6 +1186,12 @@ func (r *GatewayReconciler) patchTunnelGatewayConditionsValidated(
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
 		return errors.New("the Gateway reconciler cannot own Direct-mode CloudflareTunnel status")
 	}
+	for _, condition := range conditions {
+		if condition.Type == v1alpha1.CloudflareTunnelConditionConfigApplied && condition.Status != metav1.ConditionTrue {
+			forgetGate(r.Invalidator, "CloudflareTunnelConfig", client.ObjectKeyFromObject(tunnel))
+			break
+		}
+	}
 	guard := r.gatewayTunnelConditionGuard(ctx, gateway, tunnel)
 	validate := func(live *v1alpha1.CloudflareTunnel) error {
 		if err := guard(live); err != nil {
@@ -1512,19 +1524,38 @@ func scaleDesiredDeploymentToZero(objects []client.Object) {
 }
 
 func (r *GatewayReconciler) mapTunnelToGateways(ctx context.Context, object client.Object) []reconcile.Request {
-	tunnel, ok := object.(*v1alpha1.CloudflareTunnel)
-	if !ok {
+	var namespace, name string
+	switch typed := object.(type) {
+	case *v1alpha1.CloudflareTunnel:
+		if typed == nil {
+			return nil
+		}
+		namespace, name = typed.Namespace, typed.Name
+	case *unstructured.Unstructured:
+		if typed == nil {
+			return nil
+		}
+		gvk := typed.GroupVersionKind()
+		if (gvk.Group != "" && gvk.Group != v1alpha1.GroupVersion.Group) ||
+			(gvk.Kind != "" && gvk.Kind != "CloudflareTunnel") {
+			return nil
+		}
+		namespace, name = typed.GetNamespace(), typed.GetName()
+	default:
+		return nil
+	}
+	if name == "" {
 		return nil
 	}
 	var gateways gatewayv1.GatewayList
-	if err := r.List(ctx, &gateways, client.InNamespace(tunnel.Namespace)); err != nil {
-		ctrl.LoggerFrom(ctx).Error(err, "Unable to list Gateways for CloudflareTunnel", "tunnel", client.ObjectKeyFromObject(tunnel))
+	if err := r.List(ctx, &gateways, client.InNamespace(namespace)); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "Unable to list Gateways for CloudflareTunnel", "tunnel", types.NamespacedName{Namespace: namespace, Name: name})
 		return nil
 	}
 	requests := make([]reconcile.Request, 0)
 	for index := range gateways.Items {
-		name, _, supported := referencedTunnelName(&gateways.Items[index])
-		if supported && (name == tunnel.Name || (name == "" && gateways.Items[index].Name == tunnel.Name)) {
+		refName, _, supported := referencedTunnelName(&gateways.Items[index])
+		if supported && (refName == name || (refName == "" && gateways.Items[index].Name == name)) {
 			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&gateways.Items[index])})
 		}
 	}

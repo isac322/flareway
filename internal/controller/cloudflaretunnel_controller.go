@@ -305,6 +305,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 
 	var account v1alpha1.CloudflareAccount
 	if err := r.Get(ctx, types.NamespacedName{Name: tunnel.Spec.AccountRef.Name}, &account); err != nil {
+		forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
 		message := fmt.Sprintf("CloudflareAccount %q was not found", tunnel.Spec.AccountRef.Name)
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("get CloudflareAccount: %w", err)
@@ -327,6 +328,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 
 	namespace := &corev1.Namespace{}
 	if err := r.Get(ctx, types.NamespacedName{Name: tunnel.Namespace}, namespace); err != nil {
+		forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
 		return ctrl.Result{}, fmt.Errorf("get Tunnel namespace: %w", err)
 	}
 	// The namespace grant gates everything else: a denied tenant is told it
@@ -369,6 +371,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 
 	cf, err := r.cloudflareClient(ctx, &account)
 	if err != nil {
+		forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "CredentialsInvalid", err.Error(), tunnel.Generation, now))
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "Pending", "Waiting for valid Cloudflare credentials", tunnel.Generation, now))
 		status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
@@ -382,6 +385,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	if tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
 		clusterID, err = r.clusterID(ctx)
 		if err != nil {
+			forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
 			return ctrl.Result{}, err
 		}
 	}
@@ -628,7 +632,12 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 
 	setTunnelReadyPolicy(&status, tunnel, now)
 	clearIntent.DNSRecords = true
-	clearGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
+	dnsReady := meta.FindStatusCondition(status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
+	tunnelPassConverged := dnsReady != nil && dnsReady.Status == metav1.ConditionTrue &&
+		!meta.IsStatusConditionTrue(status.Conditions, v1alpha1.CloudflareTunnelConditionConflict)
+	if tunnelPassConverged {
+		clearGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
+	}
 	// A disabled gate (zero TTL) preserves the pre-gate polling cadence:
 	// without gate expiry or a sweep, the periodic remote read is the only
 	// drift-detection path left.
@@ -639,7 +648,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	if err := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); err != nil {
 		return ctrl.Result{}, err
 	}
-	if mode == v1alpha1.CloudflareTunnelConfigurationModeDirect && tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
+	if tunnelPassConverged && mode == v1alpha1.CloudflareTunnelConfigurationModeDirect && tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
 		// The Direct configuration was confirmed or written on this pass;
 		// the Gateway reconciler records Gateway-mode verifies itself.
 		r.Invalidator.MarkVerified("CloudflareTunnel", client.ObjectKeyFromObject(tunnel), status.ConfigVersion.DesiredHash, now.Time)
@@ -1551,6 +1560,10 @@ func tunnelConvergedForGate(tunnel *v1alpha1.CloudflareTunnel, account *v1alpha1
 	ready := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionReady)
 	if ready == nil || ready.Status != metav1.ConditionTrue || ready.ObservedGeneration != tunnel.Generation {
 		return false
+	}
+	if tunnel.Spec.DNS.Mode == v1alpha1.DNSModeExternal {
+		dnsReady := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
+		return dnsReady != nil && dnsReady.Status == metav1.ConditionTrue && dnsReady.ObservedGeneration == tunnel.Generation && len(tunnel.Status.DNSRecords) == 0
 	}
 	desired := make(map[string]string, len(hosts))
 	for _, host := range hosts {
@@ -2625,6 +2638,7 @@ func (r *CloudflareTunnelReconciler) activeFailure(
 	reason string,
 	err error,
 ) (ctrl.Result, error) {
+	forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
 	now := r.now()
 	status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, conditions)
 	setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, reason, err.Error(), tunnel.Generation, now), now)
@@ -2722,6 +2736,13 @@ type tunnelStatusClear struct {
 // conditions transaction carries non-authored Flareway entries verbatim from
 // the live object and derives Ready inside the same document.
 func (r *CloudflareTunnelReconciler) patchOwnedStatus(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel, status v1alpha1.CloudflareTunnelStatus, clearIntent tunnelStatusClear) error {
+	for _, condition := range status.Conditions {
+		_, isInput := tunnelReadyInputConditions[condition.Type]
+		if (isInput || condition.Type == v1alpha1.CloudflareTunnelConditionReady) && condition.Status != metav1.ConditionTrue {
+			forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
+			break
+		}
+	}
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeDirect {
 		for _, condition := range status.Conditions {
 			if condition.Type == v1alpha1.CloudflareTunnelConditionConfigApplied {

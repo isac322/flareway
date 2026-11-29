@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -105,8 +106,11 @@ type Sweeper struct {
 	rateBurst         int
 	accountSync       time.Duration
 	targets           []TargetDescriptor
+	eventBufferSize   int
 
-	events chan event.GenericEvent
+	subsMu   sync.RWMutex
+	kindSubs map[string][]chan event.GenericEvent
+	allSubs  []chan event.GenericEvent
 
 	mu       sync.Mutex
 	accounts map[string]*AccountSweeper
@@ -152,21 +156,58 @@ func NewSweeper(opts SweeperOptions) *Sweeper {
 		rateBurst:         opts.SweepRateBurst,
 		accountSync:       opts.AccountSyncInterval,
 		targets:           opts.Targets,
-		events:            make(chan event.GenericEvent, opts.EventBufferSize),
+		eventBufferSize:   opts.EventBufferSize,
+		kindSubs:          make(map[string][]chan event.GenericEvent),
 		accounts:          make(map[string]*AccountSweeper),
 	}
 }
 
-// Events returns the stream of GenericEvents for objects whose drift was
-// confirmed. Controllers subscribe with
-// WatchesRawSource(source.Channel(sweeper.Events(), &handler.EnqueueRequestForObject{})).
+// Events returns a stream of all GenericEvents regardless of kind. Prefer
+// EventsForKind so unrelated controllers do not compete over a single channel.
+func (s *Sweeper) Events() <-chan event.GenericEvent {
+	ch := make(chan event.GenericEvent, s.eventBufferSize)
+	s.subsMu.Lock()
+	s.allSubs = append(s.allSubs, ch)
+	s.subsMu.Unlock()
+	return ch
+}
+
+// EventsForKind returns a dedicated buffered channel that receives a copy of
+// every drift GenericEvent emitted for TargetKind == kind. Multiple
+// controllers (for example CloudflareTunnelReconciler and GatewayReconciler)
+// may subscribe to the same kind without competing or starving each other,
+// and unrelated kinds never steal events.
 //
 // The channel is a fast-wakeup optimization only. Sends never block: a full
 // buffer drops the event and the item is re-emitted on the next pass while
 // the Invalidator latch keeps the gate closed. Losing an event can delay a
 // reconcile to the latch/TTL path; it can never lose the invalidation.
-func (s *Sweeper) Events() <-chan event.GenericEvent {
-	return s.events
+func (s *Sweeper) EventsForKind(kind string) <-chan event.GenericEvent {
+	ch := make(chan event.GenericEvent, s.eventBufferSize)
+	s.subsMu.Lock()
+	s.kindSubs[kind] = append(s.kindSubs[kind], ch)
+	s.subsMu.Unlock()
+	return ch
+}
+
+func (s *Sweeper) dispatchEvent(targetKind string, object *unstructured.Unstructured) {
+	s.subsMu.RLock()
+	kindReceivers := s.kindSubs[targetKind]
+	allReceivers := s.allSubs
+	receivers := make([]chan event.GenericEvent, 0, len(kindReceivers)+len(allReceivers))
+	receivers = append(receivers, kindReceivers...)
+	receivers = append(receivers, allReceivers...)
+	s.subsMu.RUnlock()
+
+	for _, ch := range receivers {
+		ev := event.GenericEvent{Object: object.DeepCopy()}
+		select {
+		case ch <- ev:
+		default:
+			s.logger.V(1).Info("sweep event buffer full; deferring wakeup to next pass",
+				"kind", targetKind, "key", object.GetNamespace()+"/"+object.GetName())
+		}
+	}
 }
 
 // Start is invoked by the manager on the elected leader only.
@@ -250,7 +291,7 @@ func (s *Sweeper) ensureAccountSweeper(ctx context.Context, account *v1alpha1.Cl
 		RateLimit:         s.rateLimit,
 		RateBurst:         s.rateBurst,
 		Targets:           s.targets,
-		Events:            s.events,
+		EventSink:         s.dispatchEvent,
 		Logger:            s.logger.WithValues("account", account.Name),
 	})
 	s.accounts[account.Name] = accountSweeper

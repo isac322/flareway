@@ -28,6 +28,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -110,6 +111,7 @@ func (r *DeviceProfileReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return ctrl.Result{}, nil
 	}
 	if err := r.refreshLiveStatus(ctx, object); err != nil {
+		forgetGate(r.Invalidator, "DeviceProfile", request.NamespacedName)
 		return ctrl.Result{}, err
 	}
 
@@ -146,6 +148,9 @@ func (r *DeviceProfileReconciler) Reconcile(ctx context.Context, request ctrl.Re
 				Exclude  any `json:"exclude"`
 				Fallback any `json:"fallback"`
 			}{Spec: object.Spec, Input: input, Include: desired.include, Exclude: desired.exclude, Fallback: desired.fallback},
+			Generation:         object.Generation,
+			ObservedGeneration: object.Status.ObservedGeneration,
+			Conditions:         object.Status.Conditions,
 		}, object.Status.AppliedHash, object.Status.AppliedAt, time.Now())
 		if decision.Open {
 			return ctrl.Result{RequeueAfter: decision.Requeue}, nil
@@ -1202,6 +1207,9 @@ func deviceProfileStatus(object *v1alpha1.DeviceProfile, profileID string, owner
 }
 
 func (r *DeviceProfileReconciler) patchStatus(ctx context.Context, object *v1alpha1.DeviceProfile, status v1alpha1.DeviceProfileStatus) error {
+	if !meta.IsStatusConditionTrue(status.Conditions, v1alpha1.DeviceProfileConditionReady) {
+		forgetGate(r.Invalidator, "DeviceProfile", client.ObjectKeyFromObject(object))
+	}
 	current := new(v1alpha1.DeviceProfile)
 	if err := r.Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
 		return client.IgnoreNotFound(err)
