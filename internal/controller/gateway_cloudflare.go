@@ -710,6 +710,14 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 		(configApplied.Status != metav1.ConditionTrue || (configApplied.ObservedGeneration > 0 && configApplied.ObservedGeneration != tunnel.Generation)) {
 		appliedHash = ""
 	}
+	if r.Invalidator.IsInvalidated("CloudflareTunnel", gateKey) && !r.Invalidator.IsInvalidated(configFreshnessKind, gateKey) {
+		// Propagate parent "CloudflareTunnel" sweep invalidation to
+		// "CloudflareTunnelConfig" before evaluateGateWithHash so metrics
+		// record decision="closed_invalidated" instead of "open" and cached
+		// verification is forgotten immediately, without clearing
+		// "CloudflareTunnel" itself (owned by CloudflareTunnelReconciler).
+		r.Invalidator.Invalidate(configFreshnessKind, gateKey, "parent CloudflareTunnel invalidated")
+	}
 	gate := evaluateGateWithHash(
 		r.Freshness,
 		r.Invalidator,

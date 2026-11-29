@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	controllermetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -44,6 +45,7 @@ import (
 	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/gatewayapi"
 	"github.com/isac322/flareway/internal/ir"
+	"github.com/isac322/flareway/internal/observability"
 )
 
 func tunnelFreshnessScheme(t *testing.T) *runtime.Scheme {
@@ -998,5 +1000,392 @@ func TestQA2C_2_GatewayCompileFailureForgetsConfigVerification(t *testing.T) {
 	}
 	if ts, ok := latch.VerifiedAt("CloudflareTunnelConfig", tunnelKey, prevHash); ok {
 		t.Fatalf("QA-2C-2 FAIL: failCloudflaredCompile retained cached CloudflareTunnelConfig VerifiedAt=%v", ts)
+	}
+}
+
+// QA-2B-1: When sweep detects Tunnel config/DNS drift inside the 5m TTL
+// (invalidating "CloudflareTunnel"), GatewayReconciler must close its config
+// gate immediately, re-read and repair remote configuration, and preserve the
+// separate "CloudflareTunnel" invalidation for CloudflareTunnelReconciler.
+func TestQA2B_1_GatewayRecoversImmediatelyOnTunnelDriftInsideTTL(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	const accountID = "0123456789abcdef0123456789abcdef"
+	gateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "apps", UID: "gateway-uid", Generation: 1},
+		Spec: gatewayv1.GatewaySpec{Infrastructure: &gatewayv1.GatewayInfrastructure{ParametersRef: &gatewayv1.LocalParametersReference{
+			Group: v1alpha1.Group, Kind: "CloudflareTunnel", Name: "shared",
+		}}},
+	}
+	compiled := &ir.Gateway{
+		Key:        client.ObjectKeyFromObject(gateway),
+		UID:        gateway.UID,
+		Cloudflare: &ir.Cloudflare{AccountID: accountID, TunnelID: "remote-id"},
+		Listeners:  []ir.Listener{{Name: "http", Hostname: "edge.example.com", Exposure: ir.ExposurePublic}},
+		Domains: []ir.ProtectionDomain{{
+			Name: "http", ListenerName: "http", EnvoyPort: 18080, Guard: ir.GuardUnprotected,
+			VirtualHosts: []ir.VirtualHost{{Hostname: "edge.example.com"}},
+		}},
+	}
+	_, hash, err := cloudflaredconfig.Compile(compiled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := freshness.DefaultPolicy()
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	appliedAt := metav1.NewTime(now)
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "apps", UID: "tunnel-uid", Generation: 1},
+		Spec:       v1alpha1.CloudflareTunnelSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}, ManagementPolicy: v1alpha1.ManagementPolicyManaged},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "remote-id", AccountID: accountID, OwnershipVerified: true,
+			ConnectorTokenSecretRef: &corev1.LocalObjectReference{Name: "tunnel-token"},
+			GatewayRef:              &corev1.LocalObjectReference{Name: gateway.Name}, GatewayUID: gateway.UID,
+			ConfigVersion:           v1alpha1.CloudflareTunnelConfigVersion{Desired: 5, DesiredHash: hash, Applied: 5, Remote: 5, AppliedAt: &appliedAt},
+			Conditions: []metav1.Condition{{
+				Type: v1alpha1.CloudflareTunnelConditionConfigApplied, Status: metav1.ConditionTrue,
+				Reason: "Applied", ObservedGeneration: 1,
+			}},
+		},
+	}
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account"},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: accountID,
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
+				Name: "cloudflare-token", Namespace: "apps", Key: "token",
+			}},
+		},
+	}
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&gatewayv1.Gateway{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(gateway, tunnel, account, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "cloudflare-token", Namespace: "apps"}, Data: map[string][]byte{"token": []byte("tok")},
+		}).Build()
+	remote := &tunnelFreshnessGatewayAPI{accountID: accountID, remoteVersion: 5}
+	latch := freshness.NewLatch()
+	tunnelKey := client.ObjectKeyFromObject(tunnel)
+	latch.MarkVerified("CloudflareTunnelConfig", tunnelKey, hash, now)
+
+	reconciler := &GatewayReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		CloudflareFactory: gatewayCloudflareFactory{api: remote},
+		Now:               func() time.Time { return now },
+		Freshness:         policy,
+		Invalidator:       latch,
+	}
+
+	// Inside the 5m TTL, the converged gate is open (0 remote calls).
+	now = now.Add(30 * time.Second)
+	if _, err := reconciler.reconcileCloudflaredConfiguration(ctx, compiled, tunnel, account); err != nil {
+		t.Fatalf("steady reconcileCloudflaredConfiguration: %v", err)
+	}
+	if len(remote.calls) != 0 {
+		t.Fatalf("expected open gate inside TTL, got calls %v", remote.calls)
+	}
+
+	// Simulate an out-of-band remote configuration edit + sweep invalidating
+	// "CloudflareTunnel" inside the 5m TTL.
+	remote.remoteVersion = 6
+	latch.Invalidate("CloudflareTunnel", tunnelKey, "Tunnel drift detected")
+	now = now.Add(15 * time.Second)
+
+	var current v1alpha1.CloudflareTunnel
+	if err := kube.Get(ctx, tunnelKey, &current); err != nil {
+		t.Fatal(err)
+	}
+	openBefore := gateMetricCounter(t, "CloudflareTunnelConfig", observability.GateDecisionOpen)
+	closedInvalidatedBefore := gateMetricCounter(t, "CloudflareTunnelConfig", observability.GateDecisionClosedInvalidated)
+	result, err := reconciler.reconcileCloudflaredConfiguration(ctx, compiled, &current, account)
+	if err != nil {
+		t.Fatalf("post-drift reconcileCloudflaredConfiguration: %v", err)
+	}
+	openAfter := gateMetricCounter(t, "CloudflareTunnelConfig", observability.GateDecisionOpen)
+	closedInvalidatedAfter := gateMetricCounter(t, "CloudflareTunnelConfig", observability.GateDecisionClosedInvalidated)
+	if openAfter != openBefore {
+		t.Fatalf("QA-2B-1 metric FAIL: flareway_gate_total{kind=CloudflareTunnelConfig,decision=open} incremented by %v on parent-invalidated pass", openAfter-openBefore)
+	}
+	if closedInvalidatedAfter-closedInvalidatedBefore != 1 {
+		t.Fatalf("QA-2B-1 metric FAIL: flareway_gate_total{kind=CloudflareTunnelConfig,decision=closed_invalidated} delta = %v, want 1", closedInvalidatedAfter-closedInvalidatedBefore)
+	}
+	if !slices.Contains(remote.calls, "GetTunnelConfiguration") || !slices.Contains(remote.calls, "UpdateTunnelConfiguration") {
+		t.Fatalf("QA-2B-1 FAIL: Gateway did not recover inside 5m TTL on CloudflareTunnel drift invalidation; calls=%v", remote.calls)
+	}
+	if !result.drift || !result.remoteChanged || result.version != 7 {
+		t.Fatalf("expected drift overwrite to version 7, got %+v", result)
+	}
+	if !latch.IsInvalidated("CloudflareTunnel", tunnelKey) {
+		t.Fatal("Gateway config recovery cleared CloudflareTunnel invalidation")
+	}
+}
+
+// QA-2B-2: A Gateway-mode CloudflareTunnel must keep its T2 freshness renewed
+// in memory past the 5m TTL and remove both "CloudflareTunnel" and
+// "CloudflareTunnelConfig" latch entries on delete + recreate.
+func TestQA2B_2_GatewayTunnelRenewsT2FreshnessAndCleansUpOnDeleteRecreate(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	const accountID = "0123456789abcdef0123456789abcdef"
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: accountID,
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
+				Name: "cloudflare-token", Namespace: "apps", Key: "token",
+			}},
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "apps"}},
+				Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{Conditions: []metav1.Condition{
+			{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 1},
+		}},
+	}
+	gateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "apps", UID: "gateway-uid", Generation: 1},
+		Spec: gatewayv1.GatewaySpec{Infrastructure: &gatewayv1.GatewayInfrastructure{ParametersRef: &gatewayv1.LocalParametersReference{
+			Group: v1alpha1.Group, Kind: "CloudflareTunnel", Name: "gw-tunnel",
+		}}},
+	}
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	appliedAt := metav1.NewTime(now)
+	const gwHash = "gw-desired-hash"
+	remote := newFakeTunnelCloudflareFactory()
+	remote.PutTunnel(RemoteTunnel{
+		ID: "remote-id", AccountTag: accountID, Name: "gw-tunnel",
+		Type: flarecloudflare.TunnelTypeCloudflared, ConfigSource: flarecloudflare.TunnelConfigSourceCloudflare,
+	})
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gw-tunnel", Namespace: "apps", UID: "tunnel-uid-1", Generation: 1,
+			Finalizers: []string{v1alpha1.CloudflareTunnelFinalizer},
+		},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: account.Name},
+			Tunnel:           v1alpha1.CloudflareTunnelRemoteSpec{Name: "gw-tunnel"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			DNS:              v1alpha1.CloudflareTunnelDNSConfig{Mode: v1alpha1.DNSModeExternal},
+			Configuration:    v1alpha1.CloudflareTunnelConfiguration{Mode: v1alpha1.CloudflareTunnelConfigurationModeGateway},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "remote-id", AccountID: accountID, OwnershipVerified: true,
+			GatewayRef: &corev1.LocalObjectReference{Name: gateway.Name}, GatewayUID: gateway.UID,
+			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{
+				Desired: 5, DesiredHash: gwHash, Applied: 5, Remote: 5, AppliedAt: &appliedAt,
+			},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareTunnelConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareTunnelConditionTunnelReady, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareTunnelConditionConfigApplied, Status: metav1.ConditionTrue, Reason: "Applied", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareTunnelConditionDNSReady, Status: metav1.ConditionTrue, Reason: "NotApplicable", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareTunnelConditionReady, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+			},
+		},
+	}
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.CloudflareTunnel{}, &v1alpha1.CloudflareAccount{}, &gatewayv1.Gateway{}).
+		WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-id")}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"tenant": "apps"}}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cloudflare-token", Namespace: "apps"}, Data: map[string][]byte{"token": []byte("api-token")}},
+			account, gateway, tunnel,
+		).Build()
+
+	policy := freshness.DefaultPolicy()
+	latch := freshness.NewLatch()
+	reconciler := &CloudflareTunnelReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		NewCloudflareClient: remote.Client,
+		Now:                 func() time.Time { return now },
+		Freshness:           policy,
+		Invalidator:         latch,
+	}
+	key := client.ObjectKeyFromObject(tunnel)
+	pass := func(label string) (ctrl.Result, []string) {
+		t.Helper()
+		before := len(remote.Calls())
+		res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+		if err != nil {
+			t.Fatalf("%s reconcile: %v", label, err)
+		}
+		return res, remote.Calls()[before:]
+	}
+
+	// Pass 1 inside initial TTL: gate opens (0 GetTunnel calls).
+	now = now.Add(10 * time.Second)
+	if _, calls := pass("inside initial TTL"); slices.Contains(calls, "GetTunnel") {
+		t.Fatalf("expected open gate inside TTL, got %v", calls)
+	}
+
+	// Past 5m TTL: re-reads GetTunnel and renews VerifiedAt in memory without
+	// rewriting status.configVersion.appliedAt.
+	now = now.Add(policy.TTL(freshness.GradeTraffic))
+	res, calls := pass("past 5m TTL")
+	if !slices.Contains(calls, "GetTunnel") {
+		t.Fatalf("expired gate did not re-read GetTunnel: %v", calls)
+	}
+	if res.RequeueAfter != policy.TTL(freshness.GradeTraffic) {
+		t.Fatalf("requeue = %v, want %v", res.RequeueAfter, policy.TTL(freshness.GradeTraffic))
+	}
+	if _, ok := latch.VerifiedAt("CloudflareTunnel", key, gwHash); !ok {
+		t.Fatal("QA-2B-2 FAIL: Gateway-mode tunnel did not renew VerifiedAt in latch past 5m")
+	}
+
+	// Shortly after renewal: gate must be open again!
+	now = now.Add(10 * time.Second)
+	if _, calls := pass("after renewal"); slices.Contains(calls, "GetTunnel") {
+		t.Fatalf("QA-2B-2 FAIL: Gateway-mode tunnel gate stayed closed after renewal: %v", calls)
+	}
+
+	// Seed Gateway config cache entries and delete the tunnel.
+	latch.MarkVerified("CloudflareTunnelConfig", key, gwHash, now)
+	latch.Invalidate("CloudflareTunnelConfig", key, "stale-drift")
+	if err := kube.Delete(ctx, tunnel); err != nil {
+		t.Fatal(err)
+	}
+	// Run teardown passes until the finalizer is removed and the object is gone.
+	for range 4 {
+		var check v1alpha1.CloudflareTunnel
+		if err := kube.Get(ctx, key, &check); err != nil {
+			break
+		}
+		pass("teardown")
+	}
+	// Reconcile the deleted object (NotFound) as well.
+	pass("post-delete NotFound")
+
+	if latch.IsInvalidated("CloudflareTunnel", key) || latch.IsInvalidated("CloudflareTunnelConfig", key) {
+		t.Fatal("QA-2B-2 FAIL: stale invalidation remained in latch after delete")
+	}
+	if _, ok := latch.VerifiedAt("CloudflareTunnel", key, gwHash); ok {
+		t.Fatal("QA-2B-2 FAIL: stale CloudflareTunnel VerifiedAt remained after delete")
+	}
+	if _, ok := latch.VerifiedAt("CloudflareTunnelConfig", key, gwHash); ok {
+		t.Fatal("QA-2B-2 FAIL: stale CloudflareTunnelConfig VerifiedAt remained after delete")
+	}
+}
+
+func gateMetricCounter(t *testing.T, kind, decision string) float64 {
+	t.Helper()
+	families, err := controllermetrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != "flareway_gate_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			var matchedKind, matchedDecision bool
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "kind" && label.GetValue() == kind {
+					matchedKind = true
+				}
+				if label.GetName() == "decision" && label.GetValue() == decision {
+					matchedDecision = true
+				}
+			}
+			if matchedKind && matchedDecision {
+				return metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+// QA-2B-2: Direct-mode transition and Direct-tunnel rejection remove
+// "CloudflareTunnelConfig" without wiping Direct-mode "CloudflareTunnel"
+// freshness, and missing explicit tunnel lookup cleans both keys.
+func TestQA2B_2_DirectTransitionAndRejectionCleanGatewayConfigCache(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+
+	directTunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "direct-only", Namespace: "apps", UID: "direct-uid", Generation: 1},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "account"},
+			Configuration: v1alpha1.CloudflareTunnelConfiguration{
+				Mode: v1alpha1.CloudflareTunnelConfigurationModeDirect,
+				Direct: &v1alpha1.CloudflareTunnelDirectConfiguration{Ingress: []v1alpha1.CloudflareTunnelIngressRule{{
+					Service: v1alpha1.CloudflareTunnelIngressService{HTTPStatus: &v1alpha1.CloudflareTunnelHTTPStatusService{Code: 404}},
+				}}},
+			},
+		},
+	}
+	gatewayClass := &gatewayv1.GatewayClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "flareway"},
+		Spec:       gatewayv1.GatewayClassSpec{ControllerName: gatewayapi.ControllerName},
+	}
+	directGateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw-direct", Namespace: "apps", UID: "gw-direct-uid", Generation: 1},
+		Spec: gatewayv1.GatewaySpec{
+			GatewayClassName: gatewayv1.ObjectName(gatewayClass.Name),
+			Infrastructure: &gatewayv1.GatewayInfrastructure{ParametersRef: &gatewayv1.LocalParametersReference{
+				Group: v1alpha1.Group, Kind: "CloudflareTunnel", Name: directTunnel.Name,
+			}},
+		},
+	}
+	missingGateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw-missing", Namespace: "apps", UID: "gw-missing-uid", Generation: 1},
+		Spec: gatewayv1.GatewaySpec{
+			GatewayClassName: gatewayv1.ObjectName(gatewayClass.Name),
+			Infrastructure: &gatewayv1.GatewayInfrastructure{ParametersRef: &gatewayv1.LocalParametersReference{
+				Group: v1alpha1.Group, Kind: "CloudflareTunnel", Name: "gone-tunnel",
+			}},
+		},
+	}
+
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&gatewayv1.Gateway{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(gatewayClass, directTunnel, directGateway, missingGateway).
+		Build()
+
+	latch := freshness.NewLatch()
+	directKey := client.ObjectKeyFromObject(directTunnel)
+	missingKey := types.NamespacedName{Namespace: "apps", Name: "gone-tunnel"}
+
+	latch.MarkVerified("CloudflareTunnelConfig", directKey, "gw-hash", now)
+	latch.Invalidate("CloudflareTunnelConfig", directKey, "old-gw-drift")
+	latch.MarkVerified("CloudflareTunnel", directKey, "direct-hash", now)
+
+	latch.MarkVerified("CloudflareTunnelConfig", missingKey, "gone-hash", now)
+	latch.Invalidate("CloudflareTunnel", missingKey, "gone-drift")
+
+	reconciler := &GatewayReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		Snapshots:   newFakeSnapshotPublisher(),
+		Invalidator: latch,
+	}
+
+	// Rejecting a Direct-mode tunnel cleans CloudflareTunnelConfig while
+	// preserving Direct-mode CloudflareTunnel freshness.
+	rejected, err := reconciler.rejectDirectTunnelAttachment(ctx, directGateway, defaultGatewayClassConfig())
+	if err != nil || !rejected {
+		t.Fatalf("rejectDirectTunnelAttachment = (%v, %v), want (true, nil)", rejected, err)
+	}
+	if latch.IsInvalidated("CloudflareTunnelConfig", directKey) {
+		t.Fatal("rejectDirectTunnelAttachment retained CloudflareTunnelConfig invalidation")
+	}
+	if _, ok := latch.VerifiedAt("CloudflareTunnelConfig", directKey, "gw-hash"); ok {
+		t.Fatal("rejectDirectTunnelAttachment retained CloudflareTunnelConfig VerifiedAt")
+	}
+	if _, ok := latch.VerifiedAt("CloudflareTunnel", directKey, "direct-hash"); !ok {
+		t.Fatal("rejectDirectTunnelAttachment wiped Direct-mode CloudflareTunnel VerifiedAt")
+	}
+
+	// Missing explicit tunnel removes both CloudflareTunnelConfig and CloudflareTunnel.
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(missingGateway)}); err != nil {
+		t.Fatalf("missing tunnel reconcile: %v", err)
+	}
+	if latch.IsInvalidated("CloudflareTunnel", missingKey) {
+		t.Fatal("QA-2B-2 FAIL: missing explicit tunnel retained CloudflareTunnel invalidation")
+	}
+	if _, ok := latch.VerifiedAt("CloudflareTunnelConfig", missingKey, "gone-hash"); ok {
+		t.Fatal("QA-2B-2 FAIL: missing explicit tunnel retained CloudflareTunnelConfig VerifiedAt")
 	}
 }

@@ -153,8 +153,7 @@ Data-plane convergence (or a teardown deny snapshot that Envoy ACKed) sets
 `ConfigApplied=True`/`Applied` and stamps `hostnames[].appliedVersion`, even
 while managed DNS or private prerequisites are pending. Applied hostname
 guards describe the published configuration, including listener-local
-blocks. Tunnel `Ready` retains its three-condition formula; use listener
-`Programmed` to check private routing availability. `PrivateListenerDegraded=True` (`PodIPFallback`) stays set whenever any active private listener uses Pod-IP fallback, even if a sibling private listener is pending.
+blocks. Tunnel `Ready` requires `TunnelReady`, `ConfigApplied`, `DNSReady`, and `Accepted` (when present) to be `True` at `metadata.generation` when derived or targeting `metadata.generation` (no-input generation bumps carry an earlier-generation `Ready=True` while inputs stay `True` and do not advance past `Ready`; see `controller-lifecycle.md`); use Gateway and listener `Programmed` to check private and DNS routing availability. `PrivateListenerDegraded=True` (`PodIPFallback`) stays set whenever any active private listener uses Pod-IP fallback, even if a sibling private listener is pending.
 
 ## Port stability, freshness latch, and Block-first handoff
 
@@ -164,7 +163,13 @@ listener additions, removals, and upgrades; unseen domains receive
 deterministic unused hash ports in `[18080, 65535]`. The Gateway controller
 tracks remote tunnel configuration freshness under `"CloudflareTunnelConfig"`,
 separate from the tunnel controller's `"CloudflareTunnel"` DNS/identity sweep
-key.
+key (`GatewayReconciler` propagates an active `"CloudflareTunnel"` sweep
+invalidation to `"CloudflareTunnelConfig"` before gate evaluation so metrics
+record `closed_invalidated` and Gateway config recovery runs inside the T2 TTL
+without clearing `"CloudflareTunnel"`; both keys are removed on tunnel deletion,
+missing explicit tunnel lookup, and active `Gateway -> Direct` transition, while
+`"CloudflareTunnelConfig"` is removed on Direct-tunnel rejection and steady-state
+Direct passes).
 
 `accessBlockFirstGateway` compares each protected domain's desired Access
 binding with its applied `hostnames[].accessBinding`. The digest covers the
