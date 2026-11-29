@@ -2567,15 +2567,15 @@ func hasWithdrawnServedTargets(compiled *ir.Gateway, tunnel *v1alpha1.Cloudflare
 			if domain.LegacyProtectionDomain != "" {
 				pds[domain.LegacyProtectionDomain] = struct{}{}
 			}
-			if domain.ShadowOnly {
-				continue
-			}
 			for _, host := range domain.VirtualHosts {
 				h := strings.ToLower(strings.TrimSpace(host.Hostname))
 				if h == "" || h == "*" {
 					continue
 				}
 				liveHosts[hostDomainKey{hostname: h, protectionDomain: domain.Name}] = struct{}{}
+				if domain.LegacyProtectionDomain != "" {
+					liveHosts[hostDomainKey{hostname: h, protectionDomain: domain.LegacyProtectionDomain}] = struct{}{}
+				}
 			}
 		}
 	}
