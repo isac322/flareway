@@ -632,7 +632,12 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 
 	setTunnelReadyPolicy(&status, tunnel, now)
 	clearIntent.DNSRecords = true
-	clearGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
+	dnsReady := meta.FindStatusCondition(status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
+	tunnelPassConverged := dnsReady != nil && dnsReady.Status == metav1.ConditionTrue &&
+		!meta.IsStatusConditionTrue(status.Conditions, v1alpha1.CloudflareTunnelConditionConflict)
+	if tunnelPassConverged {
+		clearGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
+	}
 	// A disabled gate (zero TTL) preserves the pre-gate polling cadence:
 	// without gate expiry or a sweep, the periodic remote read is the only
 	// drift-detection path left.
@@ -643,7 +648,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	if err := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); err != nil {
 		return ctrl.Result{}, err
 	}
-	if mode == v1alpha1.CloudflareTunnelConfigurationModeDirect && tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
+	if tunnelPassConverged && mode == v1alpha1.CloudflareTunnelConfigurationModeDirect && tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
 		// The Direct configuration was confirmed or written on this pass;
 		// the Gateway reconciler records Gateway-mode verifies itself.
 		r.Invalidator.MarkVerified("CloudflareTunnel", client.ObjectKeyFromObject(tunnel), status.ConfigVersion.DesiredHash, now.Time)

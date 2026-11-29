@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -41,6 +42,7 @@ import (
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	cloudflaredconfig "github.com/isac322/flareway/internal/cloudflared"
 	"github.com/isac322/flareway/internal/freshness"
+	"github.com/isac322/flareway/internal/gatewayapi"
 	"github.com/isac322/flareway/internal/ir"
 )
 
@@ -846,5 +848,155 @@ func TestQA2C_1_GatewayConfigGateBlocksDemotedOrStaleConfigApplied(t *testing.T)
 		Reason: "Applied", ObservedGeneration: 2,
 	}); len(calls) != 0 {
 		t.Fatalf("converged Gateway config gate did not open: calls=%v", calls)
+	}
+}
+
+// QA-2C-2 (Direct Tunnel DNS ownership conflict): When a Direct tunnel hits a
+// managed DNS ownership conflict (DNSReady=False, Ready=False), it must not
+// stamp VerifiedAt in the freshness latch.
+func TestQA2C_2_DirectTunnelDNSConflictDoesNotStampVerified(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	const accountID = "0123456789abcdef0123456789abcdef"
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: accountID,
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
+				Name: "cloudflare-token", Namespace: "apps", Key: "token",
+			}},
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector:    metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "apps"}},
+				Hostnames:            []string{"*.example.com"},
+				UnprotectedHostnames: []string{"*.example.com"},
+				Zones:                []string{"example.com"},
+				Exposures:            []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+				PlatformObjects:      v1alpha1.GrantPermissionAllowed,
+			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+				Zones: []v1alpha1.CloudflareVerifiedZone{{ID: "zone-1", Name: "example.com"}},
+			},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 1},
+			},
+		},
+	}
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "direct-conflict", Namespace: "apps", UID: "tunnel-uid", Generation: 1,
+			Finalizers: []string{v1alpha1.CloudflareTunnelFinalizer},
+		},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: account.Name},
+			Tunnel:           v1alpha1.CloudflareTunnelRemoteSpec{Name: "direct-conflict"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			DNS:              v1alpha1.CloudflareTunnelDNSConfig{Mode: v1alpha1.DNSModeManaged},
+			Configuration: v1alpha1.CloudflareTunnelConfiguration{
+				Mode: v1alpha1.CloudflareTunnelConfigurationModeDirect,
+				Direct: &v1alpha1.CloudflareTunnelDirectConfiguration{Ingress: []v1alpha1.CloudflareTunnelIngressRule{
+					{Hostname: "app.example.com", Service: v1alpha1.CloudflareTunnelIngressService{HTTPStatus: &v1alpha1.CloudflareTunnelHTTPStatusService{Code: 200}}},
+					{Service: v1alpha1.CloudflareTunnelIngressService{HTTPStatus: &v1alpha1.CloudflareTunnelHTTPStatusService{Code: 404}}},
+				}},
+			},
+		},
+	}
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.CloudflareTunnel{}, &v1alpha1.CloudflareAccount{}).
+		WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-id")}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"tenant": "apps"}}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cloudflare-token", Namespace: "apps"}, Data: map[string][]byte{"token": []byte("api-token")}},
+			account, tunnel,
+		).
+		Build()
+	remote := newFakeTunnelCloudflareFactory()
+	remote.PutDNS("zone-1", RemoteDNSRecord{
+		ID:      "foreign-rec",
+		Name:    "app.example.com",
+		Type:    "CNAME",
+		Content: "other.example.net",
+		Comment: "foreign-owner",
+	})
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	latch := freshness.NewLatch()
+	reconciler := &CloudflareTunnelReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		NewCloudflareClient: remote.Client,
+		Now:                 func() time.Time { return now },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         latch,
+	}
+	key := client.ObjectKeyFromObject(tunnel)
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	var updated v1alpha1.CloudflareTunnel
+	if err := kube.Get(ctx, key, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if meta.IsStatusConditionTrue(updated.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady) {
+		t.Fatalf("expected DNSReady=False on foreign DNS record, got %+v", updated.Status.Conditions)
+	}
+	if meta.IsStatusConditionTrue(updated.Status.Conditions, v1alpha1.CloudflareTunnelConditionReady) {
+		t.Fatalf("expected Ready=False on DNS conflict, got %+v", updated.Status.Conditions)
+	}
+	if ts, ok := latch.VerifiedAt("CloudflareTunnel", key, updated.Status.ConfigVersion.DesiredHash); ok {
+		t.Fatalf("QA-2C-2 FAIL: non-converged DNS-conflict tunnel stamped VerifiedAt=%v for hash=%q", ts, updated.Status.ConfigVersion.DesiredHash)
+	}
+}
+
+// QA-2C-2 (Gateway cloudflared pre-gate compile failure): When
+// failCloudflaredCompile demotes ConfigApplied=False, previously cached
+// CloudflareTunnelConfig verification must be forgotten.
+func TestQA2C_2_GatewayCompileFailureForgetsConfigVerification(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	gateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "apps", UID: "gateway-uid", Generation: 1},
+		Spec: gatewayv1.GatewaySpec{Infrastructure: &gatewayv1.GatewayInfrastructure{ParametersRef: &gatewayv1.LocalParametersReference{
+			Group: v1alpha1.Group, Kind: "CloudflareTunnel", Name: "shared",
+		}}},
+	}
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "apps", UID: "tunnel-uid", Generation: 1},
+		Spec:       v1alpha1.CloudflareTunnelSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}, ManagementPolicy: v1alpha1.ManagementPolicyManaged},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "remote-id", AccountID: "0123456789abcdef0123456789abcdef", OwnershipVerified: true,
+			GatewayRef: &corev1.LocalObjectReference{Name: gateway.Name}, GatewayUID: gateway.UID,
+		},
+	}
+	compiled := &ir.Gateway{
+		Key:        client.ObjectKeyFromObject(gateway),
+		UID:        gateway.UID,
+		Cloudflare: &ir.Cloudflare{AccountID: tunnel.Status.AccountID, TunnelID: tunnel.Status.TunnelID},
+	}
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&gatewayv1.Gateway{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(gateway, tunnel).
+		Build()
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	latch := freshness.NewLatch()
+	tunnelKey := client.ObjectKeyFromObject(tunnel)
+	const prevHash = "prev-hash"
+	latch.MarkVerified("CloudflareTunnelConfig", tunnelKey, prevHash, now)
+
+	reconciler := &GatewayReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		Now:         func() time.Time { return now.Add(time.Second) },
+		Freshness:   freshness.DefaultPolicy(),
+		Invalidator: latch,
+	}
+	compileErr := errors.New("compile boom")
+	var statuses gatewayapi.Statuses
+	err := reconciler.failCloudflaredCompile(ctx, client.ObjectKeyFromObject(gateway), compiled, tunnel, gateway, nil, nil, &statuses, compileErr)
+	if !errors.Is(err, compileErr) {
+		t.Fatalf("expected compile error, got %v", err)
+	}
+	if ts, ok := latch.VerifiedAt("CloudflareTunnelConfig", tunnelKey, prevHash); ok {
+		t.Fatalf("QA-2C-2 FAIL: failCloudflaredCompile retained cached CloudflareTunnelConfig VerifiedAt=%v", ts)
 	}
 }

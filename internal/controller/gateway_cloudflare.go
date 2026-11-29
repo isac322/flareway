@@ -1186,6 +1186,12 @@ func (r *GatewayReconciler) patchTunnelGatewayConditionsValidated(
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
 		return errors.New("the Gateway reconciler cannot own Direct-mode CloudflareTunnel status")
 	}
+	for _, condition := range conditions {
+		if condition.Type == v1alpha1.CloudflareTunnelConditionConfigApplied && condition.Status != metav1.ConditionTrue {
+			forgetGate(r.Invalidator, "CloudflareTunnelConfig", client.ObjectKeyFromObject(tunnel))
+			break
+		}
+	}
 	guard := r.gatewayTunnelConditionGuard(ctx, gateway, tunnel)
 	validate := func(live *v1alpha1.CloudflareTunnel) error {
 		if err := guard(live); err != nil {
