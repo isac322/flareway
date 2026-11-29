@@ -1247,6 +1247,16 @@ func (r *GatewayReconciler) cloudflareConverged(
 	tunnel *v1alpha1.CloudflareTunnel,
 	version, snapshotVersion string,
 ) (ready bool, lagging []string, dnsReady bool, err error) {
+	return r.cloudflareConvergedWithReader(ctx, r.Client, gateway, tunnel, version, snapshotVersion)
+}
+
+func (r *GatewayReconciler) cloudflareConvergedWithReader(
+	ctx context.Context,
+	podReader client.Reader,
+	gateway *ir.Gateway,
+	tunnel *v1alpha1.CloudflareTunnel,
+	version, snapshotVersion string,
+) (ready bool, lagging []string, dnsReady bool, err error) {
 	if _, err := r.validateGatewayTunnelWriter(ctx, gateway, tunnel); err != nil {
 		return false, nil, false, err
 	}
@@ -1263,7 +1273,7 @@ func (r *GatewayReconciler) cloudflareConverged(
 		prober = dataplane.NewHTTPProber(5 * time.Second)
 	}
 
-	podItems, err := r.listDataplanePods(ctx, gateway)
+	podItems, err := listDataplanePodsWithReader(ctx, podReader, gateway)
 	if err != nil {
 		return false, nil, false, err
 	}
@@ -2074,7 +2084,7 @@ func (r *GatewayReconciler) gatewayPromotionGuardValidated(
 			live.Status.ConfigVersion.Remote != result.remoteVersion {
 			return fmt.Errorf("live CloudflareTunnel %s/%s configVersion no longer records this pass's desired state", live.Namespace, live.Name)
 		}
-		nodeIDs, err := r.activeDataplaneEnvoyNodeIDs(ctx, gateway, !requireGate)
+		nodeIDs, err := activeDataplaneEnvoyNodeIDsWithReader(ctx, r.directReader(), gateway, !requireGate)
 		if err != nil {
 			return fmt.Errorf("%w: %v", errTunnelGateObservation, err)
 		}
@@ -2082,7 +2092,7 @@ func (r *GatewayReconciler) gatewayPromotionGuardValidated(
 			return fmt.Errorf("%w: compiled xDS snapshot %s is not ACKed", errTunnelConvergenceLost, snapshotVersion)
 		}
 		if requireGate {
-			ready, lagging, _, err := r.cloudflareConverged(ctx, gateway, live, fmt.Sprint(result.version), snapshotVersion)
+			ready, lagging, _, err := r.cloudflareConvergedWithReader(ctx, r.directReader(), gateway, live, fmt.Sprint(result.version), snapshotVersion)
 			if err != nil {
 				return fmt.Errorf("%w: %v", errTunnelGateObservation, err)
 			}
@@ -2115,16 +2125,16 @@ func isActiveDataplanePod(pod *corev1.Pod, skipUnscheduledPending bool) bool {
 	return true
 }
 
-func (r *GatewayReconciler) listDataplanePods(ctx context.Context, gateway *ir.Gateway) ([]corev1.Pod, error) {
+func listDataplanePodsWithReader(ctx context.Context, reader client.Reader, gateway *ir.Gateway) ([]corev1.Pod, error) {
 	var pods corev1.PodList
-	if err := r.directReader().List(ctx, &pods, client.InNamespace(gateway.Key.Namespace), client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gateway.Key.Name)}); err != nil {
+	if err := reader.List(ctx, &pods, client.InNamespace(gateway.Key.Namespace), client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gateway.Key.Name)}); err != nil {
 		return nil, fmt.Errorf("list dataplane Pods: %w", err)
 	}
 	return pods.Items, nil
 }
 
 func (r *GatewayReconciler) dataplaneEnvoyAndTerminatingPods(ctx context.Context, gateway *ir.Gateway) ([]string, []string, error) {
-	podItems, err := r.listDataplanePods(ctx, gateway)
+	podItems, err := listDataplanePodsWithReader(ctx, r.directReader(), gateway)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2146,7 +2156,11 @@ func (r *GatewayReconciler) dataplaneEnvoyAndTerminatingPods(ctx context.Context
 }
 
 func (r *GatewayReconciler) activeDataplaneEnvoyNodeIDs(ctx context.Context, gateway *ir.Gateway, skipUnscheduledPending bool) ([]string, error) {
-	podItems, err := r.listDataplanePods(ctx, gateway)
+	return activeDataplaneEnvoyNodeIDsWithReader(ctx, r.Client, gateway, skipUnscheduledPending)
+}
+
+func activeDataplaneEnvoyNodeIDsWithReader(ctx context.Context, reader client.Reader, gateway *ir.Gateway, skipUnscheduledPending bool) ([]string, error) {
+	podItems, err := listDataplanePodsWithReader(ctx, reader, gateway)
 	if err != nil {
 		return nil, err
 	}
