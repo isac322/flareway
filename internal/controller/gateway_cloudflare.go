@@ -30,7 +30,9 @@ import (
 	"strings"
 	"time"
 
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"google.golang.org/protobuf/proto"
@@ -2739,14 +2741,19 @@ func hasWithdrawnServedTargets(compiled *ir.Gateway, tunnel *v1alpha1.Cloudflare
 	return false
 }
 
-// snapshotForwardingTargetKeys extracts a multiset of canonical ordered
-// route-precedence prefix keys for every VirtualHost containing at least one
-// forwarding route action (Route_Route) in an xDS snapshot. Hashes every route
-// in order up through the last forwarding route (including Redirect and
-// DirectResponse rules ahead of it) keyed by sorted VirtualHost domains, so
-// pure unrelated capacity errors preserve the prior snapshot while any route
-// deletion, narrowing, or higher-priority rule taking precedence ahead of a
-// forwarding route triggers fail-closed deny-only xDS publication.
+// snapshotForwardingTargetKeys extracts a multiset of canonical keys for every
+// VirtualHost containing at least one forwarding route action (Route_Route) in
+// an xDS snapshot. Each key hashes:
+//  1. the sorted VirtualHost domains,
+//  2. the ordered route-precedence prefix through the last forwarding route
+//     (including preceding Redirect and DirectResponse rules), and
+//  3. all overlapping/higher-precedence sibling VirtualHosts within the same
+//     Envoy Listener (across all FilterChains and RouteConfigurations, including
+//     redirect-only, direct-response, local-only, and Access-blocked hosts).
+//
+// Grouping by Listener socket scope keeps unrelated overflow listeners on their
+// own ports completely independent while catching exact-over-wildcard shadowing
+// and same-VirtualHost precedence withdrawals during capacity errors.
 func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]int {
 	if snapshot == nil {
 		return nil
@@ -2755,18 +2762,105 @@ func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]int {
 	if len(routesByName) == 0 {
 		return nil
 	}
-	out := make(map[string]int)
+
 	canonicalMarshal := proto.MarshalOptions{Deterministic: true}
 	var lenBuf [8]byte
-	for _, res := range routesByName {
+
+	hashRoutes := func(routes []*routev3.Route, vhName string) (string, bool) {
+		hasher := sha256.New()
+		syntheticSuffix := "-not-found"
+		syntheticName := ""
+		if vhName != "" {
+			syntheticName = vhName + syntheticSuffix
+		}
+		for _, route := range routes {
+			if route == nil {
+				continue
+			}
+			target := route
+			if syntheticName != "" && route.GetName() == syntheticName {
+				clone := proto.Clone(route).(*routev3.Route)
+				clone.Name = syntheticSuffix
+				target = clone
+			}
+			raw, err := canonicalMarshal.Marshal(target)
+			if err != nil {
+				return "", false
+			}
+			binary.BigEndian.PutUint64(lenBuf[:], uint64(len(raw)))
+			_, _ = hasher.Write(lenBuf[:])
+			_, _ = hasher.Write(raw)
+		}
+		return hex.EncodeToString(hasher.Sum(nil)), true
+	}
+
+	type vhEntry struct {
+		scope            string
+		rcName           string
+		vhIdx            int
+		domains          []string
+		domainKey        string
+		prefixDigest     string
+		fullRoutesDigest string
+		lastFwdIdx       int
+	}
+
+	// Map RouteConfigurations to their owning Envoy Listener name so filter
+	// chains sharing one socket evaluate cross-VirtualHost shadowing together,
+	// while RouteConfigurations on separate sockets remain isolated.
+	rcScope := make(map[string]string, len(routesByName))
+	for _, res := range snapshot.GetResources(resourcev3.ListenerType) {
+		listener, ok := res.(*listenerv3.Listener)
+		if !ok || listener == nil {
+			continue
+		}
+		chains := append([]*listenerv3.FilterChain(nil), listener.GetFilterChains()...)
+		if listener.GetDefaultFilterChain() != nil {
+			chains = append(chains, listener.GetDefaultFilterChain())
+		}
+		for _, chain := range chains {
+			if chain == nil {
+				continue
+			}
+			for _, filter := range chain.GetFilters() {
+				if filter == nil || filter.GetTypedConfig() == nil {
+					continue
+				}
+				var hcm hcmv3.HttpConnectionManager
+				if err := filter.GetTypedConfig().UnmarshalTo(&hcm); err != nil {
+					continue
+				}
+				if rds := hcm.GetRds(); rds != nil && rds.GetRouteConfigName() != "" {
+					rcScope[rds.GetRouteConfigName()] = "listener:" + listener.GetName()
+				}
+			}
+		}
+	}
+
+	entriesByScope := make(map[string][]vhEntry)
+	for rcName, res := range routesByName {
 		rc, ok := res.(*routev3.RouteConfiguration)
 		if !ok || rc == nil {
 			continue
 		}
-		for _, vh := range rc.GetVirtualHosts() {
+		scope := rcScope[rcName]
+		if scope == "" {
+			scope = "route:" + rcName
+		}
+		for vhIdx, vh := range rc.GetVirtualHosts() {
 			if vh == nil {
 				continue
 			}
+			domains := make([]string, 0, len(vh.GetDomains()))
+			for _, d := range vh.GetDomains() {
+				norm := strings.ToLower(strings.TrimSpace(d))
+				if norm != "" {
+					domains = append(domains, norm)
+				}
+			}
+			sort.Strings(domains)
+			domainKey := strings.Join(domains, ",")
+
 			routes := vh.GetRoutes()
 			lastFwdIdx := -1
 			for idx, route := range routes {
@@ -2774,36 +2868,84 @@ func snapshotForwardingTargetKeys(snapshot *cachev3.Snapshot) map[string]int {
 					lastFwdIdx = idx
 				}
 			}
-			if lastFwdIdx < 0 {
+			fullDigest, ok := hashRoutes(routes, vh.GetName())
+			if !ok {
 				continue
 			}
-			domains := append([]string(nil), vh.GetDomains()...)
-			sort.Strings(domains)
-			domainKey := strings.Join(domains, ",")
-
-			hasher := sha256.New()
-			marshalOK := true
-			for _, route := range routes[:lastFwdIdx+1] {
-				if route == nil {
+			prefixDigest := ""
+			if lastFwdIdx >= 0 {
+				var prefixOK bool
+				prefixDigest, prefixOK = hashRoutes(routes[:lastFwdIdx+1], vh.GetName())
+				if !prefixOK {
 					continue
 				}
-				raw, err := canonicalMarshal.Marshal(route)
-				if err != nil {
-					marshalOK = false
-					break
-				}
-				binary.BigEndian.PutUint64(lenBuf[:], uint64(len(raw)))
-				_, _ = hasher.Write(lenBuf[:])
-				_, _ = hasher.Write(raw)
 			}
-			if !marshalOK {
+			entriesByScope[scope] = append(entriesByScope[scope], vhEntry{
+				scope:            scope,
+				rcName:           rcName,
+				vhIdx:            vhIdx,
+				domains:          domains,
+				domainKey:        domainKey,
+				prefixDigest:     prefixDigest,
+				fullRoutesDigest: fullDigest,
+				lastFwdIdx:       lastFwdIdx,
+			})
+		}
+	}
+
+	out := make(map[string]int)
+	for _, entries := range entriesByScope {
+		for i := range entries {
+			fwd := &entries[i]
+			if fwd.lastFwdIdx < 0 {
 				continue
 			}
-			key := domainKey + "|" + hex.EncodeToString(hasher.Sum(nil))
+			var shadowers []string
+			for j := range entries {
+				other := &entries[j]
+				if other.rcName == fwd.rcName && other.vhIdx == fwd.vhIdx {
+					continue
+				}
+				if virtualHostDomainsShadow(other.domains, fwd.domains) {
+					shadowers = append(shadowers, other.domainKey+":"+other.fullRoutesDigest)
+				}
+			}
+			sort.Strings(shadowers)
+			key := fwd.domainKey + "|" + fwd.prefixDigest + "|" + strings.Join(shadowers, ";")
 			out[key]++
 		}
 	}
 	return out
+}
+
+func virtualHostDomainsShadow(candidateDomains, servedDomains []string) bool {
+	for _, served := range servedDomains {
+		for _, cand := range candidateDomains {
+			if domainCanShadow(cand, served) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func domainCanShadow(candidateDomain, servedDomain string) bool {
+	if candidateDomain == "" || servedDomain == "" {
+		return false
+	}
+	if servedDomain == "*" {
+		return true
+	}
+	if candidateDomain == servedDomain {
+		return true
+	}
+	if strings.HasPrefix(servedDomain, "*.") {
+		suffix := strings.TrimPrefix(servedDomain, "*")
+		if strings.HasSuffix(candidateDomain, suffix) && len(candidateDomain) > len(suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildDenyOnlyGateway(compiled *ir.Gateway) *ir.Gateway {

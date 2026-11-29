@@ -400,9 +400,11 @@ type publicEnvoyPorts struct {
 	used                  map[int32]struct{}
 	preClaimed            map[int32]struct{}
 	stickyDomain          map[string]int32
+	stickyByListener      map[string][]string
 	stickyBase            map[string]int32
 	stickyBaseFallback    map[string]int32
 	legacyCarveOutPort    map[string]int32
+	maxDisambigAttempts   int
 	hasPersistedListeners bool
 	allocs                *[]ir.PublicPortAllocation
 }
@@ -479,15 +481,25 @@ func newPublicEnvoyPortsFromProjected(spec *ir.PublicPortSpec, conformance bool,
 	if spec != nil {
 		holdCount = len(spec.HoldReservedPorts)
 	}
+	projectedDomainCount := 0
+	for _, ls := range projected {
+		projectedDomainCount += len(ls.ProtectionDomains)
+	}
+	specListenerCount := 0
+	if spec != nil {
+		specListenerCount = len(spec.SpecListeners)
+	}
 	ports := &publicEnvoyPorts{
-		next:               publicPortMin,
-		reserved:           make(map[int32]struct{}, holdCount+4),
-		used:               make(map[int32]struct{}),
-		preClaimed:         make(map[int32]struct{}),
-		stickyDomain:       make(map[string]int32),
-		stickyBase:         make(map[string]int32),
-		stickyBaseFallback: make(map[string]int32),
-		legacyCarveOutPort: make(map[string]int32),
+		next:                publicPortMin,
+		reserved:            make(map[int32]struct{}, holdCount+4),
+		used:                make(map[int32]struct{}),
+		preClaimed:          make(map[int32]struct{}),
+		stickyDomain:        make(map[string]int32),
+		stickyByListener:    make(map[string][]string),
+		stickyBase:          make(map[string]int32),
+		stickyBaseFallback:  make(map[string]int32),
+		legacyCarveOutPort:  make(map[string]int32),
+		maxDisambigAttempts: specListenerCount + projectedDomainCount + len(legacyCarveOuts) + 16,
 	}
 	if spec != nil {
 		for _, port := range spec.HoldReservedPorts {
@@ -545,7 +557,7 @@ func newPublicEnvoyPortsFromProjected(spec *ir.PublicPortSpec, conformance bool,
 					}
 					if !isBase {
 						if _, wildcard := liveWildcardPublic[listenerName]; wildcard &&
-							(pd.Name == listenerName+"-public" || pd.Name == listenerName+"-public-"+disambiguateListenerHash(listenerName)) {
+							matchesDisambiguatedDomainName(listenerName, listenerName+"-public", pd.Name, ports.maxDisambigAttempts) {
 							if _, claimed := ports.preClaimed[port]; !claimed || ports.stickyBase[listenerName] == port {
 								if _, exists := ports.legacyCarveOutPort[listenerName+"\x00"+pd.Name]; !exists {
 									ports.legacyCarveOutPort[listenerName+"\x00"+pd.Name] = port
@@ -558,12 +570,13 @@ func newPublicEnvoyPortsFromProjected(spec *ir.PublicPortSpec, conformance bool,
 					}
 					ports.preClaimed[port] = struct{}{}
 					ports.stickyDomain[listenerName+"\x00"+pd.Name] = port
+					ports.stickyByListener[listenerName] = append(ports.stickyByListener[listenerName], pd.Name)
 					if isBase {
 						if _, exists := ports.stickyBase[listenerName]; !exists {
 							ports.stickyBase[listenerName] = port
 						}
 					} else if _, exact := liveExactPublic[listenerName]; exact &&
-						(pd.Name == listenerName+"-public" || pd.Name == listenerName+"-public-"+disambiguateListenerHash(listenerName)) {
+						matchesDisambiguatedDomainName(listenerName, listenerName+"-public", pd.Name, ports.maxDisambigAttempts) {
 						// Record the -public carve-out port as a fallback for exact Public
 						// listeners so removing the last AccessApplication restores the base
 						// domain onto its previously served Envoy port without shifting.
@@ -581,8 +594,7 @@ func newPublicEnvoyPortsFromProjected(spec *ir.PublicPortSpec, conformance bool,
 			continue
 		}
 		plainPD := listenerName + "-public"
-		disambigPD := plainPD + "-" + disambiguateListenerHash(listenerName)
-		if c.ProtectionDomain != plainPD && c.ProtectionDomain != disambigPD {
+		if !matchesDisambiguatedDomainName(listenerName, plainPD, c.ProtectionDomain, ports.maxDisambigAttempts) {
 			continue
 		}
 		port := c.EnvoyPort
@@ -716,7 +728,7 @@ func CanReconstructPublicPorts(gateway *ir.Gateway, projected []v1alpha1.Cloudfl
 			continue
 		}
 		if exactPublic[d.ListenerName] &&
-			(d.Name == d.ListenerName+"-public" || d.Name == d.ListenerName+"-public-"+disambiguateListenerHash(d.ListenerName)) {
+			matchesDisambiguatedDomainName(d.ListenerName, d.ListenerName+"-public", d.Name, ports.maxDisambigAttempts) {
 			if port, ok := ports.claimStickyDomain(d.ListenerName, d.Name); ok {
 				if port != d.EnvoyPort {
 					return false
@@ -746,7 +758,6 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 		return "", 0, false
 	}
 	plainPD := listenerName + "-public"
-	disambigPD := plainPD + "-" + disambiguateListenerHash(listenerName)
 	type candidateMatch struct {
 		pd   string
 		port int32
@@ -760,7 +771,7 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 				continue
 			}
 			matchedDurable = true
-			if c.ProtectionDomain != plainPD && c.ProtectionDomain != disambigPD {
+			if !matchesDisambiguatedDomainName(listenerName, plainPD, c.ProtectionDomain, ports.maxDisambigAttempts) {
 				continue
 			}
 			if c.EnvoyPort < publicPortMin || c.EnvoyPort > publicPortMax {
@@ -804,15 +815,13 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 				continue
 			}
 			for _, pd := range ls.ProtectionDomains {
-				if pd.Name == plainPD || pd.Name == disambigPD {
+				if matchesDisambiguatedDomainName(listenerName, plainPD, pd.Name, ports.maxDisambigAttempts) {
 					return true
 				}
 			}
 		}
 		return false
 	}
-	plainPDTaken := persistedSiblingUsesPD(plainPD)
-	disambigPDTaken := persistedSiblingUsesPD(disambigPD)
 	hasLegacyCarveOut := persistedListenerHasLegacyCarveOut(listenerName)
 
 	var candidates []candidateMatch
@@ -822,16 +831,7 @@ func (ports *publicEnvoyPorts) legacyCarveOut(in Inputs, listenerName, hostname 
 			continue
 		}
 		pdName := hs.ProtectionDomain
-		switch pdName {
-		case plainPD:
-			if plainPDTaken {
-				continue
-			}
-		case disambigPD:
-			if disambigPDTaken {
-				continue
-			}
-		default:
+		if !matchesDisambiguatedDomainName(listenerName, plainPD, pdName, ports.maxDisambigAttempts) || persistedSiblingUsesPD(pdName) {
 			continue
 		}
 		port := ports.legacyCarveOutPort[listenerName+"\x00"+pdName]
@@ -908,9 +908,14 @@ func (ports *publicEnvoyPorts) hasStickyBaseFallback(listenerName string) bool {
 }
 
 func (ports *publicEnvoyPorts) claimStickyDomain(listenerName, domainName string) (int32, bool) {
-	for _, candidate := range []string{domainName, domainName + "-" + disambiguateListenerHash(listenerName)} {
-		if port, ok := ports.stickyDomain[listenerName+"\x00"+candidate]; ok && ports.claimUnused(port) {
-			return port, true
+	if port, ok := ports.stickyDomain[listenerName+"\x00"+domainName]; ok && ports.claimUnused(port) {
+		return port, true
+	}
+	for _, persistedName := range ports.stickyByListener[listenerName] {
+		if matchesDisambiguatedDomainName(listenerName, domainName, persistedName, ports.maxDisambigAttempts) {
+			if port, ok := ports.stickyDomain[listenerName+"\x00"+persistedName]; ok && ports.claimUnused(port) {
+				return port, true
+			}
 		}
 	}
 	return 0, false

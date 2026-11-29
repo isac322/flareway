@@ -1919,6 +1919,135 @@ func TestDisambiguateDerivedDomainNamesSecondaryCollision(t *testing.T) {
 		}
 	})
 
+	t.Run("persisted secondary collision carve-out preserves base port 18080 across unchanged pass and split-to-unsplit", func(t *testing.T) {
+		in := accessInputs(true)
+		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+		in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "w", Hostname: new(gatewayv1.Hostname("app.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: "w-public", Hostname: new(gatewayv1.Hostname("s1.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: gatewayv1.SectionName(collidingSecond), Hostname: new(gatewayv1.Hostname("s2.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-app", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("w"))}}},
+					Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+					Rules: []gatewayv1.HTTPRouteRule{
+						namedRouteRule("admin", "/admin", "backend"),
+						namedRouteRule("health", "/health", "backend"),
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-s1", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("w-public"))}}},
+					Hostnames:       []gatewayv1.Hostname{"s1.example.com"},
+					Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("root", "/", "backend")},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-s2", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(3, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName(collidingSecond))}}},
+					Hostnames:       []gatewayv1.Hostname{"s2.example.com"},
+					Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("root", "/", "backend")},
+				},
+			},
+		}
+		in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("admin-app", "HTTPRoute", "route-app", "admin")}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{{Namespace: "default", Name: "admin-app"}: {AUD: "aud-1", ApplicationID: "id-1", Ready: true}}
+
+		// Pass 1: initial split produces w-public-<attempt1> on 18080.
+		gw1, _ := Translate(in)
+		wantSecondName := "w-public-" + disambiguateListenerHashAttempt("w", 1)
+		findPort := func(gw *ir.Gateway, listener, domain string) (int32, bool) {
+			for _, d := range gw.Domains {
+				if d.ListenerName == listener && d.Name == domain {
+					return d.EnvoyPort, true
+				}
+			}
+			return 0, false
+		}
+		p1, ok1 := findPort(gw1, "w", wantSecondName)
+		if !ok1 || p1 != 18080 {
+			t.Fatalf("pass 1 (%q): got (%d, %v), want (18080, true); domains=%#v", wantSecondName, p1, ok1, gw1.Domains)
+		}
+
+		// Persist Pass 1 status back into CloudflareTunnel.Status.Listeners and Hostnames.
+		buildStatus := func(gw *ir.Gateway) []v1alpha1.CloudflareTunnelListenerStatus {
+			byListener := map[string][]v1alpha1.CloudflareProtectionDomainStatus{}
+			for _, d := range gw.Domains {
+				byListener[d.ListenerName] = append(byListener[d.ListenerName], v1alpha1.CloudflareProtectionDomainStatus{
+					Name: d.Name, EnvoyPort: d.EnvoyPort, Protected: d.Protected,
+				})
+			}
+			var out []v1alpha1.CloudflareTunnelListenerStatus
+			for _, l := range gw.Listeners {
+				out = append(out, v1alpha1.CloudflareTunnelListenerStatus{
+					Name:              gatewayv1.SectionName(l.Name),
+					Exposure:          v1alpha1.Exposure(l.Exposure),
+					ProtectionDomains: byListener[l.Name],
+				})
+			}
+			return out
+		}
+		in2 := in
+		in2.CloudflareTunnel = in.CloudflareTunnel.DeepCopy()
+		in2.CloudflareTunnel.Status.Listeners = buildStatus(gw1)
+
+		// Pass 2: unchanged specs must keep w-public-<attempt1> on 18080 and CanReconstructPublicPorts true.
+		gw2, _ := Translate(in2)
+		p2, ok2 := findPort(gw2, "w", wantSecondName)
+		if !ok2 || p2 != 18080 {
+			t.Fatalf("pass 2 unchanged replay (%q): got (%d, %v), want (18080, true); domains=%#v", wantSecondName, p2, ok2, gw2.Domains)
+		}
+		if !CanReconstructPublicPorts(gw2, in2.CloudflareTunnel.Status.Listeners) {
+			t.Fatalf("pass 2 CanReconstructPublicPorts returned false on unchanged persisted secondary collision")
+		}
+		snap1, err := translator.Build(gw1, nil)
+		if err != nil {
+			t.Fatalf("translator.Build(gw1): %v", err)
+		}
+		snap2, err := translator.Build(gw2, nil)
+		if err != nil {
+			t.Fatalf("translator.Build(gw2): %v", err)
+		}
+		if fmt.Sprintf("%v", snap1) != fmt.Sprintf("%v", snap2) {
+			t.Fatalf("pass 2 xDS snapshot drifted across unchanged secondary-collision replay")
+		}
+		if gw1.Cloudflare == nil {
+			gw1.Cloudflare = &ir.Cloudflare{AccountID: "0123456789abcdef0123456789abcdef"}
+		}
+		if gw2.Cloudflare == nil {
+			gw2.Cloudflare = &ir.Cloudflare{AccountID: "0123456789abcdef0123456789abcdef"}
+		}
+		_, hash1, err := cloudflared.Compile(gw1)
+		if err != nil {
+			t.Fatalf("cloudflared.Compile(gw1): %v", err)
+		}
+		_, hash2, err := cloudflared.Compile(gw2)
+		if err != nil {
+			t.Fatalf("cloudflared.Compile(gw2): %v", err)
+		}
+		if hash1 != hash2 {
+			t.Fatalf("pass 2 cloudflared hash drifted across unchanged secondary-collision replay: %s != %s", hash1, hash2)
+		}
+
+		// Pass 3: split-to-unsplit (remove AccessApplication) must restore base domain "w" to 18080.
+		in3 := in2
+		in3.CloudflareTunnel = in2.CloudflareTunnel.DeepCopy()
+		in3.CloudflareTunnel.Status.Listeners = buildStatus(gw2)
+		in3.AccessApplications = nil
+		gw3, _ := Translate(in3)
+		p3, ok3 := findPort(gw3, "w", "w")
+		if !ok3 || p3 != 18080 {
+			t.Fatalf("pass 3 split-to-unsplit base \"w\": got (%d, %v), want (18080, true); domains=%#v", p3, ok3, gw3.Domains)
+		}
+	})
+
 	t.Run("wildcard listener w shadow domain avoids w-public and w-public-hash while preserving LegacyProtectionDomain", func(t *testing.T) {
 		in := accessInputs(true)
 		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}

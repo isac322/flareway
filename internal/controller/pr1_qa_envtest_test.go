@@ -8285,6 +8285,165 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		})
 	})
 
+	ginkgo.It("Finding PRRT-2D: exact virtual host overriding an unprotected wildcard forwarding rule stops stale wildcard forwarding under 256-row cap failure", func() {
+		runWildcardOverrideCase := func(name, exactHost string, overrideRule gatewayv1.HTTPRouteRule) {
+			f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+			ns := f.gatewayKey.Namespace
+
+			var tunnel v1alpha1.CloudflareTunnel
+			gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+			var acct v1alpha1.CloudflareAccount
+			gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: tunnel.Spec.AccountRef.Name}, &acct)).To(gomega.Succeed())
+			acct.Spec.Grants[0].Hostnames = []string{"*.example.com", "*.app.example.com", "*.other.example.com"}
+			acct.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com", "*.app.example.com", "*.other.example.com"}
+			acct.Spec.Grants[0].Backends = &v1alpha1.CloudflareBackendGrant{
+				Namespaces: v1alpha1.BackendNamespaceSame,
+				Kinds:      []v1alpha1.BackendKind{v1alpha1.BackendKindService},
+			}
+			gomega.Expect(f.direct.Update(f.ctx, &acct)).To(gomega.Succeed())
+
+			svc := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: ns},
+				Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}},
+			}
+			gomega.Expect(f.direct.Create(f.ctx, svc)).To(gomega.Succeed())
+
+			// Switch the default "http" listener to an unprotected wildcard *.app.example.com forwarding rule.
+			var gw gatewayv1.Gateway
+			gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+			wildHost := gatewayv1.Hostname("*.app.example.com")
+			gw.Spec.Listeners[0].Hostname = &wildHost
+			gomega.Expect(f.direct.Update(f.ctx, &gw)).To(gomega.Succeed())
+
+			svcPort := gatewayv1.PortNumber(8080)
+			prefixType := gatewayv1.PathMatchPathPrefix
+			catchAllPath := "/"
+			wildRoute := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: "wildcard-forward", Namespace: ns},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(gw.Name)}}},
+					Hostnames:       []gatewayv1.Hostname{"*.app.example.com"},
+					Rules: []gatewayv1.HTTPRouteRule{{
+						Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &prefixType, Value: &catchAllPath}}},
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+							BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+						}}},
+					}},
+				},
+			}
+			gomega.Expect(f.direct.Create(f.ctx, wildRoute)).To(gomega.Succeed())
+			f.converge()
+
+			countForwarding := func(snap *cachev3.Snapshot) int {
+				if snap == nil {
+					return 0
+				}
+				n := 0
+				for _, res := range snap.GetResources(resourcev3.RouteType) {
+					rc := res.(*routev3.RouteConfiguration)
+					for _, vh := range rc.GetVirtualHosts() {
+						for _, r := range vh.GetRoutes() {
+							if r.GetRoute() != nil {
+								n++
+							}
+						}
+					}
+				}
+				return n
+			}
+			f.snapshots.publisher.mu.RLock()
+			snapBefore := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+			f.snapshots.publisher.mu.RUnlock()
+			gomega.Expect(countForwarding(snapBefore)).To(gomega.Equal(1), "%s: wildcard listener must start forwarding", name)
+
+			// Unrelated sibling listener overflow (>256 hostnames on *.other.example.com) ->
+			// must preserve prior wildcard snapshot with 0 PUTs.
+			gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+			overflowHost := gatewayv1.Hostname("*.other.example.com")
+			gw.Spec.Listeners = append(gw.Spec.Listeners, gatewayv1.Listener{
+				Name: "overflow", Hostname: &overflowHost, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+			})
+			gomega.Expect(f.direct.Update(f.ctx, &gw)).To(gomega.Succeed())
+			overflowSec := gatewayv1.SectionName("overflow")
+			for routeIdx := range 17 {
+				hosts := make([]gatewayv1.Hostname, 0, 16)
+				for hostIdx := range 16 {
+					hosts = append(hosts, gatewayv1.Hostname(fmt.Sprintf("ovr-%02d-%02d.other.example.com", routeIdx, hostIdx)))
+				}
+				overflowRoute := &gatewayv1.HTTPRoute{
+					ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("vh-overflow-%02d", routeIdx), Namespace: ns},
+					Spec: gatewayv1.HTTPRouteSpec{
+						CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
+							Name: gatewayv1.ObjectName(gw.Name), SectionName: &overflowSec,
+						}}},
+						Hostnames: hosts,
+						Rules: []gatewayv1.HTTPRouteRule{{
+							BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+								BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+							}}},
+						}},
+					},
+				}
+				gomega.Expect(f.direct.Create(f.ctx, overflowRoute)).To(gomega.Succeed())
+			}
+
+			putsBeforeCtrl := f.remote.updates
+			_, errCtrl := f.reconciler.Reconcile(f.ctx, f.request)
+			gomega.Expect(errCtrl).To(gomega.HaveOccurred())
+			gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeCtrl))
+			f.snapshots.publisher.mu.RLock()
+			snapCtrl := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+			f.snapshots.publisher.mu.RUnlock()
+			gomega.Expect(countForwarding(snapCtrl)).To(gomega.Equal(1),
+				"%s: unrelated overflow on sibling socket must preserve prior wildcard snapshot", name)
+
+			// Add an exact-hostname non-forwarding HTTPRoute (redirect-only or direct-response-only)
+			// on the original "http" wildcard listener -> exact VirtualHost shadows *.example.com
+			// in the same Envoy RouteConfiguration, so xDS must stop forwarding exactHost.
+			httpSec := gatewayv1.SectionName("http")
+			exactRoute := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: "exact-override", Namespace: ns},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
+						Name: gatewayv1.ObjectName(gw.Name), SectionName: &httpSec,
+					}}},
+					Hostnames: []gatewayv1.Hostname{gatewayv1.Hostname(exactHost)},
+					Rules:     []gatewayv1.HTTPRouteRule{overrideRule},
+				},
+			}
+			gomega.Expect(f.direct.Create(f.ctx, exactRoute)).To(gomega.Succeed())
+
+			putsBeforeOverride := f.remote.updates
+			_, errOverride := f.reconciler.Reconcile(f.ctx, f.request)
+			gomega.Expect(errOverride).To(gomega.HaveOccurred())
+			gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeOverride))
+			f.snapshots.publisher.mu.RLock()
+			snapAfter := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+			f.snapshots.publisher.mu.RUnlock()
+			gomega.Expect(countForwarding(snapAfter)).To(gomega.Equal(0),
+				"%s: exact virtual host overriding wildcard must publish fail-closed deny-only xDS even under 256-row cap error", name)
+		}
+
+		status302 := 302
+		redirectHost := gatewayv1.PreciseHostname("login.example.com")
+		runWildcardOverrideCase("exact-redirect-over-wildcard", "api.app.example.com", gatewayv1.HTTPRouteRule{
+			Filters: []gatewayv1.HTTPRouteFilter{{
+				Type: gatewayv1.HTTPRouteFilterRequestRedirect,
+				RequestRedirect: &gatewayv1.HTTPRequestRedirectFilter{
+					Hostname:   &redirectHost,
+					StatusCode: &status302,
+				},
+			}},
+		})
+
+		missingPort := gatewayv1.PortNumber(8080)
+		runWildcardOverrideCase("exact-direct-response-over-wildcard", "admin.app.example.com", gatewayv1.HTTPRouteRule{
+			BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+				BackendObjectReference: gatewayv1.BackendObjectReference{Name: "missing-backend", Port: &missingPort},
+			}}},
+		})
+	})
+
 	ginkgo.It("Finding PR1-fence-delete: confirmed Gateway NotFound deletion clears route checkpoint while preserving bounded retired UID", func() {
 		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
 		ns := f.gatewayKey.Namespace

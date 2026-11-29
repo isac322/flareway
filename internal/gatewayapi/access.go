@@ -573,27 +573,26 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, listeners []*listen
 				privateListeners[listener.Name] = true
 			}
 		}
-		type survivedKey struct {
-			listener string
-			name     string
-			port     int32
-		}
-		survived := make(map[survivedKey]struct{}, len(gateway.Domains))
+		survivedByListenerPort := make(map[string]map[int32][]string, len(gateway.Listeners))
 		for _, domain := range gateway.Domains {
 			if domain.ShadowOnly || domain.Exposure == ir.ExposurePrivate || privateListeners[domain.ListenerName] {
 				continue
 			}
-			survived[survivedKey{listener: domain.ListenerName, name: domain.Name, port: domain.EnvoyPort}] = struct{}{}
+			byPort := survivedByListenerPort[domain.ListenerName]
+			if byPort == nil {
+				byPort = make(map[int32][]string)
+				survivedByListenerPort[domain.ListenerName] = byPort
+			}
+			byPort[domain.EnvoyPort] = append(byPort[domain.EnvoyPort], domain.Name)
 		}
+		maxAttempts := len(gateway.Listeners) + len(gateway.Domains) + 16
 		for i := range gateway.PublicPortSpec.Allocations {
 			alloc := &gateway.PublicPortSpec.Allocations[i]
-			if _, ok := survived[survivedKey{listener: alloc.ListenerName, name: alloc.DomainName, port: alloc.WantPort}]; ok {
-				alloc.MustMatch = true
-				continue
-			}
-			disambig := alloc.DomainName + "-" + disambiguateListenerHash(alloc.ListenerName)
-			if _, ok := survived[survivedKey{listener: alloc.ListenerName, name: disambig, port: alloc.WantPort}]; ok {
-				alloc.MustMatch = true
+			for _, survivedName := range survivedByListenerPort[alloc.ListenerName][alloc.WantPort] {
+				if matchesDisambiguatedDomainName(alloc.ListenerName, alloc.DomainName, survivedName, maxAttempts) {
+					alloc.MustMatch = true
+					break
+				}
 			}
 		}
 	}
@@ -696,6 +695,23 @@ func disambiguateDerivedDomainNames(gateway *ir.Gateway, statuses *Statuses) {
 		}
 		statuses.AccessApplications[key] = compilation
 	}
+}
+
+func matchesDisambiguatedDomainName(listenerName, rawName, persistedName string, maxAttempts int) bool {
+	if persistedName == rawName {
+		return true
+	}
+	prefix := rawName + "-"
+	if !strings.HasPrefix(persistedName, prefix) || len(persistedName) != len(prefix)+8 {
+		return false
+	}
+	suffix := persistedName[len(prefix):]
+	for attempt := 0; attempt <= maxAttempts; attempt++ {
+		if disambiguateListenerHashAttempt(listenerName, attempt) == suffix {
+			return true
+		}
+	}
+	return false
 }
 
 func disambiguateListenerHashAttempt(listenerName string, attempt int) string {
