@@ -602,7 +602,10 @@ func TestAUDRevocationLatchBlocksRestoredSecretUntilFreshBlockedVersion(t *testi
 	tunnel := &v1alpha1.CloudflareTunnel{
 		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "apps"},
 		Status: v1alpha1.CloudflareTunnelStatus{
-			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Applied: 1},
+			OwnershipVerified: true,
+			GatewayRef:        &corev1.LocalObjectReference{Name: gateway.Name},
+			GatewayUID:        gateway.UID,
+			ConfigVersion:     v1alpha1.CloudflareTunnelConfigVersion{Desired: 1, Applied: 1},
 			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{{
 				Hostname: "app.example.com", ProtectionDomain: "access-domain", AccessApplication: "apps/access",
 				Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1,
@@ -670,6 +673,7 @@ func TestAUDRevocationLatchBlocksRestoredSecretUntilFreshBlockedVersion(t *testi
 	}
 
 	converged := currentTunnel()
+	converged.Status.ConfigVersion.Desired = 2
 	converged.Status.ConfigVersion.Applied = 2
 	converged.Status.Hostnames[0].Guard = v1alpha1.HostnameGuardBlocked
 	converged.Status.Hostnames[0].AppliedVersion = 2

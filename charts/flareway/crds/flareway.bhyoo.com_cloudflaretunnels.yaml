@@ -1058,10 +1058,24 @@ spec:
                       description: ApplicationUID binds the latch to the exact AccessApplication
                         instance.
                       type: string
+                    baselineVersion:
+                      description: |-
+                        BaselineVersion records the tunnel configVersion.applied observed when
+                        the revocation was latched. Public protection domains require a strictly
+                        newer settled version (Applied > BaselineVersion) and Desired == Applied
+                        before releasing; Private-only domains may settle at Applied >= BaselineVersion.
+                      format: int64
+                      minimum: 0
+                      type: integer
                     latchedAt:
                       description: LatchedAt records when this revocation was latched.
                       format: date-time
                       type: string
+                    privateOnly:
+                      description: |-
+                        PrivateOnly records whether every hostname status observed for this
+                        application at latch time belonged to a Private listener.
+                      type: boolean
                     token:
                       description: |-
                         Token is the monotonically increasing generation token at which the

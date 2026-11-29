@@ -197,33 +197,52 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
 	}
 
-	if _, latched := application.Annotations[accessApplicationRevocationAnnotation]; latched {
-		// A latched revocation goes to Cloudflare regardless of the gate, so
-		// the referenced remote objects are confirmed here, before any token
-		// is revoked or the latch released.
-		if err := referenceChecks.run(ctx); err != nil {
-			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
-		}
-		acknowledged, message, reason, err := r.revocationAcknowledged(ctx, application)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if !acknowledged {
-			status := r.desiredStatus(application, resolved.compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
-			preserveLatchedDataPlaneStatus(&status, application)
-			if reason == "" {
-				reason = "RevocationPending"
+	if rawLatch, latched := application.Annotations[accessApplicationRevocationAnnotation]; latched {
+		if _, validLatch := gatewayapi.ParseAccessRevocationLatch(rawLatch); !validLatch {
+			if len(application.Status.DataPlanes) > 0 || applicationProgrammed(application) || application.Status.ApplicationID != "" {
+				forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+				if err := r.latchRevocation(ctx, application); err != nil {
+					return ctrl.Result{}, err
+				}
+				if err := r.deleteAUDSecrets(ctx, application); err != nil {
+					return ctrl.Result{}, err
+				}
+				status := r.desiredStatus(application, resolved.compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
+				preserveLatchedDataPlaneStatus(&status, application)
+				setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "RevocationPending", "Access revocation latch was malformed; re-latching fail-closed", r.now())
+				return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 			}
-			setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, reason, message, r.now())
-			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
+			if err := r.clearRevocationLatch(ctx, application); err != nil {
+				return ctrl.Result{}, err
+			}
+		} else {
+			// A latched revocation goes to Cloudflare regardless of the gate, so
+			// the referenced remote objects are confirmed here, before any token
+			// is revoked or the latch released.
+			if err := referenceChecks.run(ctx); err != nil {
+				return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+			}
+			acknowledged, message, reason, err := r.revocationAcknowledged(ctx, application)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if !acknowledged {
+				status := r.desiredStatus(application, resolved.compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
+				preserveLatchedDataPlaneStatus(&status, application)
+				if reason == "" {
+					reason = "RevocationPending"
+				}
+				setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, reason, message, r.now())
+				return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
+			}
+			if err := r.revokeApplicationTokensWithClient(ctx, remote, resolved.scope, application); err != nil {
+				return ctrl.Result{}, err
+			}
+			if err := r.clearRevocationLatch(ctx, application); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{}, nil
 		}
-		if err := r.revokeApplicationTokensWithClient(ctx, remote, resolved.scope, application); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.clearRevocationLatch(ctx, application); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
 	}
 	handoffReady, err := r.audHandoffsPresent(ctx, application, resolved.gateways)
 	if err != nil {
@@ -392,9 +411,14 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		if err := r.deleteAUDSecrets(ctx, application); err != nil {
 			return ctrl.Result{}, err
 		}
+		if len(application.Status.DataPlanes) == 0 {
+			if err := r.clearRevocationLatch(ctx, application); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, r.desiredStatus(application, retained, "", nil, false))
 	}
-	if application.Annotations[accessApplicationRevocationAnnotation] == "" {
+	if _, validLatch := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation]); !validLatch {
 		if err := r.latchRevocation(ctx, application); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -453,6 +477,8 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		status.Domain = ""
 		status.ZoneID = ""
 		status.Tags = nil
+		status.DataPlanes = nil
+		status.Destinations = nil
 		status.Revocation = nil
 		if err := r.clearRevocationLatch(ctx, application); err != nil {
 			return ctrl.Result{}, err
@@ -744,9 +770,7 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 		if err != nil {
 			return accessApplicationContext{}, err
 		}
-		if err := collector.applyAUDRevocationLatches(ctx, &gateway, tunnel, &inputs); err != nil {
-			return accessApplicationContext{}, err
-		}
+		enforceAUDRevocationLatches(tunnel, &inputs)
 		_, statuses := gatewayapi.Translate(inputs)
 		compiled, found := statuses.AccessApplications[client.ObjectKeyFromObject(application)]
 		if !found {
@@ -1347,6 +1371,12 @@ func audSecretOwnedByApplication(secret *corev1.Secret, application *v1alpha1.Ac
 }
 
 func (r *AccessApplicationReconciler) audHandoffsPresent(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName) (bool, error) {
+	recordedTunnels := make(map[string]struct{}, len(application.Status.DataPlanes))
+	for _, dp := range application.Status.DataPlanes {
+		if dp.Tunnel != "" {
+			recordedTunnels[dp.Tunnel] = struct{}{}
+		}
+	}
 	for _, gatewayKey := range gatewayKeys {
 		var gateway gatewayv1.Gateway
 		if err := r.Get(ctx, gatewayKey, &gateway); err != nil {
@@ -1354,6 +1384,17 @@ func (r *AccessApplicationReconciler) audHandoffsPresent(ctx context.Context, ap
 				return false, nil
 			}
 			return false, fmt.Errorf("get Gateway %s for Access AUD handoff: %w", gatewayKey, err)
+		}
+		if len(recordedTunnels) > 0 {
+			tunnelName, _, supported := referencedTunnelName(&gateway)
+			if tunnelName == "" {
+				tunnelName = gateway.Name
+			}
+			if supported {
+				if _, active := recordedTunnels[tunnelName]; !active {
+					continue
+				}
+			}
 		}
 		var secret corev1.Secret
 		key := accessAUDSecretKey(r.operatorNamespace(), application, gatewayKey)
@@ -1541,7 +1582,7 @@ type accessRevocationLatch = gatewayapi.AccessRevocationLatch
 type accessRevocationClaim = gatewayapi.AccessRevocationClaim
 
 func (r *AccessApplicationReconciler) latchRevocation(ctx context.Context, application *v1alpha1.AccessApplication) error {
-	if application.Annotations[accessApplicationRevocationAnnotation] != "" {
+	if _, ok := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation]); ok {
 		return nil
 	}
 	if application.Status.Revocation != nil {
@@ -1623,9 +1664,9 @@ func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context
 	if raw == "" {
 		return false, "Access revocation is not latched", "", nil
 	}
-	var latch accessRevocationLatch
-	if err := json.Unmarshal([]byte(raw), &latch); err != nil {
-		return false, "", "", fmt.Errorf("decode Access revocation latch: %w", err)
+	latch, ok := gatewayapi.ParseAccessRevocationLatch(raw)
+	if !ok {
+		return false, "Access revocation latch is malformed or incomplete", "", nil
 	}
 	handoffs, err := r.listApplicationAUDSecrets(ctx, application)
 	if err != nil {
@@ -1919,12 +1960,9 @@ func (r *AccessApplicationReconciler) revokeApplicationTokensWithClient(
 
 func revocationTokensAlreadyRevoked(application *v1alpha1.AccessApplication) (bool, error) {
 	raw := application.Annotations[accessApplicationRevocationAnnotation]
-	if raw == "" {
+	latch, ok := gatewayapi.ParseAccessRevocationLatch(raw)
+	if !ok {
 		return false, nil
-	}
-	var latch accessRevocationLatch
-	if err := json.Unmarshal([]byte(raw), &latch); err != nil {
-		return false, fmt.Errorf("decode Access revocation latch: %w", err)
 	}
 	return application.UID != "" &&
 		application.Status.Revocation != nil &&
@@ -1940,9 +1978,9 @@ func (r *AccessApplicationReconciler) markRevocationTokensRevoked(ctx context.Co
 	if raw == "" {
 		return errors.New("cannot mark Access tokens revoked without a revocation latch")
 	}
-	var latch accessRevocationLatch
-	if err := json.Unmarshal([]byte(raw), &latch); err != nil {
-		return fmt.Errorf("decode Access revocation latch: %w", err)
+	latch, ok := gatewayapi.ParseAccessRevocationLatch(raw)
+	if !ok {
+		return errors.New("decode Access revocation latch: malformed or missing claims")
 	}
 	if !latch.TokensRevoked {
 		latch.TokensRevoked = true
@@ -1987,7 +2025,7 @@ func (r *AccessApplicationReconciler) markRevocationTokensRevoked(ctx context.Co
 }
 
 func (r *AccessApplicationReconciler) clearRevocationLatch(ctx context.Context, application *v1alpha1.AccessApplication) error {
-	if application.Annotations[accessApplicationRevocationAnnotation] != "" {
+	if _, exists := application.Annotations[accessApplicationRevocationAnnotation]; exists {
 		before := application.DeepCopy()
 		delete(application.Annotations, accessApplicationRevocationAnnotation)
 		if err := r.Patch(ctx, application, client.MergeFrom(before)); err != nil {
@@ -2018,7 +2056,7 @@ func (r *AccessApplicationReconciler) reconcileDelete(ctx context.Context, appli
 		}
 		application.Status = status
 	}
-	if application.Annotations[accessApplicationRevocationAnnotation] == "" {
+	if _, validLatch := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation]); !validLatch {
 		if err := r.latchRevocation(ctx, application); err != nil {
 			return r.finishDeleteError(ctx, application, err)
 		}
@@ -2112,12 +2150,13 @@ func (r *AccessApplicationReconciler) markRemoteAttempt(ctx context.Context, app
 func accessStatusHostnames(destinations []v1alpha1.AccessApplicationDestinationStatus) []string {
 	seen := make(map[string]struct{})
 	for _, destination := range destinations {
-		if destination.Type != v1alpha1.AccessApplicationDestinationPublic {
+		if destination.Type != v1alpha1.AccessApplicationDestinationPublic &&
+			destination.Type != v1alpha1.AccessApplicationDestinationPrivate {
 			continue
 		}
-		hostname := destination.URI
-		if index := strings.IndexByte(hostname, '/'); index >= 0 {
-			hostname = hostname[:index]
+		hostname := destination.Hostname
+		if hostname == "" && destination.URI != "" {
+			hostname, _, _ = strings.Cut(destination.URI, "/")
 		}
 		hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))
 		if hostname != "" {
@@ -2295,7 +2334,7 @@ func (r *AccessApplicationReconciler) desiredStatus(application *v1alpha1.Access
 		})
 	}
 	status.BypassApplications = slices.Clone(children)
-	if application.Annotations[accessApplicationRevocationAnnotation] == "" {
+	if _, ok := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation]); !ok {
 		status.Revocation = nil
 	}
 	acceptedStatus := metav1.ConditionFalse

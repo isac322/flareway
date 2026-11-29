@@ -555,6 +555,17 @@ type CloudflareAUDRevocationLatch struct {
 	// LatchedAt records when this revocation was latched.
 	// +kubebuilder:validation:Required
 	LatchedAt metav1.Time `json:"latchedAt"`
+
+	// BaselineVersion records the tunnel configVersion.applied observed when
+	// the revocation was latched. Public protection domains require a strictly
+	// newer settled version (Applied > BaselineVersion) and Desired == Applied
+	// before releasing; Private-only domains may settle at Applied >= BaselineVersion.
+	// +kubebuilder:validation:Minimum=0
+	BaselineVersion int64 `json:"baselineVersion,omitempty"`
+
+	// PrivateOnly records whether every hostname status observed for this
+	// application at latch time belonged to a Private listener.
+	PrivateOnly bool `json:"privateOnly,omitempty"`
 }
 
 // CloudflareTunnelStatus contains bounded remote observations and disjoint controller-owned fields.

@@ -23,6 +23,7 @@ All Flareway condition types on `CloudflareTunnel` are owned by one shared SSA f
 | `flareway-tunnel-status` | `Accepted`, `TunnelReady`, `ConfigApplied`, `DNSReady`, `PrivateListenerDegraded`, `Ready`, `CleanupBlocked`, `Conflict`, `DriftDetected` |
 | `flareway-tunnel` | Tunnel-owned data: remote identity, `dnsRecords`, `clients`, `addresses` |
 | `flareway-gateway` | `configVersion`, `hostnames`, `listeners` (Gateway mode only) |
+| `flareway-gateway-revocations` | `audRevocations`, `audRevocationSequence` (Gateway mode, managed and ownership-verified owner only) |
 
 Data applies omit `status.conditions`. `status.conditions` is a `+listType=map` list keyed by `type`, so an entry missing from an apply document stays untouched and unowned. The shared manager never places a non-Flareway condition type in its document, and external conditions keep their owners.
 

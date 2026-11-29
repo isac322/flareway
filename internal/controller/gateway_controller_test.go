@@ -1398,9 +1398,16 @@ var _ = ginkgo.Describe("AUD handoff identity", func() {
 				TLS: &gatewayv1.ListenerTLSConfig{CertificateRefs: []gatewayv1.SecretObjectReference{{Name: "listener-cert"}}},
 			}}},
 		}
-		tunnel := &v1alpha1.CloudflareTunnel{ObjectMeta: metav1.ObjectMeta{
-			Namespace: gateway.Namespace, Name: gateway.Name,
-		}}
+		tunnel := &v1alpha1.CloudflareTunnel{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: gateway.Namespace, Name: gateway.Name,
+			},
+			Status: v1alpha1.CloudflareTunnelStatus{
+				OwnershipVerified: true,
+				GatewayRef:        &corev1.LocalObjectReference{Name: gateway.Name},
+				GatewayUID:        gateway.UID,
+			},
+		}
 		kube := fakeclient.NewClientBuilder().
 			WithScheme(scheme).
 			WithStatusSubresource(&v1alpha1.CloudflareTunnel{}).
@@ -1549,7 +1556,10 @@ var _ = ginkgo.Describe("AUD handoff identity", func() {
 		tunnel := &v1alpha1.CloudflareTunnel{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "shared-gateway"},
 			Status: v1alpha1.CloudflareTunnelStatus{
-				ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Applied: 1},
+				OwnershipVerified: true,
+				GatewayRef:        &corev1.LocalObjectReference{Name: gateway.Name},
+				GatewayUID:        gateway.UID,
+				ConfigVersion:     v1alpha1.CloudflareTunnelConfigVersion{Desired: 1, Applied: 1},
 				Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{{
 					AccessApplication: client.ObjectKeyFromObject(&application).String(),
 					Guard:             v1alpha1.HostnameGuardForwarding,
@@ -1586,6 +1596,7 @@ var _ = ginkgo.Describe("AUD handoff identity", func() {
 		// release computed from the stale snapshot must not remove it.
 		stale := currentTunnel()
 		gomega.Expect(first.latchAUDRevocation(context.Background(), &secret)).To(gomega.Succeed())
+		stale.Status.ConfigVersion.Desired = 2
 		stale.Status.ConfigVersion.Applied = 2
 		stale.Status.Hostnames[0].Guard = v1alpha1.HostnameGuardBlocked
 		stale.Status.Hostnames[0].AppliedVersion = 2
@@ -1595,6 +1606,7 @@ var _ = ginkgo.Describe("AUD handoff identity", func() {
 		gomega.Expect(latches[0].Token).To(gomega.Equal(int64(2)))
 
 		fresh := currentTunnel()
+		fresh.Status.ConfigVersion.Desired = 2
 		fresh.Status.ConfigVersion.Applied = 2
 		fresh.Status.Hostnames[0].Guard = v1alpha1.HostnameGuardBlocked
 		fresh.Status.Hostnames[0].AppliedVersion = 2
@@ -1609,6 +1621,9 @@ var _ = ginkgo.Describe("AUD handoff identity", func() {
 		tunnel := &v1alpha1.CloudflareTunnel{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "gateway"},
 			Status: v1alpha1.CloudflareTunnelStatus{
+				OwnershipVerified:     true,
+				GatewayRef:            &corev1.LocalObjectReference{Name: gateway.Name},
+				GatewayUID:            gateway.UID,
 				AUDRevocationSequence: 2,
 				AUDRevocations: []v1alpha1.CloudflareAUDRevocationLatch{
 					{Application: "tenant/removed", ApplicationUID: "removed-uid", Token: 1, LatchedAt: metav1.Now()},

@@ -220,16 +220,16 @@ func retainAccessRevocationDomains(gateway *ir.Gateway, tunnel *v1alpha1.Cloudfl
 		}
 		listenerName := string(dataPlane.Listener)
 		if _, found := existingListeners[listenerName]; !found {
-			exposure := ir.ExposurePublic
-			for _, listener := range tunnel.Spec.Listeners {
-				if string(listener.Name) == listenerName && listener.Exposure == v1alpha1.ExposurePrivate {
-					exposure = ir.ExposurePrivate
-					break
-				}
-			}
+			exposure, binding := gatewayapi.TombstoneListenerInfo(tunnel, dataPlane.Listener)
 			retainedListeners[listenerName] = ir.Listener{
-				Name: listenerName, Hostname: tombstone.Hostnames[0], EnvoyPort: dataPlane.EnvoyPort,
-				Protocol: string(gatewayv1.HTTPProtocolType), Exposure: exposure,
+				Name:                listenerName,
+				Hostname:            tombstone.Hostnames[0],
+				Port:                dataPlane.EnvoyPort,
+				EnvoyPort:           dataPlane.EnvoyPort,
+				Protocol:            string(gatewayv1.HTTPProtocolType),
+				Exposure:            string(exposure),
+				Binding:             binding,
+				RevocationTombstone: true,
 			}
 		}
 		domains = append(domains, ir.ProtectionDomain{
@@ -996,6 +996,9 @@ func normalizeManagedDNSHostname(hostname string) (string, bool) {
 func publicDNSReady(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) bool {
 	ready := managedDNSReadiness(tunnel.Status.DNSRecords)
 	for _, listener := range gateway.Listeners {
+		if listener.RevocationTombstone {
+			continue
+		}
 		if listener.Exposure == ir.ExposurePublic && listener.Hostname != "" {
 			hostname, ok := normalizeManagedDNSHostname(listener.Hostname)
 			if !ok || !ready[hostname] {
@@ -1046,7 +1049,7 @@ func cloudflareListenerReadiness(gateway *ir.Gateway, tunnel *v1alpha1.Cloudflar
 	}
 	readyRecords := managedDNSReadiness(tunnel.Status.DNSRecords)
 	for _, listener := range gateway.Listeners {
-		if listener.Exposure != ir.ExposurePublic || listener.Hostname == "" {
+		if listener.RevocationTombstone || listener.Exposure != ir.ExposurePublic || listener.Hostname == "" {
 			continue
 		}
 		hostname, ok := normalizeManagedDNSHostname(listener.Hostname)
@@ -1553,6 +1556,13 @@ func (r *GatewayReconciler) mapTunnelToGateways(ctx context.Context, object clie
 		return nil
 	}
 	if name == "" {
+		return nil
+	}
+	return r.requestsForTunnel(ctx, namespace, name)
+}
+
+func (r *GatewayReconciler) requestsForTunnel(ctx context.Context, namespace, name string) []reconcile.Request {
+	if namespace == "" || name == "" {
 		return nil
 	}
 	var gateways gatewayv1.GatewayList

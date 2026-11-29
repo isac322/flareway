@@ -71,9 +71,10 @@ import (
 )
 
 const (
-	gatewayFieldManager           = "flareway-gateway"
-	programmedRequeue             = 2 * time.Second
-	gatewayReasonUnsupportedValue = "UnsupportedValue"
+	gatewayFieldManager              = "flareway-gateway"
+	gatewayAUDRevocationFieldManager = "flareway-gateway-revocations"
+	programmedRequeue                = 2 * time.Second
+	gatewayReasonUnsupportedValue    = "UnsupportedValue"
 
 	httpRouteParentGatewayIndex           = "flareway.httpRoute.parentGateway"
 	httpRouteBackendServiceIndex          = "flareway.httpRoute.backendService"
@@ -278,6 +279,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		compiled.Cloudflare = nil
 	}
 	retainAccessRevocationDomains(compiled, tunnel, inputs.AccessApplications)
+	if block == nil {
+		if err := r.pruneEndedAUDRevocationLatches(ctx, &gateway, compiled, tunnel); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	compiled, _, err = accessBlockFirstGateway(compiled, tunnel)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("prepare Access block-first transition: %w", err)
@@ -325,6 +331,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			compiled.Cloudflare = nil
 		}
 		retainAccessRevocationDomains(compiled, tunnel, inputs.AccessApplications)
+		if block == nil {
+			if err := r.pruneEndedAUDRevocationLatches(ctx, &gateway, compiled, tunnel); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		compiled, _, err = accessBlockFirstGateway(compiled, tunnel)
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("prepare Access block-first transition: %w", err)
@@ -2500,7 +2511,9 @@ func (r *GatewayReconciler) latchAUDRevocation(ctx context.Context, secret *core
 		return nil
 	}
 	applicationKey := client.ObjectKeyFromObject(application).String()
-	return r.updateAUDRevocations(ctx, client.ObjectKeyFromObject(tunnel), func(current *v1alpha1.CloudflareTunnel) {
+	return r.updateAUDRevocationsWithGuard(ctx, tunnel, gateway, func(current *v1alpha1.CloudflareTunnel) {
+		baselineVersion := current.Status.ConfigVersion.Applied
+		privateOnly := audApplicationPrivateOnly(current, applicationKey)
 		current.Status.AUDRevocationSequence++
 		token := current.Status.AUDRevocationSequence
 		for index := range current.Status.AUDRevocations {
@@ -2511,15 +2524,36 @@ func (r *GatewayReconciler) latchAUDRevocation(ctx context.Context, secret *core
 			entry.ApplicationUID = application.UID
 			entry.Token = token
 			entry.LatchedAt = metav1.NewTime(r.gatewayNow())
+			entry.BaselineVersion = baselineVersion
+			entry.PrivateOnly = privateOnly
 			return
 		}
 		current.Status.AUDRevocations = append(current.Status.AUDRevocations, v1alpha1.CloudflareAUDRevocationLatch{
-			Application:    applicationKey,
-			ApplicationUID: application.UID,
-			Token:          token,
-			LatchedAt:      metav1.NewTime(r.gatewayNow()),
+			Application:     applicationKey,
+			ApplicationUID:  application.UID,
+			Token:           token,
+			LatchedAt:       metav1.NewTime(r.gatewayNow()),
+			BaselineVersion: baselineVersion,
+			PrivateOnly:     privateOnly,
 		})
 	})
+}
+
+func audApplicationPrivateOnly(tunnel *v1alpha1.CloudflareTunnel, applicationKey string) bool {
+	if tunnel == nil {
+		return false
+	}
+	found := false
+	for _, hostname := range tunnel.Status.Hostnames {
+		if hostname.AccessApplication != applicationKey {
+			continue
+		}
+		found = true
+		if protectionDomainExposure(tunnel, hostname.ProtectionDomain) != v1alpha1.ExposurePrivate {
+			return false
+		}
+	}
+	return found
 }
 
 // gatewayTunnel resolves the CloudflareTunnel bound to gateway, returning nil
@@ -2543,17 +2577,210 @@ func (r *GatewayReconciler) gatewayTunnel(ctx context.Context, gateway *gatewayv
 }
 
 // updateAUDRevocations applies mutate to the persisted AUD revocation latches
-// of one CloudflareTunnel, retrying the whole read-modify-write on
-// resourceVersion conflicts so a latch is never silently lost (G3).
+// of one CloudflareTunnel via Gateway-owned SSA, enforcing ownership and mode
+// guards and retrying on resourceVersion conflicts so a latch is never silently
+// lost (G3).
 func (r *GatewayReconciler) updateAUDRevocations(ctx context.Context, key types.NamespacedName, mutate func(*v1alpha1.CloudflareTunnel)) error {
+	return r.updateAUDRevocationsChecked(ctx, key, nil, nil, nil, mutate)
+}
+
+func (r *GatewayReconciler) updateAUDRevocationsWithGuard(
+	ctx context.Context,
+	observed *v1alpha1.CloudflareTunnel,
+	gateway *gatewayv1.Gateway,
+	mutate func(*v1alpha1.CloudflareTunnel),
+) error {
+	if observed == nil {
+		return nil
+	}
+	return r.updateAUDRevocationsChecked(ctx, client.ObjectKeyFromObject(observed), observed, gateway, nil, mutate)
+}
+
+func (r *GatewayReconciler) updateAUDRevocationsChecked(
+	ctx context.Context,
+	key types.NamespacedName,
+	observed *v1alpha1.CloudflareTunnel,
+	gateway *gatewayv1.Gateway,
+	extraValidate func(*v1alpha1.CloudflareTunnel) error,
+	mutate func(*v1alpha1.CloudflareTunnel),
+) error {
+	reader := r.directReader()
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		var current v1alpha1.CloudflareTunnel
-		if err := r.Get(ctx, key, &current); err != nil {
+		var live v1alpha1.CloudflareTunnel
+		if err := reader.Get(ctx, key, &live); err != nil {
+			if apierrors.IsNotFound(err) && observed != nil {
+				return nil
+			}
 			return err
 		}
-		mutate(&current)
-		return r.Status().Update(ctx, &current)
+		if observed != nil && live.UID != observed.UID {
+			return nil
+		}
+		if !tunnelAllowsGatewayAUDRevocations(&live, gateway) {
+			return nil
+		}
+		if extraValidate != nil {
+			if err := extraValidate(&live); err != nil {
+				return err
+			}
+		}
+		desired := live.DeepCopy()
+		mutate(desired)
+		if reflect.DeepEqual(live.Status.AUDRevocations, desired.Status.AUDRevocations) &&
+			live.Status.AUDRevocationSequence == desired.Status.AUDRevocationSequence &&
+			audRevocationsOwnedByGatewayManager(&live) {
+			return nil
+		}
+		if err := r.dropForeignOwnedAUDRevocations(ctx, &live, desired.Status.AUDRevocations); err != nil {
+			return err
+		}
+		apply, err := audRevocationsApplyDocument(&live, desired.Status.AUDRevocations, desired.Status.AUDRevocationSequence)
+		if err != nil {
+			return err
+		}
+		return r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(apply), client.FieldOwner(gatewayAUDRevocationFieldManager), client.ForceOwnership)
 	})
+}
+
+var errAUDRevocationGuardAborted = errors.New("AUD revocation guard declined write")
+
+func tunnelAllowsGatewayAUDRevocations(live *v1alpha1.CloudflareTunnel, gateway *gatewayv1.Gateway) bool {
+	if live == nil ||
+		tunnelConfigurationMode(live) != v1alpha1.CloudflareTunnelConfigurationModeGateway ||
+		live.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly ||
+		!live.Status.OwnershipVerified ||
+		live.Status.GatewayRef == nil || live.Status.GatewayRef.Name == "" ||
+		live.Status.GatewayUID == "" {
+		return false
+	}
+	if gateway != nil {
+		if gateway.UID == "" ||
+			live.Status.GatewayRef.Name != gateway.Name ||
+			live.Status.GatewayUID != gateway.UID {
+			return false
+		}
+	}
+	return true
+}
+
+func audRevocationsOwnedByGatewayManager(live *v1alpha1.CloudflareTunnel) bool {
+	if len(live.ManagedFields) == 0 {
+		return true
+	}
+	for _, entry := range live.ManagedFields {
+		if entry.Manager == gatewayAUDRevocationFieldManager && entry.Operation == metav1.ManagedFieldsOperationApply {
+			return true
+		}
+	}
+	return false
+}
+
+// dropForeignOwnedAUDRevocations removes entries slated for deletion that carry
+// a non-gatewayAUDRevocationFieldManager owner in managedFields (for example
+// legacy Status().Update writes), because SSA cannot delete list items still
+// claimed by another manager.
+func (r *GatewayReconciler) dropForeignOwnedAUDRevocations(
+	ctx context.Context,
+	live *v1alpha1.CloudflareTunnel,
+	desired []v1alpha1.CloudflareAUDRevocationLatch,
+) error {
+	if len(live.ManagedFields) == 0 || len(live.Status.AUDRevocations) == 0 {
+		return nil
+	}
+	kept := make(map[string]struct{}, len(desired))
+	for _, item := range desired {
+		kept[item.Application] = struct{}{}
+	}
+	foreign := foreignOwnedAUDRevocationApps(live)
+	ops := make([]map[string]any, 0)
+	for i := len(live.Status.AUDRevocations) - 1; i >= 0; i-- {
+		app := live.Status.AUDRevocations[i].Application
+		if _, keep := kept[app]; keep {
+			continue
+		}
+		if _, hasForeign := foreign[app]; !hasForeign {
+			continue
+		}
+		if len(ops) == 0 {
+			ops = append(ops,
+				map[string]any{"op": "test", "path": "/metadata/uid", "value": string(live.UID)},
+				map[string]any{"op": "test", "path": "/metadata/resourceVersion", "value": live.ResourceVersion},
+			)
+		}
+		ops = append(ops,
+			map[string]any{"op": "test", "path": fmt.Sprintf("/status/audRevocations/%d/application", i), "value": app},
+			map[string]any{"op": "remove", "path": fmt.Sprintf("/status/audRevocations/%d", i)},
+		)
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+	patch, err := json.Marshal(ops)
+	if err != nil {
+		return fmt.Errorf("marshal foreign AUD revocation cleanup patch: %w", err)
+	}
+	if err := r.Status().Patch(ctx, live, client.RawPatch(types.JSONPatchType, patch)); err != nil {
+		return err
+	}
+	return r.directReader().Get(ctx, client.ObjectKeyFromObject(live), live)
+}
+
+func foreignOwnedAUDRevocationApps(live *v1alpha1.CloudflareTunnel) map[string]struct{} {
+	foreign := make(map[string]struct{})
+	const prefix = `k:{"application":"`
+	for _, entry := range live.ManagedFields {
+		if entry.Manager == gatewayAUDRevocationFieldManager || entry.FieldsV1 == nil {
+			continue
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(entry.FieldsV1.GetRawBytes(), &fields); err != nil {
+			continue
+		}
+		status, _ := fields["f:status"].(map[string]any)
+		revs, _ := status["f:audRevocations"].(map[string]any)
+		for key := range revs {
+			if !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			rest := key[len(prefix):]
+			if end := strings.IndexByte(rest, '"'); end >= 0 {
+				foreign[rest[:end]] = struct{}{}
+			}
+		}
+	}
+	return foreign
+}
+
+func audRevocationsApplyDocument(
+	live *v1alpha1.CloudflareTunnel,
+	revocations []v1alpha1.CloudflareAUDRevocationLatch,
+	sequence int64,
+) (*unstructured.Unstructured, error) {
+	items := make([]any, 0, len(revocations))
+	for i := range revocations {
+		entry, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&revocations[i])
+		if err != nil {
+			return nil, fmt.Errorf("convert CloudflareAUDRevocationLatch %s: %w", revocations[i].Application, err)
+		}
+		items = append(items, entry)
+	}
+	statusMap := map[string]any{
+		"audRevocations": items,
+	}
+	if sequence > 0 {
+		statusMap["audRevocationSequence"] = sequence
+	}
+	apply := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": v1alpha1.GroupVersion.String(),
+		"kind":       "CloudflareTunnel",
+		"metadata": map[string]any{
+			"name":      live.Name,
+			"namespace": live.Namespace,
+		},
+		"status": statusMap,
+	}}
+	apply.SetResourceVersion(live.ResourceVersion)
+	return apply, nil
 }
 
 func liveAUDSecretBinding(
@@ -2594,17 +2821,17 @@ func liveAUDSecretBinding(
 	return &gateway, &application, true
 }
 
-// applyAUDRevocationLatches enforces persisted AUD revocation latches on the
-// translated inputs, then releases latches whose blocked state converged and
-// prunes latches for applications no longer bound to this Gateway.
-func (r *GatewayReconciler) applyAUDRevocationLatches(
-	ctx context.Context,
-	gateway *gatewayv1.Gateway,
+// enforceAUDRevocationLatches applies persisted AUD revocation latches to
+// inputs in memory and returns the sets of latched application keys that have
+// converged (toRelease) or whose applications were removed/recreated (toPrune).
+// It performs zero Kubernetes writes so callers outside GatewayReconciler
+// (such as AccessApplicationReconciler) stay read-only on CloudflareTunnel.
+func enforceAUDRevocationLatches(
 	tunnel *v1alpha1.CloudflareTunnel,
 	inputs *gatewayapi.Inputs,
-) error {
-	if gateway == nil || tunnel == nil || inputs == nil {
-		return nil
+) (toRelease, toPrune map[string]int64) {
+	if tunnel == nil || inputs == nil {
+		return nil, nil
 	}
 	// Latches recorded after this snapshot was read carry a token above the
 	// ceiling and are never released or pruned by this pass.
@@ -2617,7 +2844,7 @@ func (r *GatewayReconciler) applyAUDRevocationLatches(
 
 	active := make(map[string]struct{}, len(inputs.AccessApplications))
 	activeUIDs := make(map[string]types.UID, len(inputs.AccessApplications))
-	toRelease := make(map[string]int64)
+	toRelease = make(map[string]int64)
 	for index := range inputs.AccessApplications {
 		application := &inputs.AccessApplications[index]
 		appKey := client.ObjectKeyFromObject(application).String()
@@ -2627,7 +2854,7 @@ func (r *GatewayReconciler) applyAUDRevocationLatches(
 		if !latched || latch.ApplicationUID != application.UID {
 			continue
 		}
-		if audRevocationApplied(tunnel, appKey) {
+		if audRevocationApplied(tunnel, appKey, latch) {
 			toRelease[appKey] = latch.Token
 			continue
 		}
@@ -2637,7 +2864,7 @@ func (r *GatewayReconciler) applyAUDRevocationLatches(
 		inputs.AUDSecrets[namespacedName] = handoff
 	}
 
-	toPrune := make(map[string]int64)
+	toPrune = make(map[string]int64)
 	for _, latch := range tunnel.Status.AUDRevocations {
 		if latch.Token > ceiling {
 			continue
@@ -2652,15 +2879,92 @@ func (r *GatewayReconciler) applyAUDRevocationLatches(
 			toPrune[latch.Application] = latch.Token
 		}
 	}
+	return toRelease, toPrune
+}
 
+// applyAUDRevocationLatches enforces persisted AUD revocation latches on the
+// translated inputs, then releases latches whose blocked state converged and
+// prunes latches for applications no longer bound to this Gateway.
+func (r *GatewayReconciler) applyAUDRevocationLatches(
+	ctx context.Context,
+	gateway *gatewayv1.Gateway,
+	tunnel *v1alpha1.CloudflareTunnel,
+	inputs *gatewayapi.Inputs,
+) error {
+	if gateway == nil || tunnel == nil || inputs == nil {
+		return nil
+	}
+	toRelease, toPrune := enforceAUDRevocationLatches(tunnel, inputs)
 	if len(toRelease) == 0 && len(toPrune) == 0 {
 		return nil
 	}
+	return r.removeAUDRevocationTokens(ctx, tunnel, gateway, toRelease, toPrune)
+}
 
+// pruneEndedAUDRevocationLatches removes latches for live applications whose
+// claims on this Gateway have ended (for example when one Gateway is removed
+// from a multi-Gateway AccessApplication) once the tunnel has settled at a
+// converged version without any remaining hostname entries for that application.
+func (r *GatewayReconciler) pruneEndedAUDRevocationLatches(
+	ctx context.Context,
+	gateway *gatewayv1.Gateway,
+	compiled *ir.Gateway,
+	tunnel *v1alpha1.CloudflareTunnel,
+) error {
+	if gateway == nil || compiled == nil || tunnel == nil || len(tunnel.Status.AUDRevocations) == 0 {
+		return nil
+	}
+	if tunnel.Status.ConfigVersion.Applied <= 0 ||
+		tunnel.Status.ConfigVersion.Desired != tunnel.Status.ConfigVersion.Applied {
+		return nil
+	}
+	claimedApps := make(map[string]struct{}, len(compiled.Domains))
+	for _, domain := range compiled.Domains {
+		if domain.AccessApplication != "" {
+			claimedApps[domain.AccessApplication] = struct{}{}
+		}
+	}
+	recordedApps := make(map[string]struct{}, len(tunnel.Status.Hostnames))
+	for _, status := range tunnel.Status.Hostnames {
+		if status.AccessApplication != "" {
+			recordedApps[status.AccessApplication] = struct{}{}
+		}
+	}
+	ceiling := tunnel.Status.AUDRevocationSequence
+	configApplied := conditionTrueForGeneration(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied, tunnel.Generation)
+	toPrune := make(map[string]int64)
+	for _, latch := range tunnel.Status.AUDRevocations {
+		if latch.Token > ceiling {
+			continue
+		}
+		if _, claimed := claimedApps[latch.Application]; claimed {
+			continue
+		}
+		if _, recorded := recordedApps[latch.Application]; recorded {
+			continue
+		}
+		converged := tunnel.Status.ConfigVersion.Applied > latch.BaselineVersion ||
+			(latch.PrivateOnly && tunnel.Status.ConfigVersion.Applied >= latch.BaselineVersion && configApplied)
+		if converged {
+			toPrune[latch.Application] = latch.Token
+		}
+	}
+	if len(toPrune) == 0 {
+		return nil
+	}
+	return r.removeAUDRevocationTokens(ctx, tunnel, gateway, nil, toPrune)
+}
+
+func (r *GatewayReconciler) removeAUDRevocationTokens(
+	ctx context.Context,
+	tunnel *v1alpha1.CloudflareTunnel,
+	gateway *gatewayv1.Gateway,
+	toRelease, toPrune map[string]int64,
+) error {
 	// CAS on the persisted token: a latch re-created after this snapshot was
 	// read carries a different token and is kept, so a concurrent revocation
 	// can never be released or pruned by a stale pass.
-	return r.updateAUDRevocations(ctx, client.ObjectKeyFromObject(tunnel), func(current *v1alpha1.CloudflareTunnel) {
+	return r.updateAUDRevocationsWithGuard(ctx, tunnel, gateway, func(current *v1alpha1.CloudflareTunnel) {
 		filtered := current.Status.AUDRevocations[:0]
 		for _, entry := range current.Status.AUDRevocations {
 			if token, release := toRelease[entry.Application]; release && entry.Token == token {
@@ -2676,33 +2980,54 @@ func (r *GatewayReconciler) applyAUDRevocationLatches(
 }
 
 // clearAUDRevocationsForGateway removes the persisted AUD revocation latches
-// of every CloudflareTunnel bound to a deleted Gateway. Tunnels bound to a
-// different Gateway keep their latches.
+// of every CloudflareTunnel UID-bound to a deleted Gateway. Tunnels bound to a
+// different Gateway or a live Gateway with matching GatewayUID keep their latches.
 func (r *GatewayReconciler) clearAUDRevocationsForGateway(ctx context.Context, key types.NamespacedName) error {
 	var tunnels v1alpha1.CloudflareTunnelList
 	if err := r.List(ctx, &tunnels, client.InNamespace(key.Namespace)); err != nil {
 		return fmt.Errorf("list CloudflareTunnels for AUD revocation cleanup: %w", err)
 	}
+	reader := r.directReader()
 	for index := range tunnels.Items {
 		tunnel := &tunnels.Items[index]
-		bound := tunnel.Name == key.Name
-		if tunnel.Status.GatewayRef != nil {
-			bound = tunnel.Status.GatewayRef.Name == key.Name
-		}
-		if !bound || len(tunnel.Status.AUDRevocations) == 0 {
+		if !tunnelAllowsGatewayAUDRevocations(tunnel, nil) ||
+			tunnel.Status.GatewayRef.Name != key.Name ||
+			len(tunnel.Status.AUDRevocations) == 0 {
 			continue
 		}
-		if err := r.updateAUDRevocations(ctx, client.ObjectKeyFromObject(tunnel), func(current *v1alpha1.CloudflareTunnel) {
+		expectedGatewayUID := tunnel.Status.GatewayUID
+		err := r.updateAUDRevocationsChecked(ctx, client.ObjectKeyFromObject(tunnel), tunnel, nil, func(live *v1alpha1.CloudflareTunnel) error {
+			if live.Status.GatewayRef == nil ||
+				live.Status.GatewayRef.Name != key.Name ||
+				live.Status.GatewayUID != expectedGatewayUID {
+				return errAUDRevocationGuardAborted
+			}
+			var liveGW gatewayv1.Gateway
+			if getErr := reader.Get(ctx, key, &liveGW); getErr == nil {
+				if liveGW.UID == live.Status.GatewayUID {
+					return errAUDRevocationGuardAborted
+				}
+			} else if !apierrors.IsNotFound(getErr) {
+				return fmt.Errorf("confirm Gateway %s deletion before AUD revocation cleanup: %w", key, getErr)
+			}
+			return nil
+		}, func(current *v1alpha1.CloudflareTunnel) {
 			current.Status.AUDRevocations = nil
-		}); err != nil {
+		})
+		if errors.Is(err, errAUDRevocationGuardAborted) {
+			continue
+		}
+		if err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func audRevocationApplied(tunnel *v1alpha1.CloudflareTunnel, application string) bool {
-	if tunnel == nil || tunnel.Status.ConfigVersion.Applied <= 0 {
+func audRevocationApplied(tunnel *v1alpha1.CloudflareTunnel, application string, latch v1alpha1.CloudflareAUDRevocationLatch) bool {
+	if tunnel == nil ||
+		tunnel.Status.ConfigVersion.Applied <= 0 ||
+		tunnel.Status.ConfigVersion.Desired != tunnel.Status.ConfigVersion.Applied {
 		return false
 	}
 	found := false
@@ -2713,6 +3038,11 @@ func audRevocationApplied(tunnel *v1alpha1.CloudflareTunnel, application string)
 		found = true
 		if hostname.Guard != v1alpha1.HostnameGuardBlocked ||
 			hostname.AppliedVersion != tunnel.Status.ConfigVersion.Applied {
+			return false
+		}
+		isPrivate := latch.PrivateOnly || protectionDomainExposure(tunnel, hostname.ProtectionDomain) == v1alpha1.ExposurePrivate
+		if hostname.AppliedVersion < latch.BaselineVersion ||
+			(!isPrivate && hostname.AppliedVersion == latch.BaselineVersion) {
 			return false
 		}
 	}
@@ -2756,6 +3086,17 @@ func (r *GatewayReconciler) mapAccessApplicationToGateways(ctx context.Context, 
 			continue
 		}
 		requests = append(requests, requestsFromKeys(httpRouteParentGatewayKeys(&route))...)
+	}
+	seenTunnels := make(map[string]struct{}, len(application.Status.DataPlanes))
+	for _, dp := range application.Status.DataPlanes {
+		if dp.Tunnel == "" {
+			continue
+		}
+		if _, seen := seenTunnels[dp.Tunnel]; seen {
+			continue
+		}
+		seenTunnels[dp.Tunnel] = struct{}{}
+		requests = append(requests, r.requestsForTunnel(ctx, application.Namespace, dp.Tunnel)...)
 	}
 	return deduplicateRequests(requests)
 }
@@ -2907,7 +3248,7 @@ func accessApplicationTargetKeys(application *v1alpha1.AccessApplication, target
 		}
 		kind := string(ref.Kind)
 		if kind == "" {
-			kind = targetKind
+			kind = "Gateway"
 		}
 		if group != gatewayv1.GroupName || kind != targetKind {
 			continue
