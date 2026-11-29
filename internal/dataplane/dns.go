@@ -37,8 +37,8 @@ func PrivateDNSConfigMapName(gw *ir.Gateway) string {
 // BuildPrivateDNSConfigMap renders pod-local DNS for private listener
 // hostnames. It returns nil when the Gateway has no private listener.
 func BuildPrivateDNSConfigMap(gw *ir.Gateway) *corev1.ConfigMap {
-	hostnames, podIP := privateDNSHostnames(gw)
-	if len(hostnames) == 0 {
+	hosts := privateDNSHosts(gw)
+	if len(hosts) == 0 {
 		return nil
 	}
 	return &corev1.ConfigMap{
@@ -50,13 +50,17 @@ func BuildPrivateDNSConfigMap(gw *ir.Gateway) *corev1.ConfigMap {
 			Annotations:     map[string]string{ManagedByLabelKey: managedByValue(gw)},
 			OwnerReferences: gatewayOwnerReferences(gw),
 		},
-		Data: map[string]string{"Corefile": renderPrivateCorefile(hostnames, podIP)},
+		Data: map[string]string{"Corefile": renderPrivateCorefile(hosts)},
 	}
 }
 
-func privateDNSHostnames(gw *ir.Gateway) ([]string, bool) {
-	seen := make(map[string]struct{})
-	podIP := false
+type privateDNSHost struct {
+	hostname string
+	podIP    bool
+}
+
+func privateDNSHosts(gw *ir.Gateway) []privateDNSHost {
+	byHostname := make(map[string]bool)
 	for _, listener := range gw.Listeners {
 		if listener.Exposure != ir.ExposurePrivate || listener.Hostname == "" {
 			continue
@@ -65,46 +69,97 @@ func privateDNSHostnames(gw *ir.Gateway) ([]string, bool) {
 		if hostname == "" {
 			continue
 		}
-		seen[hostname] = struct{}{}
-		podIP = podIP || listener.Binding == ir.ListenerBindingPodIP
+		isPodIP := listener.Binding == ir.ListenerBindingPodIP
+		if existingPodIP, exists := byHostname[hostname]; exists {
+			// Loopback (127.0.0.1) reaches both loopback-bound and 0.0.0.0-bound
+			// listeners, whereas PodIP cannot reach a 127.0.0.1-bound listener.
+			byHostname[hostname] = existingPodIP && isPodIP
+			continue
+		}
+		byHostname[hostname] = isPodIP
 	}
-	hostnames := make([]string, 0, len(seen))
-	for hostname := range seen {
-		hostnames = append(hostnames, hostname)
+	hosts := make([]privateDNSHost, 0, len(byHostname))
+	for hostname, podIP := range byHostname {
+		hosts = append(hosts, privateDNSHost{hostname: hostname, podIP: podIP})
 	}
-	slices.Sort(hostnames)
-	return hostnames, podIP
+	slices.SortFunc(hosts, func(a, b privateDNSHost) int {
+		return strings.Compare(a.hostname, b.hostname)
+	})
+	return hosts
 }
 
-func renderPrivateCorefile(hostnames []string, podIP bool) string {
-	answerAddress := "127.0.0.1"
+func dnsAnswerAddress(podIP bool) string {
 	if podIP {
-		answerAddress = "{$POD_IP}"
+		return "{$POD_IP}"
+	}
+	return "127.0.0.1"
+}
+
+func wildcardMatchesExact(wildcardSuffix, exactHostname string) bool {
+	suffix := "." + wildcardSuffix
+	if !strings.HasSuffix(exactHostname, suffix) {
+		return false
+	}
+	label := strings.TrimSuffix(exactHostname, suffix)
+	return label != "" && !strings.Contains(label, ".")
+}
+
+func exactOverlapsWildcardWithBinding(exactHostname string, wildcards []privateDNSHost, podIP bool) bool {
+	for _, wildcard := range wildcards {
+		if wildcard.podIP == podIP && wildcardMatchesExact(wildcard.hostname, exactHostname) {
+			return true
+		}
+	}
+	return false
+}
+
+func renderPrivateCorefile(hosts []privateDNSHost) string {
+	exact := make([]privateDNSHost, 0, len(hosts))
+	wildcards := make([]privateDNSHost, 0, len(hosts))
+	for _, host := range hosts {
+		if strings.HasPrefix(host.hostname, "*.") {
+			wildcards = append(wildcards, privateDNSHost{
+				hostname: strings.TrimPrefix(host.hostname, "*."),
+				podIP:    host.podIP,
+			})
+		} else {
+			exact = append(exact, host)
+		}
 	}
 
-	exact := make([]string, 0, len(hostnames))
-	wildcards := make([]string, 0, len(hostnames))
-	for _, hostname := range hostnames {
-		if strings.HasPrefix(hostname, "*.") {
-			wildcards = append(wildcards, strings.TrimPrefix(hostname, "*."))
-		} else {
-			exact = append(exact, hostname)
+	// Loopback (127.0.0.1) reaches both 127.0.0.1-bound and 0.0.0.0-bound
+	// sockets, whereas PodIP cannot reach a 127.0.0.1-bound wildcard listener.
+	for i := range exact {
+		if exact[i].podIP && exactOverlapsWildcardWithBinding(exact[i].hostname, wildcards, false) {
+			exact[i].podIP = false
 		}
 	}
 
 	var builder strings.Builder
 	builder.WriteString(".:53 {\n    bind 127.0.0.1\n")
-	for _, suffix := range wildcards {
-		pattern := "^[^.]+[.]" + strings.ReplaceAll(regexp.QuoteMeta(suffix), `\.`, "[.]") + "[.]?$"
+	// CoreDNS runs `template` before `hosts` regardless of Corefile order, so
+	// emit exact 127.0.0.1 overrides ahead of overlapping PodIP wildcards.
+	for _, host := range exact {
+		if host.podIP || !exactOverlapsWildcardWithBinding(host.hostname, wildcards, true) {
+			continue
+		}
+		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(host.hostname), `\.`, "[.]") + "[.]?$"
 		builder.WriteString("    template IN A {\n")
 		fmt.Fprintf(&builder, "        match %q\n", pattern)
-		fmt.Fprintf(&builder, "        answer \"{{ .Name }} 30 IN A %s\"\n", answerAddress)
+		builder.WriteString("        answer \"{{ .Name }} 30 IN A 127.0.0.1\"\n")
+		builder.WriteString("        fallthrough\n    }\n")
+	}
+	for _, wildcard := range wildcards {
+		pattern := "^[^.]+[.]" + strings.ReplaceAll(regexp.QuoteMeta(wildcard.hostname), `\.`, "[.]") + "[.]?$"
+		builder.WriteString("    template IN A {\n")
+		fmt.Fprintf(&builder, "        match %q\n", pattern)
+		fmt.Fprintf(&builder, "        answer \"{{ .Name }} 30 IN A %s\"\n", dnsAnswerAddress(wildcard.podIP))
 		builder.WriteString("        fallthrough\n    }\n")
 	}
 	if len(exact) > 0 {
 		builder.WriteString("    hosts {\n")
-		for _, hostname := range exact {
-			fmt.Fprintf(&builder, "        %s %s\n", answerAddress, hostname)
+		for _, host := range exact {
+			fmt.Fprintf(&builder, "        %s %s\n", dnsAnswerAddress(host.podIP), host.hostname)
 		}
 		builder.WriteString("        ttl 30\n        no_reverse\n        fallthrough\n    }\n")
 	}

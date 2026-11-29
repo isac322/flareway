@@ -112,7 +112,8 @@ type AccessApplicationCompilation struct {
 	// compilation.
 	HasResolvedTargets bool
 
-	claims []accessClaim
+	claims         []accessClaim
+	rejectedClaims []accessClaim
 }
 
 // AccessTargetLoss identifies the platform object whose loss permanently
@@ -315,6 +316,10 @@ func compileAccessApplicationAgainstIR(in Inputs, gateway *ir.Gateway, applicati
 			return accessFailure("Invalid", fmt.Sprintf("unsupported targetRef %s/%s", group, kind))
 		}
 	}
+	if failure := validatePrivateHTTPSAccessClaims(gateway, result.claims, scoped); failure != nil {
+		failure.rejectedClaims = slices.Clone(result.claims)
+		return *failure
+	}
 
 	declared := CompileDeclaredAccessDestinations(in, application)
 	if !declared.Accepted {
@@ -324,6 +329,7 @@ func compileAccessApplicationAgainstIR(in Inputs, gateway *ir.Gateway, applicati
 		if hasResolved {
 			declared.TargetLoss = AccessTargetLossNone
 		}
+		declared.rejectedClaims = slices.Clone(result.claims)
 		return declared
 	}
 	for _, destination := range declared.Destinations {
@@ -461,11 +467,11 @@ func CompileDeclaredAccessDestinations(in Inputs, application *v1alpha1.AccessAp
 	return result
 }
 
-func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses, now metav1.Time, holds *accessRevocationHolds, publicPorts *publicEnvoyPorts) {
+func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses, now metav1.Time, holds *accessRevocationHolds, publicPorts *publicEnvoyPorts) (map[types.NamespacedName]struct{}, map[string]map[types.NamespacedName]struct{}) {
 	statuses.AccessApplications = make(map[types.NamespacedName]AccessApplicationCompilation)
 	if gateway == nil || gateway.ConformanceMode || len(in.AccessApplications) == 0 {
 		markPublicDomainsForHeaderStripping(gateway)
-		return
+		return nil, nil
 	}
 
 	applications := slices.Clone(in.AccessApplications)
@@ -476,16 +482,23 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 		return strings.Compare(left.Namespace+"/"+left.Name, right.Namespace+"/"+right.Name)
 	})
 	acceptedClaims := make(map[string][]accessClaim)
+	var rejectedClaims []accessClaim
 	for index := range applications {
 		application := &applications[index]
 		key := types.NamespacedName{Namespace: application.Namespace, Name: application.Name}
 		compiled := compileAccessApplicationAgainstIR(in, gateway, application)
+		rejectedClaims = append(rejectedClaims, compiled.rejectedClaims...)
 		if compiled.NoTargetsResolved && targetAttachmentRejected(in, gateway, statuses, application) {
 			compiled.NoTargetsResolved = false
 		}
 		if compiled.Accepted {
+			priorClaims := compiled.claims
 			for _, claim := range compiled.claims {
 				for _, existing := range acceptedClaims[claim.hostname] {
+					if existing.listener == claim.listener && isPrivateHTTPSListener(gateway, claim.listener) {
+						compiled = rejectedAccessCompilation(compiled, "Conflicted", fmt.Sprintf("Private HTTPS listener %q does not support multiple AccessApplications on hostname %s", claim.listener, claim.hostname))
+						break
+					}
 					if existing.specificity == claim.specificity && accessRegionsOverlap(existing.region, claim.region) {
 						compiled = rejectedAccessCompilation(compiled, "Conflicted", fmt.Sprintf("another equally specific AccessApplication already protects an overlapping path on %s", claim.hostname))
 						break
@@ -494,6 +507,9 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 				if !compiled.Accepted {
 					break
 				}
+			}
+			if !compiled.Accepted {
+				rejectedClaims = append(rejectedClaims, priorClaims...)
 			}
 		}
 		if compiled.Accepted {
@@ -514,17 +530,24 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 	}
 	dropped := make(map[types.NamespacedName][]string)
 	remaining := make(map[types.NamespacedName]int)
+	droppedOnListener := make(map[string]map[types.NamespacedName]struct{})
+	remainingByListener := make(map[string]map[types.NamespacedName]int)
 	for _, domain := range original {
+		if remainingByListener[domain.ListenerName] == nil {
+			remainingByListener[domain.ListenerName] = make(map[types.NamespacedName]int)
+		}
 		for _, virtualHost := range domain.VirtualHosts {
 			for _, route := range virtualHost.Routes {
-				remaining[types.NamespacedName{Namespace: route.Source.Namespace, Name: route.Source.Name}]++
+				key := types.NamespacedName{Namespace: route.Source.Namespace, Name: route.Source.Name}
+				remaining[key]++
+				remainingByListener[domain.ListenerName][key]++
 			}
 		}
 	}
 
 	for _, domain := range original {
 		for _, virtualHost := range domain.VirtualHosts {
-			partitionAccessVirtualHost(in, gateway, statuses, domain, virtualHost, publicPorts, dropped, remaining)
+			partitionAccessVirtualHost(in, gateway, statuses, domain, virtualHost, publicPorts, rejectedClaims, dropped, remaining, droppedOnListener, remainingByListener)
 		}
 	}
 	disambiguateDerivedDomainNames(gateway, statuses)
@@ -535,6 +558,25 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 		sortAccessCompilation(&compiled)
 		statuses.AccessApplications[key] = compiled
 	}
+
+	droppedAll := make(map[types.NamespacedName]struct{})
+	for key := range dropped {
+		if remaining[key] <= 0 {
+			droppedAll[key] = struct{}{}
+		}
+	}
+	droppedListenerRoutes := make(map[string]map[types.NamespacedName]struct{})
+	for listenerName, keys := range droppedOnListener {
+		for key := range keys {
+			if remainingByListener[listenerName][key] <= 0 {
+				if droppedListenerRoutes[listenerName] == nil {
+					droppedListenerRoutes[listenerName] = make(map[types.NamespacedName]struct{})
+				}
+				droppedListenerRoutes[listenerName][key] = struct{}{}
+			}
+		}
+	}
+	return droppedAll, droppedListenerRoutes
 }
 
 // disambiguateDerivedDomainNames keeps protection domain names unique across
@@ -580,9 +622,21 @@ func disambiguateDerivedDomainNames(gateway *ir.Gateway, statuses *Statuses) {
 	}
 }
 
-func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Statuses, base ir.ProtectionDomain, host ir.VirtualHost, publicPorts *publicEnvoyPorts, dropped map[types.NamespacedName][]string, remaining map[types.NamespacedName]int) {
+func partitionAccessVirtualHost(
+	in Inputs,
+	gateway *ir.Gateway,
+	statuses *Statuses,
+	base ir.ProtectionDomain,
+	host ir.VirtualHost,
+	publicPorts *publicEnvoyPorts,
+	rejectedClaims []accessClaim,
+	dropped map[types.NamespacedName][]string,
+	remaining map[types.NamespacedName]int,
+	droppedOnListener map[string]map[types.NamespacedName]struct{},
+	remainingByListener map[string]map[types.NamespacedName]int,
+) {
 	claimed := make(map[string][]ir.Route)
-	public := make([]ir.Route, 0, len(host.Routes))
+	unclaimed := make([]ir.Route, 0, len(host.Routes))
 	wholeHost := make(map[string]bool)
 	regions := make(map[string][]accessRegion)
 	for _, route := range host.Routes {
@@ -604,7 +658,7 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 			}
 		}
 		if len(selectedByOwner) == 0 {
-			public = append(public, route)
+			unclaimed = append(unclaimed, route)
 			continue
 		}
 		consumingSpecificity := -1
@@ -637,10 +691,77 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 		}
 	}
 
-	if len(claimed) == 0 && len(wholeHost) == 0 {
+	listener := listenerByName(gateway.Listeners, base.ListenerName)
+	isPrivate := listener != nil && listener.Exposure == ir.ExposurePrivate
+	isWildcardListener := listener == nil || listener.Hostname == "" || isWildcardHostname(listener.Hostname)
+
+	// Partition unclaimed routes against claims from rejected AccessApplications
+	// so targeted paths/hosts fail closed (G3) while unrelated routes stay served.
+	public := make([]ir.Route, 0, len(unclaimed))
+	var rejectedRoutes []ir.Route
+	var rejectedRegions []accessRegion
+	rejectedWholeHost := false
+	normalizedHost := strings.ToLower(strings.TrimSuffix(host.Hostname, "."))
+	if isPrivate && isPrivateHTTPSListener(gateway, base.ListenerName) && len(claimed) == 0 && len(wholeHost) == 0 {
+		for _, claim := range rejectedClaims {
+			if claim.listener == base.ListenerName && claim.hostname == normalizedHost {
+				rejectedWholeHost = true
+				break
+			}
+		}
+	} else {
+		for _, route := range unclaimed {
+			denied, wholeHostClaim, regionsForRoute := partitionRejectedRoute(route, base.ListenerName, normalizedHost, rejectedClaims)
+			for _, region := range regionsForRoute {
+				rejectedRegions = appendUniqueAccessRegion(rejectedRegions, region)
+			}
+			if wholeHostClaim {
+				rejectedWholeHost = true
+			}
+			if denied {
+				rejectedRoutes = append(rejectedRoutes, route)
+			} else {
+				public = append(public, route)
+			}
+		}
+		if len(host.Routes) == 0 && len(claimed) == 0 && len(wholeHost) == 0 {
+			for _, claim := range rejectedClaims {
+				if claim.listener == base.ListenerName && claim.hostname == normalizedHost && claim.wholeHost {
+					rejectedWholeHost = true
+					rejectedRegions = appendUniqueAccessRegion(rejectedRegions, claim.region)
+				}
+			}
+		}
+	}
+
+	if len(claimed) == 0 && len(wholeHost) == 0 && len(rejectedRoutes) == 0 && !rejectedWholeHost && len(rejectedRegions) == 0 {
 		base.StripAccessHeaders = base.Guard == ir.GuardUnprotected
+		if base.StripAccessHeaders {
+			routes := slices.Clone(host.Routes)
+			for i := range routes {
+				routes[i] = sanitizeUnprotectedRoute(routes[i])
+			}
+			host.Routes = routes
+		}
 		base.VirtualHosts = []ir.VirtualHost{host}
 		gateway.Domains = append(gateway.Domains, base)
+		return
+	}
+
+	if isPrivate && isPrivateHTTPSListener(gateway, base.ListenerName) && rejectedWholeHost && len(claimed) == 0 && len(wholeHost) == 0 {
+		// Fail closed (G3): never fall back to GuardUnprotected when an
+		// unsupported per-path or conflicting AccessApplication targeted this host.
+		blockedDomain := base
+		blockedDomain.Name = base.Name + "-blocked-" + accessHostSuffix("blocked", host.Hostname)
+		blockedDomain.EnvoyPort = listener.Port
+		blockedDomain.Protected = true
+		blockedDomain.Access = nil
+		blockedDomain.AccessApplication = ""
+		blockedDomain.Guard = ir.GuardBlocked
+		blockedDomain.BlockReason = ir.BlockReasonAccessNotReady
+		blockedDomain.StripAccessHeaders = false
+		blockedDomain.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-blocked", Hostname: host.Hostname}}
+		gateway.Domains = append(gateway.Domains, blockedDomain)
 		return
 	}
 
@@ -650,8 +771,12 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 			protectedRegions[owner] = appendUniqueAccessRegion(protectedRegions[owner], region)
 		}
 	}
+	exposure := v1alpha1.ExposurePublic
+	if isPrivate {
+		exposure = v1alpha1.ExposurePrivate
+	}
 	publicAllowed := authz.Evaluate(in.CloudflareAccount, namespaceByName(in.Namespaces, gateway.Key.Namespace), authz.Request{
-		Hostname: host.Hostname, Exposure: v1alpha1.ExposurePublic, Unprotected: true,
+		Hostname: host.Hostname, Exposure: exposure, Unprotected: true,
 	}).Allowed
 	keptPublic := make([]ir.Route, 0, len(public))
 	publicIngress := make([]ir.PathMatch, 0, len(public))
@@ -664,6 +789,13 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 		case !publicAllowed:
 			message = "public carve-out requires unprotected grant for " + host.Hostname
 		default:
+			rejectedOverlap := false
+			for _, p := range rejectedRegions {
+				if accessRegionContains(p, q) || (accessRegionsOverlap(p, q) && !accessRegionContains(q, p)) {
+					rejectedOverlap = true
+					break
+				}
+			}
 			containers := make([]string, 0)
 			overlaps := false
 			bestSpecificity := -1
@@ -686,7 +818,7 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 				}
 			}
 			containers = uniqueStrings(containers)
-			if overlaps && len(containers) != 1 {
+			if rejectedOverlap || (overlaps && len(containers) != 1) {
 				message = "split hostname: use separate hostnames"
 			} else if len(containers) == 1 {
 				key := parseNamespacedName(containers[0])
@@ -699,15 +831,34 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 			key := types.NamespacedName{Namespace: route.Source.Namespace, Name: route.Source.Name}
 			dropped[key] = append(dropped[key], routeRuleLabel(route)+" "+message)
 			remaining[key]--
+			if droppedOnListener != nil {
+				if droppedOnListener[base.ListenerName] == nil {
+					droppedOnListener[base.ListenerName] = make(map[types.NamespacedName]struct{})
+				}
+				droppedOnListener[base.ListenerName][key] = struct{}{}
+			}
+			if remainingByListener != nil && remainingByListener[base.ListenerName] != nil {
+				remainingByListener[base.ListenerName][key]--
+			}
 			continue
 		}
 		keptPublic = append(keptPublic, sanitizeUnprotectedRoute(route))
 		publicIngress = append(publicIngress, accessRegionsToMatches([]accessRegion{q})...)
 	}
 
+	publicDomainIdx := -1
 	if len(keptPublic) > 0 {
 		publicDomain := base
 		publicDomain.Name = base.Name + "-public"
+		switch {
+		case isPrivate:
+			publicDomain.EnvoyPort = listener.Port
+		case isWildcardListener:
+			publicDomain.Name += "-" + accessHostSuffix("public", host.Hostname)
+			publicDomain.EnvoyPort = publicPorts.takeDomain(base.ListenerName, publicDomain.Name)
+		default:
+			publicDomain.EnvoyPort = base.EnvoyPort
+		}
 		publicDomain.Protected = false
 		publicDomain.Access = nil
 		publicDomain.AccessApplication = ""
@@ -715,16 +866,49 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 		publicDomain.StripAccessHeaders = true
 		publicDomain.IngressPaths = publicIngress
 		publicDomain.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-public", Hostname: host.Hostname, Routes: keptPublic}}
+		publicDomainIdx = len(gateway.Domains)
 		gateway.Domains = append(gateway.Domains, publicDomain)
-	} else if !publicAllowed && !accessRegionsCoverWholeHost(protectedRegions) {
+	} else if !publicAllowed && !accessRegionsCoverWholeHost(protectedRegions) && len(rejectedRoutes) == 0 && !rejectedWholeHost && len(rejectedRegions) == 0 {
 		blocked := base
 		blocked.Name = base.Name + "-blocked"
+		switch {
+		case isPrivate:
+			blocked.EnvoyPort = listener.Port
+		case isWildcardListener:
+			blocked.Name += "-" + accessHostSuffix("blocked", host.Hostname)
+			blocked.EnvoyPort = publicPorts.takeDomain(base.ListenerName, blocked.Name)
+		default:
+			blocked.EnvoyPort = base.EnvoyPort
+		}
 		blocked.Protected = false
 		blocked.Access = nil
 		blocked.Guard = ir.GuardBlocked
 		blocked.StripAccessHeaders = true
 		blocked.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-blocked", Hostname: host.Hostname}}
 		gateway.Domains = append(gateway.Domains, blocked)
+	}
+	if len(rejectedRoutes) > 0 || rejectedWholeHost || len(rejectedRegions) > 0 {
+		blockedRejected := base
+		blockedRejected.Name = base.Name + "-blocked-" + accessHostSuffix("rejected", host.Hostname)
+		if isPrivate {
+			blockedRejected.EnvoyPort = listener.Port
+		} else {
+			blockedRejected.EnvoyPort = publicPorts.takeDomain(base.ListenerName, blockedRejected.Name)
+		}
+		blockedRejected.Protected = true
+		blockedRejected.Access = nil
+		blockedRejected.AccessApplication = ""
+		blockedRejected.Guard = ir.GuardBlocked
+		blockedRejected.BlockReason = ir.BlockReasonAccessNotReady
+		blockedRejected.StripAccessHeaders = false
+		blockedRejected.IngressPaths = accessRegionsToMatches(rejectedRegions)
+		blockedRejected.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-rejected", Hostname: host.Hostname, Routes: rejectedRoutes}}
+		gateway.Domains = append(gateway.Domains, blockedRejected)
+	}
+
+	var blockedMatches []ir.PathMatch
+	if len(rejectedRegions) > 0 {
+		blockedMatches = append(blockedMatches, accessRegionsToMatches(rejectedRegions)...)
 	}
 
 	owners := make([]string, 0, len(regions))
@@ -740,7 +924,7 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 		}
 		protected := base
 		protected.Name = base.Name + "-access-" + strings.ReplaceAll(owner, "/", "-")
-		if listener := listenerByName(gateway.Listeners, base.ListenerName); listener != nil && listener.Exposure == ir.ExposurePrivate {
+		if isPrivate {
 			// Private hosts share the listener port and its SNI filter chain,
 			// so every host an application claims stays in one route table.
 			protected.EnvoyPort = listener.Port
@@ -788,6 +972,9 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 				protected.BlockReason = ir.BlockReasonAccessNotReady
 			}
 		}
+		if protected.Guard == ir.GuardBlocked {
+			blockedMatches = append(blockedMatches, protected.IngressPaths...)
+		}
 		gateway.Domains = append(gateway.Domains, protected)
 		compilation.DataPlanes = append(compilation.DataPlanes, AccessDataPlane{
 			Tunnel: func() string {
@@ -800,6 +987,104 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 		})
 		statuses.AccessApplications[key] = compilation
 	}
+
+	if publicDomainIdx >= 0 && len(blockedMatches) > 0 {
+		injectAccessDeniedRoutes(&gateway.Domains[publicDomainIdx], blockedMatches)
+	}
+}
+
+// partitionRejectedRoute evaluates route against claims from rejected
+// AccessApplications on (listener, normalizedHost). Routes contained in a
+// claim (or matching a whole-host / unanalyzable claim) are removed from
+// public forwarding (`denied = true`). Broader routes (such as "/") that
+// overlap a narrower scoped claim without being contained stay publicly served,
+// while returning claim.region so cloudflared and Envoy still return 403 for
+// the claimed subpath.
+func partitionRejectedRoute(route ir.Route, listener, normalizedHost string, rejectedClaims []accessClaim) (denied, wholeHost bool, regions []accessRegion) {
+	routeRegion, routeErr := accessRegionForRoute(route)
+	for _, claim := range rejectedClaims {
+		if claim.listener != listener || claim.hostname != normalizedHost {
+			continue
+		}
+		if claim.wholeHost {
+			denied = true
+			wholeHost = true
+			regions = appendUniqueAccessRegion(regions, claim.region)
+			continue
+		}
+		if claim.routeName != route.Name {
+			continue
+		}
+		if routeErr != nil || accessRegionContains(claim.region, routeRegion) {
+			denied = true
+			regions = appendUniqueAccessRegion(regions, claim.region)
+			continue
+		}
+		if accessRegionsOverlap(routeRegion, claim.region) {
+			regions = appendUniqueAccessRegion(regions, claim.region)
+		}
+	}
+	return denied, wholeHost, regions
+}
+
+// injectAccessDeniedRoutes mirrors path-scoped blocked/pending-AUD Access
+// paths into a host's public Envoy VirtualHost so Envoy path normalization
+// cannot bypass cloudflared's un-normalized ingress regexes into a broader
+// public route.
+func injectAccessDeniedRoutes(publicDomain *ir.ProtectionDomain, blockedMatches []ir.PathMatch) {
+	if publicDomain == nil || len(publicDomain.VirtualHosts) == 0 || len(blockedMatches) == 0 {
+		return
+	}
+	seen := make(map[ir.PathMatch]struct{}, len(blockedMatches))
+	denied := make([]ir.Route, 0, len(blockedMatches))
+	for _, match := range blockedMatches {
+		if _, exists := seen[match]; exists {
+			continue
+		}
+		seen[match] = struct{}{}
+		denied = append(denied, ir.Route{
+			Name:         fmt.Sprintf("%s-access-denied-%d", publicDomain.Name, len(denied)),
+			Match:        match,
+			AccessDenied: true,
+		})
+	}
+	slices.SortStableFunc(denied, func(a, b ir.Route) int {
+		aLen, aRank := a.Match.Specificity()
+		bLen, bRank := b.Match.Specificity()
+		if aLen != bLen {
+			return bLen - aLen
+		}
+		return bRank - aRank
+	})
+	// Preserve existing Gateway API route precedence (hostname > path > header/method/timestamp)
+	// while inserting each denied route immediately ahead of the first existing route
+	// that overlaps its claimed path and is no more specific than it.
+	existing := publicDomain.VirtualHosts[0].Routes
+	before := make([][]ir.Route, len(existing)+1)
+	for _, d := range denied {
+		dLen, dRank := d.Match.Specificity()
+		dReg, dErr := accessRegionForRoute(d)
+		slot := len(existing)
+		for i, route := range existing {
+			rReg, rErr := accessRegionForRoute(route)
+			if dErr == nil && rErr == nil && !accessRegionsOverlap(dReg, rReg) {
+				continue
+			}
+			rLen, rRank := route.Match.Specificity()
+			if dLen > rLen || (dLen == rLen && dRank >= rRank) {
+				slot = i
+				break
+			}
+		}
+		before[slot] = append(before[slot], d)
+	}
+	merged := make([]ir.Route, 0, len(existing)+len(denied))
+	for i, route := range existing {
+		merged = append(merged, before[i]...)
+		merged = append(merged, route)
+	}
+	merged = append(merged, before[len(existing)]...)
+	publicDomain.VirtualHosts[0].Routes = merged
 }
 
 // accessHostSuffix distinguishes one application's per-host protection
@@ -808,6 +1093,71 @@ func partitionAccessVirtualHost(in Inputs, gateway *ir.Gateway, statuses *Status
 func accessHostSuffix(owner, hostname string) string {
 	sum := sha256.Sum256([]byte(owner + "\x00" + strings.ToLower(hostname)))
 	return hex.EncodeToString(sum[:4])
+}
+
+func isPrivateHTTPSListener(gateway *ir.Gateway, listenerName string) bool {
+	if gateway == nil {
+		return false
+	}
+	listener := listenerByName(gateway.Listeners, listenerName)
+	return listener != nil && listener.Exposure == ir.ExposurePrivate && listener.Protocol == "HTTPS"
+}
+
+type privateHostKey struct {
+	listener string
+	hostname string
+}
+
+// validatePrivateHTTPSAccessClaims enforces Decision D1 (Option A): on a
+// Private HTTPS listener, every host on the listener shares one TLS filter
+// chain, so a single hostname cannot split into per-path Access or multiple
+// guards. Whole-host claims on distinct hostnames remain permitted.
+func validatePrivateHTTPSAccessClaims(gateway *ir.Gateway, claims []accessClaim, scoped bool) *AccessApplicationCompilation {
+	if gateway == nil || len(claims) == 0 {
+		return nil
+	}
+	totalRoutes := make(map[privateHostKey]int)
+	for _, domain := range gateway.Domains {
+		if !isPrivateHTTPSListener(gateway, domain.ListenerName) {
+			continue
+		}
+		for _, virtualHost := range domain.VirtualHosts {
+			host := strings.ToLower(strings.TrimSuffix(virtualHost.Hostname, "."))
+			if host == "" || isWildcardHostname(host) {
+				continue
+			}
+			totalRoutes[privateHostKey{listener: domain.ListenerName, hostname: host}] += len(virtualHost.Routes)
+		}
+	}
+
+	wholeHostCovered := make(map[privateHostKey]bool)
+	claimedRoutes := make(map[privateHostKey]map[string]struct{})
+	for _, claim := range claims {
+		if !isPrivateHTTPSListener(gateway, claim.listener) {
+			continue
+		}
+		if scoped {
+			failure := accessFailure("Invalid", fmt.Sprintf("Private HTTPS listener %q does not support per-path Access (pathScope) on hostname %s; use separate hostnames", claim.listener, claim.hostname))
+			return &failure
+		}
+		key := privateHostKey{listener: claim.listener, hostname: claim.hostname}
+		if claim.wholeHost || (claim.region.kind == accessRegionPrefix && claim.region.path == "/") {
+			wholeHostCovered[key] = true
+		}
+		if claimedRoutes[key] == nil {
+			claimedRoutes[key] = make(map[string]struct{})
+		}
+		if claim.routeName != "" {
+			claimedRoutes[key][claim.routeName] = struct{}{}
+		}
+	}
+	for key, routes := range claimedRoutes {
+		if !wholeHostCovered[key] || len(routes) < totalRoutes[key] {
+			failure := accessFailure("Invalid", fmt.Sprintf("Private HTTPS listener %q does not support per-path Access on hostname %s; use separate hostnames", key.listener, key.hostname))
+			return &failure
+		}
+	}
+	return nil
 }
 
 func accessApplicationReady(in Inputs, applicationKey types.NamespacedName) bool {

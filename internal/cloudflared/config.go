@@ -79,6 +79,8 @@ type domainRule struct {
 	order    int
 	hostname string
 	path     string
+	pathLen  int
+	pathRank int
 	service  string
 	origin   *originRequest
 }

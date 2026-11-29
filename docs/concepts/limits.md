@@ -55,12 +55,13 @@ A public listener is served by Cloudflare's edge, so it follows the edge's rules
 
 A private listener is reached over WARP, and Envoy terminates TLS:
 
-- Only `HTTPS`, on any port. Envoy listens on the listener's declared port, because Cloudflare forwards the original destination port.
+- Only `HTTPS`, on any port except the pod-internal reserved ports (`53`, `2000`, `18000`, `19000`, `19001`), which report `Accepted=False` with reason `PortUnavailable`. Envoy listens on the listener's declared port, because Cloudflare forwards the original destination port.
 - Exactly one `certificateRefs` entry, naming a Secret you supply. Flareway does not issue certificates; use cert-manager or an internal CA.
 - The account and devices need WARP setup: `DeviceSettings` with `gatewayProxyEnabled` and `gatewayUdpProxyEnabled` set to `true`, a `HostnameRoute` or `NetworkRoute` to the tunnel, a device profile that includes the private hostname ranges when it uses Include mode, no overlap between a hostname route and a fallback DNS suffix, and a compatible WARP client and Cloudflare plan.
 - Origin JWT verification on a private hostname requires Cloudflare Gateway TLS decryption, confirmed with `AccessApplication.spec.originJWT.assumeGatewayTLSDecryption: true`.
+- Per-path Access (`pathScope` or partial-host rule splits) and multiple `AccessApplication`s on the same hostname are not supported on Private HTTPS listeners (`Accepted=False` with reason `Invalid` or `Conflicted`); use separate hostnames instead.
 
-Not verified live: a CoreDNS sidecar answers private hostnames with `127.0.0.1` so that WARP traffic passes through Envoy. That behavior is measured locally, but no live Cloudflare edge and WARP run has confirmed that the edge accepts a `127.0.0.1` answer for a private hostname.
+Not verified live: a CoreDNS sidecar answers each private listener hostname with `127.0.0.1` (or the Pod IP for listeners recorded with `PodIPFallback`) so that WARP traffic passes through Envoy. That behavior is measured locally, but no live Cloudflare edge and WARP run has confirmed that the edge accepts a `127.0.0.1` answer for a private hostname.
 
 [Reach private Services over Cloudflare WARP](../get-started/private-services-over-warp.md) walks through the setup.
 

@@ -718,3 +718,220 @@ func testGateway() *ir.Gateway {
 		},
 	}
 }
+
+func TestCompileBlockedPathScopedRuleEvaluatesBeforePublicForwarding(t *testing.T) {
+	gateway := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "account-id"},
+		Listeners:  []ir.Listener{{Name: "public", Exposure: ir.ExposurePublic}},
+		Domains: []ir.ProtectionDomain{
+			{
+				Name: "public", ListenerName: "public", EnvoyPort: 18080, Guard: ir.GuardUnprotected,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "pub.example.com", Routes: []ir.Route{{Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"}}}}},
+			},
+			{
+				Name: "blocked", ListenerName: "public", EnvoyPort: 18081, Protected: true, Guard: ir.GuardBlocked,
+				IngressPaths: []ir.PathMatch{
+					{Type: ir.PathMatchPathPrefix, Value: "/admin"},
+					{Type: ir.PathMatchPathPrefix, Value: "/admin/secrets"},
+				},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "pub.example.com"}},
+			},
+		},
+	}
+
+	config := compileConfig(gateway)
+	if len(config.Ingress) != 4 {
+		t.Fatalf("ingress = %#v, want 4 rules", config.Ingress)
+	}
+	if config.Ingress[0].Path != "^/admin/secrets(/|$)" || config.Ingress[0].Service != "http_status:403" {
+		t.Fatalf("ingress[0] = %#v, want ^/admin/secrets(/|$) -> http_status:403", config.Ingress[0])
+	}
+	if config.Ingress[1].Path != "^/admin(/|$)" || config.Ingress[1].Service != "http_status:403" {
+		t.Fatalf("ingress[1] = %#v, want ^/admin(/|$) -> http_status:403", config.Ingress[1])
+	}
+	if config.Ingress[2].Path != "" || config.Ingress[2].Service != "http://127.0.0.1:18080" {
+		t.Fatalf("ingress[2] = %#v, want catch-all / -> http://127.0.0.1:18080", config.Ingress[2])
+	}
+	if config.Ingress[3].Service != "http_status:404" {
+		t.Fatalf("ingress[3] = %#v, want http_status:404", config.Ingress[3])
+	}
+
+	gateway.Cloudflare.Teardown = true
+	teardownConfig := compileConfig(gateway)
+	if len(teardownConfig.Ingress) != 2 || teardownConfig.Ingress[0].Path != "" || teardownConfig.Ingress[0].Service != "http_status:403" {
+		t.Fatalf("teardown ingress = %#v, want whole-host http_status:403", teardownConfig.Ingress)
+	}
+}
+
+func TestCompileWaitingAUDAccessPreservesMoreSpecificPublicCarveOut(t *testing.T) {
+	gateway := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "account-id"},
+		Listeners:  []ir.Listener{{Name: "public", Exposure: ir.ExposurePublic}},
+		Domains: []ir.ProtectionDomain{
+			// Catch-all "/" public rule on app.example.com (must come AFTER ^/admin(/|$) -> 403
+			// so /admin and /admin/secret fail closed before catch-all forwarding).
+			{
+				Name: "public-root", ListenerName: "public", EnvoyPort: 18080, Guard: ir.GuardUnprotected,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "app.example.com", Routes: []ir.Route{{Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"}}}}},
+			},
+			// Approved public carve-out /admin/health (must precede /admin -> 403).
+			{
+				Name: "public-health", ListenerName: "public", EnvoyPort: 18081, Guard: ir.GuardUnprotected,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/admin/health"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "app.example.com", Routes: []ir.Route{{Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/admin/health"}}}}},
+			},
+			// Accepted AccessApplication protecting /admin while still waiting for its AUD.
+			{
+				Name: "protected-admin-waiting-aud", ListenerName: "public", EnvoyPort: 18082, Protected: true, Guard: ir.GuardBlocked,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/admin"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "app.example.com"}},
+			},
+			// Equal-path tie-breaking check on tie.example.com: -1 (403) < 0 (public) < 1 (protected),
+			// and whole-host catch-all (path "") keeps 0 < 1 < 2.
+			{
+				Name: "tie-protected-same", ListenerName: "public", EnvoyPort: 18083, Protected: true, Guard: ir.GuardForwarding,
+				Access:       &ir.AccessGuard{AUDs: []string{"aud-tie"}, TeamName: "team"},
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/same"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "tie.example.com"}},
+			},
+			{
+				Name: "tie-public-same", ListenerName: "public", EnvoyPort: 18084, Guard: ir.GuardUnprotected,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/same"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "tie.example.com"}},
+			},
+			{
+				Name: "tie-blocked-same", ListenerName: "public", EnvoyPort: 18085, Protected: true, Guard: ir.GuardBlocked,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/same"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "tie.example.com"}},
+			},
+			{
+				Name: "tie-whole-host-block", ListenerName: "public", EnvoyPort: 18086, Protected: true, Guard: ir.GuardBlocked,
+				VirtualHosts: []ir.VirtualHost{{Hostname: "tie.example.com"}},
+			},
+		},
+	}
+
+	config := compileConfig(gateway)
+	var appRules, tieRules []ingressRule
+	for _, r := range config.Ingress {
+		switch r.Hostname {
+		case "app.example.com":
+			appRules = append(appRules, r)
+		case "tie.example.com":
+			tieRules = append(tieRules, r)
+		}
+	}
+	if len(appRules) != 3 {
+		t.Fatalf("app.example.com rules = %#v, want 3 rules", appRules)
+	}
+	if appRules[0].Path != "^/admin/health(/|$)" || appRules[0].Service != "http://127.0.0.1:18081" {
+		t.Fatalf("appRules[0] = %#v, want /admin/health public carve-out first", appRules[0])
+	}
+	if appRules[1].Path != "^/admin(/|$)" || appRules[1].Service != "http_status:403" {
+		t.Fatalf("appRules[1] = %#v, want ^/admin(/|$) -> http_status:403 second", appRules[1])
+	}
+	if appRules[2].Path != "" || appRules[2].Service != "http://127.0.0.1:18080" {
+		t.Fatalf("appRules[2] = %#v, want catch-all / -> http://127.0.0.1:18080 third", appRules[2])
+	}
+
+	if len(tieRules) != 4 {
+		t.Fatalf("tie.example.com rules = %#v, want 4 rules", tieRules)
+	}
+	if tieRules[0].Path != "^/same(/|$)" || tieRules[0].Service != "http_status:403" ||
+		tieRules[1].Path != "^/same(/|$)" || tieRules[1].Service != "http://127.0.0.1:18084" ||
+		tieRules[2].Path != "^/same(/|$)" || tieRules[2].Service != "http://127.0.0.1:18083" ||
+		tieRules[3].Path != "" || tieRules[3].Service != "http_status:403" {
+		t.Fatalf("tie.example.com category tie-break order = %#v", tieRules)
+	}
+}
+
+func TestCompileExactPathOrderingAcrossPublicAndBlockedRules(t *testing.T) {
+	gateway := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "account-id"},
+		Listeners:  []ir.Listener{{Name: "public", Exposure: ir.ExposurePublic}},
+		Domains: []ir.ProtectionDomain{
+			// 1. deny-exact.example.com: blocked Exact /admin/x vs public PathPrefix /admin
+			{
+				Name: "deny-exact-public-prefix", ListenerName: "public", EnvoyPort: 18080, Guard: ir.GuardUnprotected,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/admin"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "deny-exact.example.com"}},
+			},
+			{
+				Name: "deny-exact-blocked", ListenerName: "public", EnvoyPort: 18081, Protected: true, Guard: ir.GuardBlocked,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchExact, Value: "/admin/x"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "deny-exact.example.com"}},
+			},
+
+			// 2. carve-exact.example.com: approved Exact /admin/x public carve-out vs accepted /admin waiting AUD
+			{
+				Name: "carve-exact-blocked-parent", ListenerName: "public", EnvoyPort: 18082, Protected: true, Guard: ir.GuardBlocked,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/admin"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "carve-exact.example.com"}},
+			},
+			{
+				Name: "carve-exact-public", ListenerName: "public", EnvoyPort: 18083, Guard: ir.GuardUnprotected,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchExact, Value: "/admin/x"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "carve-exact.example.com"}},
+			},
+
+			// 3. equal-len.example.com: Exact /admin vs PathPrefix /admin, plus Exact / vs catch-all ""
+			{
+				Name: "equal-len-root-catchall", ListenerName: "public", EnvoyPort: 18084, Guard: ir.GuardUnprotected,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "equal-len.example.com"}},
+			},
+			{
+				Name: "equal-len-root-exact", ListenerName: "public", EnvoyPort: 18085, Protected: true, Guard: ir.GuardForwarding,
+				Access:       &ir.AccessGuard{AUDs: []string{"aud-root"}, TeamName: "team"},
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchExact, Value: "/"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "equal-len.example.com"}},
+			},
+			{
+				Name: "equal-len-admin-prefix", ListenerName: "public", EnvoyPort: 18086, Guard: ir.GuardUnprotected,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/admin"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "equal-len.example.com"}},
+			},
+			{
+				Name: "equal-len-admin-exact", ListenerName: "public", EnvoyPort: 18087, Protected: true, Guard: ir.GuardForwarding,
+				Access:       &ir.AccessGuard{AUDs: []string{"aud-admin"}, TeamName: "team"},
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchExact, Value: "/admin"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "equal-len.example.com"}},
+			},
+		},
+	}
+
+	rulesByHost := func(cfg configBody, host string) []ingressRule {
+		var out []ingressRule
+		for _, r := range cfg.Ingress {
+			if r.Hostname == host {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+
+	cfg := compileConfig(gateway)
+
+	denyExact := rulesByHost(cfg, "deny-exact.example.com")
+	if len(denyExact) != 2 || denyExact[0].Path != "^/admin/x$" || denyExact[0].Service != "http_status:403" ||
+		denyExact[1].Path != "^/admin(/|$)" || denyExact[1].Service != "http://127.0.0.1:18080" {
+		t.Fatalf("deny-exact.example.com rules = %#v, want ^/admin/x$ (403) before ^/admin(/|$)", denyExact)
+	}
+
+	carveExact := rulesByHost(cfg, "carve-exact.example.com")
+	if len(carveExact) != 2 || carveExact[0].Path != "^/admin/x$" || carveExact[0].Service != "http://127.0.0.1:18083" ||
+		carveExact[1].Path != "^/admin(/|$)" || carveExact[1].Service != "http_status:403" {
+		t.Fatalf("carve-exact.example.com rules = %#v, want ^/admin/x$ (public) before ^/admin(/|$) (403)", carveExact)
+	}
+
+	equalLen := rulesByHost(cfg, "equal-len.example.com")
+	if len(equalLen) != 4 ||
+		equalLen[0].Path != "^/admin$" || equalLen[0].Service != "http://127.0.0.1:18087" ||
+		equalLen[1].Path != "^/admin(/|$)" || equalLen[1].Service != "http://127.0.0.1:18086" ||
+		equalLen[2].Path != "^/$" || equalLen[2].Service != "http://127.0.0.1:18085" ||
+		equalLen[3].Path != "" || equalLen[3].Service != "http://127.0.0.1:18084" {
+		t.Fatalf("equal-len.example.com rules = %#v, want ^/admin$, ^/admin(/|$), ^/$, \"\"", equalLen)
+	}
+}

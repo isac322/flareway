@@ -119,6 +119,25 @@ func compileConfig(gateway *ir.Gateway) configBody {
 			}
 			if gateway.Cloudflare.Teardown || domain.Guard == ir.GuardBlocked ||
 				(domain.Protected && !domain.OriginJWTDisabled && len(audiences) == 0) {
+				if !gateway.Cloudflare.Teardown && len(domain.IngressPaths) > 0 {
+					for _, p := range forwardingMatchPaths(domain.IngressPaths) {
+						category := -1
+						if p.pattern == "" {
+							category = 2
+						}
+						rules = append(rules, domainRule{
+							category: category,
+							order:    order,
+							hostname: hostname,
+							path:     p.pattern,
+							pathLen:  p.pathLen,
+							pathRank: p.pathRank,
+							service:  "http_status:403",
+						})
+						order++
+					}
+					continue
+				}
 				rules = append(rules, domainRule{category: 2, order: order, hostname: hostname, service: "http_status:403"})
 				order++
 				continue
@@ -126,7 +145,7 @@ func compileConfig(gateway *ir.Gateway) configBody {
 
 			origin := cloneOrigin(baseOrigin)
 			category := 0
-			paths := []string{""}
+			paths := []compiledPath{{}}
 			if len(domain.IngressPaths) > 0 {
 				paths = forwardingMatchPaths(domain.IngressPaths)
 			}
@@ -144,12 +163,14 @@ func compileConfig(gateway *ir.Gateway) configBody {
 					paths = forwardingPaths(virtualHost.Routes)
 				}
 			}
-			for _, path := range paths {
+			for _, p := range paths {
 				rules = append(rules, domainRule{
 					category: category,
 					order:    order,
 					hostname: hostname,
-					path:     path,
+					path:     p.pattern,
+					pathLen:  p.pathLen,
+					pathRank: p.pathRank,
 					service:  fmt.Sprintf("http://127.0.0.1:%d", domain.EnvoyPort),
 					origin:   cloneOrigin(origin),
 				})
@@ -160,17 +181,23 @@ func compileConfig(gateway *ir.Gateway) configBody {
 
 	// Hostname specificity is the outer ordering boundary: an exact hostname
 	// must always beat a wildcard, regardless of public/protected category.
-	// Within one hostname, approved public carve-outs precede their enclosing
-	// protected paths, and more-specific paths precede broader paths.
+	// Within one hostname, semantic path length (excluding regex wrapper syntax)
+	// and match rank (Exact > RegularExpression > PathPrefix/catch-all) govern
+	// specificity first; for equal paths, fail-closed blocks (-1) precede
+	// approved public carve-outs (0), enclosing protected paths (1), and
+	// whole-host blocks (2).
 	slices.SortStableFunc(rules, func(a, b domainRule) int {
 		if compared := compareIngressHostnames(a.hostname, b.hostname); compared != 0 {
 			return compared
 		}
+		if a.pathLen != b.pathLen {
+			return b.pathLen - a.pathLen
+		}
+		if a.pathRank != b.pathRank {
+			return b.pathRank - a.pathRank
+		}
 		if a.category != b.category {
 			return a.category - b.category
-		}
-		if len(a.path) != len(b.path) {
-			return len(b.path) - len(a.path)
 		}
 		return a.order - b.order
 	})
@@ -215,7 +242,13 @@ func compareIngressHostnames(left, right string) int {
 	return strings.Compare(left, right)
 }
 
-func forwardingMatchPaths(matches []ir.PathMatch) []string {
+type compiledPath struct {
+	pattern  string
+	pathLen  int
+	pathRank int
+}
+
+func forwardingMatchPaths(matches []ir.PathMatch) []compiledPath {
 	routes := make([]ir.Route, 0, len(matches))
 	for _, match := range matches {
 		routes = append(routes, ir.Route{Match: match})
@@ -223,38 +256,56 @@ func forwardingMatchPaths(matches []ir.PathMatch) []string {
 	return forwardingPaths(routes)
 }
 
-func forwardingPaths(routes []ir.Route) []string {
+func forwardingPaths(routes []ir.Route) []compiledPath {
 	if len(routes) == 0 {
-		return []string{""}
+		return []compiledPath{{}}
 	}
-	paths := make([]string, 0, len(routes))
+	paths := make([]compiledPath, 0, len(routes))
 	for _, route := range routes {
+		length, rank := route.Match.Specificity()
 		switch route.Match.Type {
 		case ir.PathMatchExact:
-			paths = append(paths, "^"+regexp.QuoteMeta(route.Match.Value)+"$")
+			paths = append(paths, compiledPath{
+				pattern:  "^" + regexp.QuoteMeta(route.Match.Value) + "$",
+				pathLen:  length,
+				pathRank: rank,
+			})
 		case ir.PathMatchRegularExpression:
-			paths = append(paths, route.Match.Value)
+			paths = append(paths, compiledPath{
+				pattern:  route.Match.Value,
+				pathLen:  length,
+				pathRank: rank,
+			})
 		case ir.PathMatchPathPrefix:
-			if route.Match.Value == "" || route.Match.Value == "/" {
-				return []string{""}
+			if length == 0 {
+				return []compiledPath{{}}
 			}
-			paths = append(paths, "^"+regexp.QuoteMeta(strings.TrimRight(route.Match.Value, "/"))+"(/|$)")
+			trimmed := strings.TrimRight(route.Match.Value, "/")
+			paths = append(paths, compiledPath{
+				pattern:  "^" + regexp.QuoteMeta(trimmed) + "(/|$)",
+				pathLen:  length,
+				pathRank: rank,
+			})
 		}
 	}
 	if len(paths) == 0 {
-		return []string{""}
+		return []compiledPath{{}}
 	}
-	return unique(paths)
+	return uniqueCompiledPaths(paths)
 }
 
-func unique(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	result := make([]string, 0, len(values))
+func uniqueCompiledPaths(values []compiledPath) []compiledPath {
+	seen := make(map[string]int, len(values))
+	result := make([]compiledPath, 0, len(values))
 	for _, value := range values {
-		if _, exists := seen[value]; exists {
+		if idx, exists := seen[value.pattern]; exists {
+			existing := result[idx]
+			if value.pathLen > existing.pathLen || (value.pathLen == existing.pathLen && value.pathRank > existing.pathRank) {
+				result[idx] = value
+			}
 			continue
 		}
-		seen[value] = struct{}{}
+		seen[value.pattern] = len(result)
 		result = append(result, value)
 	}
 	return result

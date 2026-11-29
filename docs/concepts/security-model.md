@@ -80,7 +80,7 @@ Origin verification is controlled by `AccessApplication.spec.originJWT.mode`:
 - `Required` is the default. Requests without a valid Access JWT for the application's AUD are refused at the origin.
 - `Disabled` is an explicit opt-out. Flareway still creates the Access application and forwards traffic once the application is ready, but the origin does not check the JWT.
 
-Routes with no `AccessApplication` carry no JWT check. A granted hostname can serve such routes only if it is listed in `unprotectedHostnames`.
+Routes with no `AccessApplication` carry no JWT check. A granted hostname can serve such routes only if it is listed in `unprotectedHostnames`. In Cloudflare mode, unprotected routes (both public and private) strip any `cf-access-*` header from `RequestHeaderModifier` `set`/`add` filters, and Envoy strips the 7 Cloudflare Access identity headers (`Cf-Access-Jwt-Assertion`, `Cf-Access-Authenticated-User-Email`, `Cf-Access-Authenticated-User-Id`, `Cf-Access-Authenticated-User-Name`, `Cf-Access-Device-Posture`, `Cf-Access-Client-Id`, `Cf-Access-Client-Secret`) from incoming requests.
 
 [Protect a route with Cloudflare Access](../get-started/protect-with-access.md) walks through a full example.
 

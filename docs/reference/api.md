@@ -207,7 +207,7 @@ spec:
 
 `targetRefs[]` accepts same-namespace `gateway.networking.k8s.io` `Gateway` and `HTTPRoute` objects. `sectionName` selects a Gateway listener or named HTTPRoute rule. Public destinations are always compiled from these targets; the deprecated Cloudflare `self_hosted_domains` field is not exposed.
 
-`pathScope` requires at least one target. It narrows the target-derived hostname to an `Exact` or `PathPrefix` path; omitted `type` defaults to `PathPrefix`. It creates a more-specific protection domain without changing the HTTPRoute's backend behavior.
+`pathScope` requires at least one target. On public listeners, it narrows the target-derived hostname to an `Exact` or `PathPrefix` path; omitted `type` defaults to `PathPrefix`. It creates a more-specific protection domain without changing the HTTPRoute's backend behavior. Private HTTPS listeners do not support per-path Access (`pathScope` or partial-host rule splits) or multiple `AccessApplication`s on the same hostname; use separate hostnames instead.
 
 `ProxyEndpoint` requires target references and does not accept direct destinations. Other attached application types require targets, destinations, or both.
 
