@@ -235,6 +235,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		switch {
 		case errors.As(err, &missingTunnel):
 			r.Invalidator.Remove("CloudflareTunnelConfig", missingTunnel.key)
+			r.Invalidator.Remove("CloudflareTunnel", missingTunnel.key)
 			r.clearSnapshot(req.NamespacedName)
 			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 				return ctrl.Result{}, err

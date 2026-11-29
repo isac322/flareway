@@ -266,7 +266,7 @@ func applyTunnelConditions(direct client.Client, key types.NamespacedName, manag
 		"apiVersion": v1alpha1.GroupVersion.String(),
 		"kind":       "CloudflareTunnel",
 		"metadata":   map[string]any{"name": key.Name, "namespace": key.Namespace},
-		"status":     statusMap,
+		"status":     map[string]any{"conditions": statusMap["conditions"]},
 	}}
 	gomega.ExpectWithOffset(1, direct.Status().Apply(
 		testContext, client.ApplyConfigurationFromUnstructured(apply),
@@ -1334,6 +1334,13 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionPrivateListenerDegraded, metav1.ConditionTrue, "PodIPFallback", "Using PodIP fallback", now),
 			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionTrue, "OutOfBandChangeDetected", "Out of band change", now),
 		)).To(gomega.Succeed())
+		// Also simulate flareway-gateway direct/co-ownership of Gateway-only
+		// conditions so post-drain cleanup must clear foreign-manager claims
+		// rather than leaving them behind via SSA omit.
+		applyTunnelConditions(direct, fixture.key, gatewayFieldManager,
+			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionPrivateListenerDegraded, metav1.ConditionTrue, "PodIPFallback", "Using PodIP fallback", now),
+			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionTrue, "OutOfBandChangeDetected", "Out of band change", now),
+		)
 
 		gomega.Expect(gatewayWriter.updateAUDRevocations(testContext, fixture.key, func(current *v1alpha1.CloudflareTunnel) {
 			current.Status.AUDRevocationSequence = 4
@@ -1372,8 +1379,10 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 		gomega.Expect(after.Status.AUDRevocations[0].Token).To(gomega.Equal(int64(4)))
 
 		// Zero steady-state writes once converged (both inside TTL and on post-TTL confirm):
-		// repeated reconciles keep ResourceVersion identical.
+		// repeated reconciles keep ResourceVersion identical and issue 0 status Applies.
 		convergedRV := after.ResourceVersion
+		counting := &countingApplier{Client: direct}
+		reconciler.Client = counting
 		now = metav1.NewTime(now.Add(10 * time.Second))
 		_, err = reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: fixture.key})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -1382,6 +1391,8 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 		gomega.Expect(afterPass2.ManagedFields).To(gomega.Equal(after.ManagedFields))
 		gomega.Expect(afterPass2.ResourceVersion).To(gomega.Equal(convergedRV),
 			"in-TTL steady-state Direct mode must perform 0 status writes")
+		gomega.Expect(counting.applies).To(gomega.Equal(0),
+			"in-TTL steady-state Direct mode must issue 0 status Apply calls")
 		now = metav1.NewTime(now.Add(policy.TTL(freshness.GradeTraffic) + time.Second))
 		_, err = reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: fixture.key})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
