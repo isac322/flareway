@@ -164,7 +164,10 @@ listener additions, removals, and upgrades; unseen domains receive
 deterministic unused hash ports in `[18080, 65535]`. The Gateway controller
 tracks remote tunnel configuration freshness under `"CloudflareTunnelConfig"`,
 separate from the tunnel controller's `"CloudflareTunnel"` DNS/identity sweep
-key.
+key (`GatewayReconciler` closes its `"CloudflareTunnelConfig"` gate whenever
+`"CloudflareTunnel"` is invalidated so Gateway config recovery runs inside the
+T2 TTL without clearing `"CloudflareTunnel"`, and both keys are cleaned up on
+tunnel deletion or Direct-mode transition).
 
 `accessBlockFirstGateway` compares each protected domain's desired Access
 binding with its applied `hostnames[].accessBinding`. The digest covers the

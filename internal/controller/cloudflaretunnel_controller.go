@@ -131,6 +131,9 @@ type CloudflareTunnelReconciler struct {
 func (r *CloudflareTunnelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var tunnel v1alpha1.CloudflareTunnel
 	if err := r.Get(ctx, req.NamespacedName, &tunnel); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.Invalidator.Remove("CloudflareTunnelConfig", req.NamespacedName)
+		}
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "CloudflareTunnel", req.NamespacedName, err)
 	}
 
@@ -205,6 +208,9 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 		(tunnel.Status.GatewayRef == nil || tunnel.Status.GatewayRef.Name == "") {
 		// Direct mode never had a recorded Gateway binding.
 		clearIntent.GatewayBinding = true
+	}
+	if mode == v1alpha1.CloudflareTunnelConfigurationModeDirect {
+		r.Invalidator.Remove("CloudflareTunnelConfig", client.ObjectKeyFromObject(tunnel))
 	}
 
 	var gateway *gatewayv1.Gateway
@@ -648,9 +654,13 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	if err := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); err != nil {
 		return ctrl.Result{}, err
 	}
-	if tunnelPassConverged && mode == v1alpha1.CloudflareTunnelConfigurationModeDirect && tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
-		// The Direct configuration was confirmed or written on this pass;
-		// the Gateway reconciler records Gateway-mode verifies itself.
+	if tunnelPassConverged && tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly &&
+		(mode == v1alpha1.CloudflareTunnelConfigurationModeDirect ||
+			conditionTrueAtGeneration(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied, tunnel.Generation)) {
+		// Record the T2 verify timestamp for both Direct and Gateway modes
+		// under "CloudflareTunnel" so converged Gateway tunnels renew
+		// freshness past the 5m TTL (GatewayReconciler maintains its separate
+		// "CloudflareTunnelConfig" key).
 		r.Invalidator.MarkVerified("CloudflareTunnel", client.ObjectKeyFromObject(tunnel), status.ConfigVersion.DesiredHash, now.Time)
 	}
 	return ctrl.Result{RequeueAfter: requeue}, nil
@@ -834,7 +844,7 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 		}
 	}
 
-	return ctrl.Result{}, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current v1alpha1.CloudflareTunnel
 		if err := r.Get(ctx, client.ObjectKeyFromObject(tunnel), &current); err != nil {
 			return client.IgnoreNotFound(err)
@@ -842,7 +852,13 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 		before := current.DeepCopy()
 		controllerutil.RemoveFinalizer(&current, v1alpha1.CloudflareTunnelFinalizer)
 		return r.Patch(ctx, &current, client.MergeFrom(before))
-	})
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	key := client.ObjectKeyFromObject(tunnel)
+	r.Invalidator.Remove("CloudflareTunnel", key)
+	r.Invalidator.Remove("CloudflareTunnelConfig", key)
+	return ctrl.Result{}, nil
 }
 
 func (r *CloudflareTunnelReconciler) cleanupFailure(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel, status v1alpha1.CloudflareTunnelStatus, clearIntent tunnelStatusClear, reason string, err error) (ctrl.Result, error) {
@@ -2750,8 +2766,18 @@ func (r *CloudflareTunnelReconciler) patchOwnedStatus(ctx context.Context, tunne
 			}
 		}
 	}
-	if err := r.commitTunnelConditions(ctx, tunnel, status.Conditions, true); err != nil {
+	clearGatewayConditions := clearIntent.GatewayBinding && tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeDirect
+	if err := r.commitTunnelConditionsWithClear(ctx, tunnel, status.Conditions, true, clearGatewayConditions); err != nil {
 		return err
+	}
+	if clearGatewayConditions {
+		// Gateway -> Direct transition after dataplane drain: remove stale
+		// flareway-gateway map-list fields via JSON Patch (SSA empty-list
+		// apply cannot delete items owned by another field manager), while
+		// leaving G3 audRevocations and audRevocationSequence untouched.
+		if err := r.clearGatewayOwnedTunnelStatusLists(ctx, tunnel); err != nil {
+			return err
+		}
 	}
 	statusMap, err := tunnelOwnedStatusMap(tunnel, status)
 	if err != nil {
@@ -2779,7 +2805,7 @@ func (r *CloudflareTunnelReconciler) patchOwnedStatus(ctx context.Context, tunne
 	if !tunnelAuthoredPromotion(status.Conditions) {
 		return nil
 	}
-	return r.commitTunnelConditions(ctx, tunnel, status.Conditions, false)
+	return r.commitTunnelConditionsWithClear(ctx, tunnel, status.Conditions, false, clearGatewayConditions)
 }
 
 // tunnelAuthoredPromotion reports whether the authored set asserts a True
@@ -2836,6 +2862,12 @@ var tunnelReadyInputConditions = map[string]struct{}{
 // ownershipVerified, gatewayRef, and deletedAt, so gating on them would
 // deadlock provisioning, ObserveOnly, conflict, and teardown writes.
 func (r *CloudflareTunnelReconciler) commitTunnelConditions(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel, authored []metav1.Condition, withholdPromotions bool) error {
+	clearGatewayConditions := tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeDirect &&
+		(tunnel.Status.GatewayRef == nil || tunnel.Status.GatewayRef.Name == "")
+	return r.commitTunnelConditionsWithClear(ctx, tunnel, authored, withholdPromotions, clearGatewayConditions)
+}
+
+func (r *CloudflareTunnelReconciler) commitTunnelConditionsWithClear(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel, authored []metav1.Condition, withholdPromotions, clearGatewayConditions bool) error {
 	conditions := authored
 	var override *metav1.Condition
 	if withholdPromotions {
@@ -2856,10 +2888,11 @@ func (r *CloudflareTunnelReconciler) commitTunnelConditions(ctx context.Context,
 		}
 	}
 	return patchTunnelConditions(ctx, r.Client, r.APIReader, tunnelConditionUpdate{
-		Observed:      tunnel,
-		Conditions:    conditions,
-		Now:           r.now(),
-		ReadyOverride: override,
+		Observed:               tunnel,
+		Conditions:             conditions,
+		Now:                    r.now(),
+		ReadyOverride:          override,
+		ClearGatewayConditions: clearGatewayConditions,
 	})
 }
 
@@ -2929,6 +2962,52 @@ func (r *CloudflareTunnelReconciler) persistRemoteIdentity(ctx context.Context, 
 	}
 	if err := r.Status().Patch(ctx, tunnel, client.RawPatch(types.JSONPatchType, patch), client.FieldOwner(tunnelFieldManager)); err != nil {
 		return fmt.Errorf("persist remote Tunnel identity for %s/%s: %w", tunnel.Namespace, tunnel.Name, err)
+	}
+	return nil
+}
+
+// clearGatewayOwnedTunnelStatusLists removes stale Gateway-mode map-list fields
+// (hostnames, listeners) after a Gateway -> Direct transition has drained its
+// dataplane. SSA cannot remove map-list entries owned by flareway-gateway from
+// a flareway-tunnel apply document, so a UID-guarded JSON Patch is used when
+// either list is populated; steady-state Direct passes perform zero reads or
+// writes once cleared. AUD revocation latches (audRevocations /
+// audRevocationSequence) are deliberately untouched (G3).
+func (r *CloudflareTunnelReconciler) clearGatewayOwnedTunnelStatusLists(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel) error {
+	if tunnel == nil || (len(tunnel.Status.Hostnames) == 0 && len(tunnel.Status.Listeners) == 0) {
+		return nil
+	}
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	var live v1alpha1.CloudflareTunnel
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(tunnel), &live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("read live CloudflareTunnel %s/%s to clear Gateway status lists: %w", tunnel.Namespace, tunnel.Name, err)
+	}
+	if err := tunnelConditionIdentityCheck(tunnel, &live); err != nil {
+		return err
+	}
+	ops := make([]map[string]any, 0, 3)
+	ops = append(ops, map[string]any{"op": "test", "path": "/metadata/uid", "value": string(live.UID)})
+	if len(live.Status.Hostnames) > 0 {
+		ops = append(ops, map[string]any{"op": "remove", "path": "/status/hostnames"})
+	}
+	if len(live.Status.Listeners) > 0 {
+		ops = append(ops, map[string]any{"op": "remove", "path": "/status/listeners"})
+	}
+	if len(ops) == 1 {
+		return nil
+	}
+	patch, err := json.Marshal(ops)
+	if err != nil {
+		return fmt.Errorf("marshal Gateway status clear patch for %s/%s: %w", tunnel.Namespace, tunnel.Name, err)
+	}
+	if err := r.Status().Patch(ctx, &live, client.RawPatch(types.JSONPatchType, patch)); err != nil {
+		return fmt.Errorf("clear Gateway status lists for %s/%s: %w", tunnel.Namespace, tunnel.Name, err)
 	}
 	return nil
 }

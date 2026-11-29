@@ -43,7 +43,7 @@ of the pipeline is stuck, in this order:
 | `TunnelReady` | Remote tunnel exists, validated, token Secrets written |
 | `ConfigApplied` | Remote config version applied; Gateway-mode writer is the Gateway controller |
 | `DNSReady` | Every managed record exists with the Flareway ownership comment |
-| `Ready` | `TunnelReady && ConfigApplied && DNSReady`; forced `False`/`ObserveOnly` under `ObserveOnly` |
+| `Ready` | `TunnelReady && ConfigApplied && DNSReady` (plus `Accepted` when present) at current `metadata.generation`; forced `False`/`ObserveOnly` under `ObserveOnly` |
 | `CleanupBlocked` | Ordered teardown is waiting; message names the stage |
 | `Conflict` | Ownership, adoption, DNS, or remote-writer conflict |
 

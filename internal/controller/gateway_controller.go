@@ -234,6 +234,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		var missingAccount *missingCloudflareAccountError
 		switch {
 		case errors.As(err, &missingTunnel):
+			r.Invalidator.Remove("CloudflareTunnelConfig", missingTunnel.key)
 			r.clearSnapshot(req.NamespacedName)
 			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 				return ctrl.Result{}, err
@@ -771,6 +772,7 @@ func (r *GatewayReconciler) rejectDirectTunnelAttachment(
 	if tunnel.Spec.Configuration.Mode != v1alpha1.CloudflareTunnelConfigurationModeDirect {
 		return false, nil
 	}
+	r.Invalidator.Remove("CloudflareTunnelConfig", tunnelKey)
 	r.clearSnapshot(client.ObjectKeyFromObject(gateway))
 	if err := r.retractGatewayDataplane(ctx, gateway); err != nil {
 		return false, err
@@ -1464,6 +1466,7 @@ func (r *GatewayReconciler) rejectDirectModeTunnel(
 	if tunnel == nil || tunnel.Spec.Configuration.Mode != v1alpha1.CloudflareTunnelConfigurationModeDirect {
 		return false, nil
 	}
+	r.Invalidator.Remove("CloudflareTunnelConfig", client.ObjectKeyFromObject(tunnel))
 	reason, acceptedMessage, programmedMessage := directTunnelRejection(client.ObjectKeyFromObject(tunnel))
 	r.clearSnapshot(key)
 	if err := r.retractGatewayDataplane(ctx, gateway); err != nil {

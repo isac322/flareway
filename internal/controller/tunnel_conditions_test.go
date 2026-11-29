@@ -49,6 +49,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -66,6 +67,7 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/gatewayapi"
 	"github.com/isac322/flareway/internal/ir"
 )
@@ -1189,5 +1191,204 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 		var gone v1alpha1.CloudflareTunnel
 		gomega.Expect(apierrors.IsNotFound(direct.Get(testContext, fixture.key, &gone))).To(gomega.BeTrue(),
 			"the finalizer releases only after the remote delete")
+	})
+
+	ginkgo.It("QA-2E-1: Direct -> Gateway transition keeps Ready=False until Gateway applies current-generation ConfigApplied", func() {
+		direct := startIsolatedConditionsPlane()
+		factory := newFakeTunnelCloudflareFactory()
+		fixture, reconciler := newDirectReconcileFixture(direct, factory, nil)
+
+		var acct v1alpha1.CloudflareAccount
+		gomega.Expect(direct.Get(testContext, types.NamespacedName{Name: fixture.live().Spec.AccountRef.Name}, &acct)).To(gomega.Succeed())
+		acct.Status.Verified.Zones = []v1alpha1.CloudflareVerifiedZone{{ID: "zone-1", Name: "example.com"}}
+		gomega.Expect(direct.Status().Update(testContext, &acct)).To(gomega.Succeed())
+
+		// Converge Direct mode at generation G1.
+		_, err := reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: fixture.key})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		g1 := fixture.live().Generation
+		gomega.Expect(fixture.requireCondition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(fixture.requireCondition(v1alpha1.CloudflareTunnelConditionReady).Status).To(gomega.Equal(metav1.ConditionTrue))
+
+		// Create the owning Gateway and switch the tunnel to Gateway mode (generation G2).
+		hostname := gatewayv1.Hostname("edge.example.com")
+		gateway := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: fixture.namespace},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: gatewayv1.ObjectName("no-such-class"),
+				Infrastructure: &gatewayv1.GatewayInfrastructure{
+					ParametersRef: &gatewayv1.LocalParametersReference{
+						Group: v1alpha1.Group, Kind: "CloudflareTunnel", Name: fixture.name,
+					},
+				},
+				Listeners: []gatewayv1.Listener{{
+					Name: "http", Hostname: &hostname, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+				}},
+			},
+		}
+		gomega.Expect(direct.Create(testContext, gateway)).To(gomega.Succeed())
+
+		live := fixture.live()
+		live.Spec.Configuration = v1alpha1.CloudflareTunnelConfiguration{
+			Mode: v1alpha1.CloudflareTunnelConfigurationModeGateway,
+		}
+		gomega.Expect(direct.Update(testContext, live)).To(gomega.Succeed())
+		g2 := fixture.live().Generation
+		gomega.Expect(g2).To(gomega.BeNumerically(">", g1))
+
+		// Pass 1 records the GatewayRef/UID checkpoint; pass 2 verifies TunnelReady and DNSReady at G2.
+		// ConfigApplied is still the stale Direct-mode G1 condition because Gateway has not applied G2 yet.
+		_, err = reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: fixture.key})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		_, err = reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: fixture.key})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		gomega.Expect(fixture.requireCondition(v1alpha1.CloudflareTunnelConditionTunnelReady).Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(fixture.requireCondition(v1alpha1.CloudflareTunnelConditionDNSReady).Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(fixture.requireCondition(v1alpha1.CloudflareTunnelConditionConfigApplied).ObservedGeneration).To(gomega.Equal(g1))
+		readyBeforeGateway := fixture.requireCondition(v1alpha1.CloudflareTunnelConditionReady)
+		gomega.Expect(readyBeforeGateway.Status).To(gomega.Equal(metav1.ConditionFalse),
+			"Ready must stay False until Gateway applies ConfigApplied for the current generation")
+
+		// Now the Gateway writer applies ConfigApplied=True at G2 -> Ready becomes True.
+		gatewayWriter := &GatewayReconciler{Client: direct, APIReader: direct, Scheme: direct.Scheme()}
+		observed := fixture.live()
+		now := metav1.NewTime(time.Date(2026, 9, 22, 11, 0, 0, 0, time.UTC))
+		gomega.Expect(gatewayWriter.patchTunnelGatewayStatus(
+			testContext, &ir.Gateway{Key: client.ObjectKeyFromObject(gateway), UID: gateway.UID}, observed,
+			v1alpha1.CloudflareTunnelConfigVersion{Desired: 2, DesiredHash: "gw-hash", Applied: 2, Remote: 2, AppliedAt: &now},
+			[]v1alpha1.CloudflareTunnelHostnameStatus{{Hostname: "edge.example.com", ProtectionDomain: "http", Guard: v1alpha1.HostnameGuardUnprotected}},
+			[]v1alpha1.CloudflareTunnelListenerStatus{{Name: "http", Exposure: v1alpha1.ExposurePublic}},
+			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "Gateway configuration applied", now),
+		)).To(gomega.Succeed())
+
+		readyAfterGateway := fixture.requireCondition(v1alpha1.CloudflareTunnelConditionReady)
+		gomega.Expect(readyAfterGateway.Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(readyAfterGateway.ObservedGeneration).To(gomega.Equal(g2))
+	})
+
+	ginkgo.It("QA-2E-2: Gateway -> Direct transition clears stale opposite-mode fields/conditions/warnings with 0 steady-state writes while preserving G3 AUD revocations", func() {
+		direct := startIsolatedConditionsPlane()
+		factory := newFakeTunnelCloudflareFactory()
+		fixture, reconciler := newDirectReconcileFixture(direct, factory, nil)
+
+		var acct v1alpha1.CloudflareAccount
+		gomega.Expect(direct.Get(testContext, types.NamespacedName{Name: fixture.live().Spec.AccountRef.Name}, &acct)).To(gomega.Succeed())
+		acct.Status.Verified.Zones = []v1alpha1.CloudflareVerifiedZone{{ID: "zone-1", Name: "example.com"}}
+		gomega.Expect(direct.Status().Update(testContext, &acct)).To(gomega.Succeed())
+
+		// Start in Gateway mode and create an owning Gateway.
+		live := fixture.live()
+		live.Spec.Configuration = v1alpha1.CloudflareTunnelConfiguration{
+			Mode: v1alpha1.CloudflareTunnelConfigurationModeGateway,
+		}
+		gomega.Expect(direct.Update(testContext, live)).To(gomega.Succeed())
+		hostname := gatewayv1.Hostname("edge.example.com")
+		gateway := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: fixture.namespace},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: gatewayv1.ObjectName("no-such-class"),
+				Infrastructure: &gatewayv1.GatewayInfrastructure{
+					ParametersRef: &gatewayv1.LocalParametersReference{
+						Group: v1alpha1.Group, Kind: "CloudflareTunnel", Name: fixture.name,
+					},
+				},
+				Listeners: []gatewayv1.Listener{{
+					Name: "http", Hostname: &hostname, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+				}},
+			},
+		}
+		gomega.Expect(direct.Create(testContext, gateway)).To(gomega.Succeed())
+		irGateway := &ir.Gateway{Key: client.ObjectKeyFromObject(gateway), UID: gateway.UID}
+
+		now := metav1.NewTime(time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC))
+		policy := freshness.DefaultPolicy()
+		reconciler.Now = func() time.Time { return now.Time }
+		reconciler.Freshness = policy
+		reconciler.Invalidator = freshness.NewLatch()
+		// Pass 1 checkpoints GatewayRef/UID; pass 2 provisions tunnel + credentials under flareway-tunnel SSA ownership.
+		_, err := reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: fixture.key})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		_, err = reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: fixture.key})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		// Seed Gateway-owned data, Gateway-only warning conditions
+		// (PrivateListenerDegraded, DriftDetected), and active G3 AUD revocation state.
+		gatewayWriter := &GatewayReconciler{Client: direct, APIReader: direct, Scheme: direct.Scheme()}
+		observed := fixture.live()
+		cf, err := factory.Client("tok", acct.Spec.AccountID)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		updatedCfg, err := cf.UpdateTunnelConfiguration(testContext, observed.Status.TunnelID, zero_trust.TunnelCloudflaredConfigurationUpdateParams{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(gatewayWriter.patchTunnelGatewayStatus(
+			testContext, irGateway, observed,
+			v1alpha1.CloudflareTunnelConfigVersion{Desired: updatedCfg.Version, DesiredHash: "gw-hash", Applied: updatedCfg.Version, Remote: updatedCfg.Version, AppliedAt: &now},
+			[]v1alpha1.CloudflareTunnelHostnameStatus{{
+				Hostname: "edge.example.com", ProtectionDomain: "public",
+				AccessApplication: "apps/app1", Guard: v1alpha1.HostnameGuardBlocked, AppliedVersion: updatedCfg.Version,
+			}},
+			[]v1alpha1.CloudflareTunnelListenerStatus{{
+				Name: "private", Exposure: v1alpha1.ExposurePrivate, Binding: v1alpha1.ListenerBindingPodIP,
+			}},
+			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "Gateway configuration applied", now),
+			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionPrivateListenerDegraded, metav1.ConditionTrue, "PodIPFallback", "Using PodIP fallback", now),
+			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionTrue, "OutOfBandChangeDetected", "Out of band change", now),
+		)).To(gomega.Succeed())
+
+		gomega.Expect(gatewayWriter.updateAUDRevocations(testContext, fixture.key, func(current *v1alpha1.CloudflareTunnel) {
+			current.Status.AUDRevocationSequence = 4
+			current.Status.AUDRevocations = []v1alpha1.CloudflareAUDRevocationLatch{{
+				Application: "apps/app1", ApplicationUID: "app-uid", Token: 4, LatchedAt: now,
+			}}
+		})).To(gomega.Succeed())
+
+		// Switch Gateway -> Direct mode (no leftover dataplane Pods, so drain is complete).
+		live = fixture.live()
+		live.Spec.Configuration = directTunnelSpec().Configuration
+		gomega.Expect(direct.Update(testContext, live)).To(gomega.Succeed())
+
+		// Reconcile into Direct mode.
+		_, err = reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: fixture.key})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		after := fixture.live()
+		gomega.Expect(after.Status.GatewayRef).To(gomega.BeNil())
+		gomega.Expect(after.Status.GatewayUID).To(gomega.BeEmpty())
+		gomega.Expect(after.Status.Hostnames).To(gomega.BeEmpty(),
+			"stale Gateway status.hostnames must be cleared in Direct mode")
+		gomega.Expect(after.Status.Listeners).To(gomega.BeEmpty(),
+			"stale Gateway status.listeners must be cleared in Direct mode")
+		gomega.Expect(fixture.condition(v1alpha1.CloudflareTunnelConditionPrivateListenerDegraded)).To(gomega.BeNil(),
+			"stale PrivateListenerDegraded warning condition must be cleared in Direct mode")
+		gomega.Expect(fixture.condition(v1alpha1.CloudflareTunnelConditionDriftDetected)).To(gomega.BeNil(),
+			"stale DriftDetected warning condition must be cleared in Direct mode")
+		gomega.Expect(fixture.requireCondition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(fixture.requireCondition(v1alpha1.CloudflareTunnelConditionReady).Status).To(gomega.Equal(metav1.ConditionTrue))
+
+		// G3 invariant: active AUD revocation latches and sequence MUST be preserved!
+		gomega.Expect(after.Status.AUDRevocationSequence).To(gomega.Equal(int64(4)))
+		gomega.Expect(after.Status.AUDRevocations).To(gomega.HaveLen(1))
+		gomega.Expect(after.Status.AUDRevocations[0].Application).To(gomega.Equal("apps/app1"))
+		gomega.Expect(after.Status.AUDRevocations[0].Token).To(gomega.Equal(int64(4)))
+
+		// Zero steady-state writes once converged (both inside TTL and on post-TTL confirm):
+		// repeated reconciles keep ResourceVersion identical.
+		convergedRV := after.ResourceVersion
+		now = metav1.NewTime(now.Add(10 * time.Second))
+		_, err = reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: fixture.key})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		afterPass2 := fixture.live()
+		gomega.Expect(afterPass2.Status).To(gomega.Equal(after.Status))
+		gomega.Expect(afterPass2.ManagedFields).To(gomega.Equal(after.ManagedFields))
+		gomega.Expect(afterPass2.ResourceVersion).To(gomega.Equal(convergedRV),
+			"in-TTL steady-state Direct mode must perform 0 status writes")
+		now = metav1.NewTime(now.Add(policy.TTL(freshness.GradeTraffic) + time.Second))
+		_, err = reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: fixture.key})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		afterPass3 := fixture.live()
+		gomega.Expect(afterPass3.Status).To(gomega.Equal(afterPass2.Status))
+		gomega.Expect(afterPass3.ResourceVersion).To(gomega.Equal(convergedRV),
+			"post-TTL confirm Direct mode after Gateway -> Direct transition must perform 0 status writes")
+		_ = gateway
 	})
 })

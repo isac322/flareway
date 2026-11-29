@@ -44,7 +44,9 @@ Callers pass only the deltas authored in this pass, never a `Ready` computed els
 
 ### Ready rule
 
-`deriveTunnelReadyCondition` sets `Ready=True` only when `TunnelReady`, `ConfigApplied`, and `DNSReady` are all `True` in the merged document. The clamp runs on every commit, including a commit that authors nothing: a live `Ready=True` with an unmet input becomes `Ready=False` (reason `Pending`) in the same apply. A lifecycle override such as ObserveOnly's `Ready=False` wins over derivation, but no override can produce `Ready=True` while an input is unmet.
+`deriveTunnelReadyCondition` sets `Ready=True` only when `TunnelReady`, `ConfigApplied`, and `DNSReady` (and `Accepted`, when present) are all `True` in the merged document, and match `metadata.generation` whenever `Ready` is derived or already targets `metadata.generation` (preventing a Direct-to-Gateway transition from reporting `Ready=True` from a stale Direct `ConfigApplied` condition before the Gateway applies the new generation). The clamp runs on every commit, including a commit that authors nothing: a live `Ready=True` with an unmet input (or an input whose `observedGeneration` is ahead of a carried `Ready`) becomes `Ready=False` (reason `Pending`) in the same apply. A lifecycle override such as ObserveOnly's `Ready=False` wins over derivation, but no override can produce `Ready=True` while an input is unmet.
+
+On a `Gateway` to `Direct` mode transition after the prior Gateway dataplane has drained, `CloudflareTunnelReconciler` clears stale Gateway-only conditions (`PrivateListenerDegraded`, `DriftDetected`) through the shared conditions transaction and removes stale `flareway-gateway` status lists (`hostnames`, `listeners`) via UID-guarded JSON Patch while preserving `audRevocations` and `audRevocationSequence` (`G3`).
 
 ### Commit order
 

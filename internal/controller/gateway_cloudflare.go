@@ -721,6 +721,13 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 		tunnel.Status.ConfigVersion.AppliedAt,
 		now,
 	).Gate
+	if gate.Open && r.Invalidator.IsInvalidated("CloudflareTunnel", gateKey) {
+		// Close the Gateway config gate whenever the parent CloudflareTunnel
+		// is invalidated by sweep drift, without clearing "CloudflareTunnel"
+		// itself (owned by CloudflareTunnelReconciler).
+		gate.Open = false
+		forgetGate(r.Invalidator, configFreshnessKind, gateKey)
+	}
 	if gate.Open {
 		return cloudflareConfigResult{
 			hash:            hash,

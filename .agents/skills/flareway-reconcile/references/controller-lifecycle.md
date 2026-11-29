@@ -59,8 +59,12 @@ assuming a field is stale:
 In Gateway mode the tunnel reconciler still writes `configVersion.remote`
 and `createdAt` (observed remote version) but strips the gateway-owned keys
 from its apply. `Ready` is computed from `TunnelReady && ConfigApplied &&
-DNSReady`, reading `ConfigApplied` from the *stored* status in Gateway mode
-because the gateway controller owns it.
+DNSReady` (plus `Accepted` when present) at the current `metadata.generation`,
+reading `ConfigApplied` from the *stored* status in Gateway mode because the
+gateway controller owns it. On a `Gateway` → `Direct` switch after the prior
+Gateway dataplane drains, the tunnel reconciler clears stale Gateway-only
+conditions (`PrivateListenerDegraded`, `DriftDetected`) and `hostnames`/`listeners`
+while leaving `audRevocations`/`audRevocationSequence` untouched.
 
 ## Ownership: selectLiveTunnelGateway
 

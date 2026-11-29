@@ -89,6 +89,10 @@ type tunnelConditionUpdate struct {
 	// live object on every attempt (for example the Gateway writer's
 	// ownership checkpoint). A non-nil error aborts without writing.
 	Validate func(*v1alpha1.CloudflareTunnel) error
+	// ClearGatewayConditions drops Gateway-only conditions
+	// (PrivateListenerDegraded, DriftDetected) during a Direct-mode reconcile
+	// after the prior Gateway dataplane has drained.
+	ClearGatewayConditions bool
 }
 
 // patchTunnelConditions commits CloudflareTunnel status.conditions under the
@@ -139,7 +143,7 @@ func patchTunnelConditions(ctx context.Context, c client.Client, reader client.R
 				return err
 			}
 		}
-		merged := mergeTunnelConditions(&live, update.Conditions, update.ReadyOverride, now)
+		merged := mergeTunnelConditions(&live, update.Conditions, update.ReadyOverride, update.ClearGatewayConditions, now)
 		if tunnelConditionsDeepEqual(live.Status.Conditions, merged) && tunnelSharedConditionCoverage(&live, merged) {
 			return nil
 		}
@@ -183,7 +187,7 @@ func tunnelConditionIdentityCheck(observed, live *v1alpha1.CloudflareTunnel) err
 // Status keeps the caller-stamped transition time (falling back to now). An
 // authored Ready is lifted out as the effective override; the derived Ready
 // entry is appended last when one belongs in the document.
-func mergeTunnelConditions(live *v1alpha1.CloudflareTunnel, authored []metav1.Condition, override *metav1.Condition, now metav1.Time) []metav1.Condition {
+func mergeTunnelConditions(live *v1alpha1.CloudflareTunnel, authored []metav1.Condition, override *metav1.Condition, clearGatewayConditions bool, now metav1.Time) []metav1.Condition {
 	authoredByType := make(map[string]metav1.Condition, len(authored))
 	order := make([]string, 0, len(authored))
 	inputAuthored := false
@@ -217,6 +221,9 @@ func mergeTunnelConditions(live *v1alpha1.CloudflareTunnel, authored []metav1.Co
 		}
 		update, found := authoredByType[condition.Type]
 		if !found {
+			if clearGatewayConditions && isGatewayOnlyTunnelCondition(condition.Type) {
+				continue
+			}
 			merged = append(merged, condition)
 			continue
 		}
@@ -258,21 +265,77 @@ func mergeTunnelConditions(live *v1alpha1.CloudflareTunnel, authored []metav1.Co
 	return merged
 }
 
+func isGatewayOnlyTunnelCondition(conditionType string) bool {
+	return conditionType == v1alpha1.CloudflareTunnelConditionPrivateListenerDegraded ||
+		conditionType == v1alpha1.CloudflareTunnelConditionDriftDetected
+}
+
+// tunnelReadyInputsMet checks whether every Ready input condition (and
+// Accepted when present) is True, and—when requireCurrentGeneration is set—
+// observed live.Generation. Requiring current-generation agreement prevents a
+// Direct -> Gateway transition from declaring Ready=True from stale Direct
+// ConfigApplied before the Gateway controller applies the new generation.
+func tunnelReadyInputsMet(live *v1alpha1.CloudflareTunnel, merged []metav1.Condition, requireCurrentGeneration bool) bool {
+	if !gatewaystatus.ConditionTrue(merged, v1alpha1.CloudflareTunnelConditionTunnelReady) ||
+		!gatewaystatus.ConditionTrue(merged, v1alpha1.CloudflareTunnelConditionConfigApplied) ||
+		!gatewaystatus.ConditionTrue(merged, v1alpha1.CloudflareTunnelConditionDNSReady) {
+		return false
+	}
+	if accepted := gatewaystatus.FindCondition(merged, v1alpha1.CloudflareTunnelConditionAccepted); accepted != nil {
+		if accepted.Status != metav1.ConditionTrue {
+			return false
+		}
+		if requireCurrentGeneration && accepted.ObservedGeneration != live.Generation {
+			return false
+		}
+	}
+	if !requireCurrentGeneration {
+		return true
+	}
+	for _, condType := range []string{
+		v1alpha1.CloudflareTunnelConditionTunnelReady,
+		v1alpha1.CloudflareTunnelConditionConfigApplied,
+		v1alpha1.CloudflareTunnelConditionDNSReady,
+	} {
+		cond := gatewaystatus.FindCondition(merged, condType)
+		if cond == nil || cond.ObservedGeneration != live.Generation {
+			return false
+		}
+	}
+	return true
+}
+
+// tunnelReadyInputsBehind reports whether any constituent condition observed a
+// newer generation than a carried Ready entry (meaning the carried Ready entry
+// no longer reflects the current input state).
+func tunnelReadyInputsAheadOf(merged []metav1.Condition, readyGeneration int64) bool {
+	for _, condType := range []string{
+		v1alpha1.CloudflareTunnelConditionAccepted,
+		v1alpha1.CloudflareTunnelConditionTunnelReady,
+		v1alpha1.CloudflareTunnelConditionConfigApplied,
+		v1alpha1.CloudflareTunnelConditionDNSReady,
+	} {
+		if cond := gatewaystatus.FindCondition(merged, condType); cond != nil && cond.ObservedGeneration > readyGeneration {
+			return true
+		}
+	}
+	return false
+}
+
 // deriveTunnelReadyCondition computes the Ready entry for the merged document.
 // An explicit lifecycle override wins over derivation; otherwise Ready is
 // derived whenever this pass authored an input, carried verbatim when it did
-// not, and unconditionally clamped to False while any input is unmet. A live
-// object without a Ready entry never has one invented for it unless this pass
-// authored an input or an override. The second return reports whether a Ready
-// entry belongs in the document at all.
+// not, and unconditionally clamped to False while any input is unmet (or stale
+// relative to live.Generation when Ready is derived or claims live.Generation).
+// A live object without a Ready entry never has one invented for it unless this
+// pass authored an input or an override. The second return reports whether a
+// Ready entry belongs in the document at all.
 func deriveTunnelReadyCondition(live *v1alpha1.CloudflareTunnel, merged []metav1.Condition, override *metav1.Condition, inputAuthored bool, now metav1.Time) (metav1.Condition, bool) {
 	liveReady := gatewaystatus.FindCondition(live.Status.Conditions, v1alpha1.CloudflareTunnelConditionReady)
-	inputsMet := gatewaystatus.ConditionTrue(merged, v1alpha1.CloudflareTunnelConditionTunnelReady) &&
-		gatewaystatus.ConditionTrue(merged, v1alpha1.CloudflareTunnelConditionConfigApplied) &&
-		gatewaystatus.ConditionTrue(merged, v1alpha1.CloudflareTunnelConditionDNSReady)
 	if liveReady == nil && !inputAuthored && override == nil {
 		return metav1.Condition{}, false
 	}
+	inputsMet := tunnelReadyInputsMet(live, merged, true)
 	var ready metav1.Condition
 	switch {
 	case override != nil:
@@ -284,9 +347,14 @@ func deriveTunnelReadyCondition(live *v1alpha1.CloudflareTunnel, merged []metav1
 	case !inputAuthored:
 		// No input was authored this pass: carry the live Ready verbatim and
 		// apply only the unconditional clamp. liveReady is non-nil here — the
-		// early return above covered the absent case.
+		// early return above covered the absent case. When liveReady describes
+		// an earlier generation (QA-92-03/26) and no input has moved past it,
+		// status truth stays clamped only on non-True inputs.
 		ready = *liveReady
-		if ready.Status == metav1.ConditionTrue && !inputsMet {
+		requireGen := ready.ObservedGeneration == live.Generation
+		carriedInputsMet := tunnelReadyInputsMet(live, merged, requireGen) &&
+			(!tunnelReadyInputsAheadOf(merged, ready.ObservedGeneration))
+		if ready.Status == metav1.ConditionTrue && !carriedInputsMet {
 			ready.Status = metav1.ConditionFalse
 			ready.Reason = "Pending"
 			ready.Message = "TunnelReady, ConfigApplied, and DNSReady must all be True"
