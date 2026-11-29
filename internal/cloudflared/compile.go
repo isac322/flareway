@@ -171,18 +171,19 @@ func compileConfig(gateway *ir.Gateway) configBody {
 
 	// Hostname specificity is the outer ordering boundary: an exact hostname
 	// must always beat a wildcard, regardless of public/protected category.
-	// Within one hostname, fail-closed path blocks (-1) precede approved public
-	// carve-outs (0), which precede enclosing protected paths (1) and whole-host
-	// blocks (2), with more-specific paths preceding broader paths.
+	// Within one hostname, more-specific paths precede broader paths, and for
+	// equal paths fail-closed path blocks (-1) precede approved public
+	// carve-outs (0), which precede enclosing protected paths (1) and
+	// whole-host blocks (2).
 	slices.SortStableFunc(rules, func(a, b domainRule) int {
 		if compared := compareIngressHostnames(a.hostname, b.hostname); compared != 0 {
 			return compared
 		}
-		if a.category != b.category {
-			return a.category - b.category
-		}
 		if len(a.path) != len(b.path) {
 			return len(b.path) - len(a.path)
+		}
+		if a.category != b.category {
+			return a.category - b.category
 		}
 		return a.order - b.order
 	})
