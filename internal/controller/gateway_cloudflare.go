@@ -951,6 +951,11 @@ func (r *GatewayReconciler) reconcileCloudflaredConfigurationValidated(
 			syncCallerTunnel()
 			return cloudflareConfigResult{}, err
 		}
+		var shadowWaitErr *shadowDataplaneWaitError
+		if errors.As(err, &shadowWaitErr) {
+			syncCallerTunnel()
+			return cloudflareConfigResult{}, err
+		}
 		failure := r.remoteConfigFailure(ctx, gateway, tunnel, now, fmt.Errorf("update Cloudflare Tunnel configuration: %w", err))
 		syncCallerTunnel()
 		return cloudflareConfigResult{}, failure
@@ -2521,6 +2526,14 @@ func hasShadowOnlyDomains(gateway *ir.Gateway) bool {
 	return false
 }
 
+type shadowDataplaneWaitError struct {
+	message string
+}
+
+func (e *shadowDataplaneWaitError) Error() string {
+	return e.message
+}
+
 func hasBlockedAccessDomain(gateway *ir.Gateway) bool {
 	if gateway == nil {
 		return false
@@ -2528,6 +2541,65 @@ func hasBlockedAccessDomain(gateway *ir.Gateway) bool {
 	for _, domain := range gateway.Domains {
 		if !domain.ShadowOnly && domain.Guard == ir.GuardBlocked {
 			return true
+		}
+	}
+	return false
+}
+
+func hasWithdrawnServedTargets(compiled *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) bool {
+	if tunnel == nil {
+		return false
+	}
+	type hostDomainKey struct {
+		hostname         string
+		protectionDomain string
+	}
+	liveHosts := make(map[hostDomainKey]struct{})
+	liveListenerDomains := make(map[string]map[string]struct{})
+	if compiled != nil {
+		for _, domain := range compiled.Domains {
+			pds := liveListenerDomains[domain.ListenerName]
+			if pds == nil {
+				pds = make(map[string]struct{})
+				liveListenerDomains[domain.ListenerName] = pds
+			}
+			pds[domain.Name] = struct{}{}
+			if domain.LegacyProtectionDomain != "" {
+				pds[domain.LegacyProtectionDomain] = struct{}{}
+			}
+			if domain.ShadowOnly {
+				continue
+			}
+			for _, host := range domain.VirtualHosts {
+				h := strings.ToLower(strings.TrimSpace(host.Hostname))
+				if h == "" || h == "*" {
+					continue
+				}
+				liveHosts[hostDomainKey{hostname: h, protectionDomain: domain.Name}] = struct{}{}
+			}
+		}
+	}
+	for _, hs := range tunnel.Status.Hostnames {
+		if hs.Guard == v1alpha1.HostnameGuardBlocked {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSpace(hs.Hostname))
+		if h == "" {
+			continue
+		}
+		if _, ok := liveHosts[hostDomainKey{hostname: h, protectionDomain: hs.ProtectionDomain}]; !ok {
+			return true
+		}
+	}
+	for _, ls := range tunnel.Status.Listeners {
+		pds, ok := liveListenerDomains[string(ls.Name)]
+		if !ok {
+			return true
+		}
+		for _, pd := range ls.ProtectionDomains {
+			if _, ok := pds[pd.Name]; !ok {
+				return true
+			}
 		}
 	}
 	return false

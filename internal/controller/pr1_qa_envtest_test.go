@@ -6254,6 +6254,12 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		baseClient2 := f.reconciler.Client
 		enteredCert := make(chan struct{})
 		releaseCert := make(chan struct{})
+		var releaseOnce sync.Once
+		closeRelease := func() {
+			releaseOnce.Do(func() {
+				close(releaseCert)
+			})
+		}
 		var pausedOnce atomic.Bool
 		pausedClient := &xdsSecretRaceClient{
 			Client: baseClient2,
@@ -6268,15 +6274,31 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		f.reconciler.Client = pausedClient
 		f.reconciler.Snapshots = recSnapshots
 
-		var wg sync.WaitGroup
-		wg.Add(1)
+		g1Done := make(chan struct{})
+		ginkgo.DeferCleanup(func() {
+			closeRelease()
+			f.reconciler.Client = baseClient2
+			timer := time.NewTimer(10 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-g1Done:
+			case <-timer.C:
+			}
+		})
+
 		var g1Err error
 		go func() {
-			defer wg.Done()
+			defer close(g1Done)
 			_, g1Err = f.reconciler.Reconcile(f.ctx, f.request)
 		}()
 
-		<-enteredCert
+		enteredTimer := time.NewTimer(10 * time.Second)
+		defer enteredTimer.Stop()
+		select {
+		case <-enteredCert:
+		case <-enteredTimer.C:
+			ginkgo.Fail("timed out waiting for goroutine 1 to enter xDS client cert Get")
+		}
 		// Advance Gateway generation while goroutine 1 is paused (subsequent client
 		// gets pass through pausedClient immediately) and let goroutine 2 publish gen-2.
 		gomega.Eventually(func() error {
@@ -6296,8 +6318,14 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		countAfterG2 := recSnapshots.countFor(f.gatewayKey.String())
 		gomega.Expect(countAfterG2).To(gomega.Equal(1))
 
-		close(releaseCert)
-		wg.Wait()
+		closeRelease()
+		doneTimer := time.NewTimer(10 * time.Second)
+		defer doneTimer.Stop()
+		select {
+		case <-g1Done:
+		case <-doneTimer.C:
+			ginkgo.Fail("timed out waiting for goroutine 1 to finish")
+		}
 		f.reconciler.Client = baseClient2
 		gomega.Expect(g1Err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(recSnapshots.countFor(f.gatewayKey.String())).To(gomega.Equal(countAfterG2),
@@ -7561,7 +7589,387 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionFalse),
 			"Programmed must remain False after GatewayClassConfig deletion during inner connector probe")
 	})
+
+	ginkgo.It("Finding PRRT-3: CRD schema allows 269-char disambiguated ProtectionDomain in LegacyCarveOuts", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		var tunnel v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		maxProtectionDomain := strings.Repeat("a", 253) + "-public-01234567"
+		gomega.Expect(maxProtectionDomain).To(gomega.HaveLen(269))
+		tunnel.Status.LegacyCarveOuts = []v1alpha1.CloudflareTunnelLegacyCarveOutStatus{{
+			Hostname:         "app.example.com",
+			Listener:         gatewayv1.SectionName(strings.Repeat("a", 253)),
+			ProtectionDomain: maxProtectionDomain,
+			EnvoyPort:        18080,
+		}}
+		gomega.Expect(f.direct.Status().Update(f.ctx, &tunnel)).To(gomega.Succeed(),
+			"CloudflareTunnel status.legacyCarveOuts[].protectionDomain must accept 269 chars")
+	})
+
+	ginkgo.It("Finding PRRT-1: pre-PUT shadow guard aborts UpdateTunnelConfiguration when Envoy ACK invalidates or terminating Pod appears mid-lock", func() {
+		f, _, _ := setupWildcardLegacyUpgrade(false)
+		assertPreEnvoyACKShadowHold(f)
+
+		baseClient := f.reconciler.Client
+		// Subcase A: Envoy ACK drops right after Applying demotion before UpdateTunnelConfiguration.
+		droppedACK := false
+		putsBeforeA := f.remote.updates
+		f.reconciler.Client = &tunnelApplyHookClient{
+			Client:     baseClient,
+			tunnelName: f.tunnelKey.Name,
+			failApply: func(statusMap map[string]any) error {
+				if droppedACK || statusMap == nil {
+					return nil
+				}
+				if conditions, ok := statusMap["conditions"].([]any); ok {
+					for _, rawCond := range conditions {
+						if cond, ok := rawCond.(map[string]any); ok &&
+							cond["type"] == v1alpha1.CloudflareTunnelConditionConfigApplied &&
+							cond["reason"] == "Applying" {
+							droppedACK = true
+							f.snapshots.publisher.mu.Lock()
+							delete(f.snapshots.publisher.acked, f.gatewayKey.String())
+							f.snapshots.publisher.mu.Unlock()
+							return nil
+						}
+					}
+				}
+				return nil
+			},
+		}
+		resA, errA := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		gomega.Expect(errA).NotTo(gomega.HaveOccurred())
+		gomega.Expect(droppedACK).To(gomega.BeTrue())
+		gomega.Expect(resA.RequeueAfter).To(gomega.Equal(programmedRequeue),
+			"pre-PUT shadow ACK revocation must hold and requeue cleanly")
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeA),
+			"pre-PUT shadow ACK revocation must emit 0 Cloudflare PUTs")
+		cfgA := f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgA.Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(cfgA.Reason).To(gomega.Equal("Pending"))
+		gomega.Expect(cfgA.Message).To(gomega.ContainSubstring("Waiting for Envoy dataplane to acknowledge xDS snapshot"))
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionFalse))
+
+		// Subcase B: Re-ACK snapshot, then create a live terminating Pod right at Applying demotion.
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		injectedTerminating := false
+		putsBeforeB := f.remote.updates
+		termPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "dataplane-terminating",
+				Namespace:  f.gatewayKey.Namespace,
+				Labels:     map[string]string{dataplane.StandardGatewayLabelKey: f.gatewayKey.Name},
+				Finalizers: []string{"test.flareway.bhyoo.com/hold"},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "envoy", Image: "example.invalid/envoy:latest"}}},
+		}
+		f.reconciler.Client = &tunnelApplyHookClient{
+			Client:     baseClient,
+			tunnelName: f.tunnelKey.Name,
+			failApply: func(statusMap map[string]any) error {
+				if injectedTerminating || statusMap == nil {
+					return nil
+				}
+				if conditions, ok := statusMap["conditions"].([]any); ok {
+					for _, rawCond := range conditions {
+						if cond, ok := rawCond.(map[string]any); ok &&
+							cond["type"] == v1alpha1.CloudflareTunnelConditionConfigApplied &&
+							cond["reason"] == "Applying" {
+							injectedTerminating = true
+							gomega.Expect(f.direct.Create(f.ctx, termPod)).To(gomega.Succeed())
+							termPod.Status.Phase = corev1.PodRunning
+							gomega.Expect(f.direct.Status().Update(f.ctx, termPod)).To(gomega.Succeed())
+							gomega.Expect(f.direct.Delete(f.ctx, termPod)).To(gomega.Succeed())
+							return nil
+						}
+					}
+				}
+				return nil
+			},
+		}
+		resB, errB := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.Client = baseClient
+		gomega.Expect(errB).NotTo(gomega.HaveOccurred())
+		gomega.Expect(injectedTerminating).To(gomega.BeTrue())
+		gomega.Expect(resB.RequeueAfter).To(gomega.Equal(programmedRequeue),
+			"pre-PUT live terminating dataplane Pod must hold and requeue cleanly")
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeB),
+			"pre-PUT live terminating dataplane Pod must emit 0 Cloudflare PUTs")
+		cfgB := f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(cfgB.Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(cfgB.Reason).To(gomega.Equal("Pending"))
+		gomega.Expect(cfgB.Message).To(gomega.ContainSubstring("Waiting for terminating dataplane Pods"))
+		gomega.Expect(f.gatewayProgrammed().Status).To(gomega.Equal(metav1.ConditionFalse))
+
+		// Finish draining terminating Pod and ACK -> PUT succeeds on next pass.
+		var curPod corev1.Pod
+		gomega.Expect(f.direct.Get(f.ctx, client.ObjectKeyFromObject(termPod), &curPod)).To(gomega.Succeed())
+		curPod.Finalizers = nil
+		gomega.Expect(f.direct.Update(f.ctx, &curPod)).To(gomega.Succeed())
+		gomega.Eventually(func() bool {
+			return apierrors.IsNotFound(f.direct.Get(f.ctx, client.ObjectKeyFromObject(termPod), &curPod))
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+		gomega.Expect(f.snapshots.ACK(f.gatewayKey.String())).To(gomega.Succeed())
+		_, errC := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(errC).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBeforeB + 1))
+	})
+
+	ginkgo.It("Finding PRRT-2: compile/limit failure after withdrawing a served listener or route stops serving the withdrawn target in xDS", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		ns := f.gatewayKey.Namespace
+
+		var tunnel v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		var acct v1alpha1.CloudflareAccount
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: tunnel.Spec.AccountRef.Name}, &acct)).To(gomega.Succeed())
+		acct.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+		acct.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+		acct.Spec.Grants[0].Backends = &v1alpha1.CloudflareBackendGrant{
+			Namespaces: v1alpha1.BackendNamespaceSame,
+			Kinds:      []v1alpha1.BackendKind{v1alpha1.BackendKindService},
+		}
+		gomega.Expect(f.direct.Update(f.ctx, &acct)).To(gomega.Succeed())
+
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: ns},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, svc)).To(gomega.Succeed())
+
+		withdrawnHost := gatewayv1.Hostname("withdrawn.example.com")
+		var gw gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+		gw.Spec.Listeners = append(gw.Spec.Listeners, gatewayv1.Listener{
+			Name: "withdrawn", Hostname: &withdrawnHost, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+		})
+		gomega.Expect(f.direct.Update(f.ctx, &gw)).To(gomega.Succeed())
+
+		svcPort := gatewayv1.PortNumber(8080)
+		withdrawnSec := gatewayv1.SectionName("withdrawn")
+		route := &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "withdrawn-route", Namespace: ns},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
+					Name: gatewayv1.ObjectName(gw.Name), SectionName: &withdrawnSec,
+				}}},
+				Hostnames: []gatewayv1.Hostname{"withdrawn.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+						BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+					}}},
+				}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, route)).To(gomega.Succeed())
+		f.converge()
+
+		// Confirm withdrawn.example.com is actively served in the converged snapshot.
+		f.snapshots.publisher.mu.RLock()
+		snapBefore := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		gomega.Expect(snapBefore).NotTo(gomega.BeNil())
+		gomega.Expect(snapBefore.GetResources(resourcev3.RouteType)).To(gomega.HaveKey("withdrawn"))
+
+		// Withdraw "withdrawn" listener and route while triggering maxTunnelStatusHostnames (>256) compile failure.
+		gomega.Expect(f.direct.Delete(f.ctx, route)).To(gomega.Succeed())
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+		wildHost := gatewayv1.Hostname("*.example.com")
+		baseListener := gw.Spec.Listeners[0]
+		baseListener.Hostname = &wildHost
+		gw.Spec.Listeners = []gatewayv1.Listener{baseListener}
+		gomega.Expect(f.direct.Update(f.ctx, &gw)).To(gomega.Succeed())
+
+		httpSec := baseListener.Name
+		for routeIdx := range 17 {
+			hosts := make([]gatewayv1.Hostname, 0, 16)
+			for hostIdx := range 16 {
+				hosts = append(hosts, gatewayv1.Hostname(fmt.Sprintf("h-%02d-%02d.example.com", routeIdx, hostIdx)))
+			}
+			overflowRoute := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("overflow-%02d", routeIdx), Namespace: ns},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
+						Name: gatewayv1.ObjectName(gw.Name), SectionName: &httpSec,
+					}}},
+					Hostnames: hosts,
+					Rules: []gatewayv1.HTTPRouteRule{{
+						BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+							BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+						}}},
+					}},
+				},
+			}
+			gomega.Expect(f.direct.Create(f.ctx, overflowRoute)).To(gomega.Succeed())
+		}
+
+		putsBefore := f.remote.updates
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBefore))
+
+		f.snapshots.publisher.mu.RLock()
+		snapAfter := f.snapshots.publisher.snapshots[f.gatewayKey.String()]
+		f.snapshots.publisher.mu.RUnlock()
+		if snapAfter != nil {
+			gomega.Expect(snapAfter.GetResources(resourcev3.RouteType)).NotTo(gomega.HaveKey("withdrawn"),
+				"withdrawn listener routes must not continue forwarding in xDS after compile/limit failure")
+			for _, res := range snapAfter.GetResources(resourcev3.RouteType) {
+				rc := res.(*routev3.RouteConfiguration)
+				for _, vh := range rc.GetVirtualHosts() {
+					for _, r := range vh.GetRoutes() {
+						gomega.Expect(r.GetRoute()).To(gomega.BeNil(),
+							"fallback deny-only snapshot must contain zero forwarding routes, found %#v", r)
+					}
+				}
+			}
+		}
+	})
+
+	ginkgo.It("Finding PRRT-5: idle reconcile skips uncached child Gets and Status.Patch for unchanged HTTPRoutes and BackendTLSPolicies", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		ns := f.gatewayKey.Namespace
+
+		var tunnel v1alpha1.CloudflareTunnel
+		gomega.Expect(f.direct.Get(f.ctx, f.tunnelKey, &tunnel)).To(gomega.Succeed())
+		var acct v1alpha1.CloudflareAccount
+		gomega.Expect(f.direct.Get(f.ctx, types.NamespacedName{Name: tunnel.Spec.AccountRef.Name}, &acct)).To(gomega.Succeed())
+		acct.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+		acct.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+		acct.Spec.Grants[0].Backends = &v1alpha1.CloudflareBackendGrant{
+			Namespaces: v1alpha1.BackendNamespaceSame,
+			Kinds:      []v1alpha1.BackendKind{v1alpha1.BackendKindService},
+		}
+		gomega.Expect(f.direct.Update(f.ctx, &acct)).To(gomega.Succeed())
+
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: ns},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "https", Port: 8443}}},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, svc)).To(gomega.Succeed())
+
+		svcPort := gatewayv1.PortNumber(8443)
+		route := &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-route", Namespace: ns},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(f.gatewayKey.Name)}}},
+				Hostnames:       []gatewayv1.Hostname{"edge-a.example.com"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+						BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &svcPort},
+					}}},
+				}},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, route)).To(gomega.Succeed())
+
+		wellKnown := gatewayv1.WellKnownCACertificatesSystem
+		tlsPolicy := &gatewayv1.BackendTLSPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "backend-tls", Namespace: ns},
+			Spec: gatewayv1.BackendTLSPolicySpec{
+				TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+					LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: "", Kind: "Service", Name: "backend"},
+				}},
+				Validation: gatewayv1.BackendTLSPolicyValidation{
+					Hostname:                "backend.example.com",
+					WellKnownCACertificates: &wellKnown,
+				},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, tlsPolicy)).To(gomega.Succeed())
+
+		f.converge()
+
+		// Instrument uncached APIReader Gets and Status().Patch calls across an idle reconcile.
+		baseReader := f.reconciler.APIReader
+		baseClient := f.reconciler.Client
+		counterReader := &childStatusCallCounterReader{Reader: baseReader}
+		counterClient := &childStatusPatchCounterClient{Client: baseClient}
+		f.reconciler.APIReader = counterReader
+		f.reconciler.Client = counterClient
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.APIReader = baseReader
+		f.reconciler.Client = baseClient
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(counterReader.httpRouteGets.Load()).To(gomega.Equal(int64(0)),
+			"idle reconcile must perform 0 uncached HTTPRoute Gets")
+		gomega.Expect(counterReader.backendTLSPolicyGets.Load()).To(gomega.Equal(int64(0)),
+			"idle reconcile must perform 0 uncached BackendTLSPolicy Gets")
+		gomega.Expect(counterClient.childPatches.Load()).To(gomega.Equal(int64(0)),
+			"idle reconcile must perform 0 child Status.Patch calls")
+
+		// Mutate HTTPRoute status externally -> next reconcile must read & patch HTTPRoute,
+		// while leaving unchanged BackendTLSPolicy at 0 uncached Gets.
+		gomega.Expect(f.direct.Get(f.ctx, client.ObjectKeyFromObject(route), route)).To(gomega.Succeed())
+		gomega.Expect(route.Status.Parents).NotTo(gomega.BeEmpty())
+		gomega.Expect(route.Status.Parents[0].Conditions).NotTo(gomega.BeEmpty())
+		route.Status.Parents[0].Conditions[0].Message = "external-stale"
+		gomega.Expect(f.direct.Status().Update(f.ctx, route)).To(gomega.Succeed())
+
+		counterReader2 := &childStatusCallCounterReader{Reader: baseReader}
+		counterClient2 := &childStatusPatchCounterClient{Client: baseClient}
+		f.reconciler.APIReader = counterReader2
+		f.reconciler.Client = counterClient2
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		f.reconciler.APIReader = baseReader
+		f.reconciler.Client = baseClient
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(counterReader2.httpRouteGets.Load()).To(gomega.Equal(int64(1)))
+		gomega.Expect(counterReader2.backendTLSPolicyGets.Load()).To(gomega.Equal(int64(0)))
+		gomega.Expect(counterClient2.childPatches.Load()).To(gomega.Equal(int64(1)))
+	})
 })
+
+type childStatusCallCounterReader struct {
+	client.Reader
+	httpRouteGets        atomic.Int64
+	backendTLSPolicyGets atomic.Int64
+}
+
+func (r *childStatusCallCounterReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch obj.(type) {
+	case *gatewayv1.HTTPRoute:
+		r.httpRouteGets.Add(1)
+	case *gatewayv1.BackendTLSPolicy:
+		r.backendTLSPolicyGets.Add(1)
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+type childStatusPatchCounterClient struct {
+	client.Client
+	childPatches atomic.Int64
+}
+
+func (c *childStatusPatchCounterClient) Status() client.SubResourceWriter {
+	return &childStatusPatchCounterWriter{writer: c.Client.Status(), counter: c}
+}
+
+type childStatusPatchCounterWriter struct {
+	writer  client.SubResourceWriter
+	counter *childStatusPatchCounterClient
+}
+
+func (w *childStatusPatchCounterWriter) Create(ctx context.Context, obj client.Object, subResource client.Object, opts ...client.SubResourceCreateOption) error {
+	return w.writer.Create(ctx, obj, subResource, opts...)
+}
+
+func (w *childStatusPatchCounterWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	return w.writer.Update(ctx, obj, opts...)
+}
+
+func (w *childStatusPatchCounterWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	switch obj.(type) {
+	case *gatewayv1.HTTPRoute, *gatewayv1.BackendTLSPolicy:
+		w.counter.childPatches.Add(1)
+	}
+	return w.writer.Patch(ctx, obj, patch, opts...)
+}
+
+func (w *childStatusPatchCounterWriter) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+	return w.writer.Apply(ctx, obj, opts...)
+}
 
 type laggingTunnelGetClient struct {
 	client.Client

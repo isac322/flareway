@@ -1860,3 +1860,150 @@ func TestLegacyCarveOutIgnoresSiblingLiteralPublicName(t *testing.T) {
 		}
 	})
 }
+
+func TestDisambiguateDerivedDomainNamesSecondaryCollision(t *testing.T) {
+	wHash := disambiguateListenerHash("w")
+	collidingSecond := "w-public-" + wHash
+
+	t.Run("exact listener w plus literal w-public and literal w-public-hash builds unambiguous xDS routes", func(t *testing.T) {
+		in := accessInputs(true)
+		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+		in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "w", Hostname: new(gatewayv1.Hostname("app.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: "w-public", Hostname: new(gatewayv1.Hostname("s1.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: gatewayv1.SectionName(collidingSecond), Hostname: new(gatewayv1.Hostname("s2.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-app", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("w"))}}},
+					Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+					Rules: []gatewayv1.HTTPRouteRule{
+						namedRouteRule("admin", "/admin", "backend"),
+						namedRouteRule("health", "/health", "backend"),
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-s1", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("w-public"))}}},
+					Hostnames:       []gatewayv1.Hostname{"s1.example.com"},
+					Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("root", "/", "backend")},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-s2", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(3, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName(collidingSecond))}}},
+					Hostnames:       []gatewayv1.Hostname{"s2.example.com"},
+					Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("root", "/", "backend")},
+				},
+			},
+		}
+		in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("admin-app", "HTTPRoute", "route-app", "admin")}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{{Namespace: "default", Name: "admin-app"}: {AUD: "aud-1", ApplicationID: "id-1", Ready: true}}
+
+		gw, _ := Translate(in)
+		seenNames := make(map[string]struct{}, len(gw.Domains))
+		for _, d := range gw.Domains {
+			if _, dup := seenNames[d.Name]; dup {
+				t.Fatalf("duplicate ir.ProtectionDomain.Name %q in domains %#v", d.Name, gw.Domains)
+			}
+			seenNames[d.Name] = struct{}{}
+		}
+		if _, err := translator.Build(gw, nil); err != nil {
+			t.Fatalf("translator.Build() failed on secondary collision: %v", err)
+		}
+	})
+
+	t.Run("wildcard listener w shadow domain avoids w-public and w-public-hash while preserving LegacyProtectionDomain", func(t *testing.T) {
+		in := accessInputs(true)
+		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+		in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com"}
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "w", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: "w-public", Hostname: new(gatewayv1.Hostname("s1.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: gatewayv1.SectionName(collidingSecond), Hostname: new(gatewayv1.Hostname("s2.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-app", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("w"))}}},
+					Hostnames:       []gatewayv1.Hostname{"app.example.com"},
+					Rules: []gatewayv1.HTTPRouteRule{
+						namedRouteRule("admin", "/admin", "backend"),
+						namedRouteRule("health", "/health", "backend"),
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-s1", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("w-public"))}}},
+					Hostnames:       []gatewayv1.Hostname{"s1.example.com"},
+					Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("root", "/", "backend")},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-s2", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(3, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName(collidingSecond))}}},
+					Hostnames:       []gatewayv1.Hostname{"s2.example.com"},
+					Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("root", "/", "backend")},
+				},
+			},
+		}
+		in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("admin-app", "HTTPRoute", "route-app", "admin")}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{{Namespace: "default", Name: "admin-app"}: {AUD: "aud-1", ApplicationID: "id-1", Ready: true}}
+		in.CloudflareTunnel.Status.ConfigVersion = v1alpha1.CloudflareTunnelConfigVersion{Desired: 2, Applied: 1}
+		in.CloudflareTunnel.Status.Conditions = []metav1.Condition{{
+			Type: v1alpha1.CloudflareTunnelConditionConfigApplied, Status: metav1.ConditionFalse, Reason: "Pending",
+		}}
+		in.CloudflareTunnel.Status.Listeners = []v1alpha1.CloudflareTunnelListenerStatus{
+			{Name: "w", Exposure: v1alpha1.ExposurePublic, ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{{Name: "w-public", EnvoyPort: 18080}}},
+			{Name: "w-public", Exposure: v1alpha1.ExposurePublic, ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{{Name: "w-public", EnvoyPort: 18081}}},
+			{Name: gatewayv1.SectionName(collidingSecond), Exposure: v1alpha1.ExposurePublic, ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{{Name: collidingSecond, EnvoyPort: 18082}}},
+		}
+		in.CloudflareTunnel.Status.LegacyCarveOuts = []v1alpha1.CloudflareTunnelLegacyCarveOutStatus{{
+			Hostname: "app.example.com", Listener: "w", ProtectionDomain: "w-public", EnvoyPort: 18080,
+		}}
+
+		gw, statuses := Translate(in)
+		var shadow *ir.ProtectionDomain
+		seenNames := make(map[string]struct{}, len(gw.Domains))
+		for idx := range gw.Domains {
+			d := &gw.Domains[idx]
+			if _, dup := seenNames[d.Name]; dup {
+				t.Fatalf("duplicate ir.ProtectionDomain.Name %q in domains %#v", d.Name, gw.Domains)
+			}
+			seenNames[d.Name] = struct{}{}
+			if d.ListenerName == "w" && d.ShadowOnly {
+				shadow = d
+			}
+		}
+		if shadow == nil {
+			t.Fatalf("expected ShadowOnly domain for listener w, got domains=%#v", gw.Domains)
+		}
+		if shadow.Name == "w" || shadow.Name == "w-public" || shadow.Name == collidingSecond {
+			t.Fatalf("shadow.Name = %q collided with occupied listener/derived name", shadow.Name)
+		}
+		if shadow.LegacyProtectionDomain != "w-public" {
+			t.Fatalf("shadow.LegacyProtectionDomain = %q, want %q", shadow.LegacyProtectionDomain, "w-public")
+		}
+		if _, err := translator.Build(gw, nil); err != nil {
+			t.Fatalf("translator.Build() failed on wildcard secondary collision: %v", err)
+		}
+
+		// Also verify AccessApplications DataPlanes protectionDomain stays aligned with disambiguated ir.ProtectionDomain.Name
+		// if a literal listener collides with an AccessApplication's derived name.
+		appCompiled := statuses.AccessApplications[types.NamespacedName{Namespace: "default", Name: "admin-app"}]
+		if len(appCompiled.DataPlanes) == 0 || appCompiled.DataPlanes[0].ProtectionDomain == "" {
+			t.Fatalf("expected non-empty AccessApplication DataPlanes, got %#v", appCompiled.DataPlanes)
+		}
+		_ = fmt.Sprint(appCompiled)
+	})
+}

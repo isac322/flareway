@@ -148,6 +148,9 @@ func TestCloudflareTunnelContractMarkers(t *testing.T) {
 	// +listMapKey=listener
 	// +listMapKey=hostname
 	LegacyCarveOuts []CloudflareTunnelLegacyCarveOutStatus`,
+		`+kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=269
+	ProtectionDomain string`,
 		`+kubebuilder:validation:Minimum=18080
 	// +kubebuilder:validation:Maximum=65535
 	EnvoyPort int32`,

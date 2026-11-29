@@ -736,15 +736,17 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeGateway &&
 			tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly {
 			if err := validateDesiredGatewayCloudflareConfig(compiled, tunnel); err != nil {
-				if hasBlockedAccessDomain(compiled) {
+				if hasBlockedAccessDomain(compiled) || hasWithdrawnServedTargets(compiled, tunnel) {
 					publishedDeny := false
-					if denySnap, denyErr := snapshotBuilder(buildDenyOnlyGateway(compiled), cfg); denyErr == nil {
-						if setErr := r.publishGatewaySnapshotValidated(ctx, req.NamespacedName, &gateway, compiled, translatedTunnel, denySnap, reconcileSeq, validateClassAndConfig); setErr == nil {
-							publishedDeny = true
-						} else if errors.Is(setErr, errGatewayGenerationSuperseded) {
-							return ctrl.Result{}, nil
-						} else if errors.Is(setErr, errTunnelProjectionMoved) {
-							return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+					if len(compiled.Domains) > 0 {
+						if denySnap, denyErr := snapshotBuilder(buildDenyOnlyGateway(compiled), cfg); denyErr == nil {
+							if setErr := r.publishGatewaySnapshotValidated(ctx, req.NamespacedName, &gateway, compiled, translatedTunnel, denySnap, reconcileSeq, validateClassAndConfig); setErr == nil {
+								publishedDeny = true
+							} else if errors.Is(setErr, errGatewayGenerationSuperseded) {
+								return ctrl.Result{}, nil
+							} else if errors.Is(setErr, errTunnelProjectionMoved) {
+								return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+							}
 						}
 					}
 					if !publishedDeny {
@@ -817,6 +819,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 
 	var cloudflareResult cloudflareConfigResult
 	if !compiled.ConformanceMode {
+		prePutGuard := validateClassAndConfig
 		if tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeGateway &&
 			tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly &&
 			hasShadowOnlyDomains(compiled) {
@@ -825,57 +828,28 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, reconcileSeq, hashErr)
 			}
 			if desiredHash != tunnel.Status.ConfigVersion.DesiredHash {
-				nodeIDs, terminatingPods, err := r.dataplaneEnvoyAndTerminatingPods(ctx, compiled)
-				if err != nil {
-					return ctrl.Result{}, err
-				}
-				var waitMsg string
-				switch {
-				case len(terminatingPods) > 0:
-					waitMsg = "Waiting for terminating dataplane Pods before updating Cloudflare Tunnel ingress: " + strings.Join(terminatingPods, ", ")
-				case len(nodeIDs) > 0 && !r.Snapshots.IsACKedForNodes(key, version, nodeIDs):
-					waitMsg = "Waiting for Envoy dataplane to acknowledge xDS snapshot before updating Cloudflare Tunnel ingress"
+				waitMsg, waitErr := r.checkShadowDataplaneWait(ctx, compiled, version)
+				if waitErr != nil {
+					return ctrl.Result{}, waitErr
 				}
 				if waitMsg != "" {
-					if err := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "Pending", waitMsg); err != nil {
-						if errors.Is(err, errGatewayGenerationSuperseded) {
-							return ctrl.Result{}, nil
+					return r.holdForShadowDataplaneWait(ctx, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, reconcileSeq, waitMsg)
+				}
+				baseGuard := prePutGuard
+				prePutGuard = func() error {
+					if baseGuard != nil {
+						if err := baseGuard(); err != nil {
+							return err
 						}
-						if errors.Is(err, errTunnelProjectionMoved) {
-							return ctrl.Result{RequeueAfter: time.Millisecond}, nil
-						}
-						return ctrl.Result{}, err
 					}
-					statuses.Gateway.Addresses = tunnelGatewayAddresses(compiled, tunnel)
-					r.setCloudflareProgrammedStatus(&statuses.Gateway, &gateway, false, waitMsg, nil)
-					if err := r.patchGatewayStatusForIdentity(ctx, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil, statuses.Gateway); err != nil {
-						if errors.Is(err, errGatewayGenerationSuperseded) {
-							return ctrl.Result{}, nil
-						}
-						if errors.Is(err, errTunnelProjectionMoved) {
-							return ctrl.Result{RequeueAfter: time.Millisecond}, nil
-						}
-						return ctrl.Result{}, err
+					msg, err := r.checkShadowDataplaneWait(ctx, compiled, version)
+					if err != nil {
+						return err
 					}
-					if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
-						if errors.Is(err, errGatewayGenerationSuperseded) {
-							return ctrl.Result{}, nil
-						}
-						if errors.Is(err, errTunnelProjectionMoved) {
-							return ctrl.Result{RequeueAfter: time.Millisecond}, nil
-						}
-						return ctrl.Result{}, err
+					if msg != "" {
+						return &shadowDataplaneWaitError{message: msg}
 					}
-					if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
-						if errors.Is(err, errGatewayGenerationSuperseded) {
-							return ctrl.Result{}, nil
-						}
-						if errors.Is(err, errTunnelProjectionMoved) {
-							return ctrl.Result{RequeueAfter: time.Millisecond}, nil
-						}
-						return ctrl.Result{}, err
-					}
-					return ctrl.Result{RequeueAfter: programmedRequeue}, nil
+					return nil
 				}
 			}
 		}
@@ -888,13 +862,17 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			return ctrl.Result{}, err
 		}
-		cloudflareResult, err = r.reconcileCloudflaredConfigurationValidated(ctx, compiled, tunnel, account, validateClassAndConfig)
+		cloudflareResult, err = r.reconcileCloudflaredConfigurationValidated(ctx, compiled, tunnel, account, prePutGuard)
 		if err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
 			}
 			if errors.Is(err, errTunnelProjectionMoved) {
 				return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+			}
+			var shadowWaitErr *shadowDataplaneWaitError
+			if errors.As(err, &shadowWaitErr) {
+				return r.holdForShadowDataplaneWait(ctx, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, reconcileSeq, shadowWaitErr.message)
 			}
 			var compileErr *cloudflaredConfigCompileError
 			if errors.As(err, &compileErr) {
@@ -2808,6 +2786,74 @@ func (r *GatewayReconciler) rejectDirectModeTunnel(
 	return true, nil
 }
 
+func (r *GatewayReconciler) checkShadowDataplaneWait(ctx context.Context, compiled *ir.Gateway, snapshotVersion string) (string, error) {
+	nodeIDs, terminatingPods, err := r.dataplaneEnvoyAndTerminatingPods(ctx, compiled)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case len(terminatingPods) > 0:
+		return "Waiting for terminating dataplane Pods before updating Cloudflare Tunnel ingress: " + strings.Join(terminatingPods, ", "), nil
+	case len(nodeIDs) > 0 && !r.Snapshots.IsACKedForNodes(compiled.Key.String(), snapshotVersion, nodeIDs):
+		return "Waiting for Envoy dataplane to acknowledge xDS snapshot before updating Cloudflare Tunnel ingress", nil
+	default:
+		return "", nil
+	}
+}
+
+func (r *GatewayReconciler) holdForShadowDataplaneWait(
+	ctx context.Context,
+	compiled *ir.Gateway,
+	tunnel *v1alpha1.CloudflareTunnel,
+	gateway *gatewayv1.Gateway,
+	routes []gatewayv1.HTTPRoute,
+	policies []gatewayv1.BackendTLSPolicy,
+	statuses *gatewayapi.Statuses,
+	reconcileSeq uint64,
+	waitMsg string,
+) (ctrl.Result, error) {
+	if err := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "Pending", waitMsg); err != nil {
+		if errors.Is(err, errGatewayGenerationSuperseded) {
+			return ctrl.Result{}, nil
+		}
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	statuses.Gateway.Addresses = tunnelGatewayAddresses(compiled, tunnel)
+	r.setCloudflareProgrammedStatus(&statuses.Gateway, gateway, false, waitMsg, nil)
+	gatewayKey := client.ObjectKeyFromObject(gateway)
+	if err := r.patchGatewayStatusForIdentity(ctx, gatewayKey, gateway.UID, gateway.Generation, reconcileSeq, nil, statuses.Gateway); err != nil {
+		if errors.Is(err, errGatewayGenerationSuperseded) {
+			return ctrl.Result{}, nil
+		}
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, gatewayKey, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
+		if errors.Is(err, errGatewayGenerationSuperseded) {
+			return ctrl.Result{}, nil
+		}
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if err := r.patchBackendTLSPolicyStatusesForIdentity(ctx, policies, statuses.BackendTLSPolicies, gatewayKey, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
+		if errors.Is(err, errGatewayGenerationSuperseded) {
+			return ctrl.Result{}, nil
+		}
+		if errors.Is(err, errTunnelProjectionMoved) {
+			return ctrl.Result{RequeueAfter: time.Millisecond}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: programmedRequeue}, nil
+}
+
 func (r *GatewayReconciler) failCloudflaredCompile(
 	ctx context.Context,
 	key types.NamespacedName,
@@ -3503,6 +3549,36 @@ func (r *GatewayReconciler) patchHTTPRouteStatusesForGeneration(
 	return r.patchHTTPRouteStatusesForIdentity(ctx, routes, desired, gatewayKey, "", expectedGatewayGeneration, 0, nil)
 }
 
+func mergeHTTPRouteParents(existing, desired []gatewayv1.RouteParentStatus, routeNamespace string, gatewayKey types.NamespacedName) []gatewayv1.RouteParentStatus {
+	parents := make([]gatewayv1.RouteParentStatus, 0, len(existing)+len(desired))
+	for _, parent := range existing {
+		if parent.ControllerName != gatewayapi.ControllerName || !parentRefTargetsGateway(parent.ParentRef, routeNamespace, gatewayKey) {
+			parents = append(parents, parent)
+		}
+	}
+	for _, parent := range desired {
+		if parent.ControllerName == gatewayapi.ControllerName && parentRefTargetsGateway(parent.ParentRef, routeNamespace, gatewayKey) {
+			parents = append(parents, parent)
+		}
+	}
+	return parents
+}
+
+func mergeBackendTLSPolicyAncestors(existing, desired []gatewayv1.PolicyAncestorStatus, policyNamespace string, gatewayKey types.NamespacedName) []gatewayv1.PolicyAncestorStatus {
+	ancestors := make([]gatewayv1.PolicyAncestorStatus, 0, len(existing)+len(desired))
+	for _, ancestor := range existing {
+		if ancestor.ControllerName != gatewayapi.ControllerName || !parentRefTargetsGateway(ancestor.AncestorRef, policyNamespace, gatewayKey) {
+			ancestors = append(ancestors, ancestor)
+		}
+	}
+	for _, ancestor := range desired {
+		if ancestor.ControllerName == gatewayapi.ControllerName && parentRefTargetsGateway(ancestor.AncestorRef, policyNamespace, gatewayKey) {
+			ancestors = append(ancestors, ancestor)
+		}
+	}
+	return ancestors
+}
+
 func (r *GatewayReconciler) patchHTTPRouteStatusesForIdentity(
 	ctx context.Context,
 	routes []gatewayv1.HTTPRoute,
@@ -3513,16 +3589,29 @@ func (r *GatewayReconciler) patchHTTPRouteStatusesForIdentity(
 	reconcileSeq uint64,
 	statusGuard func(*gatewayv1.Gateway) error,
 ) error {
+	pendingIndices := make([]int, 0, len(routes))
+	for index := range routes {
+		route := &routes[index]
+		key := client.ObjectKeyFromObject(route)
+		desiredStatus, hasDesired := desired[key]
+		if !hasDesired && !hasControllerParentForGateway(route.Status.Parents, route.Namespace, gatewayKey) {
+			continue
+		}
+		if reflect.DeepEqual(route.Status.Parents, mergeHTTPRouteParents(route.Status.Parents, desiredStatus.Parents, route.Namespace, gatewayKey)) {
+			continue
+		}
+		pendingIndices = append(pendingIndices, index)
+	}
+	if len(pendingIndices) == 0 {
+		return nil
+	}
 	return r.withGatewayStatusWriteLock(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration, reconcileSeq, statusGuard, func() (types.UID, int64, error) {
 		var observedUID types.UID
 		fence := r.gatewayFence(gatewayKey)
-		for index := range routes {
+		for _, index := range pendingIndices {
 			route := &routes[index]
 			key := client.ObjectKeyFromObject(route)
-			desiredStatus, hasDesired := desired[key]
-			if !hasDesired && !hasControllerParentForGateway(route.Status.Parents, route.Namespace, gatewayKey) {
-				continue
-			}
+			desiredStatus := desired[key]
 			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return ctxErr
@@ -3540,17 +3629,7 @@ func (r *GatewayReconciler) patchHTTPRouteStatusesForIdentity(
 				if liveUID != "" {
 					observedUID = liveUID
 				}
-				parents := make([]gatewayv1.RouteParentStatus, 0, len(current.Status.Parents)+len(desiredStatus.Parents))
-				for _, parent := range current.Status.Parents {
-					if parent.ControllerName != gatewayapi.ControllerName || !parentRefTargetsGateway(parent.ParentRef, route.Namespace, gatewayKey) {
-						parents = append(parents, parent)
-					}
-				}
-				for _, parent := range desiredStatus.Parents {
-					if parent.ControllerName == gatewayapi.ControllerName && parentRefTargetsGateway(parent.ParentRef, route.Namespace, gatewayKey) {
-						parents = append(parents, parent)
-					}
-				}
+				parents := mergeHTTPRouteParents(current.Status.Parents, desiredStatus.Parents, route.Namespace, gatewayKey)
 				if reflect.DeepEqual(current.Status.Parents, parents) {
 					return nil
 				}
@@ -3603,16 +3682,29 @@ func (r *GatewayReconciler) patchBackendTLSPolicyStatusesForIdentity(
 	reconcileSeq uint64,
 	statusGuard func(*gatewayv1.Gateway) error,
 ) error {
+	pendingIndices := make([]int, 0, len(policies))
+	for index := range policies {
+		policy := &policies[index]
+		key := client.ObjectKeyFromObject(policy)
+		desiredStatus, hasDesired := desired[key]
+		if !hasDesired && !hasControllerAncestorForGateway(policy.Status.Ancestors, policy.Namespace, gatewayKey) {
+			continue
+		}
+		if reflect.DeepEqual(policy.Status.Ancestors, mergeBackendTLSPolicyAncestors(policy.Status.Ancestors, desiredStatus.Ancestors, policy.Namespace, gatewayKey)) {
+			continue
+		}
+		pendingIndices = append(pendingIndices, index)
+	}
+	if len(pendingIndices) == 0 {
+		return nil
+	}
 	return r.withGatewayStatusWriteLock(ctx, gatewayKey, expectedGatewayUID, expectedGatewayGeneration, reconcileSeq, statusGuard, func() (types.UID, int64, error) {
 		var observedUID types.UID
 		fence := r.gatewayFence(gatewayKey)
-		for index := range policies {
+		for _, index := range pendingIndices {
 			policy := &policies[index]
 			key := client.ObjectKeyFromObject(policy)
-			desiredStatus, hasDesired := desired[key]
-			if !hasDesired && !hasControllerAncestorForGateway(policy.Status.Ancestors, policy.Namespace, gatewayKey) {
-				continue
-			}
+			desiredStatus := desired[key]
 			if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return ctxErr
@@ -3630,17 +3722,7 @@ func (r *GatewayReconciler) patchBackendTLSPolicyStatusesForIdentity(
 				if liveUID != "" {
 					observedUID = liveUID
 				}
-				ancestors := make([]gatewayv1.PolicyAncestorStatus, 0, len(current.Status.Ancestors)+len(desiredStatus.Ancestors))
-				for _, ancestor := range current.Status.Ancestors {
-					if ancestor.ControllerName != gatewayapi.ControllerName || !parentRefTargetsGateway(ancestor.AncestorRef, policy.Namespace, gatewayKey) {
-						ancestors = append(ancestors, ancestor)
-					}
-				}
-				for _, ancestor := range desiredStatus.Ancestors {
-					if ancestor.ControllerName == gatewayapi.ControllerName && parentRefTargetsGateway(ancestor.AncestorRef, policy.Namespace, gatewayKey) {
-						ancestors = append(ancestors, ancestor)
-					}
-				}
+				ancestors := mergeBackendTLSPolicyAncestors(current.Status.Ancestors, desiredStatus.Ancestors, policy.Namespace, gatewayKey)
 				if reflect.DeepEqual(current.Status.Ancestors, ancestors) {
 					return nil
 				}

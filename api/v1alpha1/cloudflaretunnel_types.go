@@ -545,7 +545,7 @@ type CloudflareTunnelLegacyCarveOutStatus struct {
 	Listener gatewayv1.SectionName `json:"listener"`
 
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:MaxLength=269
 	ProtectionDomain string `json:"protectionDomain"`
 
 	// +kubebuilder:validation:Minimum=18080

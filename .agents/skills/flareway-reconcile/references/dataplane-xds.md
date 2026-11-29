@@ -142,7 +142,7 @@ Its checks run in order:
    the Deployment is absent, foreign-owned, or already at `0` replicas, and patching Deployment
    replicas with `MergeFromWithOptimisticLock{}`), and negative status writes;
    `reconcileCloudflaredConfigurationValidated` (`reconcileCloudflaredConfiguration`) closes the cached pre-lock freshness shortcut across `Applying` /
-   `RemoteError` states while running `prePutGuard` before returning on an open freshness path (0 remote reads), before `cloudflareClient`, and inside `WithTunnelLock` on locked matching-version confirmations as well as before `Applying` demotion and `UpdateTunnelConfiguration` (invalidating the
+   `RemoteError` states while running `prePutGuard` before returning on an open freshness path (0 remote reads), before `cloudflareClient`, and inside `WithTunnelLock` on locked matching-version confirmations as well as before `Applying` demotion and `UpdateTunnelConfiguration` (with `ShadowOnly` hash transitions also rechecking `checkShadowDataplaneWait` inside `WithTunnelLock` before `Applying` and `UpdateTunnelConfiguration`, returning `*shadowDataplaneWaitError` -> `holdForShadowDataplaneWait` instead of issuing a PUT or setting `RemoteError`, and invalidating the
    freshness latch before the remote push); all Tunnel Gateway-owned data/condition
    writes guard `configVersion`, promotion commitment, `hostnames`, `listeners`, and
    `legacyCarveOuts` via `validateTunnelProjectionBaseline` while `gatewayPromotionGuardValidated`
@@ -150,9 +150,9 @@ Its checks run in order:
    xDS ACK, and connector readiness/`ConfigVersion` probes immediately before each Step A data
    and Step B condition promotion SSA Apply on every retry; and
    `withGatewayStatusWriteLock` serializes Gateway, `HTTPRoute`, and `BackendTLSPolicy`
-   status writes per Gateway under strict `statusWriteMu -> publishMu` ordering (enforcing `lastStatusSeq`, `latestPublishedSeq`,
+   status writes per Gateway under strict `statusWriteMu -> publishMu` ordering (with child status writers pre-filtering unchanged `HTTPRoute.Status.Parents` / `BackendTLSPolicy.Status.Ancestors` via `mergeHTTPRouteParents` / `mergeBackendTLSPolicyAncestors` before entering `withGatewayStatusWriteLock`, `RetryOnConflict`, `publishMu`, or uncached `directReader().Get`, and mutated children still enforcing `lastStatusSeq`, `latestPublishedSeq`,
    `checkStatusAuthorityLocked`, and `statusGuard`—including `validateClassAndConfig` on positive writes—inside `publishMu` together with `Status().Patch`
-   on every retry in `patchGatewayStatusWithOptions` and child status writers after re-reading each child via `directReader()`, with `patchGatewayAdmissionStatus` preserving same-generation `Programmed`/`Addresses`). Because in-process locks do not serialize external Kubernetes edits across objects, concurrent `GatewayClass`/`GatewayClassConfig` changes after the final uncached read immediately prior to `SetSnapshot` or `Status().Patch` converge on the subsequent watch reconcile. On either
+   on every retry in `patchGatewayStatusWithOptions` and child status writers after re-reading each child via `directReader()`, with `patchGatewayAdmissionStatus` preserving same-generation `Programmed`/`Addresses`). Because in-process locks do not serialize external Kubernetes edits across objects, concurrent `GatewayClass`/`GatewayClassConfig` changes after the final uncached read immediately prior to `SetSnapshot` or `Status().Patch` converge on the subsequent watch reconcile. Also when `validateDesiredGatewayCloudflareConfig` fails, both `hasBlockedAccessDomain(compiled)` and `hasWithdrawnServedTargets(compiled, tunnel)` trigger fail-closed deny-only xDS publication when domains remain (or `clearSnapshotForGateway` + `retractGatewayDataplaneForGeneration` when `len(compiled.Domains) == 0` or publishing fails). On either
    `errTunnelConvergenceLost` or `errTunnelGateObservation` during Step B,
    `ConfigApplied=False` (`Pending` or `GateError`) demotes first and
    pre-promotion `applied`, `hostnames`, and `listeners` (plus `legacyCarveOuts`)

@@ -24,6 +24,7 @@ import (
 	"net/url"
 	pathpkg "path"
 	"slices"
+	"strconv"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -636,8 +637,22 @@ func filterCollidingShadowDomains(gateway *ir.Gateway) {
 // also uses gets a suffix derived from its own listener. Names that do not
 // collide stay unchanged.
 func disambiguateDerivedDomainNames(gateway *ir.Gateway, statuses *Statuses) {
-	listenersByName := make(map[string]map[string]struct{}, len(gateway.Domains))
+	occupied := make(map[string]struct{}, len(gateway.Domains)+len(gateway.Listeners))
+	listenersByName := make(map[string]map[string]struct{}, len(gateway.Domains)+len(gateway.Listeners))
+	for _, listener := range gateway.Listeners {
+		if listener.Name == "" {
+			continue
+		}
+		occupied[listener.Name] = struct{}{}
+		listeners := listenersByName[listener.Name]
+		if listeners == nil {
+			listeners = make(map[string]struct{}, 1)
+			listenersByName[listener.Name] = listeners
+		}
+		listeners[listener.Name] = struct{}{}
+	}
 	for _, domain := range gateway.Domains {
+		occupied[domain.Name] = struct{}{}
 		listeners := listenersByName[domain.Name]
 		if listeners == nil {
 			listeners = make(map[string]struct{}, 1)
@@ -651,9 +666,22 @@ func disambiguateDerivedDomainNames(gateway *ir.Gateway, statuses *Statuses) {
 		if domain.Name == domain.ListenerName || len(listenersByName[domain.Name]) < 2 {
 			continue
 		}
-		sum := sha256.Sum256([]byte(domain.ListenerName))
-		name := domain.Name + "-" + hex.EncodeToString(sum[:4])
-		renamed[[2]string{domain.ListenerName, domain.Name}] = name
+		key := [2]string{domain.ListenerName, domain.Name}
+		if existing, ok := renamed[key]; ok {
+			domain.Name = existing
+			continue
+		}
+		name := ""
+		for attempt := 0; ; attempt++ {
+			suffix := disambiguateListenerHashAttempt(domain.ListenerName, attempt)
+			candidate := domain.Name + "-" + suffix
+			if _, used := occupied[candidate]; !used {
+				name = candidate
+				break
+			}
+		}
+		occupied[name] = struct{}{}
+		renamed[key] = name
 		domain.Name = name
 	}
 	if len(renamed) == 0 {
@@ -668,6 +696,15 @@ func disambiguateDerivedDomainNames(gateway *ir.Gateway, statuses *Statuses) {
 		}
 		statuses.AccessApplications[key] = compilation
 	}
+}
+
+func disambiguateListenerHashAttempt(listenerName string, attempt int) string {
+	if attempt == 0 {
+		sum := sha256.Sum256([]byte(listenerName))
+		return hex.EncodeToString(sum[:4])
+	}
+	sum := sha256.Sum256([]byte(listenerName + "\x00" + strconv.Itoa(attempt)))
+	return hex.EncodeToString(sum[:4])
 }
 
 type routeListenerKey struct {
