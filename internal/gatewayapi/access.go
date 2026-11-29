@@ -1057,25 +1057,33 @@ func injectAccessDeniedRoutes(publicDomain *ir.ProtectionDomain, blockedMatches 
 		return bRank - aRank
 	})
 	// Preserve existing Gateway API route precedence (hostname > path > header/method/timestamp)
-	// while merging each denied route immediately ahead of the first existing route
-	// that is no more specific than it.
+	// while inserting each denied route immediately ahead of the first existing route
+	// that overlaps its claimed path and is no more specific than it.
 	existing := publicDomain.VirtualHosts[0].Routes
-	merged := make([]ir.Route, 0, len(existing)+len(denied))
-	di := 0
-	for _, route := range existing {
-		rLen, rRank := route.Match.Specificity()
-		for di < len(denied) {
-			dLen, dRank := denied[di].Match.Specificity()
-			if dLen > rLen || (dLen == rLen && dRank >= rRank) {
-				merged = append(merged, denied[di])
-				di++
+	before := make([][]ir.Route, len(existing)+1)
+	for _, d := range denied {
+		dLen, dRank := d.Match.Specificity()
+		dReg, dErr := accessRegionForRoute(d)
+		slot := len(existing)
+		for i, route := range existing {
+			rReg, rErr := accessRegionForRoute(route)
+			if dErr == nil && rErr == nil && !accessRegionsOverlap(dReg, rReg) {
 				continue
 			}
-			break
+			rLen, rRank := route.Match.Specificity()
+			if dLen > rLen || (dLen == rLen && dRank >= rRank) {
+				slot = i
+				break
+			}
 		}
+		before[slot] = append(before[slot], d)
+	}
+	merged := make([]ir.Route, 0, len(existing)+len(denied))
+	for i, route := range existing {
+		merged = append(merged, before[i]...)
 		merged = append(merged, route)
 	}
-	merged = append(merged, denied[di:]...)
+	merged = append(merged, before[len(existing)]...)
 	publicDomain.VirtualHosts[0].Routes = merged
 }
 
