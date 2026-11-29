@@ -6539,11 +6539,13 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		// pure Gateway lifecycle replacement cleanly on the same GatewayReconciler instance.
 		cfgName := "conf-replace-cfg"
 		className := "conf-replace-class"
-		gomega.Expect(f.direct.Create(f.ctx, &v1alpha1.GatewayClassConfig{
+		cfgObj := &v1alpha1.GatewayClassConfig{
 			ObjectMeta: metav1.ObjectMeta{Name: cfgName},
 			Spec:       v1alpha1.GatewayClassConfigSpec{ConformanceMode: true},
-		})).To(gomega.Succeed())
-		gomega.Expect(f.direct.Create(f.ctx, &gatewayv1.GatewayClass{
+		}
+		gomega.Expect(f.direct.Create(f.ctx, cfgObj)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() { _ = f.direct.Delete(context.Background(), cfgObj) })
+		classObj := &gatewayv1.GatewayClass{
 			ObjectMeta: metav1.ObjectMeta{Name: className},
 			Spec: gatewayv1.GatewayClassSpec{
 				ControllerName: gatewayapi.ControllerName,
@@ -6551,7 +6553,9 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 					Group: v1alpha1.Group, Kind: "GatewayClassConfig", Name: cfgName,
 				},
 			},
-		})).To(gomega.Succeed())
+		}
+		gomega.Expect(f.direct.Create(f.ctx, classObj)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() { _ = f.direct.Delete(context.Background(), classObj) })
 
 		gwName := "replace-same-name"
 		gwKey := types.NamespacedName{Namespace: ns, Name: gwName}
@@ -7582,7 +7586,8 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		gomega.Expect(deletedInInnerProbe).To(gomega.BeTrue())
 		gomega.Expect(res.RequeueAfter).To(gomega.Equal(time.Millisecond),
 			"GatewayClassConfig deleted during inner ConfigVersion probe must requeue 1ms")
-		gomega.Expect(f.remote.locks).To(gomega.Equal(locksBefore))
+		gomega.Expect(f.remote.locks).To(gomega.Equal(locksBefore + 1),
+			"unconverged Tunnel closes freshness gate and performs 1 locked matching-version confirmation read")
 		gomega.Expect(f.remote.updates).To(gomega.Equal(putsBefore))
 		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionFalse),
 			"ConfigApplied must NOT commit True after GatewayClassConfig deletion during inner connector probe")

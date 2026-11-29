@@ -1164,13 +1164,10 @@ func (r *GatewayReconciler) forgetTunnelConfigGateIfWriter(ctx context.Context, 
 // a writer-guard rejection (ownership lost mid-pass) leaves the original
 // error authoritative.
 func (r *GatewayReconciler) remoteConfigFailure(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel, now time.Time, cause error) error {
-	if err := r.clearCommittedLegacyCarveOutsVerified(ctx, gateway, tunnel); err != nil {
-		if errors.Is(err, errTunnelProjectionMoved) {
-			return fmt.Errorf("%w (recording ConfigApplied=False skipped after superseding write: %v)", cause, err)
-		}
-		return fmt.Errorf("%w (clearing committed LegacyCarveOuts before demotion also failed: %v)", cause, err)
-	}
 	if demoteErr := r.demoteTunnelConfigApplied(ctx, gateway, tunnel, now, "RemoteError", "Cloudflare Tunnel remote operation failed; see controller logs"); demoteErr != nil {
+		if errors.Is(demoteErr, errTunnelProjectionMoved) {
+			return fmt.Errorf("%w (recording ConfigApplied=False skipped after superseding write: %v)", cause, demoteErr)
+		}
 		return fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", cause, demoteErr)
 	}
 	return cause
@@ -1189,21 +1186,22 @@ func (r *GatewayReconciler) demoteTunnelConfigApplied(ctx context.Context, gatew
 	if tunnel == nil {
 		return errors.New("demoteTunnelConfigApplied requires an observed CloudflareTunnel")
 	}
-	if err := r.clearCommittedLegacyCarveOutsVerified(ctx, gateway, tunnel); err != nil {
-		return err
-	}
 	key := client.ObjectKeyFromObject(tunnel)
 	tok := r.Invalidator.BeginLifetimeForUID(configFreshnessKind, key, tunnel.UID)
 	defer r.Invalidator.EndLifetime(tok)
-	err := r.patchTunnelGatewayConditions(ctx, gateway, tunnel, metav1.NewTime(now),
-		gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, reason, message, metav1.NewTime(now)))
+	err := r.clearCommittedLegacyCarveOutsVerified(ctx, gateway, tunnel)
+	if err == nil {
+		err = r.patchTunnelGatewayConditions(ctx, gateway, tunnel, metav1.NewTime(now),
+			gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, reason, message, metav1.NewTime(now)))
+	}
 	switch {
 	case err == nil:
 		forgetGateForLiveTunnelUID(ctx, r.directReader(), r.Invalidator, tok, tunnel.UID)
 		return nil
-	case errors.Is(err, errTunnelConditionPrecondition):
+	case errors.Is(err, errTunnelConditionPrecondition), errors.Is(err, errTunnelProjectionMoved), errors.Is(err, errGatewayGenerationSuperseded):
 		// Must precede apierrors.IsNotFound: Gateway NotFound wraps both, and
-		// losing the Gateway must never retire live CloudflareTunnel keys.
+		// losing the Gateway or seeing a replacement UID must never retire live
+		// replacement CloudflareTunnel keys.
 		return err
 	case apierrors.IsNotFound(err):
 		_, _ = retireTunnelIfConfirmedAbsent(ctx, r.directReader(), r.Invalidator, key, err)

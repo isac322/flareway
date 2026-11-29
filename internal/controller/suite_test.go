@@ -180,6 +180,9 @@ var _ = ginkgo.AfterSuite(func() {
 	if testEnv != nil {
 		gomega.Expect(testEnv.Stop()).To(gomega.Succeed())
 	}
+	if qa92Env != nil {
+		gomega.Expect(qa92Env.Stop()).To(gomega.Succeed())
+	}
 })
 
 func controlledSnapshotBuild(gateway *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) (*cachev3.Snapshot, error) {

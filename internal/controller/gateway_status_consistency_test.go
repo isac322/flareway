@@ -36,7 +36,9 @@ import (
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1293,6 +1296,97 @@ type qa92Fixture struct {
 	tunnelKey        types.NamespacedName
 }
 
+var (
+	qa92EnvOnce sync.Once
+	qa92Env     *envtest.Environment
+	qa92EnvCfg  *rest.Config
+	qa92EnvErr  error
+)
+
+func sharedQA92Envtest() (*envtest.Environment, *rest.Config, error) {
+	qa92EnvOnce.Do(func() {
+		env := &envtest.Environment{
+			CRDDirectoryPaths: []string{
+				filepath.Join("..", "..", "config", "crd", "bases"),
+				filepath.Join(gatewayAPIModuleDirectory(), "config", "crd", "standard"),
+			},
+			ErrorIfCRDPathMissing: true,
+		}
+		cfg, err := env.Start()
+		if err != nil {
+			qa92EnvErr = err
+			return
+		}
+		qa92Env = env
+		qa92EnvCfg = cfg
+	})
+	return qa92Env, qa92EnvCfg, qa92EnvErr
+}
+
+func deleteQA92Object(ctx context.Context, direct client.Client, obj client.Object) {
+	if len(obj.GetFinalizers()) > 0 {
+		obj.SetFinalizers(nil)
+		_ = direct.Update(ctx, obj)
+	}
+	_ = direct.Delete(ctx, obj)
+}
+
+func cleanupQA92Fixture(direct client.Client, namespaceName, accountName, configName, className string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	nsOpt := client.InNamespace(namespaceName)
+	var routes gatewayv1.HTTPRouteList
+	if direct.List(ctx, &routes, nsOpt) == nil {
+		for i := range routes.Items {
+			deleteQA92Object(ctx, direct, &routes.Items[i])
+		}
+	}
+	var apps v1alpha1.AccessApplicationList
+	if direct.List(ctx, &apps, nsOpt) == nil {
+		for i := range apps.Items {
+			deleteQA92Object(ctx, direct, &apps.Items[i])
+		}
+	}
+	var policies gatewayv1.BackendTLSPolicyList
+	if direct.List(ctx, &policies, nsOpt) == nil {
+		for i := range policies.Items {
+			deleteQA92Object(ctx, direct, &policies.Items[i])
+		}
+	}
+	var tunnels v1alpha1.CloudflareTunnelList
+	if direct.List(ctx, &tunnels, nsOpt) == nil {
+		for i := range tunnels.Items {
+			deleteQA92Object(ctx, direct, &tunnels.Items[i])
+		}
+	}
+	var gateways gatewayv1.GatewayList
+	if direct.List(ctx, &gateways, nsOpt) == nil {
+		for i := range gateways.Items {
+			deleteQA92Object(ctx, direct, &gateways.Items[i])
+		}
+	}
+	_ = direct.DeleteAllOf(ctx, &appsv1.Deployment{}, nsOpt)
+	_ = direct.DeleteAllOf(ctx, &networkingv1.NetworkPolicy{}, nsOpt)
+	_ = direct.DeleteAllOf(ctx, &corev1.Service{}, nsOpt)
+	_ = direct.DeleteAllOf(ctx, &corev1.Pod{}, nsOpt)
+	_ = direct.DeleteAllOf(ctx, &corev1.Secret{}, nsOpt)
+
+	var class gatewayv1.GatewayClass
+	if direct.Get(ctx, types.NamespacedName{Name: className}, &class) == nil {
+		deleteQA92Object(ctx, direct, &class)
+	}
+	var cfg v1alpha1.GatewayClassConfig
+	if direct.Get(ctx, types.NamespacedName{Name: configName}, &cfg) == nil {
+		deleteQA92Object(ctx, direct, &cfg)
+	}
+	var account v1alpha1.CloudflareAccount
+	if direct.Get(ctx, types.NamespacedName{Name: accountName}, &account) == nil {
+		deleteQA92Object(ctx, direct, &account)
+	}
+	_ = direct.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}})
+}
+
 func newQA92Fixture(t ginkgo.GinkgoTInterface, opts qa92FixtureOptions) *qa92Fixture {
 	fixtureID := fixtureCounter.Add(1)
 	namespaceName := fmt.Sprintf("qa92-%d", fixtureID)
@@ -1309,20 +1403,14 @@ func newQA92Fixture(t ginkgo.GinkgoTInterface, opts qa92FixtureOptions) *qa92Fix
 		dnsMode = v1alpha1.DNSModeExternal
 	}
 
-	// Each fixture owns its control plane end to end: no suite manager,
-	// informer cache, or shared fake can interleave writes with a fault
-	// scenario or overwrite a staged condition observation.
-	env := &envtest.Environment{
-		CRDDirectoryPaths: []string{
-			filepath.Join("..", "..", "config", "crd", "bases"),
-			filepath.Join(gatewayAPIModuleDirectory(), "config", "crd", "standard"),
-		},
-		ErrorIfCRDPathMissing: true,
-	}
-	restConfig, err := env.Start()
+	// Each fixture owns its control plane client and fake dependencies with zero
+	// manager or informer cache so no background controller can interleave writes
+	// with a fault scenario or overwrite a staged condition observation. All QA92
+	// fixtures share one managerless envtest API server stopped in AfterSuite,
+	// with unique namespaces/cluster-scoped resources and thorough DeferCleanup.
+	_, restConfig, err := sharedQA92Envtest()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	gomega.Expect(restConfig).NotTo(gomega.BeNil())
-	ginkgo.DeferCleanup(func() { gomega.Expect(env.Stop()).To(gomega.Succeed()) })
 
 	scheme := runtime.NewScheme()
 	gomega.Expect(clientgoscheme.AddToScheme(scheme)).To(gomega.Succeed())
@@ -1382,7 +1470,7 @@ func newQA92Fixture(t ginkgo.GinkgoTInterface, opts qa92FixtureOptions) *qa92Fix
 	}
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName, Labels: map[string]string{"tenant": tenant}}}
 	gomega.Expect(direct.Create(ctx, namespace)).To(gomega.Succeed())
-	ginkgo.DeferCleanup(func() { _ = direct.Delete(context.Background(), namespace) })
+	ginkgo.DeferCleanup(func() { cleanupQA92Fixture(direct, namespaceName, accountName, configName, className) })
 
 	credential := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "cloudflare-token", Namespace: namespaceName},
@@ -1512,7 +1600,7 @@ func newQA92Fixture(t ginkgo.GinkgoTInterface, opts qa92FixtureOptions) *qa92Fix
 		g.Expect(current.Status.GatewayRef).NotTo(gomega.BeNil())
 		g.Expect(current.Status.GatewayRef.Name).To(gomega.Equal(gatewayName))
 		g.Expect(current.Status.GatewayUID).To(gomega.Equal(liveGateway.UID))
-	}, 20*time.Second, 100*time.Millisecond).Should(gomega.Succeed(),
+	}, 20*time.Second, 10*time.Millisecond).Should(gomega.Succeed(),
 		"tunnel provisioning never completed; last reconcile error: %v", lastReconcileErr)
 
 	pod := &corev1.Pod{
@@ -1547,7 +1635,7 @@ func (f *qa92Fixture) converge() {
 		g.Expect(reconcileErr).NotTo(gomega.HaveOccurred())
 		condition := f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied)
 		g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
-	}, 30*time.Second, 50*time.Millisecond).Should(gomega.Succeed())
+	}, 30*time.Second, 10*time.Millisecond).Should(gomega.Succeed())
 }
 
 func (f *qa92Fixture) tunnel() *v1alpha1.CloudflareTunnel {
@@ -1586,7 +1674,7 @@ func (f *qa92Fixture) setListenerHostname(hostname string) {
 		value := gatewayv1.Hostname(hostname)
 		current.Spec.Listeners[0].Hostname = &value
 		return f.direct.Update(f.ctx, &current)
-	}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+	}, 10*time.Second, 10*time.Millisecond).Should(gomega.Succeed())
 }
 
 // qa92TLSSecretData generates a self-signed certificate accepted by the
