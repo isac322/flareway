@@ -1609,7 +1609,7 @@ var _ = ginkgo.Describe("PR-1 Private Access & Reserved Port Validation (envtest
 		// Switch to DriftPolicyHold, invalidate freshness latch, and bump remote to v5:
 		// must detect drift WITHOUT overwriting remote and surface DriftHold.
 		f.reconciler.DriftPolicy = DriftPolicyHold
-		f.reconciler.Invalidator.Invalidate("CloudflareTunnelConfig", f.tunnelKey, "sweep detected version drift")
+		f.reconciler.Invalidator.InvalidateForUID("CloudflareTunnelConfig", f.tunnelKey, tunnel.UID, "sweep detected version drift")
 		f.remote.remoteVersion = 5
 		res, err = f.reconciler.Reconcile(f.ctx, f.request)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())

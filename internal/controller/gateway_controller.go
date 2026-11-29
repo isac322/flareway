@@ -595,9 +595,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 		var revocationRequeue time.Duration
+		revocationGateConfirmed := false
 		if !compiled.ConformanceMode && tunnel != nil && block == nil {
 			var syncErr error
-			revocationRequeue, syncErr = r.syncRejectedGatewayTunnelRevocationValidated(ctx, compiled, &gateway, tunnel, account, privateState, validateClassAndConfig)
+			revocationRequeue, revocationGateConfirmed, syncErr = r.syncRejectedGatewayTunnelRevocationValidated(ctx, compiled, &gateway, tunnel, account, privateState, validateClassAndConfig)
 			if syncErr != nil {
 				if errors.Is(syncErr, errGatewayGenerationSuperseded) {
 					return ctrl.Result{}, nil
@@ -617,7 +618,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			return ctrl.Result{}, err
 		}
-		r.forgetTunnelConfigGateIfWriter(ctx, &gateway, tunnel)
+		if !revocationGateConfirmed {
+			r.forgetTunnelConfigGateIfWriter(ctx, &gateway, tunnel)
+		}
 		if err := r.patchHTTPRouteStatusesForIdentity(ctx, routes, statuses.HTTPRoutes, req.NamespacedName, gateway.UID, gateway.Generation, reconcileSeq, nil); err != nil {
 			if errors.Is(err, errGatewayGenerationSuperseded) {
 				return ctrl.Result{}, nil
@@ -2496,23 +2499,23 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocationValidated(
 	account *v1alpha1.CloudflareAccount,
 	privateState privatePrerequisiteResult,
 	prePutGuard func() error,
-) (time.Duration, error) {
+) (time.Duration, bool, error) {
 	if !needsRejectedGatewayTunnelSync(compiled, tunnel, account) {
-		return 0, nil
+		return 0, false, nil
 	}
 	currentTunnel, err := r.validateGatewayTunnelWriter(ctx, compiled, tunnel)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if !needsRejectedGatewayTunnelSync(compiled, currentTunnel, account) {
-		return 0, nil
+		return 0, false, nil
 	}
 	drained, err := r.gatewayDataplaneDrained(ctx, gateway)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if !drained {
-		return programmedRequeue, nil
+		return programmedRequeue, false, nil
 	}
 
 	config := currentTunnel.Status.ConfigVersion
@@ -2522,13 +2525,16 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocationValidated(
 		driftCondition = gatewayTunnelCondition(currentTunnel, v1alpha1.CloudflareTunnelConditionDriftDetected, existingDrift.Status, existingDrift.Reason, existingDrift.Message, now)
 	}
 	var requeueAfter time.Duration
+	var cloudflareResult cloudflareConfigResult
+	confirmGate := false
 	if hasPublicRetainedRevocationDomains(compiled.Domains) {
 		if account == nil || compiled.Cloudflare == nil {
-			return programmedRequeue, nil
+			return programmedRequeue, false, nil
 		}
-		cloudflareResult, err := r.reconcileCloudflaredConfigurationValidated(ctx, compiled, currentTunnel, account, prePutGuard)
+		cloudflareResult, err = r.reconcileCloudflaredConfigurationValidated(ctx, compiled, currentTunnel, account, prePutGuard)
+		defer r.Invalidator.EndLifetime(cloudflareResult.verifiedTok)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if cloudflareResult.version > 0 {
 			config.Desired = cloudflareResult.version
@@ -2547,7 +2553,7 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocationValidated(
 		if cloudflareResult.pending != "" || cloudflareResult.held || cloudflareResult.version <= 0 {
 			if cloudflareResult.held {
 				if clearErr := r.clearCommittedLegacyCarveOutsVerified(ctx, compiled, currentTunnel); clearErr != nil {
-					return 0, clearErr
+					return 0, false, clearErr
 				}
 				legacyCarveOuts := currentTunnel.Status.LegacyCarveOuts
 				if gatewayapi.TunnelPromotionCommitted(currentTunnel) {
@@ -2560,19 +2566,20 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocationValidated(
 					driftCondition,
 				}
 				if err := r.patchTunnelGatewayStatus(ctx, compiled, currentTunnel, config, currentTunnel.Status.Hostnames, listeners, legacyCarveOuts, conditions...); err != nil {
-					return 0, err
+					return 0, false, err
 				}
 			}
-			return programmedRequeue, nil
+			return programmedRequeue, false, nil
 		}
 		// Remote edge ingress is now deny-only and the owned dataplane has zero
 		// running or terminating Pods, so advance Applied to acknowledge Blocked.
 		config.Applied = cloudflareResult.version
 		requeueAfter = cloudflareResult.requeue
+		confirmGate = config.Applied > 0 && config.Applied == config.Desired
 	}
 
 	if err := r.clearCommittedLegacyCarveOutsVerified(ctx, compiled, currentTunnel); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	hostnames := desiredTunnelHostnames(compiled, config.Applied)
 	listeners := desiredTunnelListeners(compiled, currentTunnel)
@@ -2582,9 +2589,12 @@ func (r *GatewayReconciler) syncRejectedGatewayTunnelRevocationValidated(
 		driftCondition,
 	}
 	if err := r.patchTunnelGatewayStatus(ctx, compiled, currentTunnel, config, hostnames, listeners, nil, conditions...); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return requeueAfter, nil
+	if confirmGate {
+		r.confirmTunnelConfigGate(cloudflareResult)
+	}
+	return requeueAfter, confirmGate, nil
 }
 
 // retractCloudflareListenerService deletes the conformance listener Service

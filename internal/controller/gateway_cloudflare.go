@@ -966,6 +966,7 @@ func (r *GatewayReconciler) reconcileCloudflaredConfigurationValidated(
 			}
 		}
 		r.Invalidator.Invalidate(configFreshnessKind, gateKey, "applying remote tunnel configuration")
+		result.verifiedEpoch = r.Invalidator.InvalidationEpochForUID(configFreshnessKind, gateKey, tunnel.UID)
 		updated, err := api.UpdateTunnelConfiguration(ctx, tunnel.Status.TunnelID, params)
 		if err != nil {
 			return err
@@ -1071,18 +1072,34 @@ func (r *GatewayReconciler) confirmTunnelConfigGate(result cloudflareConfigResul
 }
 
 // tunnelConfigConvergedForGate requires affirmative current-generation
-// convergence before skipping GetTunnelConfiguration: the tunnel must hold
-// ConfigApplied=True on tunnel.Generation and the owning Gateway must hold
-// Programmed=True on gateway.Generation. Any missing, stale, or False condition
-// closes the gate with DecisionClosedUnconverged and forgets cached stamps.
+// convergence before skipping GetTunnelConfiguration: either ConfigApplied=True
+// on tunnel.Generation with Gateway Programmed=True on gateway.Generation, or
+// a rejected Public revocation Gateway whose deny-only configuration committed
+// ConfigApplied=False/GatewayInvalid on tunnel.Generation with Applied == Desired
+// and every hostname Blocked (and Gateway status at gateway.Generation). Any
+// other state closes the gate with DecisionClosedUnconverged and forgets stamps.
 func tunnelConfigConvergedForGate(tunnel *v1alpha1.CloudflareTunnel, gateway *gatewayv1.Gateway) bool {
 	if tunnel == nil || gateway == nil || tunnel.Status.ConfigVersion.Desired == 0 {
 		return false
 	}
-	if !conditionTrueForGeneration(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied, tunnel.Generation) {
+	if conditionTrueForGeneration(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied, tunnel.Generation) {
+		return conditionTrueForGeneration(gateway.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed), gateway.Generation)
+	}
+	configApplied := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+	if configApplied == nil || configApplied.ObservedGeneration != tunnel.Generation ||
+		configApplied.Status != metav1.ConditionFalse || configApplied.Reason != "GatewayInvalid" {
 		return false
 	}
-	return conditionTrueForGeneration(gateway.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed), gateway.Generation)
+	if tunnel.Status.ConfigVersion.Applied != tunnel.Status.ConfigVersion.Desired || len(tunnel.Status.Hostnames) == 0 {
+		return false
+	}
+	for _, host := range tunnel.Status.Hostnames {
+		if host.Guard != v1alpha1.HostnameGuardBlocked || host.AppliedVersion != tunnel.Status.ConfigVersion.Desired {
+			return false
+		}
+	}
+	programmed := meta.FindStatusCondition(gateway.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+	return programmed != nil && programmed.ObservedGeneration == gateway.Generation
 }
 
 // forgetTunnelConfigGateIfWriter forgets cached CloudflareTunnelConfig
