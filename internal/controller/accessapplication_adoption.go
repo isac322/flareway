@@ -735,16 +735,20 @@ func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithF
 	application *v1alpha1.AccessApplication,
 	allowStatusFallback bool,
 ) error {
-	id, err := r.verifiedProxyEndpointApplicationID(ctx, remote, scope, application, allowStatusFallback, false)
+	cleanupCheckpoint := application.DeletionTimestamp.IsZero()
+	id, err := r.verifiedProxyEndpointApplicationID(ctx, remote, scope, application, allowStatusFallback, cleanupCheckpoint)
 	if err != nil || id == "" {
 		return err
 	}
 	if err := remote.DeleteAccessApplication(ctx, scope, id); err != nil && !isRemoteNotFound(err) {
 		return fmt.Errorf("delete ProxyEndpoint Access application %s: %w", id, err)
 	}
-	// Keep the OwnerReference-owned checkpoint Secret intact across delete and
-	// finalizer retries regardless of grant state transitions; Kubernetes GC
-	// deletes it once AccessApplication finalization completes.
+	if cleanupCheckpoint {
+		return r.deleteProxyEndpointCheckpoint(ctx, application)
+	}
+	// When deleting (!DeletionTimestamp.IsZero()), retain the OwnerReference-owned
+	// checkpoint Secret across delete/finalizer retries regardless of grant state
+	// transitions; Kubernetes GC cleans it up once AccessApplication finalization completes.
 	return nil
 }
 

@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -175,11 +176,9 @@ func TestProxyEndpointCheckpointLifecycleDoesNotClaimForeignMatch(t *testing.T) 
 		t.Fatal("foreign matching ProxyEndpoint was deleted")
 	}
 	var secret corev1.Secret
-	if err := kube.Get(ctx, types.NamespacedName{Namespace: application.Namespace, Name: proxyEndpointCheckpointName(application.UID)}, &secret); err != nil {
-		t.Fatalf("expected controller-owned checkpoint Secret retained for GC across finalizer retries: %v", err)
-	}
-	if !metav1.IsControlledBy(&secret, application) {
-		t.Fatalf("checkpoint Secret lost controller OwnerReference: %#v", secret.OwnerReferences)
+	err = kube.Get(ctx, types.NamespacedName{Namespace: application.Namespace, Name: proxyEndpointCheckpointName(application.UID)}, &secret)
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("checkpoint Secret still exists after deletion: %v", err)
 	}
 }
 

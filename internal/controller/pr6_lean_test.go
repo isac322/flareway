@@ -648,6 +648,98 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			}
 		})
 
+		t.Run("active ProxyEndpoint target loss deletes checkpoint so changed-hostname recovery succeeds", func(t *testing.T) {
+			remote := newFakeAccessApplicationCloudflare()
+			remote.Put(flarecloudflare.AccessApplication{
+				ID: "proxy-old", Name: "tenant/proxy", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "old.example.com",
+			})
+			app := &v1alpha1.AccessApplication{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "proxy", Namespace: "tenant", UID: types.UID("proxy-target-loss-uid"), Generation: 1,
+					Finalizers: []string{v1alpha1.AccessApplicationFinalizer},
+					Annotations: map[string]string{
+						accessApplicationRemoteAttemptAnnotation: "true",
+					},
+				},
+				Spec: v1alpha1.AccessApplicationSpec{
+					AccountRef:       corev1.LocalObjectReference{Name: "account"},
+					Type:             v1alpha1.AccessApplicationTypeProxyEndpoint,
+					ProxyEndpoint:    &v1alpha1.AccessProxyEndpointApplicationSpec{},
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+					DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+				},
+				Status: v1alpha1.AccessApplicationStatus{
+					ApplicationID:     "proxy-old",
+					OwnershipVerified: true,
+					Type:              v1alpha1.AccessApplicationTypeProxyEndpoint,
+					Domain:            "old.example.com",
+				},
+			}
+			payload, err := json.Marshal(accessApplicationProxyCheckpoint{
+				ApplicationID: "proxy-old",
+				Type:          flarecloudflare.AccessApplicationTypeProxyEndpoint,
+				Domain:        "old.example.com",
+				Destinations: []flarecloudflare.AccessApplicationDestination{{
+					Type: flarecloudflare.AccessApplicationDestinationTypePublic,
+					URI:  "old.example.com",
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			controller := true
+			checkpoint := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: proxyEndpointCheckpointName(app.UID), Namespace: app.Namespace,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: v1alpha1.GroupVersion.String(), Kind: "AccessApplication",
+						Name: app.Name, UID: app.UID, Controller: &controller,
+					}},
+				},
+				Type: corev1.SecretTypeOpaque,
+				Data: map[string][]byte{accessApplicationProxyIdentityKey: payload},
+			}
+			objs := append(pr6BaseClusterObjects(), pr6GrantedAccount(now), app, checkpoint)
+			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.AccessApplication{}).WithObjects(objs...).Build()
+			reconciler := &AccessApplicationReconciler{
+				Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now },
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+			}
+
+			// Simulate active target-loss cleanup (DeletionTimestamp is zero).
+			if err := reconciler.deleteManagedRemoteApplications(ctx, app); err != nil {
+				t.Fatalf("active ProxyEndpoint target-loss cleanup failed: %v", err)
+			}
+			if !slices.Contains(remote.Calls(), "Delete:proxy-old") {
+				t.Fatalf("expected Delete:proxy-old, got calls=%v", remote.Calls())
+			}
+			if err := kube.Get(ctx, types.NamespacedName{Namespace: app.Namespace, Name: proxyEndpointCheckpointName(app.UID)}, new(corev1.Secret)); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected active ProxyEndpoint target-loss cleanup to remove checkpoint Secret, got err=%v", err)
+			}
+
+			// Clear status as Reconcile does after target loss, then restore target with a changed hostname.
+			app.Status.ApplicationID = ""
+			app.Status.Type = ""
+			app.Status.OwnershipVerified = false
+			app.Status.Domain = ""
+			newInput := flarecloudflare.AccessApplicationInput{
+				Type:   flarecloudflare.AccessApplicationTypeProxyEndpoint,
+				Name:   "tenant/proxy",
+				Domain: "new.example.com",
+				Destinations: []flarecloudflare.AccessApplicationDestination{{
+					Type: flarecloudflare.AccessApplicationDestinationTypePublic,
+					URI:  "new.example.com",
+				}},
+			}
+			recreated, err := reconciler.reconcileRemoteApplication(ctx, remote, flarecloudflare.AccessScope{}, app, newInput, "unused-owner-tag")
+			if err != nil {
+				t.Fatalf("changed-hostname ProxyEndpoint recovery failed after target loss: %v", err)
+			}
+			if recreated.ID == "" || recreated.ID == "proxy-old" || recreated.Domain != "new.example.com" {
+				t.Fatalf("unexpected recreated ProxyEndpoint = %#v", recreated)
+			}
+		})
+
 		t.Run("ProxyEndpoint with empty Status.ApplicationID refuses tenant Secret target selection after grant revocation", func(t *testing.T) {
 			remote := newFakeAccessApplicationCloudflare()
 			remote.Put(flarecloudflare.AccessApplication{
