@@ -256,7 +256,33 @@ func SnapshotVersion(snapshot *cachev3.Snapshot) (string, error) {
 	return version, nil
 }
 
+func domainBindAddress(gw *ir.Gateway, listener ir.Listener, domain ir.ProtectionDomain) (string, int32, string) {
+	port := domain.EnvoyPort
+	if listener.Exposure == ir.ExposurePrivate {
+		port = listener.Port
+	} else if port == 0 {
+		port = listener.EnvoyPort
+	}
+	address := "127.0.0.1"
+	if gw.ConformanceMode || (listener.Exposure == ir.ExposurePrivate && listener.Binding == ir.ListenerBindingPodIP) {
+		address = "0.0.0.0"
+	}
+	return address, port, net.JoinHostPort(address, strconv.Itoa(int(port)))
+}
+
 func groupDomains(gw *ir.Gateway, listeners map[string]ir.Listener) ([]routeGroup, error) {
+	livePorts := make(map[int32]bool)
+	for _, domain := range gw.Domains {
+		listener, ok := listeners[domain.ListenerName]
+		if !ok || listener.RevocationTombstone {
+			continue
+		}
+		_, port, _ := domainBindAddress(gw, listener, domain)
+		if port > 0 && port <= 65535 {
+			livePorts[port] = true
+		}
+	}
+
 	byKey := make(map[string]*routeGroup)
 	for _, domain := range gw.Domains {
 		listener, ok := listeners[domain.ListenerName]
@@ -270,18 +296,17 @@ func groupDomains(gw *ir.Gateway, listeners map[string]ir.Listener) ([]routeGrou
 			(domain.Access == nil || len(domain.Access.AUDs) == 0) {
 			return nil, fmt.Errorf("protection domain %q requires at least one Access audience", domain.Name)
 		}
-		port := domain.EnvoyPort
-		if listener.Exposure == ir.ExposurePrivate {
-			port = listener.Port
-		} else if port == 0 {
-			port = listener.EnvoyPort
-		}
+		address, port, bindAddress := domainBindAddress(gw, listener, domain)
 		if port <= 0 || port > 65535 {
+			if listener.RevocationTombstone && domain.Guard == ir.GuardBlocked {
+				continue
+			}
 			return nil, fmt.Errorf("protection domain %q has invalid Envoy port %d", domain.Name, port)
 		}
-		address := "127.0.0.1"
-		if gw.ConformanceMode || (listener.Exposure == ir.ExposurePrivate && listener.Binding == ir.ListenerBindingPodIP) {
-			address = "0.0.0.0"
+		if listener.RevocationTombstone && domain.Guard == ir.GuardBlocked {
+			if livePorts[port] || (listener.Exposure == ir.ExposurePrivate && listener.TLS == nil) {
+				continue
+			}
 		}
 		tlsSecret := ""
 		if listener.TLS != nil {
@@ -291,7 +316,6 @@ func groupDomains(gw *ir.Gateway, listeners map[string]ir.Listener) ([]routeGrou
 		if err != nil {
 			return nil, fmt.Errorf("marshal access guard: %w", err)
 		}
-		bindAddress := net.JoinHostPort(address, strconv.Itoa(int(port)))
 		isolationKey := ""
 		if tlsSecret != "" {
 			isolationKey = listener.Name

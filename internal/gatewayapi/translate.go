@@ -307,6 +307,36 @@ func listenerExposure(tunnel *v1alpha1.CloudflareTunnel, listenerName gatewayv1.
 	return v1alpha1.ExposurePublic
 }
 
+// TombstoneListenerInfo returns the preserved Exposure and Binding for a
+// removed listener under an Access revocation tombstone, checking
+// tunnel.Spec.Listeners first and falling back to tunnel.Status.Listeners when
+// the listener was removed from spec simultaneously.
+func TombstoneListenerInfo(tunnel *v1alpha1.CloudflareTunnel, listenerName gatewayv1.SectionName) (v1alpha1.Exposure, string) {
+	exposure := v1alpha1.ExposurePublic
+	hasSpecExposure := false
+	if tunnel != nil {
+		for _, listener := range tunnel.Spec.Listeners {
+			if listener.Name == listenerName && listener.Exposure != "" {
+				exposure = listener.Exposure
+				hasSpecExposure = true
+				break
+			}
+		}
+		if !hasSpecExposure {
+			for _, listener := range tunnel.Status.Listeners {
+				if listener.Name == listenerName && listener.Exposure != "" {
+					exposure = listener.Exposure
+					break
+				}
+			}
+		}
+	}
+	if exposure != v1alpha1.ExposurePrivate {
+		return exposure, ""
+	}
+	return exposure, listenerBinding(tunnel, listenerName)
+}
+
 func listenerBinding(tunnel *v1alpha1.CloudflareTunnel, listenerName gatewayv1.SectionName) string {
 	if tunnel != nil && tunnel.Status.DeletedAt == nil {
 		for _, listener := range tunnel.Status.Listeners {

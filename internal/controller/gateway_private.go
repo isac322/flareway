@@ -65,7 +65,7 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 	account *v1alpha1.CloudflareAccount,
 	inputs gatewayInputsView,
 ) (privatePrerequisiteResult, error) {
-	hasPrivate := hasPrivateIRListener(gateway)
+	hasPrivate := hasLivePrivateIRListener(gateway)
 	if tunnel != nil && tunnel.Status.DeletedAt != nil {
 		if hasPrivate {
 			return pendingPrivatePrerequisites(gateway, "Private listeners are blocked while the remotely deleted CloudflareTunnel drains"), nil
@@ -117,7 +117,7 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 	}
 
 	for _, listener := range gateway.Listeners {
-		if listener.Exposure != ir.ExposurePrivate {
+		if listener.Exposure != ir.ExposurePrivate || listener.RevocationTombstone {
 			continue
 		}
 		if state.Listeners[listener.Name] != "" {
@@ -370,7 +370,7 @@ func (r *GatewayReconciler) reconcileGeneratedHostnameRoutes(ctx context.Context
 	}
 	desired := make(map[types.NamespacedName]ir.Listener)
 	for _, listener := range gateway.Listeners {
-		if listener.Exposure == ir.ExposurePrivate && hostnameRouteCreationEnabled(tunnel, listener.Name) {
+		if listener.Exposure == ir.ExposurePrivate && !listener.RevocationTombstone && hostnameRouteCreationEnabled(tunnel, listener.Name) {
 			desired[types.NamespacedName{Namespace: platformNamespace, Name: privateHostnameRouteName(tunnel.Namespace, tunnel.Name, listener.Name)}] = listener
 		}
 	}
@@ -391,6 +391,7 @@ func (r *GatewayReconciler) reconcileGeneratedHostnameRoutes(ctx context.Context
 			// Deny listeners that could otherwise reuse the retiring Applied route.
 			for _, active := range gateway.Listeners {
 				if active.Exposure == ir.ExposurePrivate &&
+					!active.RevocationTombstone &&
 					(account == nil || route.Spec.AccountRef.Name == account.Name) &&
 					normalizePrivateName(active.Hostname) == normalizePrivateName(route.Spec.Hostname) {
 					changed.Listeners[active.Name] = true
@@ -452,7 +453,7 @@ func privateListenerCondition(gateway *ir.Gateway, state privatePrerequisiteResu
 	reason := "Loopback"
 	message := "Private listeners are isolated on pod loopback"
 	switch {
-	case !hasPrivateIRListener(gateway):
+	case !hasLivePrivateIRListener(gateway):
 		reason = "NotApplicable"
 		message = "Gateway has no private listeners"
 	case state.Degraded:
@@ -475,9 +476,9 @@ func privateListenerCondition(gateway *ir.Gateway, state privatePrerequisiteResu
 	}
 }
 
-func hasPrivateIRListener(gateway *ir.Gateway) bool {
+func hasLivePrivateIRListener(gateway *ir.Gateway) bool {
 	for _, listener := range gateway.Listeners {
-		if listener.Exposure == ir.ExposurePrivate {
+		if listener.Exposure == ir.ExposurePrivate && !listener.RevocationTombstone {
 			return true
 		}
 	}
@@ -486,7 +487,7 @@ func hasPrivateIRListener(gateway *ir.Gateway) bool {
 
 func blockPrivateDomains(gateway *ir.Gateway) {
 	for _, listener := range gateway.Listeners {
-		if listener.Exposure == ir.ExposurePrivate {
+		if listener.Exposure == ir.ExposurePrivate && !listener.RevocationTombstone {
 			blockPrivateListenerDomains(gateway, listener.Name)
 		}
 	}
@@ -504,6 +505,7 @@ func blockPrivateListenerDomains(gateway *ir.Gateway, listener string) {
 func privateActiveUsesPodIPBinding(gateway *ir.Gateway, pendingListeners map[string]string) bool {
 	for _, listener := range gateway.Listeners {
 		if listener.Exposure == ir.ExposurePrivate &&
+			!listener.RevocationTombstone &&
 			listener.Binding == ir.ListenerBindingPodIP &&
 			pendingListeners[listener.Name] == "" {
 			return true
@@ -519,7 +521,7 @@ func privateOriginJWTWithoutTLSContract(gateway *ir.Gateway, applications []v1al
 func privateOriginJWTWithoutTLSContractForListener(gateway *ir.Gateway, applications []v1alpha1.AccessApplication, listener string) string {
 	privateListeners := make(map[string]struct{})
 	for _, listener := range gateway.Listeners {
-		if listener.Exposure == ir.ExposurePrivate {
+		if listener.Exposure == ir.ExposurePrivate && !listener.RevocationTombstone {
 			privateListeners[listener.Name] = struct{}{}
 		}
 	}

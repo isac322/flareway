@@ -53,14 +53,15 @@ type AccessRevocationClaim struct {
 }
 
 // ParseAccessRevocationLatch decodes the JSON latch payload in
-// AccessRevocationAnnotation. Non-JSON placeholder strings return (zero, false)
-// so callers continue to treat unparsed latches as unreleased.
+// AccessRevocationAnnotation. Non-JSON placeholder strings, empty objects, and
+// null payloads without an explicit claims array return (zero, false) so callers
+// continue to treat unparsed latches as unreleased.
 func ParseAccessRevocationLatch(raw string) (AccessRevocationLatch, bool) {
 	if raw == "" {
 		return AccessRevocationLatch{}, false
 	}
 	var latch AccessRevocationLatch
-	if err := json.Unmarshal([]byte(raw), &latch); err != nil {
+	if err := json.Unmarshal([]byte(raw), &latch); err != nil || latch.Claims == nil {
 		return AccessRevocationLatch{}, false
 	}
 	return latch, true
@@ -127,8 +128,8 @@ func AccessRevocationTombstones(tunnel *v1alpha1.CloudflareTunnel, applications 
 	tombstones := make([]AccessRevocationTombstone, 0)
 	for index := range applications {
 		application := &applications[index]
-		rawLatch := application.Annotations[AccessRevocationAnnotation]
-		if application.DeletionTimestamp.IsZero() && rawLatch == "" {
+		rawLatch, hasLatch := application.Annotations[AccessRevocationAnnotation]
+		if application.DeletionTimestamp.IsZero() && !hasLatch {
 			continue
 		}
 		released := accessRevocationHoldReleased(application, rawLatch)
@@ -242,7 +243,8 @@ func newAccessRevocationHolds(in Inputs, live []ir.ProtectionDomain) *accessRevo
 		if tombstone.DataPlane.EnvoyPort > 0 {
 			holds.ports[tombstone.DataPlane.EnvoyPort] = struct{}{}
 		}
-		private := listenerExposure(in.CloudflareTunnel, tombstone.DataPlane.Listener) == v1alpha1.ExposurePrivate
+		exposure, _ := TombstoneListenerInfo(in.CloudflareTunnel, tombstone.DataPlane.Listener)
+		private := exposure == v1alpha1.ExposurePrivate
 		for _, hostname := range tombstone.Hostnames {
 			if private {
 				if holds.private == nil {

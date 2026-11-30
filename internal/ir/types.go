@@ -201,14 +201,15 @@ type WARPRouting struct {
 
 // Listener describes a Gateway listener and its actual Envoy bind port.
 type Listener struct {
-	Name      string  `json:"name"`
-	Hostname  string  `json:"hostname,omitempty"`
-	Port      int32   `json:"port"`
-	EnvoyPort int32   `json:"envoyPort"`
-	Protocol  string  `json:"protocol"`
-	Exposure  string  `json:"exposure"`
-	Binding   string  `json:"binding,omitempty"`
-	TLS       *TLSRef `json:"tls,omitempty"`
+	Name                string  `json:"name"`
+	Hostname            string  `json:"hostname,omitempty"`
+	Port                int32   `json:"port"`
+	EnvoyPort           int32   `json:"envoyPort"`
+	Protocol            string  `json:"protocol"`
+	Exposure            string  `json:"exposure"`
+	Binding             string  `json:"binding,omitempty"`
+	TLS                 *TLSRef `json:"tls,omitempty"`
+	RevocationTombstone bool    `json:"revocationTombstone,omitempty"`
 }
 
 // TLSRef names a TLSSecret in Gateway.Secrets.

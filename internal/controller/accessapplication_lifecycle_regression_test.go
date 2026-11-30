@@ -85,8 +85,8 @@ func TestAccessApplicationInvalidationClearsProjectionAfterRemoteDeletion(t *tes
 	if stored.Status.OwnershipVerified || stored.Status.Type != "" || stored.Status.Domain != "" || stored.Status.ZoneID != "" || len(stored.Status.Tags) != 0 {
 		t.Fatalf("remote projection retained: %#v", stored.Status)
 	}
-	if len(stored.Status.Destinations) == 0 || len(stored.Status.DataPlanes) == 0 {
-		t.Fatal("revocation projection was not retained")
+	if len(stored.Status.Destinations) != 0 || len(stored.Status.DataPlanes) != 0 {
+		t.Fatalf("stale Destinations/DataPlanes were not cleared after TargetLoss remote deletion: %#v / %#v", stored.Status.Destinations, stored.Status.DataPlanes)
 	}
 }
 func TestAccessApplicationDeleteBlocksForMissingPublisherAndRecovers(t *testing.T) {
