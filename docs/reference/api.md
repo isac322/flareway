@@ -511,7 +511,7 @@ spec:
 
 `highAvailability.enabled` is create-only. `mode` is `None`, `Disabled`, `AWS`, or `Local`. `AWS` requires `aws.fnrId`; `Local` requires `local.vips[]` and may declare `vipsPrevious[]`. `failover` contains a linked `clientId` and a changing `requestId`. The controller writes the connector token to a Secret and records only bounded clients, edge connections, HA state, and failover status.
 
-`VirtualNetwork` owns one account-scoped virtual network with a remote `name`, default-network flag, and comment. Observe-only or managed adoption uses `externalRef.virtualNetworkId`; a managed external reference requires `AdoptById`. `NetworkRoute` and `HostnameRoute` can then select that network through `virtualNetworkRef`.
+`VirtualNetwork` owns one account-scoped virtual network with a remote `name`, default-network flag, and comment. Observe-only or managed adoption uses `externalRef.virtualNetworkId`; a managed external reference requires `AdoptById`. `NetworkRoute` can then select that network through `virtualNetworkRef` (or `ipLookup.virtualNetworkRef`), and Gateway tunnel listeners can select it through `virtualNetworkRef`.
 
 Private routes use a typed tunnel reference:
 
