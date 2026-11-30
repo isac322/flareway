@@ -454,27 +454,8 @@ func (r *HostnameRouteReconciler) reconcileDelete(ctx context.Context, object *v
 		if err != nil {
 			return err
 		}
-		managementNamespace, namespaceErr := r.deletionManagementNamespace(object)
-		if namespaceErr != nil {
+		if _, namespaceErr := r.deletionManagementNamespace(object); namespaceErr != nil {
 			return namespaceErr
-		}
-		if _, err = authorizePrivateNamespace(ctx, r.Client, account, managementNamespace, authz.Request{PlatformObject: true}); err != nil {
-			return err
-		}
-		targetKey := namespacedReferenceKey(object.Namespace, object.Spec.TunnelRef)
-		authorizedHostname := object.Status.Applied.Hostname
-		if authorizedHostname == "" {
-			authorizedHostname, err = normalizedPrivateHostname(object.Spec.Hostname)
-			if err != nil {
-				return err
-			}
-		}
-		if _, err = authorizePrivateNamespace(ctx, r.Client, account, targetKey.Namespace, authz.Request{
-			Hostname:     authorizedHostname,
-			Exposure:     v1alpha1.ExposurePrivate,
-			PrivateRoute: &authz.PrivateRouteRequest{Kind: authz.PrivateRouteHostname, Labels: object.Labels},
-		}); err != nil {
-			return err
 		}
 		ownerComment, err := privateOwnerComment(ctx, r.Client, object, object.Spec.Comment)
 		if err != nil {

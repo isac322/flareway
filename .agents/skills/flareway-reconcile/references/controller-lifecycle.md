@@ -163,8 +163,13 @@ and fail-closed:
    tunnels and the remote application; `CloudflareTunnelReconciler` reads
    `spec.destinations[].private` plus `private-tunnels-<uid>` from
    `OperatorNamespace`.
-6. Refuse while `NetworkRoute`/`HostnameRoute` still reference the tunnel —
-   `CleanupBlocked`/`DependenciesRemain`.
+6. Refuse while `NetworkRoute`/`HostnameRoute` (active or terminating) still
+   reference the tunnel — `CleanupBlocked`/`DependenciesRemain`. (`VirtualNetwork`
+   waits with `CleanupBlocked`/`Referenced` while any active or terminating
+   `NetworkRoute` references it via `spec.virtualNetworkRef` or
+   `spec.ipLookup.virtualNetworkRef`; `WARPConnector` waits with
+   `CleanupBlocked`/`Referenced` while any active or terminating
+   `NetworkRoute` or `HostnameRoute` references it.)
 7. `deletionPolicy: Orphan`, `ObserveOnly`, or unverified ownership → record
    `orphanedTunnelId`, keep the remote tunnel.
 8. Otherwise evict connections, poll until the edge reports zero

@@ -63,6 +63,39 @@ func accessClientForAccount(
 	if namespaceName == "" {
 		return nil, nil, errors.New("request namespace is required")
 	}
+	return accessAccountAndClient(ctx, kube, accountName, factory, func(account *v1alpha1.CloudflareAccount) error {
+		namespace := new(corev1.Namespace)
+		if err := kube.Get(ctx, types.NamespacedName{Name: namespaceName}, namespace); err != nil {
+			return fmt.Errorf("get request Namespace %q: %w", namespaceName, err)
+		}
+		decision := authz.Evaluate(account, namespace, operation)
+		if !decision.Allowed {
+			return privateInvalid(decision.Reason, "%s: %s", decision.Reason, decision.Message)
+		}
+		return nil
+	})
+}
+
+func accessClientForVerifiedCleanup(
+	ctx context.Context,
+	kube client.Client,
+	accountName string,
+	ownershipVerified bool,
+	factory NewAccessCloudflareClient,
+) (flarecloudflare.AccessAPI, *v1alpha1.CloudflareAccount, error) {
+	if !ownershipVerified {
+		return nil, nil, privateInvalid(authz.ReasonRefNotPermitted, "ownership is not verified for grant-exempt cleanup")
+	}
+	return accessAccountAndClient(ctx, kube, accountName, factory, nil)
+}
+
+func accessAccountAndClient(
+	ctx context.Context,
+	kube client.Client,
+	accountName string,
+	factory NewAccessCloudflareClient,
+	authorize func(account *v1alpha1.CloudflareAccount) error,
+) (flarecloudflare.AccessAPI, *v1alpha1.CloudflareAccount, error) {
 	if accountName == "" {
 		return nil, nil, errors.New("accountRef.name is required")
 	}
@@ -77,13 +110,10 @@ func accessClientForAccount(
 		!metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
 		return nil, nil, fmt.Errorf("the CloudflareAccount %q is not ready", accountName)
 	}
-	namespace := new(corev1.Namespace)
-	if err := kube.Get(ctx, types.NamespacedName{Name: namespaceName}, namespace); err != nil {
-		return nil, nil, fmt.Errorf("get request Namespace %q: %w", namespaceName, err)
-	}
-	decision := authz.Evaluate(account, namespace, operation)
-	if !decision.Allowed {
-		return nil, nil, privateInvalid(decision.Reason, "%s: %s", decision.Reason, decision.Message)
+	if authorize != nil {
+		if err := authorize(account); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	ref := account.Spec.Credentials.APITokenSecretRef

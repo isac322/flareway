@@ -1079,6 +1079,18 @@ func declaredDeviceProfileID(profile *v1alpha1.DeviceProfile) string {
 }
 
 func (r *DeviceProfileReconciler) clientForProfile(ctx context.Context, object *v1alpha1.DeviceProfile) (flarecloudflare.DeviceProfileAPI, *v1alpha1.CloudflareAccount, *corev1.Namespace, error) {
+	return r.clientForProfileAccess(ctx, object, true)
+}
+
+func (r *DeviceProfileReconciler) clientForVerifiedDeletion(ctx context.Context, object *v1alpha1.DeviceProfile) (flarecloudflare.DeviceProfileAPI, *v1alpha1.CloudflareAccount, error) {
+	if !object.Status.OwnershipVerified {
+		return nil, nil, fmt.Errorf("%s: ownership is not verified for grant-exempt cleanup", authz.ReasonRefNotPermitted)
+	}
+	api, account, _, err := r.clientForProfileAccess(ctx, object, false)
+	return api, account, err
+}
+
+func (r *DeviceProfileReconciler) clientForProfileAccess(ctx context.Context, object *v1alpha1.DeviceProfile, requireGrant bool) (flarecloudflare.DeviceProfileAPI, *v1alpha1.CloudflareAccount, *corev1.Namespace, error) {
 	if object.Spec.AccountRef.Name == "" {
 		return nil, nil, nil, errors.New("accountRef.name is required")
 	}
@@ -1092,13 +1104,16 @@ func (r *DeviceProfileReconciler) clientForProfile(ctx context.Context, object *
 	if !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) || !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
 		return nil, nil, nil, fmt.Errorf("the CloudflareAccount %q is not ready", account.Name)
 	}
-	namespace := new(corev1.Namespace)
-	if err := r.Get(ctx, types.NamespacedName{Name: object.Namespace}, namespace); err != nil {
-		return nil, nil, nil, fmt.Errorf("get DeviceProfile namespace %q: %w", object.Namespace, err)
-	}
-	decision := authz.Evaluate(account, namespace, authz.Request{PlatformObject: true})
-	if !decision.Allowed {
-		return nil, nil, nil, fmt.Errorf("%s: %s", decision.Reason, decision.Message)
+	var namespace *corev1.Namespace
+	if requireGrant {
+		namespace = new(corev1.Namespace)
+		if err := r.Get(ctx, types.NamespacedName{Name: object.Namespace}, namespace); err != nil {
+			return nil, nil, nil, fmt.Errorf("get DeviceProfile namespace %q: %w", object.Namespace, err)
+		}
+		decision := authz.Evaluate(account, namespace, authz.Request{PlatformObject: true})
+		if !decision.Allowed {
+			return nil, nil, nil, fmt.Errorf("%s: %s", decision.Reason, decision.Message)
+		}
 	}
 	ref := account.Spec.Credentials.APITokenSecretRef
 	secret := new(corev1.Secret)
@@ -1126,7 +1141,7 @@ func (r *DeviceProfileReconciler) reconcileDelete(ctx context.Context, object *v
 	}
 	shouldDelete := object.Spec.Profile.Kind == v1alpha1.DeviceProfileKindCustom && effectiveDeviceProfileManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged && effectiveDeviceProfileDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.ProfileID != "" && object.Status.OwnershipVerified
 	if shouldDelete {
-		api, account, _, err := r.clientForProfile(ctx, object)
+		api, account, err := r.clientForVerifiedDeletion(ctx, object)
 		if err != nil {
 			return err
 		}
@@ -1135,14 +1150,53 @@ func (r *DeviceProfileReconciler) reconcileDelete(ctx context.Context, object *v
 			return err
 		}
 		if len(conflicts) == 0 {
-			if err := api.DeleteCustomDeviceProfile(ctx, object.Status.ProfileID); err != nil && !flarecloudflare.IsNotFound(err) {
-				return fmt.Errorf("delete custom device profile %q: %w", object.Status.ProfileID, err)
+			remote, getErr := api.GetCustomDeviceProfile(ctx, object.Status.ProfileID)
+			switch {
+			case flarecloudflare.IsNotFound(getErr):
+				// Already deleted remotely; allow local finalizer removal.
+			case getErr != nil:
+				return fmt.Errorf("read custom device profile %q for deletion: %w", object.Status.ProfileID, getErr)
+			default:
+				if err := validateCustomDeviceProfileDeletion(object, remote); err != nil {
+					return err
+				}
+				if err := api.DeleteCustomDeviceProfile(ctx, object.Status.ProfileID); err != nil && !flarecloudflare.IsNotFound(err) {
+					return fmt.Errorf("delete custom device profile %q: %w", object.Status.ProfileID, err)
+				}
 			}
 		}
 	}
 	before := object.DeepCopy()
 	controllerutil.RemoveFinalizer(object, v1alpha1.DeviceProfileFinalizer)
 	return r.Patch(ctx, object, client.MergeFrom(before))
+}
+
+func validateCustomDeviceProfileDeletion(object *v1alpha1.DeviceProfile, remote flarecloudflare.DeviceProfile) error {
+	if remote.Default || remote.PolicyID != object.Status.ProfileID {
+		return deviceProfileInvalid("Conflict", "refusing to delete device profile %q whose remote identity (%q, default=%t) does not match", object.Status.ProfileID, remote.PolicyID, remote.Default)
+	}
+	if object.Spec.ExternalRef != nil && object.Spec.ExternalRef.ProfileID != "" && object.Spec.ExternalRef.ProfileID != object.Status.ProfileID {
+		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q because externalRef.profileId %q differs", object.Status.ProfileID, object.Spec.ExternalRef.ProfileID)
+	}
+	expected := strings.TrimSpace(object.Spec.Adoption.Expect.Name)
+	fieldName := ""
+	if object.Spec.Profile.Fields != nil && object.Spec.Profile.Fields.Name != nil {
+		fieldName = strings.TrimSpace(*object.Spec.Profile.Fields.Name)
+	}
+	if expected == "" && fieldName == "" {
+		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q without an expected profile name", object.Status.ProfileID)
+	}
+	// Accept either the target spec name or the AdoptById expected name so an
+	// adopted profile can delete cleanly before or after a rename.
+	matchesName := (fieldName != "" && remote.Name == fieldName) || (expected != "" && remote.Name == expected)
+	if !matchesName {
+		wanted := fieldName
+		if wanted == "" {
+			wanted = expected
+		}
+		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q with remote name %q instead of expected %q", object.Status.ProfileID, remote.Name, wanted)
+	}
+	return nil
 }
 
 type deviceProfileProblem struct {

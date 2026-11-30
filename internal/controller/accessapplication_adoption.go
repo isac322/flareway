@@ -636,69 +636,120 @@ func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpoint(ctx context.
 	return nil
 }
 
+func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	allowStatusFallback bool,
+	cleanupCheckpoint bool,
+) (string, error) {
+	checkpoint, err := r.proxyEndpointCheckpoint(ctx, application)
+	if err != nil {
+		return "", err
+	}
+	if !allowStatusFallback && application.Status.ApplicationID == "" {
+		if checkpoint == nil {
+			return "", nil
+		}
+		return "", fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lacks a verified status application ID", application.Name)
+	}
+	if checkpoint == nil {
+		if application.Status.ApplicationID == "" {
+			return "", nil
+		}
+		if !allowStatusFallback {
+			return "", fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lacks a controller-owned checkpoint Secret", application.Status.ApplicationID)
+		}
+		recovered := proxyEndpointCheckpointFromStatus(application)
+		if recovered.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
+			return "", fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type)
+		}
+		if err := r.persistProxyEndpointCheckpoint(ctx, application, recovered); err != nil {
+			return "", err
+		}
+		checkpoint = &recovered
+	}
+	if checkpoint.ApplicationID == "" {
+		if application.Status.ApplicationID != "" {
+			return "", fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q while its create checkpoint is still pending", application.Status.ApplicationID)
+		}
+		applications, err := remote.ListAccessApplications(ctx, scope)
+		if err != nil {
+			return "", fmt.Errorf("list Access applications for pending ProxyEndpoint deletion: %w", err)
+		}
+		recovered, found, err := findProxyEndpointIntentCandidate(*checkpoint, applications)
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			if cleanupCheckpoint {
+				if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
+					return "", err
+				}
+			}
+			return "", nil
+		}
+		completed := *checkpoint
+		completed.ApplicationID = recovered.ID
+		completed.ExistingIDs = nil
+		if err := r.persistProxyEndpointCheckpoint(ctx, application, completed); err != nil {
+			return "", err
+		}
+		checkpoint = &completed
+	}
+	if application.Status.ApplicationID != "" && application.Status.ApplicationID != checkpoint.ApplicationID {
+		return "", fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its checkpoint identifies %q", application.Status.ApplicationID, checkpoint.ApplicationID)
+	}
+	observed, err := remote.GetAccessApplication(ctx, scope, checkpoint.ApplicationID)
+	if isRemoteNotFound(err) {
+		if cleanupCheckpoint {
+			if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
+				return "", err
+			}
+		}
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get ProxyEndpoint Access application %s for deletion: %w", checkpoint.ApplicationID, err)
+	}
+	if err := verifyProxyEndpointType(observed, checkpoint.ApplicationID); err != nil {
+		return "", err
+	}
+	return checkpoint.ApplicationID, nil
+}
+
 func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplication(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
 	scope flarecloudflare.AccessScope,
 	application *v1alpha1.AccessApplication,
 ) error {
-	checkpoint, err := r.proxyEndpointCheckpoint(ctx, application)
-	if err != nil {
+	return r.deleteManagedProxyEndpointApplicationWithFallback(ctx, remote, scope, application, true)
+}
+
+func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithFallback(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	allowStatusFallback bool,
+) error {
+	cleanupCheckpoint := application.DeletionTimestamp.IsZero()
+	id, err := r.verifiedProxyEndpointApplicationID(ctx, remote, scope, application, allowStatusFallback, cleanupCheckpoint)
+	if err != nil || id == "" {
 		return err
 	}
-	if checkpoint == nil {
-		if application.Status.ApplicationID == "" {
-			return nil
-		}
-		recovered := proxyEndpointCheckpointFromStatus(application)
-		if recovered.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
-			return fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type)
-		}
-		if err := r.persistProxyEndpointCheckpoint(ctx, application, recovered); err != nil {
-			return err
-		}
-		checkpoint = &recovered
+	if err := remote.DeleteAccessApplication(ctx, scope, id); err != nil && !isRemoteNotFound(err) {
+		return fmt.Errorf("delete ProxyEndpoint Access application %s: %w", id, err)
 	}
-	if checkpoint.ApplicationID == "" {
-		if application.Status.ApplicationID != "" {
-			return fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q while its create checkpoint is still pending", application.Status.ApplicationID)
-		}
-		applications, err := remote.ListAccessApplications(ctx, scope)
-		if err != nil {
-			return fmt.Errorf("list Access applications for pending ProxyEndpoint deletion: %w", err)
-		}
-		recovered, found, err := findProxyEndpointIntentCandidate(*checkpoint, applications)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return r.deleteProxyEndpointCheckpoint(ctx, application)
-		}
-		completed := *checkpoint
-		completed.ApplicationID = recovered.ID
-		completed.ExistingIDs = nil
-		if err := r.persistProxyEndpointCheckpoint(ctx, application, completed); err != nil {
-			return err
-		}
-		checkpoint = &completed
-	}
-	if application.Status.ApplicationID != "" && application.Status.ApplicationID != checkpoint.ApplicationID {
-		return fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its checkpoint identifies %q", application.Status.ApplicationID, checkpoint.ApplicationID)
-	}
-	observed, err := remote.GetAccessApplication(ctx, scope, checkpoint.ApplicationID)
-	if isRemoteNotFound(err) {
+	if cleanupCheckpoint {
 		return r.deleteProxyEndpointCheckpoint(ctx, application)
 	}
-	if err != nil {
-		return fmt.Errorf("get ProxyEndpoint Access application %s for deletion: %w", checkpoint.ApplicationID, err)
-	}
-	if err := verifyProxyEndpointType(observed, checkpoint.ApplicationID); err != nil {
-		return err
-	}
-	if err := remote.DeleteAccessApplication(ctx, scope, checkpoint.ApplicationID); err != nil && !isRemoteNotFound(err) {
-		return fmt.Errorf("delete ProxyEndpoint Access application %s: %w", checkpoint.ApplicationID, err)
-	}
-	return r.deleteProxyEndpointCheckpoint(ctx, application)
+	// When deleting (!DeletionTimestamp.IsZero()), retain the OwnerReference-owned
+	// checkpoint Secret across delete/finalizer retries regardless of grant state
+	// transitions; Kubernetes GC cleans it up once AccessApplication finalization completes.
+	return nil
 }
 
 func effectiveManagementPolicy(policy v1alpha1.ManagementPolicy) v1alpha1.ManagementPolicy {

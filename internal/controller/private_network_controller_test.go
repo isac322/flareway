@@ -1201,7 +1201,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		assertRejected(fixture.hostnameRoute("malformed-peer", "unrelated.internal"), "invalid observed hostname")
 	})
 
-	ginkgo.It("refuses to delete a half-persisted hostname route outside the tenant grant", func() {
+	ginkgo.It("cleans up a verified half-persisted hostname route outside the tenant grant while refusing unowned remote markers", func() {
 		fixture := newPrivateNetworkFixture("delete-grant")
 		fixture.create()
 		var account v1alpha1.CloudflareAccount
@@ -1244,15 +1244,25 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(zombie.Status.RouteID).To(gomega.Equal("zombie-hostname-route"))
 		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
 
+		// Without matching remote ownership comment, deletion refuses to touch the remote route.
 		testPrivateNetworkCloudflare.putHostnameRoute(flarecloudflare.HostnameRoute{
-			ID: "zombie-hostname-route", Hostname: "private.internal", TunnelID: fixture.tunnelID(), Comment: zombieOwner,
+			ID: "zombie-hostname-route", Hostname: "private.internal", TunnelID: fixture.tunnelID(), Comment: "foreign-owner",
 		})
 		gomega.Expect(testClient.Delete(testContext, zombie)).To(gomega.Succeed())
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(zombie), zombie)).To(gomega.Succeed())
 			g.Expect(zombie.Finalizers).To(gomega.ContainElement(v1alpha1.HostnameRouteFinalizer))
-		}).WithTimeout(2 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(1 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteHostnameRoute")).To(gomega.BeZero())
+
+		// Once the remote ownership comment is verified, cleanup finishes even outside the tenant grant.
+		testPrivateNetworkCloudflare.putHostnameRoute(flarecloudflare.HostnameRoute{
+			ID: "zombie-hostname-route", Hostname: "private.internal", TunnelID: fixture.tunnelID(), Comment: zombieOwner,
+		})
+		gomega.Eventually(func() bool {
+			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(zombie), new(v1alpha1.HostnameRoute)))
+		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteHostnameRoute")).To(gomega.Equal(1))
 	})
 })
 

@@ -135,7 +135,7 @@ spec:
       platformObjects: Allowed
 ```
 
-A matching grant is required before a controller reads a referenced Secret or calls Cloudflare. Grants independently authorize hostname, DNS zone, listener exposure, reusable policy references, custom pages, posture integrations, standalone applications, private routes, platform objects, and Kubernetes backends.
+For provisioning and active configuration reconciliation, a matching grant is required before a controller reads a referenced Secret or calls Cloudflare; once ownership is verified, active Access token revocation and deletion cleanup for owned resources remain permitted if the grant is later revoked. Grants independently authorize hostname, DNS zone, listener exposure, reusable policy references, custom pages, posture integrations, standalone applications, private routes, platform objects, and Kubernetes backends.
 
 Access applications and service tokens use the account endpoint when `spec.zone` is omitted. When `zone` is present, Flareway resolves its exact DNS name through `CloudflareAccount.status.verified.zones`; users do not place a zone ID in this field.
 
@@ -511,7 +511,7 @@ spec:
 
 `highAvailability.enabled` is create-only. `mode` is `None`, `Disabled`, `AWS`, or `Local`. `AWS` requires `aws.fnrId`; `Local` requires `local.vips[]` and may declare `vipsPrevious[]`. `failover` contains a linked `clientId` and a changing `requestId`. The controller writes the connector token to a Secret and records only bounded clients, edge connections, HA state, and failover status.
 
-`VirtualNetwork` owns one account-scoped virtual network with a remote `name`, default-network flag, and comment. Observe-only or managed adoption uses `externalRef.virtualNetworkId`; a managed external reference requires `AdoptById`. `NetworkRoute` and `HostnameRoute` can then select that network through `virtualNetworkRef`.
+`VirtualNetwork` owns one account-scoped virtual network with a remote `name`, default-network flag, and comment. Observe-only or managed adoption uses `externalRef.virtualNetworkId`; a managed external reference requires `AdoptById`. `NetworkRoute` can then select that network through `virtualNetworkRef` (or `ipLookup.virtualNetworkRef`), and Gateway tunnel listeners can select it through `virtualNetworkRef`.
 
 Private routes use a typed tunnel reference:
 
@@ -534,7 +534,7 @@ spec:
   deletionPolicy: Orphan
 ```
 
-`TunnelReference.kind` is `CloudflareTunnel` or `WARPConnector`; omission defaults to `CloudflareTunnel`. `NetworkRoute` and `HostnameRoute` both use this reference and `allowedNamespaces.from: Same|All|Selector` (default `Same`). The route controller checks the namespace of the referenced tunnel against `allowedNamespaces` and reports `RefNotPermitted` when it is not admitted, so a `Same` route must reference a tunnel in its own namespace. A `DeviceProfile` can include a route only when the route's `allowedNamespaces` admits the profile's namespace.
+`TunnelReference.kind` is `CloudflareTunnel` or `WARPConnector`; omission defaults to `CloudflareTunnel`. `NetworkRoute` and `HostnameRoute` both use this reference and `allowedNamespaces.from: Same|All|Selector` (default `Same`). The route controller checks the namespace of the referenced tunnel against `allowedNamespaces` and reports `RefNotPermitted` when it is not admitted, so a `Same` route must reference a tunnel in its own namespace. A `DeviceProfile` can include a route only when the route's `allowedNamespaces` admits the profile's namespace. Deleting a `VirtualNetwork` waits with `CleanupBlocked=True` (reason `Referenced`) while any referencing `NetworkRoute` (via `spec.virtualNetworkRef` or `spec.ipLookup.virtualNetworkRef`, active or terminating) remains in the cluster. Deleting a `WARPConnector` waits with `CleanupBlocked=True` (reason `Referenced`) while any referencing `NetworkRoute` or `HostnameRoute` (active or terminating) remains in the cluster.
 
 ## Zero Trust organization, Gateway policies, and lists
 

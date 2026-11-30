@@ -1356,6 +1356,25 @@ func (r *AccessApplicationReconciler) cloudflareClient(ctx context.Context, name
 	return remote, nil
 }
 
+func (r *AccessApplicationReconciler) cloudflareClientForVerifiedCleanup(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	account *v1alpha1.CloudflareAccount,
+) (AccessApplicationCloudflareClient, bool, error) {
+	remote, err := r.cloudflareClient(ctx, application.Namespace, account)
+	if err == nil {
+		return remote, true, nil
+	}
+	if !application.Status.OwnershipVerified || privateErrorReason(err) != authz.ReasonRefNotPermitted {
+		return nil, false, err
+	}
+	verified, _, verifiedErr := accessClientForVerifiedCleanup(ctx, r.Client, account.Name, application.Status.OwnershipVerified, r.NewCloudflareClient)
+	if verifiedErr != nil {
+		return nil, false, verifiedErr
+	}
+	return verified, false, nil
+}
+
 func (r *AccessApplicationReconciler) ensureAUDSecrets(ctx context.Context, application *v1alpha1.AccessApplication, remote flarecloudflare.AccessApplication, gatewayKeys []types.NamespacedName) error {
 	if len(gatewayKeys) > 0 && application.Spec.OriginJWT.Mode != v1alpha1.AccessOriginJWTModeDisabled && remote.AUD == "" {
 		return errors.New("cloudflare Access application response did not include an AUD")
@@ -2158,11 +2177,98 @@ func (r *AccessApplicationReconciler) revokeApplicationTokensAfterHandoff(ctx co
 	if err != nil {
 		return err
 	}
-	remote, err := r.cloudflareClient(ctx, application.Namespace, account)
+	remote, granted, err := r.cloudflareClientForVerifiedCleanup(ctx, application, account)
 	if err != nil {
 		return err
 	}
-	return r.revokeApplicationTokensWithClient(ctx, remote, scope, application)
+	if granted {
+		return r.revokeApplicationTokensWithClient(ctx, remote, scope, application)
+	}
+	ids, err := r.verifiedAccessApplicationIDs(ctx, remote, scope, application)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := remote.RevokeAccessApplicationTokens(ctx, scope, id); err != nil && !isRemoteNotFound(err) {
+			return fmt.Errorf("revoke Access application %s tokens: %w", id, err)
+		}
+	}
+	return r.markRevocationTokensRevoked(ctx, application)
+}
+
+func (r *AccessApplicationReconciler) verifiedAccessApplicationIDs(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+) ([]string, error) {
+	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+		id, err := r.verifiedProxyEndpointApplicationID(ctx, remote, scope, application, false, false)
+		if err != nil || id == "" {
+			return nil, err
+		}
+		return []string{id}, nil
+	}
+	ownerTag, _, err := r.accessIdentity(ctx, application)
+	if err != nil {
+		return nil, err
+	}
+	key, signedTag := r.accessSigningIdentity(ctx, application)
+	ownerTags := []string{ownerTag}
+	if signedTag != "" && signedTag != ownerTag {
+		ownerTags = append(ownerTags, signedTag)
+	}
+	applications, err := remote.ListAccessApplications(ctx, scope)
+	if err != nil {
+		return nil, fmt.Errorf("list Access applications for verified revocation: %w", err)
+	}
+	parentIDs, childIDs, _, err := accessApplicationDeletionTargets(application, ownerTags, key, applications)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyOwnedRemoteApplications(application, parentIDs, childIDs, applications); err != nil {
+		return nil, err
+	}
+	ids := make(map[string]struct{}, len(parentIDs)+len(childIDs))
+	for id := range parentIDs {
+		ids[id] = struct{}{}
+	}
+	for id := range childIDs {
+		ids[id] = struct{}{}
+	}
+	return sortedStringKeys(ids), nil
+}
+
+func verifyOwnedRemoteApplications(
+	application *v1alpha1.AccessApplication,
+	parentIDs map[string]struct{},
+	childIDs map[string]struct{},
+	applications []flarecloudflare.AccessApplication,
+) error {
+	remoteByID := make(map[string]struct{}, len(applications))
+	for i := range applications {
+		if applications[i].ID != "" {
+			remoteByID[applications[i].ID] = struct{}{}
+		}
+	}
+	if application.Spec.Type != v1alpha1.AccessApplicationTypeProxyEndpoint && application.Status.ApplicationID != "" {
+		if _, exists := remoteByID[application.Status.ApplicationID]; exists {
+			if _, owned := parentIDs[application.Status.ApplicationID]; !owned {
+				return fmt.Errorf("ownership conflict: Access application %q lacks verified ownership markers", application.Status.ApplicationID)
+			}
+		}
+	}
+	for _, child := range application.Status.BypassApplications {
+		if child.ApplicationID == "" {
+			continue
+		}
+		if _, exists := remoteByID[child.ApplicationID]; exists {
+			if _, owned := childIDs[child.ApplicationID]; !owned {
+				return fmt.Errorf("ownership conflict: bypass Access application %q lacks verified ownership markers", child.ApplicationID)
+			}
+		}
+	}
+	return nil
 }
 
 func (r *AccessApplicationReconciler) revokeApplicationTokensWithClient(
@@ -2402,7 +2508,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx contex
 	if err != nil {
 		return err
 	}
-	remote, err := r.cloudflareClient(ctx, application.Namespace, account)
+	remote, granted, err := r.cloudflareClientForVerifiedCleanup(ctx, application, account)
 	if err != nil {
 		return err
 	}
@@ -2428,6 +2534,11 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx contex
 	parentIDs, childIDs, bypassTags, err := accessApplicationDeletionTargets(application, ownerTags, key, applications)
 	if err != nil {
 		return err
+	}
+	if !granted {
+		if err := verifyOwnedRemoteApplications(application, parentIDs, childIDs, applications); err != nil {
+			return err
+		}
 	}
 	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
 		clear(parentIDs)
@@ -2463,7 +2574,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx contex
 		}
 	}
 	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
-		if err := r.deleteManagedProxyEndpointApplication(ctx, remote, scope, application); err != nil {
+		if err := r.deleteManagedProxyEndpointApplicationWithFallback(ctx, remote, scope, application, granted); err != nil {
 			return err
 		}
 	}

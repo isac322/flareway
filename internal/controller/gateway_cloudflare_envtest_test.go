@@ -803,8 +803,13 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			CloudflareFactory: gatewayCloudflareFactory{api: remote, calls: &factoryCalls},
 			OperatorNamespace: dataplane.DefaultOperatorNamespace,
 		}
-		_, err := reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(second)})
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Eventually(func() error {
+			_, err := reconciler.Reconcile(testContext, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(second)})
+			if err == nil || apierrors.IsConflict(err) {
+				return err
+			}
+			return gomega.StopTrying("reconcile second Gateway").Wrap(err)
+		}).WithTimeout(5 * time.Second).WithPolling(50 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(remote.updates).To(gomega.Equal(0))
 		gomega.Expect(remote.locks).To(gomega.Equal(0))
 		gomega.Expect(factoryCalls).To(gomega.Equal(0))
