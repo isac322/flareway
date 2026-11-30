@@ -35,6 +35,7 @@ import (
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/dataplane"
+	"github.com/isac322/flareway/internal/freshness"
 )
 
 func TestQA4A1_PartialDrainMultiTunnelAndWorker(t *testing.T) {
@@ -674,5 +675,195 @@ func TestQA4A2_ValidEditRetainsRetiringTunnelUntil403Verified(t *testing.T) {
 	}
 	if len(got) != 1 || got[0] != "tenant/tun-2" {
 		t.Fatalf("private-tunnels ledger after 403 block = %v, want [tenant/tun-2]", got)
+	}
+}
+
+func TestQA4A3_AuthzTTLDrainsBlockedTunnelWithoutCloudflareAPICalls(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, gatewayv1.Install, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	clock := time.Unix(1700000000, 0).UTC()
+	nowMeta := metav1.NewTime(clock)
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID:   "0123456789abcdef0123456789abcdef",
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Name: "token", Namespace: "tenant", Key: "token"}},
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{},
+				Hostnames:         []string{"*"},
+				Zones:             []string{"*"},
+				Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic, v1alpha1.ExposurePrivate},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				PrivateRoutes:     &v1alpha1.CloudflarePrivateRouteGrant{NetworkRouteSelector: &metav1.LabelSelector{}},
+			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{Zones: []v1alpha1.CloudflareVerifiedZone{{ID: "zone", Name: "example.com"}}},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1, LastTransitionTime: nowMeta},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, ObservedGeneration: 1, LastTransitionTime: nowMeta},
+			},
+		},
+	}
+	app := &v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ttl-app", Namespace: "tenant", UID: "app-ttl-uid", Generation: 2,
+			Finalizers: []string{v1alpha1.AccessApplicationFinalizer},
+		},
+		Spec: v1alpha1.AccessApplicationSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "account"},
+			Type:       v1alpha1.AccessApplicationTypeSelfHosted,
+			SelfHosted: &v1alpha1.AccessSelfHostedApplicationSpec{},
+			Application: v1alpha1.AccessApplicationSettings{
+				Name: "tenant/ttl-app", SessionDuration: "1h",
+			},
+			Policies: []v1alpha1.AccessApplicationPolicyReference{{
+				ExternalRef: &v1alpha1.AccessApplicationPolicyExternalReference{PolicyID: "policy-allow"},
+			}},
+			// Private-only AccessApplication: no Spec.TargetRefs and no Status.DataPlanes.
+			Destinations: []v1alpha1.AccessApplicationDestinationSpec{{
+				Type: v1alpha1.AccessApplicationDestinationPrivate,
+				Private: &v1alpha1.AccessPrivateDestinationSpec{
+					NetworkRouteRef: &corev1.LocalObjectReference{Name: "nr-2"},
+					PortRange:       "5432",
+				},
+			}},
+		},
+	}
+	nr2 := &v1alpha1.NetworkRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "nr-2", Namespace: "tenant", Generation: 1},
+		Spec: v1alpha1.NetworkRouteSpec{
+			AccountRef:        corev1.LocalObjectReference{Name: "account"},
+			Network:           "10.2.0.0/16",
+			TunnelRef:         v1alpha1.TunnelReference{Kind: v1alpha1.TunnelReferenceKindCloudflareTunnel, Name: "tun-2", Namespace: "other-ns"},
+			AllowedNamespaces: v1alpha1.AllowedNamespaces{From: v1alpha1.AllowedNamespaceFromAll},
+		},
+		Status: v1alpha1.NetworkRouteStatus{
+			RouteID: "route-nr-2", OwnershipVerified: true, ObservedGeneration: 1,
+			Applied: v1alpha1.NetworkRouteAppliedStatus{Network: "10.2.0.0/16", TunnelID: "cf-tun-2", VirtualNetworkID: "vnet-1", ObservedGeneration: 1},
+			Conditions: []metav1.Condition{{
+				Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1, LastTransitionTime: nowMeta,
+			}},
+		},
+	}
+	// Cross-namespace retired tunnel still reporting Forwarding at first reconcile.
+	tun1 := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "tun-1", Namespace: "tun-ns", UID: "uid-tun-1"},
+		Spec:       v1alpha1.CloudflareTunnelSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "cf-tun-1", OwnershipVerified: true,
+			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Desired: 2, Applied: 2},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{{
+				Hostname: "priv-1.internal.example", AccessApplication: "tenant/ttl-app",
+				Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 2,
+			}},
+		},
+	}
+	tun2 := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "tun-2", Namespace: "other-ns", UID: "uid-tun-2"},
+		Spec:       v1alpha1.CloudflareTunnelSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "cf-tun-2", OwnershipVerified: true,
+			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Desired: 1, Applied: 1},
+		},
+	}
+	existingLedger := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      privateTunnelLedgerSecretName(app.UID),
+			Namespace: dataplane.DefaultOperatorNamespace,
+			Labels:    map[string]string{accessApplicationPrivateTunnelsLabel: namespacedLabelValue(app.Namespace, app.Name)},
+		},
+		Data: map[string][]byte{
+			accessApplicationPrivateTunnelsKey:               []byte(`["other-ns/tun-2","tun-ns/tun-1"]`),
+			v1alpha1.AccessApplicationNamespacedNameSecretKey: []byte("tenant/ttl-app"),
+		},
+	}
+
+	kube := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(app).
+		WithObjects(
+			account, app, nr2, tun1, tun2, existingLedger,
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tun-ns"}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "other-ns"}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dataplane.DefaultOperatorNamespace}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "token", Namespace: "tenant"}, Data: map[string][]byte{"token": []byte("tok")}},
+		).Build()
+	remote := newFakeAccessApplicationCloudflare()
+	r := &AccessApplicationReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		OperatorNamespace:   dataplane.DefaultOperatorNamespace,
+		Freshness:           freshness.DefaultPolicy(), // 60s GradeAuthz TTL
+		Now:                 func() time.Time { return clock },
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+	}
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(app)}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("initial create reconcile: %v", err)
+	}
+	// Second reconcile stamps AppliedHash with the now-bound Status.ApplicationID.
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("initial converge reconcile: %v", err)
+	}
+	var converged v1alpha1.AccessApplication
+	if err := kube.Get(ctx, req.NamespacedName, &converged); err != nil {
+		t.Fatal(err)
+	}
+	if converged.Status.AppliedHash == "" || converged.Status.AppliedAt == nil {
+		t.Fatalf("expected converged AppliedHash and AppliedAt, got hash=%q at=%v", converged.Status.AppliedHash, converged.Status.AppliedAt)
+	}
+	if len(converged.Spec.TargetRefs) != 0 || len(converged.Status.DataPlanes) != 0 {
+		t.Fatalf("expected private-only app with empty TargetRefs/DataPlanes, got targets=%v dp=%v", converged.Spec.TargetRefs, converged.Status.DataPlanes)
+	}
+	got, err := r.privateTunnelLedger(ctx, &converged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "other-ns/tun-2" || got[1] != "tun-ns/tun-1" {
+		t.Fatalf("ledger before block = %v, want [other-ns/tun-2 tun-ns/tun-1]", got)
+	}
+
+	// Advance 10s (well within 60s GradeAuthz TTL) and transition cross-namespace tun-1 to Blocked.
+	clock = clock.Add(10 * time.Second)
+	var storedTun1 v1alpha1.CloudflareTunnel
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(tun1), &storedTun1); err != nil {
+		t.Fatal(err)
+	}
+	storedTun1.Status.Hostnames[0].Guard = v1alpha1.HostnameGuardBlocked
+	if err := kube.Update(ctx, &storedTun1); err != nil {
+		t.Fatal(err)
+	}
+
+	// mapTunnelToApplications must wake the private-only cross-namespace AccessApplication.
+	enqueued := r.mapTunnelToApplications(ctx, &storedTun1)
+	if len(enqueued) != 1 || enqueued[0] != req {
+		t.Fatalf("mapTunnelToApplications = %v, want [%v]", enqueued, req)
+	}
+
+	callsBefore := len(remote.Calls())
+	res, err := r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("reconcile inside 60s Authz TTL: %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("expected open GradeAuthz TTL gate RequeueAfter > 0, got %v", res)
+	}
+	if gotCalls := remote.Calls()[callsBefore:]; len(gotCalls) != 0 {
+		t.Fatalf("expected 0 remote Cloudflare API calls inside 60s Authz TTL, got %v", gotCalls)
+	}
+	got, err = r.privateTunnelLedger(ctx, &converged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "other-ns/tun-2" {
+		t.Fatalf("private-tunnels ledger inside 60s TTL = %v, want [other-ns/tun-2] (tun-ns/tun-1 drained)", got)
 	}
 }

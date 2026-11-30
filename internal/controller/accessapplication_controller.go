@@ -315,6 +315,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 			Conditions:         application.Status.Conditions,
 		}, application.Status.AppliedHash, application.Status.AppliedAt, r.now())
 		if decision.Open {
+			if err := r.commitPrivateTunnelLedger(ctx, application, desiredPrivateTunnels); err != nil {
+				return ctrl.Result{}, err
+			}
 			return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 		}
 		desiredHash = decision.DesiredHash
@@ -2950,7 +2953,25 @@ func (r *AccessApplicationReconciler) mapTunnelToApplications(ctx context.Contex
 			result = append(result, applications.Items[i])
 		}
 	}
-	return accessApplicationRequests(result)
+	requests := accessApplicationRequests(result)
+	tunnelKey := client.ObjectKeyFromObject(object).String()
+	var secrets corev1.SecretList
+	if err := r.List(ctx, &secrets, client.InNamespace(r.operatorNamespace()), client.HasLabels{accessApplicationPrivateTunnelsLabel}); err == nil && tunnelKey != "/" {
+		for i := range secrets.Items {
+			owner, ok := accessHandoffOwnerOf(&secrets.Items[i], r.operatorNamespace())
+			if !ok {
+				continue
+			}
+			keys, parseErr := parsePrivateTunnelKeys(secrets.Items[i].Data[accessApplicationPrivateTunnelsKey])
+			if parseErr != nil || !slices.Contains(keys, tunnelKey) {
+				continue
+			}
+			for _, candidate := range owner.candidates {
+				requests = append(requests, reconcile.Request{NamespacedName: candidate})
+			}
+		}
+	}
+	return compactReconcileRequests(requests)
 }
 
 func (r *AccessApplicationReconciler) mapAccountToApplications(ctx context.Context, object client.Object) []reconcile.Request {
