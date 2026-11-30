@@ -63,8 +63,8 @@ The chart therefore does not expose global Direct-mode or management-token value
 
 | Value | Default | Description |
 |---|---:|---|
-| `namespace.create` | `false` | Render the fixed operator Namespace. |
-| `namespace.name` | `flareway-system` | Operator namespace used by the controller and data plane. |
+| `namespace.create` | `false` | Render the operator Namespace. |
+| `namespace.name` | `""` | Operator namespace override used by the controller and data plane (defaults to `.Release.Namespace` when empty). |
 | `image.repository` | `ghcr.io/isac322/flareway` | Controller image repository. |
 | `image.tag` | `""` | Controller image tag; the chart `appVersion` is used when empty. |
 | `image.digest` | `""` | Optional image digest, which takes precedence over the tag. |

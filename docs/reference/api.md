@@ -64,9 +64,11 @@ podAntiAffinity:
         labelSelector:
           matchLabels:
             app.kubernetes.io/name: flareway-gateway
-            flareway.bhyoo.com/gateway: <namespace>--<gateway-name>
+            flareway.bhyoo.com/gateway: <namespaced-gateway-label>
         matchLabelKeys: [pod-template-hash]
 ```
+
+`<namespaced-gateway-label>` is `<namespace>--<gateway-name>` when it fits within 63 characters with no separator ambiguity, or a deterministic hash-suffixed DNS label up to 63 characters otherwise.
 
 `matchLabelKeys` narrows the term to the current ReplicaSet revision, so a rollout surge pod is not repelled by the previous revision's pods. A user-supplied `podAntiAffinity` replaces the default entirely — it is not merged. Setting `affinity.podAntiAffinity: {}` opts out of the default; `affinity: {}`, `affinity: null`, and `podAntiAffinity: null` do not opt out. Flareway adds no default `topologySpreadConstraints`: any pod-level entry disables the scheduler's cluster default constraints, so the field stays absent unless configured.
 

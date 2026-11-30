@@ -132,8 +132,14 @@ revalidates each record's status identity before removing it.
 
 ## Finalizer and teardown order
 
-`flareway.bhyoo.com/tunnel` finalizer, `flareway.bhyoo.com/teardown`
-annotation. `reconcileDelete` is strictly ordered and fail-closed:
+`Gateway` carries the `flareway.bhyoo.com/gateway` finalizer, deleting any
+auto-generated platform `HostnameRoute`s it owns in `OperatorNamespace` on
+`Gateway` deletion before releasing the finalizer so remote `HostnameRoute`
+cleanup and `CloudflareTunnel` deletion unblock without leaving orphan routes.
+
+`CloudflareTunnel` uses the `flareway.bhyoo.com/tunnel` finalizer and
+`flareway.bhyoo.com/teardown` annotation. `reconcileDelete` is strictly ordered
+and fail-closed:
 
 1. Stamp the teardown annotation (active reconcile strips it if the object
    is not deleting) so the Gateway controller starts blocking.
@@ -150,7 +156,13 @@ annotation. `reconcileDelete` is strictly ordered and fail-closed:
    `DNSOwnership` conflict, never a delete.
 4. Scale the recorded Gateway's dataplane to zero and wait for Pod drain.
 5. Wait for `AccessApplication` cleanup (target-not-found, then delete per
-   each app's own policy).
+   each app's own policy). When one tunnel is removed from a multi-tunnel or
+   Worker-shared `AccessApplication`, `AccessApplicationReconciler` verifies the
+   `403` block only for that removed/deleting tunnel and partially drains it
+   from `private-tunnels-<uid>` in `OperatorNamespace` while preserving active
+   tunnels and the remote application; `CloudflareTunnelReconciler` reads
+   `spec.destinations[].private` plus `private-tunnels-<uid>` from
+   `OperatorNamespace`.
 6. Refuse while `NetworkRoute`/`HostnameRoute` still reference the tunnel —
    `CleanupBlocked`/`DependenciesRemain`.
 7. `deletionPolicy: Orphan`, `ObserveOnly`, or unverified ownership → record

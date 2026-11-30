@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -264,4 +265,12 @@ func (r *sweepRequestRecorder) RoundTrip(request *http.Request) (*http.Response,
 		Body:       io.NopCloser(strings.NewReader(body)),
 		Request:    request,
 	}, nil
+}
+
+func TestOperatorNamespaceFlagSupported(t *testing.T) {
+	out, err := exec.Command("go", "run", ".", "--help").CombinedOutput()
+	// flag.Parse exits with code 2 on --help, so inspect output regardless of error.
+	if !strings.Contains(string(out), "-operator-namespace") {
+		t.Fatalf("cmd binary --help missing -operator-namespace flag (err=%v):\n%s", err, string(out))
+	}
 }

@@ -106,6 +106,7 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var xdsAddr string
+	var operatorNamespace string
 	var enableGatewayControllers bool
 	var enableAccessControllers bool
 	var enablePrivateNetworkControllers bool
@@ -121,6 +122,8 @@ func main() {
 	flag.BoolVar(&enableLeaderElection, "leader-elect", true,
 		"Enable leader election for the controller manager and xDS server.")
 	flag.StringVar(&xdsAddr, "xds-bind-address", xdsserver.DefaultAddress, "The address the Delta ADS and SDS server binds to.")
+	flag.StringVar(&operatorNamespace, "operator-namespace", defaultOperatorNamespace(),
+		"The Kubernetes namespace where Flareway manages operator-owned Secrets, the xDS CA, and platform HostnameRoutes.")
 	flag.BoolVar(&enableGatewayControllers, "enable-gateway-controllers", true,
 		"Enable GatewayClass, Gateway, and CloudflareTunnel controllers. The shared CloudflareAccount controller runs while any controller group is enabled.")
 	flag.BoolVar(&enableAccessControllers, "enable-access-controllers", true,
@@ -161,6 +164,10 @@ func main() {
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
+
+	if operatorNamespace == "" {
+		operatorNamespace = defaultOperatorNamespace()
+	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
@@ -283,7 +290,7 @@ func main() {
 				Invalidator:       gateLatch,
 				Policy:            freshnessPolicy,
 				Logger:            ctrl.Log.WithName("sweep"),
-				OperatorNamespace: dataplane.DefaultOperatorNamespace,
+				OperatorNamespace: operatorNamespace,
 			})
 			if err := mgr.Add(sweeper); err != nil {
 				setupLog.Error(err, "Failed to register drift sweeper")
@@ -312,12 +319,12 @@ func main() {
 			setupLog.Error(err, "Failed to create startup Kubernetes client")
 			os.Exit(1)
 		}
-		caSecret, err := pki.EnsureCA(context.Background(), bootstrapClient)
+		caSecret, err := pki.EnsureCAInNamespace(context.Background(), bootstrapClient, operatorNamespace)
 		if err != nil {
 			setupLog.Error(err, "Failed to ensure the xDS certificate authority")
 			os.Exit(1)
 		}
-		xdsTLSConfig, err := pki.ServerTLSConfig(caSecret)
+		xdsTLSConfig, err := pki.ServerTLSConfigInNamespace(caSecret, operatorNamespace)
 		if err != nil {
 			setupLog.Error(err, "Failed to configure xDS mTLS")
 			os.Exit(1)
@@ -348,7 +355,7 @@ func main() {
 			APIReader:         mgr.GetAPIReader(),
 			Scheme:            mgr.GetScheme(),
 			Snapshots:         xdsServer,
-			OperatorNamespace: dataplane.DefaultOperatorNamespace,
+			OperatorNamespace: operatorNamespace,
 			CloudflareFactory: cloudflareFactory,
 			Prober:            dataplane.NewHTTPProber(5 * time.Second),
 			DriftPolicy:       driftPolicy,
@@ -364,6 +371,7 @@ func main() {
 			Client:              observedClient,
 			APIReader:           mgr.GetAPIReader(),
 			Scheme:              mgr.GetScheme(),
+			OperatorNamespace:   operatorNamespace,
 			NewCloudflareClient: controller.TunnelClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -399,7 +407,7 @@ func main() {
 		if err := (&controller.HostnameRouteReconciler{
 			Client:              observedClient,
 			Scheme:              mgr.GetScheme(),
-			OperatorNamespace:   dataplane.DefaultOperatorNamespace,
+			OperatorNamespace:   operatorNamespace,
 			NewCloudflareClient: controller.PrivateNetworkClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -483,7 +491,7 @@ func main() {
 			APIReader:           mgr.GetAPIReader(),
 			Scheme:              mgr.GetScheme(),
 			NewCloudflareClient: controller.AccessApplicationClientFromFactory(cloudflareFactory),
-			OperatorNamespace:   dataplane.DefaultOperatorNamespace,
+			OperatorNamespace:   operatorNamespace,
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
 			SweepEvents:         sweepEventsFor("AccessApplication"),
@@ -617,4 +625,13 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+func defaultOperatorNamespace() string {
+	for _, envKey := range []string{"OPERATOR_NAMESPACE", "POD_NAMESPACE"} {
+		if ns := os.Getenv(envKey); ns != "" {
+			return ns
+		}
+	}
+	return dataplane.DefaultOperatorNamespace
 }

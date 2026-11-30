@@ -117,6 +117,13 @@ type CloudflareTunnelReconciler struct {
 	SweepEvents <-chan event.GenericEvent
 }
 
+func (r *CloudflareTunnelReconciler) operatorNamespace() string {
+	if r.OperatorNamespace != "" {
+		return r.OperatorNamespace
+	}
+	return dataplane.DefaultOperatorNamespace
+}
+
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflaretunnels;cloudflareaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflaretunnels/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflaretunnels/finalizers,verbs=update;patch
@@ -2260,6 +2267,23 @@ func tunnelGatewayDataplaneDrained(ctx context.Context, reader client.Reader, tu
 	if err := reader.List(ctx, &pods, client.InNamespace(tunnel.Namespace), client.MatchingLabels{dataplaneGatewayLabel: label}); err != nil {
 		return false, fmt.Errorf("list dataplane Pods: %w", err)
 	}
+	legacyLabel := dataplane.LegacyGatewayLabelValueForKey(tunnel.Namespace, tunnel.Status.GatewayRef.Name)
+	extraLabels := make([]string, 0, 2)
+	if legacyLabel != "" && legacyLabel != label {
+		extraLabels = append(extraLabels, legacyLabel)
+	}
+	if deploymentRelevant && deployment.Spec.Selector != nil {
+		if existingLabel := deployment.Spec.Selector.MatchLabels[dataplaneGatewayLabel]; existingLabel != "" && existingLabel != label && existingLabel != legacyLabel {
+			extraLabels = append(extraLabels, existingLabel)
+		}
+	}
+	for _, extraLabel := range extraLabels {
+		var extraPods corev1.PodList
+		if err := reader.List(ctx, &extraPods, client.InNamespace(tunnel.Namespace), client.MatchingLabels{dataplaneGatewayLabel: extraLabel}); err != nil {
+			return false, fmt.Errorf("list legacy dataplane Pods: %w", err)
+		}
+		pods.Items = append(pods.Items, extraPods.Items...)
+	}
 	tokenSecretName := ""
 	if tunnel.Status.ConnectorTokenSecretRef != nil {
 		tokenSecretName = tunnel.Status.ConnectorTokenSecretRef.Name
@@ -2414,7 +2438,7 @@ func (r *CloudflareTunnelReconciler) privateTunnelLedgerForApplication(ctx conte
 	}
 	var secret corev1.Secret
 	err := r.Get(ctx, types.NamespacedName{
-		Namespace: accessApplicationAUDNamespace,
+		Namespace: r.operatorNamespace(),
 		Name:      privateTunnelLedgerSecretName(application.GetUID()),
 	}, &secret)
 	if apierrors.IsNotFound(err) {
@@ -2423,7 +2447,7 @@ func (r *CloudflareTunnelReconciler) privateTunnelLedgerForApplication(ctx conte
 	if err != nil {
 		return nil, err
 	}
-	if secret.Labels[accessApplicationPrivateTunnelsLabel] != application.GetNamespace()+"--"+application.GetName() {
+	if !namespacedLabelMatches(secret.Labels, accessApplicationPrivateTunnelsLabel, application.GetNamespace(), application.GetName()) {
 		return nil, errors.New("private tunnel ledger Secret has an invalid application label")
 	}
 	return parsePrivateTunnelKeys(secret.Data[accessApplicationPrivateTunnelsKey])
@@ -2457,7 +2481,7 @@ func accessApplicationTargets(
 			}
 		}
 	}
-	destinations, found, err := unstructured.NestedSlice(application.Object, "spec", "privateDestinations")
+	destinations, found, err := unstructured.NestedSlice(application.Object, "spec", "destinations")
 	if err != nil || !found {
 		return false, err
 	}
@@ -2466,13 +2490,24 @@ func accessApplicationTargets(
 		if !ok {
 			continue
 		}
-		if ref, found, _ := unstructured.NestedMap(value, "networkRouteRef"); found {
+		destType, _, _ := unstructured.NestedString(value, "type")
+		if destType != "" && destType != string(v1alpha1.AccessApplicationDestinationPrivate) {
+			continue
+		}
+		private, found, err := unstructured.NestedMap(value, "private")
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			continue
+		}
+		if ref, found, _ := unstructured.NestedMap(private, "networkRouteRef"); found {
 			name, _, _ := unstructured.NestedString(ref, "name")
 			if networkRouteTargets[application.GetNamespace()+"/"+name] {
 				return true, nil
 			}
 		}
-		if ref, found, _ := unstructured.NestedMap(value, "hostnameRouteRef"); found {
+		if ref, found, _ := unstructured.NestedMap(private, "hostnameRouteRef"); found {
 			name, _, _ := unstructured.NestedString(ref, "name")
 			if hostnameRouteTargets[application.GetNamespace()+"/"+name] {
 				return true, nil
@@ -3252,6 +3287,9 @@ func (r *CloudflareTunnelReconciler) now() metav1.Time {
 // SetupWithManager registers relation indexes and all Kubernetes dependencies
 // that can change Tunnel ownership, authorization, credentials, DNS inputs, or drain state.
 func (r *CloudflareTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.OperatorNamespace == "" {
+		r.OperatorNamespace = dataplane.DefaultOperatorNamespace
+	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
 	}
@@ -3368,7 +3406,18 @@ func (r *CloudflareTunnelReconciler) mapSecretToTunnels(ctx context.Context, obj
 	for i := range accounts.Items {
 		requests = append(requests, r.mapAccountToTunnels(ctx, &accounts.Items[i])...)
 	}
-	return requests
+	if secret, ok := object.(*corev1.Secret); ok &&
+		secret.Namespace == r.operatorNamespace() &&
+		strings.HasPrefix(secret.Name, privateTunnelLedgerSecretName("")) {
+		if tunnelKeys, err := parsePrivateTunnelKeys(secret.Data[accessApplicationPrivateTunnelsKey]); err == nil {
+			for _, tunnelKey := range tunnelKeys {
+				if namespace, name, split := strings.Cut(tunnelKey, "/"); split {
+					requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: namespace, Name: name}})
+				}
+			}
+		}
+	}
+	return deduplicateRequests(requests)
 }
 
 func (r *CloudflareTunnelReconciler) mapNamespaceToTunnels(ctx context.Context, object client.Object) []reconcile.Request {

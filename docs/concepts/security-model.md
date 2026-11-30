@@ -124,12 +124,12 @@ Private VNet, HostnameRoute, and origin-JWT TLS-decryption prerequisites are als
 
 The Helm chart grants the controller access to:
 
-- Gateway API resources and their status subresources;
+- Gateway API resources, their status subresources, and `Gateway` finalizers;
 - Flareway CRDs, their status, and finalizers;
 - Secrets for Cloudflare credentials, tunnel tokens, xDS certificates, Access AUDs, listener certificates, and service tokens;
 - Deployments, Services, ConfigMaps, PodDisruptionBudgets, NetworkPolicies, Pods, EndpointSlices, Namespaces, Events, and leader-election Leases.
 
-The controller's ServiceAccount lives in `flareway-system`, and a ClusterRoleBinding gives it cluster-wide permissions because `GatewayClass`, `GatewayClassConfig`, `CloudflareAccount`, namespace grants, cross-namespace backend checks, and Gateway API watches all cross namespace boundaries. Do not bind the controller's ClusterRole to tenant users.
+The controller's ServiceAccount lives in the operator namespace (`flareway-system` by default, or the configured `--operator-namespace` / Helm release namespace), and a ClusterRoleBinding gives it cluster-wide permissions because `GatewayClass`, `GatewayClassConfig`, `CloudflareAccount`, namespace grants, cross-namespace backend checks, and Gateway API watches all cross namespace boundaries. Do not bind the controller's ClusterRole to tenant users.
 
 Split tenant RBAC by duty:
 

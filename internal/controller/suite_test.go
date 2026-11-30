@@ -110,6 +110,7 @@ var _ = ginkgo.BeforeSuite(func() {
 		Client:              manager.GetClient(),
 		APIReader:           manager.GetAPIReader(),
 		Scheme:              manager.GetScheme(),
+		OperatorNamespace:   dataplane.DefaultOperatorNamespace,
 		NewCloudflareClient: testTunnelCloudflare.Client,
 	}).SetupWithManager(manager)).To(gomega.Succeed())
 	testAccessCloudflare = newFakeAccessApplicationCloudflare()

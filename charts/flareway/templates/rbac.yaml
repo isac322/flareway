@@ -102,8 +102,14 @@ rules:
       - devicepostureintegrations/finalizers
     verbs: ["update"]
   - apiGroups: ["gateway.networking.k8s.io"]
-    resources: ["backendtlspolicies", "gatewayclasses", "gateways", "httproutes", "referencegrants"]
+    resources: ["backendtlspolicies", "gatewayclasses", "httproutes", "referencegrants"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways"]
+    verbs: ["get", "list", "patch", "update", "watch"]
+  - apiGroups: ["gateway.networking.k8s.io"]
+    resources: ["gateways/finalizers"]
+    verbs: ["patch", "update"]
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["backendtlspolicies/status", "gatewayclasses/status", "gateways/status", "httproutes/status"]
     verbs: ["get", "patch", "update"]
@@ -127,13 +133,13 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "flareway.serviceAccountName" . }}
-    namespace: {{ include "flareway.namespace" . }}
+    namespace: {{ include "flareway.namespace" . | quote }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "flareway.fullname" . }}-leader-election-role
-  namespace: {{ include "flareway.namespace" . }}
+  namespace: {{ include "flareway.namespace" . | quote }}
   labels:
     {{- include "flareway.labels" . | nindent 4 }}
 rules:
@@ -151,7 +157,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "flareway.fullname" . }}-leader-election-rolebinding
-  namespace: {{ include "flareway.namespace" . }}
+  namespace: {{ include "flareway.namespace" . | quote }}
   labels:
     {{- include "flareway.labels" . | nindent 4 }}
 roleRef:
@@ -161,7 +167,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "flareway.serviceAccountName" . }}
-    namespace: {{ include "flareway.namespace" . }}
+    namespace: {{ include "flareway.namespace" . | quote }}
 {{- if and .Values.metrics.enabled .Values.metrics.secure }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -191,7 +197,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "flareway.serviceAccountName" . }}
-    namespace: {{ include "flareway.namespace" . }}
+    namespace: {{ include "flareway.namespace" . | quote }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

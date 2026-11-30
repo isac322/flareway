@@ -81,6 +81,14 @@ func TunnelTokenSecretName(gw *ir.Gateway) string {
 }
 
 
+// XDSServiceHostForNamespace returns the xDS service DNS host in operatorNamespace.
+func XDSServiceHostForNamespace(operatorNamespace string) string {
+	if operatorNamespace == "" || operatorNamespace == DefaultOperatorNamespace {
+		return XDSServiceHost
+	}
+	return "flareway-xds." + operatorNamespace + ".svc.cluster.local"
+}
+
 // StandardGatewayLabelValue returns a Gateway name safe for a Kubernetes label value.
 func StandardGatewayLabelValue(gatewayName string) string {
 	return labelValue(gatewayName)
@@ -88,6 +96,12 @@ func StandardGatewayLabelValue(gatewayName string) string {
 
 // GatewayLabelValueForKey returns a namespaced Gateway identity safe for a label value.
 func GatewayLabelValueForKey(namespace, name string) string {
+	return pki.NamespacedLabelValue(namespace, name)
+}
+
+// LegacyGatewayLabelValueForKey returns the pre-PR5 namespaced Gateway label
+// value (<namespace>--<name>, or 8-hex truncated hash when exceeding 63 chars).
+func LegacyGatewayLabelValueForKey(namespace, name string) string {
 	return labelValue(namespace + "--" + name)
 }
 
@@ -105,7 +119,7 @@ func BoundedSecretName(prefix, name, suffix string) string {
 }
 
 func gatewayLabelValue(gw *ir.Gateway) string {
-	return labelValue(gw.Key.Namespace + "--" + gw.Key.Name)
+	return GatewayLabelValueForKey(gw.Key.Namespace, gw.Key.Name)
 }
 
 func managedByValue(gw *ir.Gateway) string {

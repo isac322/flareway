@@ -1,4 +1,4 @@
-Flareway {{ .Chart.AppVersion }} is installed in {{ include "flareway.namespace" . }}.
+Flareway {{ .Chart.AppVersion }} is installed with operator namespace {{ include "flareway.namespace" . }} (Helm release namespace {{ .Release.Namespace }}).
 
 Prerequisite: install the Gateway API v1.7.0 standard CRDs before creating a GatewayClass or Gateway:
 
@@ -9,7 +9,7 @@ Gateway API v1.6.x Standard CRDs remain backward-compatible with existing resour
 {{- if not .Values.gatewayClass.create }}
 The chart did not create a GatewayClass. After you create a CloudflareAccount, create it with:
 
-  helm upgrade {{ .Release.Name }} oci://ghcr.io/isac322/charts/flareway --version {{ .Chart.Version }} --namespace {{ include "flareway.namespace" . }} --reuse-values \
+  helm upgrade {{ .Release.Name }} oci://ghcr.io/isac322/charts/flareway --version {{ .Chart.Version }} --namespace {{ .Release.Namespace }} --reuse-values \
     --set gatewayClass.create=true --set gatewayClass.config.accountRefName=<CloudflareAccount name>
 {{- end }}
 

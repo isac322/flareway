@@ -54,18 +54,32 @@ const (
 	certificateClockSkew      = 5 * time.Minute
 )
 
-var serverDNSNames = []string{
-	"flareway-xds",
-	"flareway-xds.flareway-system",
-	"flareway-xds.flareway-system.svc",
-	"flareway-xds.flareway-system.svc.cluster.local",
+func serverDNSNamesForNamespace(operatorNamespace string) []string {
+	if operatorNamespace == "" {
+		operatorNamespace = SystemNamespace
+	}
+	return []string{
+		"flareway-xds",
+		"flareway-xds." + operatorNamespace,
+		"flareway-xds." + operatorNamespace + ".svc",
+		"flareway-xds." + operatorNamespace + ".svc.cluster.local",
+	}
 }
 
-// EnsureCA returns the xDS CA Secret, creating it when absent. The Secret
-// contains tls.crt and tls.key and is intentionally not owned by a transient
-// controller object.
+// EnsureCA returns the xDS CA Secret in SystemNamespace, creating it when absent.
+// The Secret contains tls.crt and tls.key and is intentionally not owned by a
+// transient controller object.
 func EnsureCA(ctx context.Context, c client.Client) (*corev1.Secret, error) {
-	key := types.NamespacedName{Namespace: SystemNamespace, Name: CASecretName}
+	return EnsureCAInNamespace(ctx, c, SystemNamespace)
+}
+
+// EnsureCAInNamespace returns the xDS CA Secret in operatorNamespace, creating
+// it when absent. Empty operatorNamespace falls back to SystemNamespace.
+func EnsureCAInNamespace(ctx context.Context, c client.Client, operatorNamespace string) (*corev1.Secret, error) {
+	if operatorNamespace == "" {
+		operatorNamespace = SystemNamespace
+	}
+	key := types.NamespacedName{Namespace: operatorNamespace, Name: CASecretName}
 	current := &corev1.Secret{}
 	if err := c.Get(ctx, key, current); err == nil {
 		if _, _, err := parseCA(current); err != nil {
@@ -76,7 +90,7 @@ func EnsureCA(ctx context.Context, c client.Client) (*corev1.Secret, error) {
 		return nil, fmt.Errorf("get xDS CA Secret %s: %w", key, err)
 	}
 
-	secret, err := newCASecret(time.Now())
+	secret, err := newCASecretInNamespace(operatorNamespace, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -95,14 +109,27 @@ func EnsureCA(ctx context.Context, c client.Client) (*corev1.Secret, error) {
 	return secret, nil
 }
 
-// EnsureClientCert returns a valid client certificate Secret for gwKey. The
-// Secret must be controlled by owner before existing key material is parsed or
-// rotated. New Secrets are created with that owner reference atomically.
+// EnsureClientCert returns a valid client certificate Secret for gwKey using the
+// CA in SystemNamespace. The Secret must be controlled by owner before existing
+// key material is parsed or rotated. New Secrets are created with that owner
+// reference atomically.
 func EnsureClientCert(
 	ctx context.Context,
 	c client.Client,
 	gwKey types.NamespacedName,
 	owner metav1.OwnerReference,
+) (*corev1.Secret, error) {
+	return EnsureClientCertInNamespace(ctx, c, gwKey, owner, SystemNamespace)
+}
+
+// EnsureClientCertInNamespace returns a valid client certificate Secret for gwKey
+// signed by the CA in operatorNamespace.
+func EnsureClientCertInNamespace(
+	ctx context.Context,
+	c client.Client,
+	gwKey types.NamespacedName,
+	owner metav1.OwnerReference,
+	operatorNamespace string,
 ) (*corev1.Secret, error) {
 	if gwKey.Namespace == "" || gwKey.Name == "" {
 		return nil, errors.New("gateway namespace and name are required")
@@ -111,7 +138,7 @@ func EnsureClientCert(
 		return nil, err
 	}
 
-	caSecret, err := EnsureCA(ctx, c)
+	caSecret, err := EnsureCAInNamespace(ctx, c, operatorNamespace)
 	if err != nil {
 		return nil, err
 	}
@@ -236,12 +263,19 @@ func NeedsRotation(cert *x509.Certificate, now time.Time) bool {
 // ServerTLSConfig creates an ephemeral server certificate signed by the xDS
 // CA and returns a TLS configuration that requires a verified client
 // certificate. The certificate covers every Kubernetes service DNS form used
-// by Envoy.
+// by Envoy in SystemNamespace.
 func ServerTLSConfig(caSecret *corev1.Secret) (*tls.Config, error) {
+	return ServerTLSConfigInNamespace(caSecret, SystemNamespace)
+}
+
+// ServerTLSConfigInNamespace creates an ephemeral server certificate signed by
+// the xDS CA covering every Kubernetes service DNS form in operatorNamespace.
+func ServerTLSConfigInNamespace(caSecret *corev1.Secret, operatorNamespace string) (*tls.Config, error) {
 	caCert, caKey, err := parseCA(caSecret)
 	if err != nil {
 		return nil, err
 	}
+	dnsNames := serverDNSNamesForNamespace(operatorNamespace)
 	now := time.Now()
 	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -253,12 +287,12 @@ func ServerTLSConfig(caSecret *corev1.Secret) (*tls.Config, error) {
 	}
 	template := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: serverDNSNames[len(serverDNSNames)-1]},
+		Subject:      pkix.Name{CommonName: dnsNames[len(dnsNames)-1]},
 		NotBefore:    now.Add(-certificateClockSkew),
 		NotAfter:     minTime(now.Add(clientCertificateLifetime), caCert.NotAfter),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     append([]string(nil), serverDNSNames...),
+		DNSNames:     dnsNames,
 	}
 	certDER, err := x509.CreateCertificate(rand.Reader, template, caCert, &serverKey.PublicKey, caKey)
 	if err != nil {
@@ -286,6 +320,13 @@ func ServerTLSConfig(caSecret *corev1.Secret) (*tls.Config, error) {
 }
 
 func newCASecret(now time.Time) (*corev1.Secret, error) {
+	return newCASecretInNamespace(SystemNamespace, now)
+}
+
+func newCASecretInNamespace(operatorNamespace string, now time.Time) (*corev1.Secret, error) {
+	if operatorNamespace == "" {
+		operatorNamespace = SystemNamespace
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate xDS CA key: %w", err)
@@ -313,7 +354,7 @@ func newCASecret(now time.Time) (*corev1.Secret, error) {
 		return nil, fmt.Errorf("marshal xDS CA key: %w", err)
 	}
 	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: SystemNamespace, Name: CASecretName},
+		ObjectMeta: metav1.ObjectMeta{Namespace: operatorNamespace, Name: CASecretName},
 		Type:       corev1.SecretTypeTLS,
 		Data: map[string][]byte{
 			corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}),
@@ -333,7 +374,7 @@ func newClientData(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, gwKey type
 	}
 	commonName := gwKey.String()
 	if len(commonName) > 64 {
-		commonName = labelValue(commonName)
+		commonName = NamespacedLabelValue(gwKey.Namespace, gwKey.Name)
 	}
 	template := &x509.Certificate{
 		SerialNumber: serial,
@@ -418,17 +459,70 @@ func clientSecretMatches(secret *corev1.Secret, cert, caCert *x509.Certificate, 
 }
 
 func clientLabels(gwKey types.NamespacedName) map[string]string {
-	return map[string]string{"flareway.bhyoo.com/gateway": labelValue(gwKey.Namespace + "--" + gwKey.Name)}
+	return map[string]string{"flareway.bhyoo.com/gateway": NamespacedLabelValue(gwKey.Namespace, gwKey.Name)}
 }
 
-func labelValue(value string) string {
-	if len(value) <= 63 {
-		return value
+// NamespacedLabelValue returns a collision-free, DNS-label valid Kubernetes
+// label value (at most 63 characters) for a namespace/name pair. Short values
+// without "--" retain the legacy "<namespace>--<name>" form; values exceeding
+// 63 characters or containing "--" or non-DNS-label characters receive a
+// deterministic SHA-256 hash suffix computed over "<namespace>\x00<name>".
+func NamespacedLabelValue(namespace, name string) string {
+	legacy := namespace + "--" + name
+	if len(legacy) <= 63 && !strings.Contains(namespace, "--") && !strings.Contains(name, "--") && isDNSLabelValue(legacy) {
+		return legacy
 	}
-	digest := sha256.Sum256([]byte(value))
-	hash := hex.EncodeToString(digest[:4])
+	digest := sha256.Sum256([]byte(namespace + "\x00" + name))
+	hash := hex.EncodeToString(digest[:8])
 	keep := 63 - len(hash) - 1
-	return strings.Trim(value[:keep], "-_.") + "-" + hash
+	base := sanitizeDNSLabel(namespace + "-" + name)
+	if len(base) > keep {
+		base = strings.Trim(base[:keep], "-")
+	}
+	if base == "" {
+		return hash
+	}
+	return base + "-" + hash
+}
+
+func isDNSLabelValue(value string) bool {
+	if len(value) == 0 || len(value) > 63 {
+		return false
+	}
+	for index := 0; index < len(value); index++ {
+		ch := value[index]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+		if isAlphaNum {
+			continue
+		}
+		if ch == '-' && index > 0 && index < len(value)-1 {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func sanitizeDNSLabel(value string) string {
+	var builder strings.Builder
+	builder.Grow(len(value))
+	lastDash := false
+	for index := 0; index < len(value); index++ {
+		ch := value[index]
+		if ch >= 'A' && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+			builder.WriteByte(ch)
+			lastDash = false
+			continue
+		}
+		if !lastDash && builder.Len() > 0 {
+			builder.WriteByte('-')
+			lastDash = true
+		}
+	}
+	return strings.Trim(builder.String(), "-")
 }
 
 func caSecretCertificatePEM(cert *x509.Certificate) []byte {

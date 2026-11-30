@@ -9,7 +9,7 @@
       "required": ["create", "name", "labels", "annotations"],
       "properties": {
         "create": {"type": "boolean"},
-        "name": {"type": "string", "enum": ["flareway-system"]},
+        "name": {"type": "string", "maxLength": 63, "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"},
         "labels": {"type": "object", "additionalProperties": {"type": "string"}},
         "annotations": {"type": "object", "additionalProperties": {"type": "string"}}
       }

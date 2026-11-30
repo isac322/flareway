@@ -106,8 +106,8 @@ A managed tunnel is torn down in this order:
 1. Public ingress returns `403`, and private virtual hosts deny all requests.
 2. Managed DNS records are removed.
 3. Connector Pods drain and stop.
-4. Access applications are marked target-not-found and deleted only when their own `deletionPolicy` permits it.
-5. Private routes release the tunnel.
+4. Access applications are marked target-not-found and deleted only when their own `deletionPolicy` permits it. When a single tunnel is removed from a multi-tunnel or Worker-shared `AccessApplication`, Flareway verifies the `403` block only for that removed tunnel, drains it from the operator-namespace `private-tunnels-<uid>` ledger Secret, and leaves the remaining active tunnels and remote application intact.
+5. Private routes release the tunnel. Each Flareway `Gateway` carries the `flareway.bhyoo.com/gateway` finalizer, so deleting a `Gateway` deletes any auto-generated platform `HostnameRoute`s it owns in the operator namespace before releasing the `Gateway`, allowing `HostnameRoute` remote cleanup and `CloudflareTunnel` deletion to finish without leaving orphan routes.
 6. The managed tunnel is deleted last.
 
 If a step fails, the finalizer stays and the object reports `CleanupBlocked=True`. Restore the missing Cloudflare permission or remove the blocking reference, such as a remaining `NetworkRoute` or `HostnameRoute`, and reconciliation resumes. Do not strip a finalizer unless you accept leaked remote objects or exposed traffic.

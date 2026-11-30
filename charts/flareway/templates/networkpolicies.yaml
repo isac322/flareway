@@ -3,7 +3,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "flareway.fullname" . }}-allow-health
-  namespace: {{ include "flareway.namespace" . }}
+  namespace: {{ include "flareway.namespace" . | quote }}
   labels:
     {{- include "flareway.labels" . | nindent 4 }}
 spec:
@@ -21,7 +21,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "flareway.fullname" . }}-allow-xds
-  namespace: {{ include "flareway.namespace" . }}
+  namespace: {{ include "flareway.namespace" . | quote }}
   labels:
     {{- include "flareway.labels" . | nindent 4 }}
 spec:
@@ -43,7 +43,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "flareway.fullname" . }}-allow-metrics
-  namespace: {{ include "flareway.namespace" . }}
+  namespace: {{ include "flareway.namespace" . | quote }}
   labels:
     {{- include "flareway.labels" . | nindent 4 }}
 spec:

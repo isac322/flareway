@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "flareway.fullname" . }}-controller-manager
-  namespace: {{ include "flareway.namespace" . }}
+  namespace: {{ include "flareway.namespace" . | quote }}
   labels:
     {{- include "flareway.labels" . | nindent 4 }}
   {{- with .Values.deploymentAnnotations }}
@@ -52,6 +52,7 @@ spec:
             - --health-probe-bind-address=:8081
             - --webhook-port=-1
             - --xds-bind-address=:{{ .Values.xds.service.port }}
+            - --operator-namespace={{ include "flareway.namespace" . }}
             {{- include "flareway.controllerArgs" . | nindent 12 }}
             {{- include "flareway.reconcileArgs" . | nindent 12 }}
             {{- if .Values.metrics.enabled }}

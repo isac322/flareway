@@ -73,6 +73,7 @@ import (
 const (
 	gatewayFieldManager              = "flareway-gateway"
 	gatewayAUDRevocationFieldManager = "flareway-gateway-revocations"
+	gatewayFinalizer                 = "flareway.bhyoo.com/gateway"
 	programmedRequeue                = 2 * time.Second
 	gatewayReasonUnsupportedValue    = "UnsupportedValue"
 
@@ -145,7 +146,9 @@ func (r *GatewayReconciler) operatorNamespace() string {
 	return dataplane.DefaultOperatorNamespace
 }
 
-// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways;gatewayclasses;httproutes;referencegrants;backendtlspolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gatewayclasses;httproutes;referencegrants;backendtlspolicies,verbs=get;list;watch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/finalizers,verbs=update;patch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways/status;httproutes/status;backendtlspolicies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=gatewayclassconfigs,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
@@ -159,7 +162,8 @@ func (r *GatewayReconciler) operatorNamespace() string {
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflaretunnels;accessapplications,verbs=get;list;watch;create
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflareaccounts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflaretunnels/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=virtualnetworks;networkroutes;hostnameroutes,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=virtualnetworks;networkroutes,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=hostnameroutes,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=devicesettings,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 
@@ -175,6 +179,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
+	}
+	if !gateway.DeletionTimestamp.IsZero() {
+		return r.reconcileDelete(ctx, &gateway)
 	}
 
 	var gatewayClass gatewayv1.GatewayClass
@@ -214,6 +221,13 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	if !cfg.Spec.ConformanceMode {
+		if !controllerutil.ContainsFinalizer(&gateway, gatewayFinalizer) {
+			before := gateway.DeepCopy()
+			controllerutil.AddFinalizer(&gateway, gatewayFinalizer)
+			if err := r.Patch(ctx, &gateway, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+				return ctrl.Result{}, fmt.Errorf("add Gateway finalizer: %w", err)
+			}
+		}
 		// Cloudflare mode never builds the listener Service. Remove a leftover
 		// before any readiness gate so Gateways still waiting on their tunnel
 		// or account shed it too.
@@ -470,6 +484,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	resources, err := r.desiredResources(compiled, cfg)
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.preserveExistingDeploymentSelector(ctx, &gateway, compiled, resources); err != nil {
 		return ctrl.Result{}, err
 	}
 	if tunnel != nil && shouldScaleDownTunnel(tunnel) {
@@ -1258,16 +1275,105 @@ func (r *GatewayReconciler) collectListenerSecrets(ctx context.Context, gateway 
 	return secrets, nil
 }
 
+func (r *GatewayReconciler) reconcileDelete(ctx context.Context, gateway *gatewayv1.Gateway) (ctrl.Result, error) {
+	key := client.ObjectKeyFromObject(gateway)
+	r.clearSnapshot(key)
+	if err := r.retractGatewayDataplane(ctx, gateway); err != nil {
+		return ctrl.Result{}, err
+	}
+	if !controllerutil.ContainsFinalizer(gateway, gatewayFinalizer) {
+		if err := r.clearAUDRevocationsForGateway(ctx, key); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
+	remaining, err := r.cleanupOwnedPlatformHostnameRoutes(ctx, gateway)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if remaining {
+		return ctrl.Result{RequeueAfter: programmedRequeue}, nil
+	}
+	if err := r.clearAUDRevocationsForGateway(ctx, key); err != nil {
+		return ctrl.Result{}, err
+	}
+	before := gateway.DeepCopy()
+	controllerutil.RemoveFinalizer(gateway, gatewayFinalizer)
+	if err := r.Patch(ctx, gateway, client.MergeFrom(before)); err != nil {
+		return ctrl.Result{}, fmt.Errorf("remove Gateway finalizer: %w", err)
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *GatewayReconciler) cleanupOwnedPlatformHostnameRoutes(ctx context.Context, gateway *gatewayv1.Gateway) (bool, error) {
+	if gateway == nil || gateway.UID == "" {
+		return false, nil
+	}
+	reader := r.directReader()
+	var routes v1alpha1.HostnameRouteList
+	if err := reader.List(ctx, &routes,
+		client.InNamespace(r.operatorNamespace()),
+		client.MatchingLabels{
+			generatedPlatformObjectLabel:  "true",
+			generatedSourceNamespaceLabel: gateway.Namespace,
+		},
+	); err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("list platform HostnameRoutes for Gateway deletion: %w", err)
+	}
+	tunnelName, _, supported := referencedTunnelName(gateway)
+	if supported && tunnelName == "" {
+		tunnelName = gateway.Name
+	}
+	remaining := false
+	for index := range routes.Items {
+		route := &routes.Items[index]
+		uid := route.Annotations[sourceGatewayUIDAnnotation]
+		owned := uid == string(gateway.UID)
+		if !owned && uid == "" {
+			owned = supported && tunnelName != "" &&
+				namespacedLabelMatches(route.Labels, generatedGatewayLabel, gateway.Namespace, tunnelName) &&
+				route.Spec.TunnelRef.Namespace == gateway.Namespace &&
+				route.Spec.TunnelRef.Name == tunnelName
+		}
+		if !owned {
+			continue
+		}
+		if route.DeletionTimestamp.IsZero() {
+			if uid == "" {
+				before := route.DeepCopy()
+				if route.Annotations == nil {
+					route.Annotations = map[string]string{}
+				}
+				route.Annotations[sourceGatewayUIDAnnotation] = string(gateway.UID)
+				if err := r.Patch(ctx, route, client.MergeFrom(before)); err != nil && !apierrors.IsNotFound(err) {
+					return false, fmt.Errorf("bind platform HostnameRoute %s/%s to Gateway UID before teardown: %w", route.Namespace, route.Name, err)
+				}
+			}
+			if err := r.Delete(ctx, route); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return false, fmt.Errorf("delete platform HostnameRoute %s/%s: %w", route.Namespace, route.Name, err)
+			}
+		}
+		remaining = true
+	}
+	return remaining, nil
+}
+
 func (r *GatewayReconciler) ensureXDSClientCertificate(ctx context.Context, gateway *gatewayv1.Gateway) error {
 	owner := metav1.NewControllerRef(gateway, schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway"))
-	if _, err := pki.EnsureClientCert(ctx, r.Client, client.ObjectKeyFromObject(gateway), *owner); err != nil {
+	if _, err := pki.EnsureClientCertInNamespace(ctx, r.Client, client.ObjectKeyFromObject(gateway), *owner, r.operatorNamespace()); err != nil {
 		return fmt.Errorf("ensure xDS client certificate: %w", err)
 	}
 	return nil
 }
 
 func (r *GatewayReconciler) desiredResources(gateway *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) ([]client.Object, error) {
-	bootstrap, err := dataplane.BuildBootstrapConfigMap(gateway, cfg)
+	bootstrap, err := dataplane.BuildBootstrapConfigMapInNamespace(gateway, cfg, r.operatorNamespace())
 	if err != nil {
 		return nil, fmt.Errorf("build Envoy bootstrap ConfigMap: %w", err)
 	}
@@ -1281,12 +1387,79 @@ func (r *GatewayReconciler) desiredResources(gateway *ir.Gateway, cfg *v1alpha1.
 		resources = append(resources, service)
 	}
 	pdb := dataplane.BuildPDB(gateway, cfg)
-	networkPolicy := dataplane.BuildNetworkPolicy(gateway, cfg, r.OperatorNamespace)
+	networkPolicy := dataplane.BuildNetworkPolicy(gateway, cfg, r.operatorNamespace())
 	resources = append(resources, pdb, networkPolicy)
 	if privateDNS := dataplane.BuildPrivateDNSConfigMap(gateway); privateDNS != nil {
 		resources = append(resources, privateDNS)
 	}
 	return resources, nil
+}
+
+// preserveExistingDeploymentSelector retains the immutable spec.selector
+// gateway label on an existing Gateway-owned Deployment across label-format
+// upgrades and updates matching selectors on sibling dataplane resources.
+func (r *GatewayReconciler) preserveExistingDeploymentSelector(
+	ctx context.Context,
+	gateway *gatewayv1.Gateway,
+	compiled *ir.Gateway,
+	resources []client.Object,
+) error {
+	if gateway == nil || gateway.UID == "" || compiled == nil {
+		return nil
+	}
+	var existing appsv1.Deployment
+	err := r.Get(ctx, types.NamespacedName{Namespace: compiled.Key.Namespace, Name: dataplane.ResourceName(compiled)}, &existing)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get existing dataplane Deployment: %w", err)
+	}
+	expectedOwner := metav1.NewControllerRef(gateway, schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway"))
+	if !sameControllerIdentity(metav1.GetControllerOf(&existing), expectedOwner) || existing.Spec.Selector == nil {
+		return nil
+	}
+	preserved := existing.Spec.Selector.MatchLabels[dataplane.GatewayLabelKey]
+	defaultLabel := dataplane.GatewayLabelValueForKey(compiled.Key.Namespace, compiled.Key.Name)
+	if preserved == "" || preserved == defaultLabel {
+		return nil
+	}
+	overrideGatewaySelectorLabel(resources, defaultLabel, preserved)
+	return nil
+}
+
+func overrideGatewaySelectorLabel(resources []client.Object, defaultLabel, preserved string) {
+	replaceLabel := func(labels map[string]string) {
+		if labels != nil && labels[dataplane.GatewayLabelKey] == defaultLabel {
+			labels[dataplane.GatewayLabelKey] = preserved
+		}
+	}
+	for _, object := range resources {
+		replaceLabel(object.GetLabels())
+		switch res := object.(type) {
+		case *appsv1.Deployment:
+			if res.Spec.Selector != nil {
+				replaceLabel(res.Spec.Selector.MatchLabels)
+			}
+			replaceLabel(res.Spec.Template.Labels)
+			if res.Spec.Template.Spec.Affinity != nil && res.Spec.Template.Spec.Affinity.PodAntiAffinity != nil {
+				anti := res.Spec.Template.Spec.Affinity.PodAntiAffinity
+				for i := range anti.PreferredDuringSchedulingIgnoredDuringExecution {
+					if sel := anti.PreferredDuringSchedulingIgnoredDuringExecution[i].PodAffinityTerm.LabelSelector; sel != nil {
+						replaceLabel(sel.MatchLabels)
+					}
+				}
+			}
+		case *corev1.Service:
+			replaceLabel(res.Spec.Selector)
+		case *policyv1.PodDisruptionBudget:
+			if res.Spec.Selector != nil {
+				replaceLabel(res.Spec.Selector.MatchLabels)
+			}
+		case *networkingv1.NetworkPolicy:
+			replaceLabel(res.Spec.PodSelector.MatchLabels)
+		}
+	}
 }
 
 func bootstrapConfigHash(configMap *corev1.ConfigMap) (string, error) {
@@ -3214,6 +3387,7 @@ func (r *GatewayReconciler) mapDeviceSettingsToGateways(ctx context.Context, obj
 		}
 		requests = append(requests, r.mapGatewayClassConfigToGateways(ctx, config)...)
 	}
+	requests = append(requests, r.mapAccountToGateways(ctx, &account)...)
 	return deduplicateRequests(requests)
 }
 
