@@ -47,6 +47,7 @@ import (
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/gatewayapi"
 	gatewaystatus "github.com/isac322/flareway/internal/gatewayapi/status"
@@ -411,6 +412,11 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		if err := r.deleteAUDSecrets(ctx, application); err != nil {
 			return ctrl.Result{}, err
 		}
+		if !targetInfrastructureUnavailable(invalid) {
+			if err := r.partialDrainPrivateTunnelLedger(ctx, application); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if len(application.Status.DataPlanes) == 0 {
 			if err := r.clearRevocationLatch(ctx, application); err != nil {
 				return ctrl.Result{}, err
@@ -425,12 +431,22 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		if err := r.deleteAUDSecrets(ctx, application); err != nil {
 			return ctrl.Result{}, err
 		}
+		if !targetInfrastructureUnavailable(invalid) {
+			if err := r.partialDrainPrivateTunnelLedger(ctx, application); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		status := r.desiredStatus(application, retained, application.Status.ApplicationID, application.Status.BypassApplications, false)
 		setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, invalid.Reason, invalid.Message, r.now())
 		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 	}
 	if err := r.deleteAUDSecrets(ctx, application); err != nil {
 		return ctrl.Result{}, err
+	}
+	if !targetInfrastructureUnavailable(invalid) {
+		if err := r.partialDrainPrivateTunnelLedger(ctx, application); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	acknowledged, message, reason, err := r.revocationAcknowledged(ctx, application)
 	if err != nil {
@@ -945,6 +961,96 @@ func privateRouteTunnelKey(routeNamespace string, reference v1alpha1.TunnelRefer
 	return namespace + "/" + reference.Name, true
 }
 
+func (r *AccessApplicationReconciler) partialDrainPrivateTunnelLedger(ctx context.Context, application *v1alpha1.AccessApplication) error {
+	existing, err := r.privateTunnelLedger(ctx, application)
+	if err != nil || len(existing) == 0 {
+		return err
+	}
+	active, err := r.activePrivateTunnelKeys(ctx, application)
+	if err != nil {
+		return err
+	}
+	activeSet := make(map[string]struct{}, len(active))
+	for _, key := range active {
+		activeSet[key] = struct{}{}
+	}
+	remaining := make([]string, 0, len(existing))
+	for _, key := range existing {
+		if _, isActive := activeSet[key]; isActive {
+			remaining = append(remaining, key)
+			continue
+		}
+		verified, err := r.tunnel403Verified(ctx, application, key)
+		if err != nil {
+			return err
+		}
+		if !verified {
+			remaining = append(remaining, key)
+		}
+	}
+	if slices.Equal(remaining, existing) {
+		return nil
+	}
+	return r.setPrivateTunnelLedger(ctx, application, remaining)
+}
+
+func (r *AccessApplicationReconciler) activePrivateTunnelKeys(ctx context.Context, application *v1alpha1.AccessApplication) ([]string, error) {
+	privateDestinations := accessApplicationPrivateDestinations(application)
+	keys := make([]string, 0, len(privateDestinations))
+	for _, destination := range privateDestinations {
+		var key string
+		var ok bool
+		if destination.NetworkRouteRef != nil {
+			var route v1alpha1.NetworkRoute
+			err := r.Get(ctx, types.NamespacedName{Namespace: application.Namespace, Name: destination.NetworkRouteRef.Name}, &route)
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("get NetworkRoute for private tunnel ledger drain: %w", err)
+			}
+			if !route.DeletionTimestamp.IsZero() {
+				continue
+			}
+			key, ok = privateRouteTunnelKey(route.Namespace, route.Spec.TunnelRef)
+		} else if destination.HostnameRouteRef != nil {
+			var route v1alpha1.HostnameRoute
+			err := r.Get(ctx, types.NamespacedName{Namespace: application.Namespace, Name: destination.HostnameRouteRef.Name}, &route)
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("get HostnameRoute for private tunnel ledger drain: %w", err)
+			}
+			if !route.DeletionTimestamp.IsZero() {
+				continue
+			}
+			key, ok = privateRouteTunnelKey(route.Namespace, route.Spec.TunnelRef)
+		}
+		if !ok {
+			continue
+		}
+		tunnelNS, tunnelName, split := strings.Cut(key, "/")
+		if !split {
+			continue
+		}
+		var tunnel v1alpha1.CloudflareTunnel
+		err := r.Get(ctx, types.NamespacedName{Namespace: tunnelNS, Name: tunnelName}, &tunnel)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("get CloudflareTunnel %s for private tunnel ledger drain: %w", key, err)
+		}
+		if !tunnel.DeletionTimestamp.IsZero() {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys), nil
+}
+
 func (r *AccessApplicationReconciler) privateTunnelLedger(ctx context.Context, application *v1alpha1.AccessApplication) ([]string, error) {
 	var secret corev1.Secret
 	err := r.Get(ctx, types.NamespacedName{Namespace: r.operatorNamespace(), Name: privateTunnelLedgerSecretName(application.UID)}, &secret)
@@ -954,7 +1060,7 @@ func (r *AccessApplicationReconciler) privateTunnelLedger(ctx context.Context, a
 	if err != nil {
 		return nil, fmt.Errorf("get private tunnel ledger Secret: %w", err)
 	}
-	if secret.Labels[accessApplicationPrivateTunnelsLabel] != application.Namespace+"--"+application.Name {
+	if !namespacedLabelMatches(secret.Labels, accessApplicationPrivateTunnelsLabel, application.Namespace, application.Name) {
 		return nil, errors.New("private tunnel ledger Secret has an invalid application label")
 	}
 	return parsePrivateTunnelKeys(secret.Data[accessApplicationPrivateTunnelsKey])
@@ -1011,12 +1117,16 @@ func (r *AccessApplicationReconciler) setPrivateTunnelLedger(ctx context.Context
 	if err != nil {
 		return fmt.Errorf("encode private tunnel ledger: %w", err)
 	}
-	labels := map[string]string{accessApplicationPrivateTunnelsLabel: application.Namespace + "--" + application.Name}
+	labels := map[string]string{accessApplicationPrivateTunnelsLabel: namespacedLabelValue(application.Namespace, application.Name)}
+	data := map[string][]byte{
+		accessApplicationPrivateTunnelsKey:               payload,
+		v1alpha1.AccessApplicationNamespacedNameSecretKey: []byte(application.Namespace + "/" + application.Name),
+	}
 	if apierrors.IsNotFound(getErr) {
 		secret = corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Labels: labels},
 			Type:       corev1.SecretTypeOpaque,
-			Data:       map[string][]byte{accessApplicationPrivateTunnelsKey: payload},
+			Data:       data,
 		}
 		if err := r.Create(ctx, &secret); err != nil {
 			return fmt.Errorf("create private tunnel ledger Secret: %w", err)
@@ -1029,7 +1139,7 @@ func (r *AccessApplicationReconciler) setPrivateTunnelLedger(ctx context.Context
 	before := secret.DeepCopy()
 	secret.Labels = labels
 	secret.Type = corev1.SecretTypeOpaque
-	secret.Data = map[string][]byte{accessApplicationPrivateTunnelsKey: payload}
+	secret.Data = data
 	if err := r.Patch(ctx, &secret, client.MergeFrom(before)); err != nil {
 		return fmt.Errorf("update private tunnel ledger Secret: %w", err)
 	}
@@ -1461,8 +1571,21 @@ func accessHandoffOwnerOf(secret *corev1.Secret, operatorNamespace string) (acce
 	}
 	if label, found := secret.Labels[accessApplicationPrivateTunnelsLabel]; found {
 		uid, trimmed := strings.CutPrefix(secret.Name, privateTunnelLedgerSecretName(""))
+		if !trimmed || uid == "" {
+			return accessHandoffOwner{}, false
+		}
+		if rawOwner := string(secret.Data[v1alpha1.AccessApplicationNamespacedNameSecretKey]); rawOwner != "" {
+			namespace, name, split := strings.Cut(rawOwner, "/")
+			if split && namespace != "" && name != "" && !strings.Contains(name, "/") &&
+				namespacedLabelMatches(secret.Labels, accessApplicationPrivateTunnelsLabel, namespace, name) {
+				return accessHandoffOwner{
+					uid:        types.UID(uid),
+					candidates: []types.NamespacedName{{Namespace: namespace, Name: name}},
+				}, true
+			}
+		}
 		candidates := privateTunnelLedgerOwnerCandidates(label)
-		if !trimmed || uid == "" || len(candidates) == 0 {
+		if len(candidates) == 0 {
 			return accessHandoffOwner{}, false
 		}
 		return accessHandoffOwner{uid: types.UID(uid), candidates: candidates}, true
@@ -1659,6 +1782,123 @@ func revocationBaseline(status v1alpha1.CloudflareTunnelHostnameStatus, tunnel *
 	return status.AppliedVersion
 }
 
+func (r *AccessApplicationReconciler) tunnel403Verified(ctx context.Context, application *v1alpha1.AccessApplication, tunnelKey string) (bool, error) {
+	tunnelNS, tunnelName, split := strings.Cut(tunnelKey, "/")
+	if !split || tunnelNS == "" || tunnelName == "" {
+		return false, nil
+	}
+	if tunnelNS != application.Namespace {
+		return true, nil
+	}
+	latch, validLatch := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation])
+	hasDataPlane := false
+	for _, dp := range application.Status.DataPlanes {
+		if dp.Tunnel == tunnelName {
+			hasDataPlane = true
+			break
+		}
+	}
+	if !validLatch {
+		return !hasDataPlane, nil
+	}
+	previouslyAcknowledged := application.UID != "" &&
+		application.Status.Revocation != nil &&
+		application.Status.Revocation.Acknowledged &&
+		application.Status.Revocation.LatchDigest == gatewayapi.AccessRevocationLatchDigest(application.UID, latch.Claims)
+	applicationKey := application.Namespace + "/" + application.Name
+	tunnels := make(map[string]*v1alpha1.CloudflareTunnel)
+	for _, claim := range latch.Claims {
+		if claim.Tunnel != tunnelName {
+			continue
+		}
+		tunnel, err := r.getTunnelForRevocationCheck(ctx, application.Namespace, claim.Tunnel, tunnels)
+		if err != nil {
+			return false, err
+		}
+		if tunnel == nil {
+			continue
+		}
+		if !claimAcknowledgedOnTunnel(tunnel, application, previouslyAcknowledged, claim, applicationKey) {
+			return false, nil
+		}
+	}
+	for _, dataPlane := range application.Status.DataPlanes {
+		if dataPlane.Tunnel != tunnelName || dataPlane.ProtectionDomain == "" {
+			continue
+		}
+		tunnel, err := r.getTunnelForRevocationCheck(ctx, application.Namespace, dataPlane.Tunnel, tunnels)
+		if err != nil {
+			return false, err
+		}
+		if tunnel == nil {
+			continue
+		}
+		if dataPlaneForwardingOnTunnel(tunnel, dataPlane, applicationKey) != "" {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (r *AccessApplicationReconciler) getTunnelForRevocationCheck(
+	ctx context.Context,
+	namespace, tunnelName string,
+	cache map[string]*v1alpha1.CloudflareTunnel,
+) (*v1alpha1.CloudflareTunnel, error) {
+	if tunnel, found := cache[tunnelName]; found {
+		return tunnel, nil
+	}
+	current := &v1alpha1.CloudflareTunnel{}
+	err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: tunnelName}, current)
+	if apierrors.IsNotFound(err) {
+		cache[tunnelName] = nil
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get CloudflareTunnel while waiting for Access revocation: %w", err)
+	}
+	cache[tunnelName] = current
+	return current, nil
+}
+
+func claimAcknowledgedOnTunnel(
+	tunnel *v1alpha1.CloudflareTunnel,
+	application *v1alpha1.AccessApplication,
+	previouslyAcknowledged bool,
+	claim accessRevocationClaim,
+	applicationKey string,
+) bool {
+	if revocationClaimForwarding(tunnel, claim, applicationKey) {
+		return false
+	}
+	for _, status := range tunnel.Status.Hostnames {
+		if strings.EqualFold(strings.TrimSuffix(status.Hostname, "."), claim.Hostname) &&
+			status.ProtectionDomain == claim.ProtectionDomain &&
+			status.AccessApplication == applicationKey &&
+			status.Guard == v1alpha1.HostnameGuardBlocked &&
+			versionAcknowledged(status, tunnel, claim) &&
+			revocationRolloutSettled(status, tunnel, previouslyAcknowledged) {
+			return true
+		}
+	}
+	return revocationClaimAbsentFromConvergedTunnel(tunnel, application, previouslyAcknowledged, claim, applicationKey)
+}
+
+func dataPlaneForwardingOnTunnel(
+	tunnel *v1alpha1.CloudflareTunnel,
+	dataPlane v1alpha1.AccessApplicationDataPlaneStatus,
+	applicationKey string,
+) string {
+	for _, status := range tunnel.Status.Hostnames {
+		if status.ProtectionDomain == dataPlane.ProtectionDomain &&
+			status.AccessApplication == applicationKey &&
+			status.Guard == v1alpha1.HostnameGuardForwarding {
+			return status.Hostname
+		}
+	}
+	return ""
+}
+
 func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context, application *v1alpha1.AccessApplication) (bool, string, string, error) {
 	raw := application.Annotations[accessApplicationRevocationAnnotation]
 	if raw == "" {
@@ -1685,41 +1925,14 @@ func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context
 	applicationKey := application.Namespace + "/" + application.Name
 	tunnels := make(map[string]*v1alpha1.CloudflareTunnel)
 	for _, claim := range latch.Claims {
-		tunnel, found := tunnels[claim.Tunnel]
-		if !found {
-			current := &v1alpha1.CloudflareTunnel{}
-			err := r.Get(ctx, types.NamespacedName{Namespace: application.Namespace, Name: claim.Tunnel}, current)
-			if apierrors.IsNotFound(err) {
-				tunnels[claim.Tunnel] = nil
-				continue
-			}
-			if err != nil {
-				return false, "", "", fmt.Errorf("get CloudflareTunnel while waiting for Access revocation: %w", err)
-			}
-			tunnel = current
-			tunnels[claim.Tunnel] = tunnel
+		tunnel, err := r.getTunnelForRevocationCheck(ctx, application.Namespace, claim.Tunnel, tunnels)
+		if err != nil {
+			return false, "", "", err
 		}
 		if tunnel == nil {
 			continue
 		}
-		acknowledged := false
-		if !revocationClaimForwarding(tunnel, claim, applicationKey) {
-			for _, status := range tunnel.Status.Hostnames {
-				if strings.EqualFold(strings.TrimSuffix(status.Hostname, "."), claim.Hostname) &&
-					status.ProtectionDomain == claim.ProtectionDomain &&
-					status.AccessApplication == applicationKey &&
-					status.Guard == v1alpha1.HostnameGuardBlocked &&
-					versionAcknowledged(status, tunnel, claim) &&
-					revocationRolloutSettled(status, tunnel, previouslyAcknowledged) {
-					acknowledged = true
-					break
-				}
-			}
-			if !acknowledged && revocationClaimAbsentFromConvergedTunnel(tunnel, application, previouslyAcknowledged, claim, applicationKey) {
-				acknowledged = true
-			}
-		}
-		if !acknowledged {
+		if !claimAcknowledgedOnTunnel(tunnel, application, previouslyAcknowledged, claim, applicationKey) {
 			publisherAvailable, err := accessRevocationPublisherAvailable(ctx, r.Client, tunnel)
 			if err != nil {
 				return false, "", "", err
@@ -1734,29 +1947,15 @@ func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context
 		if dataPlane.Tunnel == "" || dataPlane.ProtectionDomain == "" {
 			continue
 		}
-		tunnel, found := tunnels[dataPlane.Tunnel]
-		if !found {
-			current := &v1alpha1.CloudflareTunnel{}
-			err := r.Get(ctx, types.NamespacedName{Namespace: application.Namespace, Name: dataPlane.Tunnel}, current)
-			if apierrors.IsNotFound(err) {
-				tunnels[dataPlane.Tunnel] = nil
-				continue
-			}
-			if err != nil {
-				return false, "", "", fmt.Errorf("get CloudflareTunnel while waiting for Access revocation: %w", err)
-			}
-			tunnel = current
-			tunnels[dataPlane.Tunnel] = tunnel
+		tunnel, err := r.getTunnelForRevocationCheck(ctx, application.Namespace, dataPlane.Tunnel, tunnels)
+		if err != nil {
+			return false, "", "", err
 		}
 		if tunnel == nil {
 			continue
 		}
-		for _, status := range tunnel.Status.Hostnames {
-			if status.ProtectionDomain == dataPlane.ProtectionDomain &&
-				status.AccessApplication == applicationKey &&
-				status.Guard == v1alpha1.HostnameGuardForwarding {
-				return false, fmt.Sprintf("Waiting for %s/%s on CloudflareTunnel %s to stop forwarding before releasing revocation", status.Hostname, dataPlane.ProtectionDomain, dataPlane.Tunnel), "", nil
-			}
+		if hostname := dataPlaneForwardingOnTunnel(tunnel, dataPlane, applicationKey); hostname != "" {
+			return false, fmt.Sprintf("Waiting for %s/%s on CloudflareTunnel %s to stop forwarding before releasing revocation", hostname, dataPlane.ProtectionDomain, dataPlane.Tunnel), "", nil
 		}
 	}
 	return true, "Every Access protection domain acknowledged a fresh Blocked version", "", nil
@@ -2444,7 +2643,7 @@ func (r *AccessApplicationReconciler) operatorNamespace() string {
 	if r.OperatorNamespace != "" {
 		return r.OperatorNamespace
 	}
-	return accessApplicationAUDNamespace
+	return dataplane.DefaultOperatorNamespace
 }
 
 func (r *AccessApplicationReconciler) now() time.Time {
@@ -2456,6 +2655,9 @@ func (r *AccessApplicationReconciler) now() time.Time {
 
 // SetupWithManager registers all indexes and watches that can change Access application compilation or cleanup.
 func (r *AccessApplicationReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.OperatorNamespace == "" {
+		r.OperatorNamespace = dataplane.DefaultOperatorNamespace
+	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
 	}

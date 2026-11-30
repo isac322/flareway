@@ -30,11 +30,17 @@ import (
 )
 
 // BuildBootstrapConfigMap renders the static Delta ADS bootstrap and the two
-// file-backed SDS resources used for the xDS client certificate and CA.
+// file-backed SDS resources used for the xDS client certificate and CA in DefaultOperatorNamespace.
 func BuildBootstrapConfigMap(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) (*corev1.ConfigMap, error) {
+	return BuildBootstrapConfigMapInNamespace(gw, cfg, DefaultOperatorNamespace)
+}
+
+// BuildBootstrapConfigMapInNamespace renders the static Delta ADS bootstrap
+// addressing the xDS service in operatorNamespace.
+func BuildBootstrapConfigMapInNamespace(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operatorNamespace string) (*corev1.ConfigMap, error) {
 	files, err := bootstrap.Render(bootstrap.Options{
 		NodeCluster:     gw.Key.String(),
-		XDSAddress:      net.JoinHostPort(XDSServiceHost, strconv.Itoa(int(XDSPort))),
+		XDSAddress:      net.JoinHostPort(XDSServiceHostForNamespace(operatorNamespace), strconv.Itoa(int(XDSPort))),
 		ConformanceMode: conformanceMode(gw, cfg),
 	})
 	if err != nil {

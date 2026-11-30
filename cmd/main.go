@@ -364,6 +364,7 @@ func main() {
 			Client:              observedClient,
 			APIReader:           mgr.GetAPIReader(),
 			Scheme:              mgr.GetScheme(),
+			OperatorNamespace:   dataplane.DefaultOperatorNamespace,
 			NewCloudflareClient: controller.TunnelClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,

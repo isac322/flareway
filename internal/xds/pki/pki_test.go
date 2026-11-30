@@ -77,8 +77,14 @@ func TestClientLabelsHashLongGatewayKey(t *testing.T) {
 	if len(value) > 63 {
 		t.Fatalf("label value length = %d, want at most 63: %q", len(value), value)
 	}
-	if value != "gateway-conformance-infra--unresolved-gateway-with-one-05be8fee" {
+	if value != "gateway-conformance-infra-unresolved-gateway-with-one-7aa53e86" {
 		t.Fatalf("label value = %q, want deterministic truncated hash", value)
+	}
+	if a, b := NamespacedLabelValue("a-b", "c"), NamespacedLabelValue("a", "b-c"); a == b {
+		t.Fatalf("colliding label values for a-b/c and a/b-c: %q", a)
+	}
+	if a, b := NamespacedLabelValue("a--b", "c"), NamespacedLabelValue("a", "b--c"); a == b {
+		t.Fatalf("colliding label values for a--b/c and a/b--c: %q", a)
 	}
 }
 

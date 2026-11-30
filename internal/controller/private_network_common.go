@@ -36,6 +36,7 @@ import (
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/dataplane"
 )
 
 const (
@@ -54,6 +55,25 @@ const (
 	generatedGatewayLabel         = "flareway.bhyoo.com/gateway"
 	sourceGatewayUIDAnnotation    = "flareway.bhyoo.com/source-gateway-uid"
 )
+
+func namespacedLabelValue(namespace, name string) string {
+	return dataplane.GatewayLabelValueForKey(namespace, name)
+}
+
+func namespacedLabelMatches(labels map[string]string, key, namespace, name string) bool {
+	if len(labels) == 0 || namespace == "" || name == "" {
+		return false
+	}
+	value := labels[key]
+	if value == "" {
+		return false
+	}
+	if value == namespacedLabelValue(namespace, name) {
+		return true
+	}
+	legacy := namespace + "--" + name
+	return len(legacy) <= 63 && value == legacy
+}
 
 // NewPrivateNetworkCloudflareClient constructs an account-scoped private-network client.
 type NewPrivateNetworkCloudflareClient func(token, accountID string) (flarecloudflare.NetworkAPI, error)

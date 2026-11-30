@@ -188,12 +188,15 @@ func (r *HostnameRouteReconciler) authorizeManagement(ctx context.Context, objec
 	return err
 }
 
-func (r *HostnameRouteReconciler) validateGeneratedRoute(ctx context.Context, object *v1alpha1.HostnameRoute, account *v1alpha1.CloudflareAccount, hostname string) (string, bool, error) {
-	operatorNamespace := r.OperatorNamespace
-	if operatorNamespace == "" {
-		operatorNamespace = dataplane.DefaultOperatorNamespace
+func (r *HostnameRouteReconciler) operatorNamespace() string {
+	if r.OperatorNamespace != "" {
+		return r.OperatorNamespace
 	}
-	if object.Namespace != operatorNamespace || object.Labels[generatedPlatformObjectLabel] != "true" {
+	return dataplane.DefaultOperatorNamespace
+}
+
+func (r *HostnameRouteReconciler) validateGeneratedRoute(ctx context.Context, object *v1alpha1.HostnameRoute, account *v1alpha1.CloudflareAccount, hostname string) (string, bool, error) {
+	if object.Namespace != r.operatorNamespace() || object.Labels[generatedPlatformObjectLabel] != "true" {
 		return "", false, nil
 	}
 	sourceNamespace := object.Labels[generatedSourceNamespaceLabel]
@@ -250,7 +253,7 @@ func (r *HostnameRouteReconciler) validateGeneratedRoute(ctx context.Context, ob
 		effectivePrivateManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyManaged ||
 		effectivePrivateDeletionPolicy(object.Spec.DeletionPolicy) != v1alpha1.DeletionPolicyDelete ||
 		object.Spec.ExternalRef != nil || object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID ||
-		object.Labels[generatedGatewayLabel] != sourceNamespace+"--"+tunnel.Name ||
+		!namespacedLabelMatches(object.Labels, generatedGatewayLabel, sourceNamespace, tunnel.Name) ||
 		object.Spec.Comment != fmt.Sprintf("flareway private listener %s/%s/%s", sourceNamespace, tunnel.Name, listenerName) {
 		return "", true, privateInvalid("RefNotPermitted", "generated HostnameRoute metadata or lifecycle does not match its source listener")
 	}
@@ -537,11 +540,7 @@ func (r *HostnameRouteReconciler) reconcileDelete(ctx context.Context, object *v
 }
 
 func (r *HostnameRouteReconciler) deletionManagementNamespace(object *v1alpha1.HostnameRoute) (string, error) {
-	operatorNamespace := r.OperatorNamespace
-	if operatorNamespace == "" {
-		operatorNamespace = dataplane.DefaultOperatorNamespace
-	}
-	if object.Namespace != operatorNamespace || object.Labels[generatedPlatformObjectLabel] != "true" {
+	if object.Namespace != r.operatorNamespace() || object.Labels[generatedPlatformObjectLabel] != "true" {
 		return object.Namespace, nil
 	}
 	sourceNamespace := object.Labels[generatedSourceNamespaceLabel]

@@ -35,7 +35,6 @@ import (
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
-	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/ir"
 )
 
@@ -286,22 +285,19 @@ func (r *GatewayReconciler) ensurePrivateHostnameRoute(
 	if !decision.Allowed {
 		return false, false, nil
 	}
-	platformNamespace := r.OperatorNamespace
-	if platformNamespace == "" {
-		platformNamespace = dataplane.DefaultOperatorNamespace
-	}
+	platformNamespace := r.operatorNamespace()
 	name := privateHostnameRouteName(tunnel.Namespace, tunnel.Name, listener.Name)
 	route := &v1alpha1.HostnameRoute{
 		TypeMeta: metav1.TypeMeta{APIVersion: v1alpha1.GroupVersion.String(), Kind: "HostnameRoute"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: platformNamespace,
 			Labels: map[string]string{
-				"flareway.bhyoo.com/platform-object":  "true",
-				"flareway.bhyoo.com/gateway":          tunnel.Namespace + "--" + tunnel.Name,
-				"flareway.bhyoo.com/source-namespace": tunnel.Namespace,
+				generatedPlatformObjectLabel:  "true",
+				generatedGatewayLabel:         namespacedLabelValue(tunnel.Namespace, tunnel.Name),
+				generatedSourceNamespaceLabel: tunnel.Namespace,
 			},
 			Annotations: map[string]string{
-				"flareway.bhyoo.com/source-gateway-uid": string(gatewayUID),
+				sourceGatewayUIDAnnotation: string(gatewayUID),
 			},
 		},
 		Spec: v1alpha1.HostnameRouteSpec{
@@ -334,7 +330,7 @@ func (r *GatewayReconciler) deletePlatformHostnameRoutes(ctx context.Context, ga
 		route := &routes[index]
 		if route.Labels[generatedPlatformObjectLabel] != "true" ||
 			route.Labels[generatedSourceNamespaceLabel] != tunnel.Namespace ||
-			route.Labels[generatedGatewayLabel] != tunnel.Namespace+"--"+tunnel.Name ||
+			!namespacedLabelMatches(route.Labels, generatedGatewayLabel, tunnel.Namespace, tunnel.Name) ||
 			!privateRouteTargetsTunnel(route.Spec.TunnelRef, route.Namespace, tunnel) {
 			continue
 		}
@@ -364,10 +360,7 @@ func (r *GatewayReconciler) reconcileGeneratedHostnameRoutes(ctx context.Context
 	if tunnel.Status.DeletedAt != nil {
 		return generatedHostnameRouteChanges{}, nil
 	}
-	platformNamespace := r.OperatorNamespace
-	if platformNamespace == "" {
-		platformNamespace = dataplane.DefaultOperatorNamespace
-	}
+	platformNamespace := r.operatorNamespace()
 	desired := make(map[types.NamespacedName]ir.Listener)
 	for _, listener := range gateway.Listeners {
 		if listener.Exposure == ir.ExposurePrivate && !listener.RevocationTombstone && hostnameRouteCreationEnabled(tunnel, listener.Name) {
@@ -380,7 +373,7 @@ func (r *GatewayReconciler) reconcileGeneratedHostnameRoutes(ctx context.Context
 		if route.Namespace != platformNamespace ||
 			route.Labels[generatedPlatformObjectLabel] != "true" ||
 			route.Labels[generatedSourceNamespaceLabel] != tunnel.Namespace ||
-			route.Labels[generatedGatewayLabel] != tunnel.Namespace+"--"+tunnel.Name ||
+			!namespacedLabelMatches(route.Labels, generatedGatewayLabel, tunnel.Namespace, tunnel.Name) ||
 			!privateRouteTargetsTunnel(route.Spec.TunnelRef, route.Namespace, tunnel) {
 			continue
 		}
@@ -419,9 +412,9 @@ func (r *GatewayReconciler) reconcileGeneratedHostnameRoutes(ctx context.Context
 		if route.Labels == nil {
 			route.Labels = map[string]string{}
 		}
-		route.Labels["flareway.bhyoo.com/platform-object"] = "true"
-		route.Labels["flareway.bhyoo.com/gateway"] = tunnel.Namespace + "--" + tunnel.Name
-		route.Labels["flareway.bhyoo.com/source-namespace"] = tunnel.Namespace
+		route.Labels[generatedPlatformObjectLabel] = "true"
+		route.Labels[generatedGatewayLabel] = namespacedLabelValue(tunnel.Namespace, tunnel.Name)
+		route.Labels[generatedSourceNamespaceLabel] = tunnel.Namespace
 		if route.Annotations == nil {
 			route.Annotations = map[string]string{}
 		}
@@ -615,11 +608,16 @@ func normalizePrivateName(value string) string {
 
 func privateHostnameRouteName(namespace, tunnel, listener string) string {
 	base := sanitizePrivateName(namespace + "-" + tunnel + "-" + listener)
-	if len(base) <= 63 {
-		return base
+	sum := sha256.Sum256([]byte(namespace + "\x00" + tunnel + "\x00" + listener))
+	suffix := fmt.Sprintf("-%x", sum[:6])
+	maxBase := 63 - len(suffix)
+	if len(base) > maxBase {
+		base = strings.TrimRight(base[:maxBase], "-")
 	}
-	sum := sha256.Sum256([]byte(base))
-	return strings.TrimRight(base[:50], "-") + fmt.Sprintf("-%x", sum[:6])
+	if base == "" {
+		return suffix[1:]
+	}
+	return base + suffix
 }
 
 func (r *GatewayReconciler) mapPrivateRouteToGateways(ctx context.Context, object client.Object) []reconcile.Request {

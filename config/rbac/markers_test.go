@@ -56,6 +56,10 @@ func TestM4PrivateNetworkResourcesHaveLifecycleRBAC(t *testing.T) {
 		assertRuleVerbs(t, role, "flareway.bhyoo.com", resource+"/finalizers",
 			"patch", "update")
 	}
+	assertRuleVerbs(t, role, "gateway.networking.k8s.io", "gateways",
+		"get", "list", "patch", "update", "watch")
+	assertRuleVerbs(t, role, "gateway.networking.k8s.io", "gateways/finalizers",
+		"patch", "update")
 }
 
 func readRole(t *testing.T) rbacv1.ClusterRole {
