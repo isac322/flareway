@@ -387,13 +387,18 @@ var _ = ginkgo.Describe("Lean PR4 AUD revocation SSA & multi-Gateway convergence
 			gatewayTunnelCondition(f.tunnel(), v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "applied", now),
 		)).To(gomega.Succeed())
 
+		appNN := client.ObjectKeyFromObject(app)
 		inputs := &gatewayapi.Inputs{
 			AccessApplications: []v1alpha1.AccessApplication{*app},
-			AUDSecrets:         map[types.NamespacedName]gatewayapi.AUDSecret{},
+			AUDSecrets: map[types.NamespacedName]gatewayapi.AUDSecret{
+				appNN: {AUD: "aud", ApplicationID: app.Status.ApplicationID, Ready: true},
+			},
 		}
 		gomega.Expect(racingReconciler.applyAUDRevocationLatches(f.ctx, &gw, staleSnapshot, inputs)).To(gomega.Succeed())
 		gomega.Expect(f.tunnel().Status.AUDRevocations).To(gomega.HaveLen(1),
 			"applyAUDRevocationLatches must NOT release latch when live ConfigVersion.Desired advanced past Applied")
+		gomega.Expect(inputs.AUDSecrets[appNN].Ready).To(gomega.BeFalse(),
+			"applyAUDRevocationLatches must enforce Ready=false in memory when live tunnel withholds latch release")
 		gomega.Expect(applyCalls).To(gomega.Equal(0),
 			"applyAUDRevocationLatches must not invoke Status().Apply when revalidation keeps the latch unchanged")
 

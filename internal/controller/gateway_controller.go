@@ -2895,7 +2895,33 @@ func (r *GatewayReconciler) applyAUDRevocationLatches(
 	if len(toRelease) == 0 && len(toPrune) == 0 {
 		return nil
 	}
-	return r.removeAUDRevocationTokens(ctx, tunnel, gateway, toRelease, toPrune, false)
+	remaining, mutated, err := r.removeAUDRevocationTokens(ctx, tunnel, gateway, toRelease, toPrune, false)
+	if err != nil {
+		return err
+	}
+	if !mutated {
+		return nil
+	}
+	// If live convergence checks withheld release (for example Desired advanced
+	// past Applied) or a newer latch replaced the token concurrently, keep
+	// in-memory handoffs fail-closed for every active latch remaining on live.
+	remainingByApp := make(map[string]v1alpha1.CloudflareAUDRevocationLatch, len(remaining))
+	for _, latch := range remaining {
+		remainingByApp[latch.Application] = latch
+	}
+	for index := range inputs.AccessApplications {
+		application := &inputs.AccessApplications[index]
+		appKey := client.ObjectKeyFromObject(application).String()
+		latch, latched := remainingByApp[appKey]
+		if !latched || latch.ApplicationUID != application.UID {
+			continue
+		}
+		namespacedName := types.NamespacedName{Namespace: application.Namespace, Name: application.Name}
+		handoff := inputs.AUDSecrets[namespacedName]
+		handoff.Ready = false
+		inputs.AUDSecrets[namespacedName] = handoff
+	}
+	return nil
 }
 
 func endedLatchConverged(tunnel *v1alpha1.CloudflareTunnel, latch v1alpha1.CloudflareAUDRevocationLatch) bool {
@@ -2952,7 +2978,8 @@ func (r *GatewayReconciler) pruneEndedAUDRevocationLatches(
 	if len(toPrune) == 0 {
 		return nil
 	}
-	return r.removeAUDRevocationTokens(ctx, tunnel, gateway, nil, toPrune, true)
+	_, _, err := r.removeAUDRevocationTokens(ctx, tunnel, gateway, nil, toPrune, true)
+	return err
 }
 
 func (r *GatewayReconciler) removeAUDRevocationTokens(
@@ -2961,11 +2988,13 @@ func (r *GatewayReconciler) removeAUDRevocationTokens(
 	gateway *gatewayv1.Gateway,
 	toRelease, toPrune map[string]int64,
 	pruneEnded bool,
-) error {
+) ([]v1alpha1.CloudflareAUDRevocationLatch, bool, error) {
 	// CAS on the persisted token AND revalidate convergence against the live
 	// tunnel: if a new Desired version rolled out concurrently or a latch was
 	// recreated with a newer token, keep the latch intact.
-	return r.updateAUDRevocationsWithGuard(ctx, tunnel, gateway, func(current *v1alpha1.CloudflareTunnel) {
+	var remaining []v1alpha1.CloudflareAUDRevocationLatch
+	var mutated bool
+	err := r.updateAUDRevocationsWithGuard(ctx, tunnel, gateway, func(current *v1alpha1.CloudflareTunnel) {
 		filtered := current.Status.AUDRevocations[:0]
 		for _, entry := range current.Status.AUDRevocations {
 			if token, release := toRelease[entry.Application]; release && entry.Token == token && audRevocationApplied(current, entry.Application, entry) {
@@ -2977,7 +3006,10 @@ func (r *GatewayReconciler) removeAUDRevocationTokens(
 			filtered = append(filtered, entry)
 		}
 		current.Status.AUDRevocations = filtered
+		remaining = append([]v1alpha1.CloudflareAUDRevocationLatch(nil), filtered...)
+		mutated = true
 	})
+	return remaining, mutated, err
 }
 
 // clearAUDRevocationsForGateway removes the persisted AUD revocation latches
