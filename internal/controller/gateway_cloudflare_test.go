@@ -677,6 +677,9 @@ func TestAUDRevocationLatchBlocksRestoredSecretUntilFreshBlockedVersion(t *testi
 	converged.Status.ConfigVersion.Applied = 2
 	converged.Status.Hostnames[0].Guard = v1alpha1.HostnameGuardBlocked
 	converged.Status.Hostnames[0].AppliedVersion = 2
+	if err := kube.Status().Update(context.Background(), converged); err != nil {
+		t.Fatalf("update CloudflareTunnel status: %v", err)
+	}
 	inputs.AUDSecrets[types.NamespacedName{Namespace: "apps", Name: "access"}] = gatewayapi.AUDSecret{
 		AUD: "restored-aud", ApplicationID: "application-id", Ready: true,
 	}

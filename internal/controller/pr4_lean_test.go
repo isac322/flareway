@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -409,6 +410,9 @@ func TestQA3A1_AUDRevocationAppliedEnforcesBaselineAndDesiredEqualsApplied(t *te
 	fresh.Status.ConfigVersion.Desired = 6
 	fresh.Status.ConfigVersion.Applied = 6
 	fresh.Status.Hostnames[0].AppliedVersion = 6
+	if err := kube.Status().Update(context.Background(), fresh); err != nil {
+		t.Fatal(err)
+	}
 	inputs.AUDSecrets[types.NamespacedName{Namespace: "apps", Name: "access"}] = gatewayapi.AUDSecret{AUD: "aud", ApplicationID: "app-id", Ready: true}
 	if err := reconciler.applyAUDRevocationLatches(context.Background(), gateway, fresh, &inputs); err != nil {
 		t.Fatal(err)
@@ -834,6 +838,169 @@ func TestQA3F1_MalformedAccessRevocationAnnotationsRelatchAndCleanUpWithoutError
 		if latchActive, ok := gatewayapi.ParseAccessRevocationLatch(storedActive.Annotations[accessApplicationRevocationAnnotation]); !ok || len(latchActive.Claims) != 1 {
 			t.Fatalf("reconcileActive(%q) did not re-latch fail-closed: ann=%q", rawVal, storedActive.Annotations[accessApplicationRevocationAnnotation])
 		}
+	}
+}
+
+func TestQA1C4_RemovedPrivateHTTPSTombstoneOmitsCleartextPort443AndPodIPOverlap(t *testing.T) {
+	now := metav1.NewTime(time.Unix(100, 0).UTC())
+	certPEM, keyPEM := pr1SelfSignedTLSCertBytes(t)
+
+	// Case 1: Solo removed Private HTTPS listener on port 443 must NOT emit a
+	// cleartext Envoy listener on port 443, while keeping NET_BIND_SERVICE and
+	// warp-routing enabled (and excluding from public cloudflared ingress).
+	soloTunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "tenant", UID: "tun-uid"},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			Listeners: []v1alpha1.CloudflareTunnelListenerStatus{{
+				Name:     "priv-https",
+				Exposure: v1alpha1.ExposurePrivate,
+				Binding:  v1alpha1.ListenerBindingLoopback,
+				ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{{
+					Name: "priv-access-tenant-app", EnvoyPort: 443, Protected: true,
+				}},
+			}},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{{
+				Hostname: "priv.internal.example", ProtectionDomain: "priv-access-tenant-app",
+				AccessApplication: "tenant/app", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1,
+			}},
+		},
+	}
+	soloApp := v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "app", Namespace: "tenant", UID: "app-uid",
+			DeletionTimestamp: &now,
+			Annotations:       map[string]string{accessApplicationRevocationAnnotation: `{"claims":[{"tunnel":"edge","protectionDomain":"priv-access-tenant-app","hostname":"priv.internal.example","baselineVersion":1}]}`},
+		},
+		Status: v1alpha1.AccessApplicationStatus{
+			Destinations: []v1alpha1.AccessApplicationDestinationStatus{{Type: v1alpha1.AccessApplicationDestinationPrivate, Hostname: "priv.internal.example"}},
+			DataPlanes: []v1alpha1.AccessApplicationDataPlaneStatus{{
+				Tunnel: "edge", Listener: "priv-https", ProtectionDomain: "priv-access-tenant-app", EnvoyPort: 443,
+			}},
+		},
+	}
+	soloGateway := &ir.Gateway{
+		Key: types.NamespacedName{Namespace: "tenant", Name: "edge"},
+		UID: "gw-uid",
+		Cloudflare: &ir.Cloudflare{
+			AccountID: "0123456789abcdef0123456789abcdef",
+		},
+	}
+	retainAccessRevocationDomains(soloGateway, soloTunnel, []v1alpha1.AccessApplication{soloApp})
+	soloSnapshot, err := translator.Build(soloGateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build(solo) failed: %v", err)
+	}
+	if listeners := soloSnapshot.GetResources(resourcev3.ListenerType); len(listeners) != 0 {
+		t.Fatalf("removed Private tombstone without TLS emitted cleartext Envoy listener(s): %v", listeners)
+	}
+	params, _, err := cloudflaredconfig.Compile(soloGateway)
+	if err != nil {
+		t.Fatalf("cloudflared.Compile(solo) failed: %v", err)
+	}
+	rawCfg, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Config struct {
+			Ingress []struct {
+				Hostname string `json:"hostname"`
+				Service  string `json:"service"`
+			} `json:"ingress"`
+			WARPRouting struct {
+				Enabled bool `json:"enabled"`
+			} `json:"warp-routing"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(rawCfg, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.Config.WARPRouting.Enabled {
+		t.Fatalf("expected warp-routing.enabled=true for solo Private tombstone")
+	}
+	if len(decoded.Config.Ingress) != 1 || decoded.Config.Ingress[0].Hostname != "" {
+		t.Fatalf("removed Private tombstone leaked into public ingress: %+v", decoded.Config.Ingress)
+	}
+	deployment := dataplane.BuildDeployment(soloGateway, nil, "boot", "hash")
+	var soloCaps []corev1.Capability
+	for _, c := range deployment.Spec.Template.Spec.Containers {
+		if c.Name == "envoy" && c.SecurityContext != nil && c.SecurityContext.Capabilities != nil {
+			soloCaps = c.SecurityContext.Capabilities.Add
+		}
+	}
+	if !slices.Contains(soloCaps, corev1.Capability("NET_BIND_SERVICE")) {
+		t.Fatalf("envoy container missing NET_BIND_SERVICE for port-443 Private tombstone: %v", soloCaps)
+	}
+
+	// Case 2: Sibling live PodIP 0.0.0.0:443 listener + removed Loopback port-443
+	// tombstones (Private and Public) must NOT emit overlapping 127.0.0.1:443 bind.
+	overlapTunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "tenant", UID: "tun-uid"},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			Listeners: []v1alpha1.CloudflareTunnelListenerStatus{
+				{
+					Name: "gone-priv-loopback", Exposure: v1alpha1.ExposurePrivate, Binding: v1alpha1.ListenerBindingLoopback,
+					ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{{Name: "gone-priv", EnvoyPort: 443, Protected: true}},
+				},
+				{
+					Name: "gone-pub-loopback", Exposure: v1alpha1.ExposurePublic, Binding: v1alpha1.ListenerBindingLoopback,
+					ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{{Name: "gone-pub", EnvoyPort: 443, Protected: true}},
+				},
+			},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{
+				{Hostname: "gone-priv.internal.example", ProtectionDomain: "gone-priv", AccessApplication: "tenant/gone-priv-app", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1},
+				{Hostname: "gone-pub.example.com", ProtectionDomain: "gone-pub", AccessApplication: "tenant/gone-pub-app", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1},
+			},
+		},
+	}
+	gonePrivApp := v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gone-priv-app", Namespace: "tenant", UID: "gp-uid", DeletionTimestamp: &now,
+			Annotations: map[string]string{accessApplicationRevocationAnnotation: `{"claims":[{"tunnel":"edge","protectionDomain":"gone-priv","hostname":"gone-priv.internal.example","baselineVersion":1}]}`},
+		},
+		Status: v1alpha1.AccessApplicationStatus{
+			Destinations: []v1alpha1.AccessApplicationDestinationStatus{{Type: v1alpha1.AccessApplicationDestinationPrivate, Hostname: "gone-priv.internal.example"}},
+			DataPlanes:   []v1alpha1.AccessApplicationDataPlaneStatus{{Tunnel: "edge", Listener: "gone-priv-loopback", ProtectionDomain: "gone-priv", EnvoyPort: 443}},
+		},
+	}
+	gonePubApp := v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "gone-pub-app", Namespace: "tenant", UID: "gpub-uid", DeletionTimestamp: &now,
+			Annotations: map[string]string{accessApplicationRevocationAnnotation: `{"claims":[{"tunnel":"edge","protectionDomain":"gone-pub","hostname":"gone-pub.example.com","baselineVersion":1}]}`},
+		},
+		Status: v1alpha1.AccessApplicationStatus{
+			Destinations: []v1alpha1.AccessApplicationDestinationStatus{{Type: v1alpha1.AccessApplicationDestinationPublic, URI: "gone-pub.example.com"}},
+			DataPlanes:   []v1alpha1.AccessApplicationDataPlaneStatus{{Tunnel: "edge", Listener: "gone-pub-loopback", ProtectionDomain: "gone-pub", EnvoyPort: 443}},
+		},
+	}
+	overlapGateway := &ir.Gateway{
+		Key: types.NamespacedName{Namespace: "tenant", Name: "edge"},
+		UID: "gw-uid",
+		Cloudflare: &ir.Cloudflare{
+			AccountID: "0123456789abcdef0123456789abcdef",
+		},
+		Listeners: []ir.Listener{{
+			Name: "live-podip", Hostname: "live.internal.example", Port: 443, EnvoyPort: 443,
+			Protocol: string(gatewayv1.HTTPSProtocolType), Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingPodIP,
+			TLS: &ir.TLSRef{Secret: "live-cert"},
+		}},
+		Secrets: []ir.TLSSecret{{Name: "live-cert", Certificate: certPEM, PrivateKey: keyPEM}},
+		Domains: []ir.ProtectionDomain{{
+			Name: "live-dom", ListenerName: "live-podip", EnvoyPort: 443,
+			VirtualHosts: []ir.VirtualHost{{Name: "live", Hostname: "live.internal.example"}},
+		}},
+	}
+	retainAccessRevocationDomains(overlapGateway, overlapTunnel, []v1alpha1.AccessApplication{gonePrivApp, gonePubApp})
+	overlapSnapshot, err := translator.Build(overlapGateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build(overlap) failed: %v", err)
+	}
+	overlapListeners := overlapSnapshot.GetResources(resourcev3.ListenerType)
+	if _, exists := overlapListeners["127.0.0.1-443"]; exists {
+		t.Fatalf("tombstone emitted overlapping 127.0.0.1-443 Envoy listener alongside live 0.0.0.0-443: %v", overlapListeners)
+	}
+	if _, exists := overlapListeners["0.0.0.0-443"]; !exists || len(overlapListeners) != 1 {
+		t.Fatalf("expected only live 0.0.0.0-443 listener, got: %v", overlapListeners)
 	}
 }
 

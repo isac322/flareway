@@ -271,15 +271,15 @@ func domainBindAddress(gw *ir.Gateway, listener ir.Listener, domain ir.Protectio
 }
 
 func groupDomains(gw *ir.Gateway, listeners map[string]ir.Listener) ([]routeGroup, error) {
-	liveBinds := make(map[string]bool)
+	livePorts := make(map[int32]bool)
 	for _, domain := range gw.Domains {
 		listener, ok := listeners[domain.ListenerName]
 		if !ok || listener.RevocationTombstone {
 			continue
 		}
-		_, port, bindAddress := domainBindAddress(gw, listener, domain)
+		_, port, _ := domainBindAddress(gw, listener, domain)
 		if port > 0 && port <= 65535 {
-			liveBinds[bindAddress] = true
+			livePorts[port] = true
 		}
 	}
 
@@ -303,8 +303,10 @@ func groupDomains(gw *ir.Gateway, listeners map[string]ir.Listener) ([]routeGrou
 			}
 			return nil, fmt.Errorf("protection domain %q has invalid Envoy port %d", domain.Name, port)
 		}
-		if listener.RevocationTombstone && domain.Guard == ir.GuardBlocked && liveBinds[bindAddress] {
-			continue
+		if listener.RevocationTombstone && domain.Guard == ir.GuardBlocked {
+			if livePorts[port] || (listener.Exposure == ir.ExposurePrivate && listener.TLS == nil) {
+				continue
+			}
 		}
 		tlsSecret := ""
 		if listener.TLS != nil {

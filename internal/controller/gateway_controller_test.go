@@ -1610,6 +1610,7 @@ var _ = ginkgo.Describe("AUD handoff identity", func() {
 		fresh.Status.ConfigVersion.Applied = 2
 		fresh.Status.Hostnames[0].Guard = v1alpha1.HostnameGuardBlocked
 		fresh.Status.Hostnames[0].AppliedVersion = 2
+		gomega.Expect(kube.Status().Update(context.Background(), fresh)).To(gomega.Succeed())
 		gomega.Expect(second.applyAUDRevocationLatches(context.Background(), gateway, fresh, &inputs)).To(gomega.Succeed())
 		gomega.Expect(currentTunnel().Status.AUDRevocations).To(gomega.BeEmpty())
 	})

@@ -17,14 +17,18 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"time"
 
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -32,6 +36,12 @@ import (
 	"github.com/isac322/flareway/internal/gatewayapi"
 	"github.com/isac322/flareway/internal/ir"
 )
+
+type directWithWatch struct{ client.Client }
+
+func (directWithWatch) Watch(context.Context, client.ObjectList, ...client.ListOption) (watch.Interface, error) {
+	return nil, nil
+}
 
 var _ = ginkgo.Describe("Lean PR4 AUD revocation SSA & multi-Gateway convergence (3A)", func() {
 	ginkgo.It("QA-3A-2 cleans up stale AUDRevocations when one Gateway is removed from a multi-Gateway AccessApplication", func() {
@@ -307,5 +317,174 @@ var _ = ginkgo.Describe("Lean PR4 AUD revocation SSA & multi-Gateway convergence
 		gomega.Expect(after.Status.ConfigVersion.Desired).To(gomega.Equal(int64(3)))
 		gomega.Expect(after.Status.Hostnames).To(gomega.HaveLen(1))
 		gomega.Expect(after.Status.TunnelID).NotTo(gomega.BeEmpty())
+	})
+
+	ginkgo.It("QA-3A-4 keeps latches when live ConfigVersion.Desired advances between read and write in applyAUDRevocationLatches and pruneEndedAUDRevocationLatches", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		var gw gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+
+		app := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "race-app", Namespace: f.gatewayKey.Namespace},
+			Spec: v1alpha1.AccessApplicationSpec{
+				AccountRef: corev1.LocalObjectReference{Name: f.tunnel().Spec.AccountRef.Name},
+				Type:       v1alpha1.AccessApplicationTypeSelfHosted,
+				SelfHosted: &v1alpha1.AccessSelfHostedApplicationSpec{},
+				TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{
+					{LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "Gateway", Name: gatewayv1.ObjectName(gw.Name)}},
+				},
+				Application: v1alpha1.AccessApplicationSettings{Name: "race-app", SessionDuration: "1h"},
+				Policies:    []v1alpha1.AccessApplicationPolicyReference{{ExternalRef: &v1alpha1.AccessApplicationPolicyExternalReference{PolicyID: "policy-allow"}}},
+				OriginJWT:   v1alpha1.AccessOriginJWTSpec{Mode: v1alpha1.AccessOriginJWTModeRequired},
+			},
+		}
+		gomega.Expect(f.direct.Create(f.ctx, app)).To(gomega.Succeed())
+		app.Status.ApplicationID = "race-app-id"
+		gomega.Expect(f.direct.Status().Update(f.ctx, app)).To(gomega.Succeed())
+
+		now := metav1.Now()
+		appKey := client.ObjectKeyFromObject(app).String()
+		// Seed converged Blocked@6 state + latch (BaselineVersion=5, Token=1).
+		gomega.Expect(f.reconciler.patchTunnelGatewayStatus(
+			f.ctx, &ir.Gateway{Key: f.gatewayKey, UID: gw.UID}, f.tunnel(),
+			v1alpha1.CloudflareTunnelConfigVersion{Desired: 6, DesiredHash: "hash-6", Applied: 6, Remote: 6, AppliedAt: &now},
+			[]v1alpha1.CloudflareTunnelHostnameStatus{{
+				Hostname: "edge-a.example.com", ProtectionDomain: "pub", AccessApplication: appKey,
+				Guard: v1alpha1.HostnameGuardBlocked, AppliedVersion: 6,
+			}},
+			[]v1alpha1.CloudflareTunnelListenerStatus{{Name: "http", Exposure: v1alpha1.ExposurePublic}},
+			gatewayTunnelCondition(f.tunnel(), v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "applied", now),
+		)).To(gomega.Succeed())
+		gomega.Expect(f.reconciler.updateAUDRevocations(f.ctx, f.tunnelKey, func(current *v1alpha1.CloudflareTunnel) {
+			current.Status.AUDRevocationSequence = 1
+			current.Status.AUDRevocations = []v1alpha1.CloudflareAUDRevocationLatch{{
+				Application: appKey, ApplicationUID: app.UID, Token: 1, BaselineVersion: 5, LatchedAt: now,
+			}}
+		})).To(gomega.Succeed())
+
+		staleSnapshot := f.tunnel()
+		applyCalls := 0
+		racingClient := interceptor.NewClient(directWithWatch{f.direct}, interceptor.Funcs{
+			SubResourceApply: func(ctx context.Context, kube client.Client, subResourceName string, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+				applyCalls++
+				return kube.SubResource(subResourceName).Apply(ctx, obj, opts...)
+			},
+		})
+		racingReconciler := &GatewayReconciler{
+			Client: racingClient, APIReader: racingClient, Scheme: f.direct.Scheme(),
+			OperatorNamespace: f.reconciler.OperatorNamespace,
+		}
+
+		// Advance live ConfigVersion.Desired from 6 -> 7 (Applied remains 6) before write.
+		gomega.Expect(f.reconciler.patchTunnelGatewayStatus(
+			f.ctx, &ir.Gateway{Key: f.gatewayKey, UID: gw.UID}, f.tunnel(),
+			v1alpha1.CloudflareTunnelConfigVersion{Desired: 7, DesiredHash: "hash-7", Applied: 6, Remote: 6, AppliedAt: &now},
+			[]v1alpha1.CloudflareTunnelHostnameStatus{{
+				Hostname: "edge-a.example.com", ProtectionDomain: "pub", AccessApplication: appKey,
+				Guard: v1alpha1.HostnameGuardBlocked, AppliedVersion: 6,
+			}},
+			[]v1alpha1.CloudflareTunnelListenerStatus{{Name: "http", Exposure: v1alpha1.ExposurePublic}},
+			gatewayTunnelCondition(f.tunnel(), v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "applied", now),
+		)).To(gomega.Succeed())
+
+		inputs := &gatewayapi.Inputs{
+			AccessApplications: []v1alpha1.AccessApplication{*app},
+			AUDSecrets:         map[types.NamespacedName]gatewayapi.AUDSecret{},
+		}
+		gomega.Expect(racingReconciler.applyAUDRevocationLatches(f.ctx, &gw, staleSnapshot, inputs)).To(gomega.Succeed())
+		gomega.Expect(f.tunnel().Status.AUDRevocations).To(gomega.HaveLen(1),
+			"applyAUDRevocationLatches must NOT release latch when live ConfigVersion.Desired advanced past Applied")
+		gomega.Expect(applyCalls).To(gomega.Equal(0),
+			"applyAUDRevocationLatches must not invoke Status().Apply when revalidation keeps the latch unchanged")
+
+		// Now test pruneEndedAUDRevocationLatches with the same Desired 6 -> 7 race.
+		gomega.Expect(f.reconciler.patchTunnelGatewayStatus(
+			f.ctx, &ir.Gateway{Key: f.gatewayKey, UID: gw.UID}, f.tunnel(),
+			v1alpha1.CloudflareTunnelConfigVersion{Desired: 6, DesiredHash: "hash-6", Applied: 6, Remote: 6, AppliedAt: &now},
+			nil,
+			[]v1alpha1.CloudflareTunnelListenerStatus{{Name: "http", Exposure: v1alpha1.ExposurePublic}},
+			gatewayTunnelCondition(f.tunnel(), v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "applied", now),
+		)).To(gomega.Succeed())
+		endedStaleSnapshot := f.tunnel()
+
+		// Advance live ConfigVersion.Desired to 7 (Applied remains 6) before pruneEnded writes.
+		gomega.Expect(f.reconciler.patchTunnelGatewayStatus(
+			f.ctx, &ir.Gateway{Key: f.gatewayKey, UID: gw.UID}, f.tunnel(),
+			v1alpha1.CloudflareTunnelConfigVersion{Desired: 7, DesiredHash: "hash-7", Applied: 6, Remote: 6, AppliedAt: &now},
+			nil,
+			[]v1alpha1.CloudflareTunnelListenerStatus{{Name: "http", Exposure: v1alpha1.ExposurePublic}},
+			gatewayTunnelCondition(f.tunnel(), v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "applied", now),
+		)).To(gomega.Succeed())
+
+		gomega.Expect(racingReconciler.pruneEndedAUDRevocationLatches(
+			f.ctx, &gw, &ir.Gateway{Key: f.gatewayKey, UID: gw.UID}, endedStaleSnapshot,
+		)).To(gomega.Succeed())
+		gomega.Expect(f.tunnel().Status.AUDRevocations).To(gomega.HaveLen(1),
+			"pruneEndedAUDRevocationLatches must NOT prune latch when live ConfigVersion.Desired advanced past Applied")
+		gomega.Expect(applyCalls).To(gomega.Equal(0))
+	})
+
+	ginkgo.It("QA-3A-5 aborts stale Gateway write when GatewayUID and AUDRevocationSequence change during legacy latch cleanup", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{})
+		var gw gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &gw)).To(gomega.Succeed())
+
+		now := metav1.Now()
+		// Seed a foreign-owned legacy latch (written via Status().Update, not SSA).
+		tun := f.tunnel()
+		tun.Status.OwnershipVerified = true
+		tun.Status.GatewayRef = &corev1.LocalObjectReference{Name: gw.Name}
+		tun.Status.GatewayUID = gw.UID
+		tun.Status.AUDRevocationSequence = 1
+		tun.Status.AUDRevocations = []v1alpha1.CloudflareAUDRevocationLatch{{
+			Application: "tenant/legacy-app", ApplicationUID: "legacy-uid", Token: 1, LatchedAt: now,
+		}}
+		gomega.Expect(f.direct.Status().Update(f.ctx, tun)).To(gomega.Succeed())
+		staleSnapshot := f.tunnel()
+
+		// Inject a concurrent ownership transfer + sequence bump (1 -> 2) right after
+		// dropForeignOwnedAUDRevocations's legacy JSONPatch succeeds.
+		intercepted := false
+		racingClient := interceptor.NewClient(directWithWatch{f.direct}, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if err := c.Status().Patch(ctx, obj, patch, opts...); err != nil {
+					return err
+				}
+				if subResourceName == "status" && !intercepted {
+					if _, ok := obj.(*v1alpha1.CloudflareTunnel); ok {
+						intercepted = true
+						var live v1alpha1.CloudflareTunnel
+						gomega.Expect(f.direct.Get(ctx, f.tunnelKey, &live)).To(gomega.Succeed())
+						live.Status.GatewayUID = "other-gateway-uid"
+						live.Status.AUDRevocationSequence = 2
+						live.Status.AUDRevocations = []v1alpha1.CloudflareAUDRevocationLatch{{
+							Application: "tenant/new-owner-app", ApplicationUID: "new-uid", Token: 2, LatchedAt: now,
+						}}
+						gomega.Expect(f.direct.Status().Update(ctx, &live)).To(gomega.Succeed())
+					}
+				}
+				return nil
+			},
+		})
+		racingReconciler := &GatewayReconciler{
+			Client: racingClient, APIReader: racingClient, Scheme: f.direct.Scheme(),
+			OperatorNamespace: f.reconciler.OperatorNamespace,
+		}
+
+		// Stale Gateway reconciler attempts to clear legacy latch on staleSnapshot;
+		// after legacy JSONPatch removes "tenant/legacy-app", ownership changed to
+		// "other-gateway-uid" with sequence=2, so the stale writer must abort.
+		err := racingReconciler.updateAUDRevocationsWithGuard(f.ctx, staleSnapshot, &gw, func(current *v1alpha1.CloudflareTunnel) {
+			current.Status.AUDRevocations = nil
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(intercepted).To(gomega.BeTrue())
+
+		after := f.tunnel()
+		gomega.Expect(after.Status.GatewayUID).To(gomega.Equal(types.UID("other-gateway-uid")))
+		gomega.Expect(after.Status.AUDRevocationSequence).To(gomega.Equal(int64(2)),
+			"stale Gateway must not roll AUDRevocationSequence back from 2 to 1 after ownership transfer during legacy cleanup")
+		gomega.Expect(after.Status.AUDRevocations).To(gomega.HaveLen(1))
+		gomega.Expect(after.Status.AUDRevocations[0].Application).To(gomega.Equal("tenant/new-owner-app"))
 	})
 })
