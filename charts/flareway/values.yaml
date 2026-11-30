@@ -1,8 +1,8 @@
-# Flareway uses a fixed system namespace because xDS certificates and data-plane
-# bootstrap configuration address flareway-system directly.
+# Operator namespace where the controller, xDS Service, and CA Secret run.
+# When empty, templates use the Helm release namespace (.Release.Namespace).
 namespace:
   create: false
-  name: flareway-system
+  name: ""
   labels:
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/audit: restricted

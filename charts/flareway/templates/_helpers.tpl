@@ -17,9 +17,9 @@
 {{- end -}}
 {{- end -}}
 
-{{/* Fixed operator namespace required by the data-plane bootstrap and xDS PKI. */}}
+{{/* Operator namespace used by the controller, data-plane bootstrap, and xDS PKI. */}}
 {{- define "flareway.namespace" -}}
-{{- .Values.namespace.name -}}
+{{- default .Release.Namespace .Values.namespace.name -}}
 {{- end -}}
 
 {{/* Service account name. */}}

@@ -42,7 +42,7 @@ the Pods.
 `internal/xds/server` serves Delta ADS only (LDS, RDS, CDS, EDS, SDS). The
 server requires `NeedLeaderElection` — only the elected manager replica
 serves, matching the single-writer snapshot contract. mTLS is mandatory:
-`pki.ServerTLSConfig` requires and verifies client certs, and a stream
+`pki.ServerTLSConfig` / `pki.ServerTLSConfigInNamespace` requires and verifies client certs, and a stream
 interceptor authorizes the SPIFFE URI SAN
 (`spiffe://flareway.bhyoo.com/ns/<ns>/gateway/<name>`) against the node
 cluster the stream claims.

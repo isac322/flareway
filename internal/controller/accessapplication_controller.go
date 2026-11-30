@@ -917,8 +917,13 @@ func (r *AccessApplicationReconciler) preparePrivateTunnelLedger(ctx context.Con
 }
 
 func (r *AccessApplicationReconciler) commitPrivateTunnelLedger(ctx context.Context, application *v1alpha1.AccessApplication, desired []string) error {
-	return r.setPrivateTunnelLedger(ctx, application, desired)
+	existing, err := r.privateTunnelLedger(ctx, application)
+	if err != nil {
+		return err
+	}
+	return r.reconcilePrivateTunnelLedger(ctx, application, existing, desired)
 }
+
 func (r *AccessApplicationReconciler) deletePrivateTunnelLedger(ctx context.Context, application *v1alpha1.AccessApplication) error {
 	return r.setPrivateTunnelLedger(ctx, application, nil)
 }
@@ -970,14 +975,20 @@ func (r *AccessApplicationReconciler) partialDrainPrivateTunnelLedger(ctx contex
 	if err != nil {
 		return err
 	}
+	return r.reconcilePrivateTunnelLedger(ctx, application, existing, active)
+}
+
+func (r *AccessApplicationReconciler) reconcilePrivateTunnelLedger(ctx context.Context, application *v1alpha1.AccessApplication, existing, active []string) error {
 	activeSet := make(map[string]struct{}, len(active))
+	remaining := make([]string, 0, len(active)+len(existing))
 	for _, key := range active {
-		activeSet[key] = struct{}{}
+		if _, seen := activeSet[key]; !seen {
+			activeSet[key] = struct{}{}
+			remaining = append(remaining, key)
+		}
 	}
-	remaining := make([]string, 0, len(existing))
 	for _, key := range existing {
 		if _, isActive := activeSet[key]; isActive {
-			remaining = append(remaining, key)
 			continue
 		}
 		verified, err := r.tunnel403Verified(ctx, application, key)
@@ -988,6 +999,8 @@ func (r *AccessApplicationReconciler) partialDrainPrivateTunnelLedger(ctx contex
 			remaining = append(remaining, key)
 		}
 	}
+	slices.Sort(remaining)
+	remaining = slices.Compact(remaining)
 	if slices.Equal(remaining, existing) {
 		return nil
 	}
@@ -1787,6 +1800,19 @@ func (r *AccessApplicationReconciler) tunnel403Verified(ctx context.Context, app
 	if !split || tunnelNS == "" || tunnelName == "" {
 		return false, nil
 	}
+	applicationKey := application.Namespace + "/" + application.Name
+	tunnels := make(map[string]*v1alpha1.CloudflareTunnel)
+	tunnel, err := r.getTunnelForRevocationCheck(ctx, tunnelNS, tunnelName, tunnels)
+	if err != nil {
+		return false, err
+	}
+	if tunnel != nil {
+		for _, host := range tunnel.Status.Hostnames {
+			if host.AccessApplication == applicationKey && host.Guard != v1alpha1.HostnameGuardBlocked {
+				return false, nil
+			}
+		}
+	}
 	if tunnelNS != application.Namespace {
 		return true, nil
 	}
@@ -1805,20 +1831,18 @@ func (r *AccessApplicationReconciler) tunnel403Verified(ctx context.Context, app
 		application.Status.Revocation != nil &&
 		application.Status.Revocation.Acknowledged &&
 		application.Status.Revocation.LatchDigest == gatewayapi.AccessRevocationLatchDigest(application.UID, latch.Claims)
-	applicationKey := application.Namespace + "/" + application.Name
-	tunnels := make(map[string]*v1alpha1.CloudflareTunnel)
 	for _, claim := range latch.Claims {
 		if claim.Tunnel != tunnelName {
 			continue
 		}
-		tunnel, err := r.getTunnelForRevocationCheck(ctx, application.Namespace, claim.Tunnel, tunnels)
+		claimTunnel, err := r.getTunnelForRevocationCheck(ctx, application.Namespace, claim.Tunnel, tunnels)
 		if err != nil {
 			return false, err
 		}
-		if tunnel == nil {
+		if claimTunnel == nil {
 			continue
 		}
-		if !claimAcknowledgedOnTunnel(tunnel, application, previouslyAcknowledged, claim, applicationKey) {
+		if !claimAcknowledgedOnTunnel(claimTunnel, application, previouslyAcknowledged, claim, applicationKey) {
 			return false, nil
 		}
 	}
@@ -1826,14 +1850,14 @@ func (r *AccessApplicationReconciler) tunnel403Verified(ctx context.Context, app
 		if dataPlane.Tunnel != tunnelName || dataPlane.ProtectionDomain == "" {
 			continue
 		}
-		tunnel, err := r.getTunnelForRevocationCheck(ctx, application.Namespace, dataPlane.Tunnel, tunnels)
+		dpTunnel, err := r.getTunnelForRevocationCheck(ctx, application.Namespace, dataPlane.Tunnel, tunnels)
 		if err != nil {
 			return false, err
 		}
-		if tunnel == nil {
+		if dpTunnel == nil {
 			continue
 		}
-		if dataPlaneForwardingOnTunnel(tunnel, dataPlane, applicationKey) != "" {
+		if dataPlaneForwardingOnTunnel(dpTunnel, dataPlane, applicationKey) != "" {
 			return false, nil
 		}
 	}

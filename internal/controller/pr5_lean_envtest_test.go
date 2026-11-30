@@ -25,6 +25,7 @@ import (
 
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -692,6 +693,116 @@ var _ = ginkgo.Describe("Lean PR5 labels, explicit-tunnel DeviceSettings watch, 
 
 		// Confirm flareway-system was never created or needed.
 		gomega.Expect(apierrors.IsNotFound(isoReader.Get(isoCtx, types.NamespacedName{Name: dataplane.DefaultOperatorNamespace}, &corev1.Namespace{}))).To(gomega.BeTrue())
+	})
+
+	ginkgo.It("QA-4F-2 preserves immutable Deployment spec.selector on upgrade of pre-PR5 Gateways", func() {
+		fixtureID := fixtureCounter.Add(1)
+		nsName := fmt.Sprintf("pr5-4f2-%d", fixtureID)
+		gwName := "gw--upgrade--test"
+		legacyLabel := nsName + "--" + gwName // legacy pre-PR5 format with "--" (<=63 chars)
+		gomega.Expect(len(legacyLabel)).To(gomega.BeNumerically("<=", 63))
+
+		operatorNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dataplane.DefaultOperatorNamespace}}
+		if err := testClient.Create(testContext, operatorNS); err != nil {
+			gomega.Expect(apierrors.IsAlreadyExists(err)).To(gomega.BeTrue())
+		}
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name:   nsName,
+			Labels: map[string]string{"kubernetes.io/metadata.name": nsName},
+		}}
+		gomega.Expect(testClient.Create(testContext, ns)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() { _ = testClient.Delete(testContext, ns) })
+
+		cfg := &v1alpha1.GatewayClassConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cfg-4f2-%d", fixtureID)},
+			Spec:       v1alpha1.GatewayClassConfigSpec{ConformanceMode: true},
+		}
+		gomega.Expect(testClient.Create(testContext, cfg)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() { _ = client.IgnoreNotFound(testClient.Delete(testContext, cfg)) })
+
+		gwClass := &gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("class-4f2-%d", fixtureID)},
+			Spec: gatewayv1.GatewayClassSpec{
+				ControllerName: gatewayapi.ControllerName,
+				ParametersRef: &gatewayv1.ParametersReference{
+					Group: v1alpha1.Group, Kind: "GatewayClassConfig", Name: cfg.Name,
+				},
+			},
+		}
+		gomega.Expect(testClient.Create(testContext, gwClass)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() { _ = client.IgnoreNotFound(testClient.Delete(testContext, gwClass)) })
+
+		gw := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: nsName},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: gatewayv1.ObjectName(gwClass.Name),
+				Listeners: []gatewayv1.Listener{{
+					Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+				}},
+			},
+		}
+		gomega.Expect(testClient.Create(testContext, gw)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			var cur gatewayv1.Gateway
+			g.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(gw), &cur)).To(gomega.Succeed())
+			gw = &cur
+			g.Expect(gw.UID).NotTo(gomega.BeEmpty())
+		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+
+		// Pre-create a pre-PR5 Deployment owned by gw whose immutable spec.selector uses the legacy label.
+		irGW := &ir.Gateway{Key: client.ObjectKeyFromObject(gw), UID: gw.UID}
+		dep := dataplane.BuildDeployment(irGW, cfg, dataplane.BootstrapConfigMapName(irGW), "legacyhash")
+		dep.Labels[dataplane.GatewayLabelKey] = legacyLabel
+		dep.Spec.Selector.MatchLabels[dataplane.GatewayLabelKey] = legacyLabel
+		dep.Spec.Template.Labels[dataplane.GatewayLabelKey] = legacyLabel
+		controller := true
+		blockOwner := true
+		dep.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: gatewayv1.GroupVersion.String(), Kind: "Gateway", Name: gw.Name, UID: gw.UID,
+			Controller: &controller, BlockOwnerDeletion: &blockOwner,
+		}}
+		// Replace or update existing Deployment with the pre-PR5 selector before reconciling an upgrade.
+		depKey := client.ObjectKeyFromObject(dep)
+		_ = client.IgnoreNotFound(testClient.Delete(testContext, dep))
+		gomega.Eventually(func() bool {
+			return apierrors.IsNotFound(testAPIReader.Get(testContext, depKey, &appsv1.Deployment{}))
+		}, 10*time.Second, 100*time.Millisecond).Should(gomega.BeTrue())
+		dep.ResourceVersion = ""
+		gomega.Expect(testClient.Create(testContext, dep)).To(gomega.Succeed())
+
+		// Trigger Gateway reconciliation; must preserve legacyLabel on Deployment spec.selector without Invalid rejection,
+		// and align Service, PDB, and NetworkPolicy selectors to match Pods.
+		gomega.Eventually(func(g gomega.Gomega) {
+			var curGW gatewayv1.Gateway
+			g.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(gw), &curGW)).To(gomega.Succeed())
+			base := curGW.DeepCopy()
+			if curGW.Annotations == nil {
+				curGW.Annotations = map[string]string{}
+			}
+			curGW.Annotations["test.flareway.bhyoo.com/upgrade"] = "v2"
+			if err := testClient.Patch(testContext, &curGW, client.MergeFrom(base)); err != nil {
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+			}
+
+			var curDep appsv1.Deployment
+			g.Expect(testAPIReader.Get(testContext, depKey, &curDep)).To(gomega.Succeed())
+			g.Expect(curDep.Spec.Selector.MatchLabels[dataplane.GatewayLabelKey]).To(gomega.Equal(legacyLabel))
+			g.Expect(curDep.Spec.Template.Labels[dataplane.GatewayLabelKey]).To(gomega.Equal(legacyLabel))
+			g.Expect(curDep.Annotations[dataplane.ConfigHashKey]).NotTo(gomega.Equal("legacyhash"))
+
+			var curSvc corev1.Service
+			g.Expect(testAPIReader.Get(testContext, types.NamespacedName{Namespace: nsName, Name: dataplane.ResourceName(irGW)}, &curSvc)).To(gomega.Succeed())
+			g.Expect(curSvc.Spec.Selector[dataplane.GatewayLabelKey]).To(gomega.Equal(legacyLabel))
+
+			var curNP networkingv1.NetworkPolicy
+			g.Expect(testAPIReader.Get(testContext, types.NamespacedName{Namespace: nsName, Name: dataplane.ResourceName(irGW)}, &curNP)).To(gomega.Succeed())
+			g.Expect(curNP.Spec.PodSelector.MatchLabels[dataplane.GatewayLabelKey]).To(gomega.Equal(legacyLabel))
+
+			prog := gatewayCondition(curGW.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+			if prog != nil {
+				g.Expect(prog.Reason).NotTo(gomega.Equal("Invalid"), "upgrade must not hit immutable spec.selector rejection: %#v", prog)
+			}
+		}, 15*time.Second, 200*time.Millisecond).Should(gomega.Succeed())
 	})
 })
 

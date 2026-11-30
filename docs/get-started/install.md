@@ -44,7 +44,7 @@ kubectl apply --server-side \
 
 ## Install the chart
 
-The chart installs Flareway's CRDs, the controller, its RBAC, and the xDS Service into the fixed operator namespace `flareway-system`:
+The chart installs Flareway's CRDs, the controller, its RBAC, and the xDS Service into the Helm release namespace (`flareway-system` below; override with `--namespace` or `namespace.name`, which sets `--operator-namespace`):
 
 ```sh
 helm upgrade --install flareway oci://ghcr.io/isac322/charts/flareway \
@@ -81,10 +81,10 @@ Disable a group only when another system owns every object in that area. A contr
 
 ## Namespace ownership
 
-`namespace.create` defaults to `false`; use Helm's `--create-namespace` for a normal installation. If a platform release renders the Namespace through this chart, set `namespace.create=true`, run the release from an existing Helm release namespace, and do not also pass `--create-namespace` for `flareway-system`. The rendered Namespace has `helm.sh/resource-policy: keep`.
+`namespace.create` defaults to `false`; use Helm's `--create-namespace` for a normal installation. If a platform release renders the Namespace through this chart, set `namespace.create=true`, run the release from an existing Helm release namespace, and do not also pass `--create-namespace` for the target operator namespace. The rendered Namespace has `helm.sh/resource-policy: keep`.
 
 ## Uninstall
 
-Delete the managed application resources first and wait for their finalizers to finish teardown, then run `helm uninstall flareway --namespace flareway-system`. Helm keeps the Flareway CRDs and the `flareway-system` namespace, and uninstalling the chart never contacts Cloudflare or deletes remote objects; [Ownership and adoption](../concepts/ownership-and-adoption.md) explains the teardown order.
+Delete the managed application resources first and wait for their finalizers to finish teardown, then run `helm uninstall flareway --namespace flareway-system` (or your release namespace). Helm keeps the Flareway CRDs and the operator namespace, and uninstalling the chart never contacts Cloudflare or deletes remote objects; [Ownership and adoption](../concepts/ownership-and-adoption.md) explains the teardown order.
 
 Next: [Connect a Cloudflare account](connect-cloudflare.md).

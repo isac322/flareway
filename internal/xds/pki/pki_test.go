@@ -77,7 +77,7 @@ func TestClientLabelsHashLongGatewayKey(t *testing.T) {
 	if len(value) > 63 {
 		t.Fatalf("label value length = %d, want at most 63: %q", len(value), value)
 	}
-	if value != "gateway-conformance-infra-unresolved-gateway-with-one-7aa53e86" {
+	if value != "gateway-conformance-infra-unresolved-gateway-w-7aa53e867d6fcfe1" {
 		t.Fatalf("label value = %q, want deterministic truncated hash", value)
 	}
 	if a, b := NamespacedLabelValue("a-b", "c"), NamespacedLabelValue("a", "b-c"); a == b {
@@ -85,6 +85,62 @@ func TestClientLabelsHashLongGatewayKey(t *testing.T) {
 	}
 	if a, b := NamespacedLabelValue("a--b", "c"), NamespacedLabelValue("a", "b--c"); a == b {
 		t.Fatalf("colliding label values for a--b/c and a/b--c: %q", a)
+	}
+}
+
+func TestNamespacedLabelValue64BitHash(t *testing.T) {
+	first := NamespacedLabelValue("tenant", strings.Repeat("a", 60))
+	second := NamespacedLabelValue("tenant", strings.Repeat("b", 60))
+	if first == second {
+		t.Fatalf("expected distinct labels for distinct long names, got %q", first)
+	}
+	for _, value := range []string{first, second} {
+		if len(value) > 63 {
+			t.Fatalf("label length = %d, want <= 63: %q", len(value), value)
+		}
+		idx := strings.LastIndex(value, "-")
+		if idx < 0 || len(value[idx+1:]) < 16 {
+			t.Fatalf("label %q hash suffix has %d hex chars, want >= 16 (64-bit)", value, len(value)-idx-1)
+		}
+	}
+}
+
+func TestServerTLSConfigInNamespaceMatchesCustomServiceDNS(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const customNS = "custom-xds-op"
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: customNS}},
+	).Build()
+	caSecret, err := EnsureCAInNamespace(context.Background(), kube, customNS)
+	if err != nil {
+		t.Fatalf("EnsureCAInNamespace: %v", err)
+	}
+	tlsCfg, err := ServerTLSConfigInNamespace(caSecret, customNS)
+	if err != nil {
+		t.Fatalf("ServerTLSConfigInNamespace: %v", err)
+	}
+	if len(tlsCfg.Certificates) == 0 || len(tlsCfg.Certificates[0].Certificate) == 0 {
+		t.Fatal("missing xDS server certificate")
+	}
+	leaf, err := x509.ParseCertificate(tlsCfg.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	for _, host := range []string{
+		"flareway-xds",
+		"flareway-xds." + customNS,
+		"flareway-xds." + customNS + ".svc",
+		"flareway-xds." + customNS + ".svc.cluster.local",
+	} {
+		if err := leaf.VerifyHostname(host); err != nil {
+			t.Fatalf("VerifyHostname(%q) failed: %v (DNSNames=%v)", host, err, leaf.DNSNames)
+		}
+	}
+	if err := leaf.VerifyHostname("flareway-xds.flareway-system.svc.cluster.local"); err == nil {
+		t.Fatalf("custom namespace cert unexpectedly matched flareway-system DNS name: %v", leaf.DNSNames)
 	}
 }
 

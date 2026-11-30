@@ -54,11 +54,16 @@ const (
 	certificateClockSkew      = 5 * time.Minute
 )
 
-var serverDNSNames = []string{
-	"flareway-xds",
-	"flareway-xds.flareway-system",
-	"flareway-xds.flareway-system.svc",
-	"flareway-xds.flareway-system.svc.cluster.local",
+func serverDNSNamesForNamespace(operatorNamespace string) []string {
+	if operatorNamespace == "" {
+		operatorNamespace = SystemNamespace
+	}
+	return []string{
+		"flareway-xds",
+		"flareway-xds." + operatorNamespace,
+		"flareway-xds." + operatorNamespace + ".svc",
+		"flareway-xds." + operatorNamespace + ".svc.cluster.local",
+	}
 }
 
 // EnsureCA returns the xDS CA Secret in SystemNamespace, creating it when absent.
@@ -258,12 +263,19 @@ func NeedsRotation(cert *x509.Certificate, now time.Time) bool {
 // ServerTLSConfig creates an ephemeral server certificate signed by the xDS
 // CA and returns a TLS configuration that requires a verified client
 // certificate. The certificate covers every Kubernetes service DNS form used
-// by Envoy.
+// by Envoy in SystemNamespace.
 func ServerTLSConfig(caSecret *corev1.Secret) (*tls.Config, error) {
+	return ServerTLSConfigInNamespace(caSecret, SystemNamespace)
+}
+
+// ServerTLSConfigInNamespace creates an ephemeral server certificate signed by
+// the xDS CA covering every Kubernetes service DNS form in operatorNamespace.
+func ServerTLSConfigInNamespace(caSecret *corev1.Secret, operatorNamespace string) (*tls.Config, error) {
 	caCert, caKey, err := parseCA(caSecret)
 	if err != nil {
 		return nil, err
 	}
+	dnsNames := serverDNSNamesForNamespace(operatorNamespace)
 	now := time.Now()
 	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -275,12 +287,12 @@ func ServerTLSConfig(caSecret *corev1.Secret) (*tls.Config, error) {
 	}
 	template := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: serverDNSNames[len(serverDNSNames)-1]},
+		Subject:      pkix.Name{CommonName: dnsNames[len(dnsNames)-1]},
 		NotBefore:    now.Add(-certificateClockSkew),
 		NotAfter:     minTime(now.Add(clientCertificateLifetime), caCert.NotAfter),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     append([]string(nil), serverDNSNames...),
+		DNSNames:     dnsNames,
 	}
 	certDER, err := x509.CreateCertificate(rand.Reader, template, caCert, &serverKey.PublicKey, caKey)
 	if err != nil {
@@ -461,7 +473,7 @@ func NamespacedLabelValue(namespace, name string) string {
 		return legacy
 	}
 	digest := sha256.Sum256([]byte(namespace + "\x00" + name))
-	hash := hex.EncodeToString(digest[:4])
+	hash := hex.EncodeToString(digest[:8])
 	keep := 63 - len(hash) - 1
 	base := sanitizeDNSLabel(namespace + "-" + name)
 	if len(base) > keep {

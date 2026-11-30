@@ -609,7 +609,7 @@ func normalizePrivateName(value string) string {
 func privateHostnameRouteName(namespace, tunnel, listener string) string {
 	base := sanitizePrivateName(namespace + "-" + tunnel + "-" + listener)
 	sum := sha256.Sum256([]byte(namespace + "\x00" + tunnel + "\x00" + listener))
-	suffix := fmt.Sprintf("-%x", sum[:6])
+	suffix := fmt.Sprintf("-%x", sum[:8])
 	maxBase := 63 - len(suffix)
 	if len(base) > maxBase {
 		base = strings.TrimRight(base[:maxBase], "-")

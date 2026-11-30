@@ -486,6 +486,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.preserveExistingDeploymentSelector(ctx, &gateway, compiled, resources); err != nil {
+		return ctrl.Result{}, err
+	}
 	if tunnel != nil && shouldScaleDownTunnel(tunnel) {
 		scaleDesiredDeploymentToZero(resources)
 	}
@@ -1390,6 +1393,78 @@ func (r *GatewayReconciler) desiredResources(gateway *ir.Gateway, cfg *v1alpha1.
 		resources = append(resources, privateDNS)
 	}
 	return resources, nil
+}
+
+// preserveExistingDeploymentSelector retains the immutable spec.selector
+// gateway label on an existing Gateway-owned Deployment across label-format
+// upgrades and updates matching selectors on sibling dataplane resources.
+func (r *GatewayReconciler) preserveExistingDeploymentSelector(
+	ctx context.Context,
+	gateway *gatewayv1.Gateway,
+	compiled *ir.Gateway,
+	resources []client.Object,
+) error {
+	if gateway == nil || gateway.UID == "" || compiled == nil {
+		return nil
+	}
+	var existing appsv1.Deployment
+	err := r.Get(ctx, types.NamespacedName{Namespace: compiled.Key.Namespace, Name: dataplane.ResourceName(compiled)}, &existing)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get existing dataplane Deployment: %w", err)
+	}
+	expectedOwner := metav1.NewControllerRef(gateway, schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway"))
+	if !sameControllerIdentity(metav1.GetControllerOf(&existing), expectedOwner) || existing.Spec.Selector == nil {
+		return nil
+	}
+	preserved := existing.Spec.Selector.MatchLabels[dataplane.GatewayLabelKey]
+	defaultLabel := dataplane.GatewayLabelValueForKey(compiled.Key.Namespace, compiled.Key.Name)
+	if preserved == "" || preserved == defaultLabel {
+		return nil
+	}
+	overrideGatewaySelectorLabel(resources, defaultLabel, preserved)
+	return nil
+}
+
+func overrideGatewaySelectorLabel(resources []client.Object, defaultLabel, preserved string) {
+	replaceLabel := func(labels map[string]string) {
+		if labels != nil && labels[dataplane.GatewayLabelKey] == defaultLabel {
+			labels[dataplane.GatewayLabelKey] = preserved
+		}
+	}
+	for _, object := range resources {
+		replaceLabel(object.GetLabels())
+		switch res := object.(type) {
+		case *appsv1.Deployment:
+			if res.Spec.Selector != nil {
+				replaceLabel(res.Spec.Selector.MatchLabels)
+			}
+			replaceLabel(res.Spec.Template.Labels)
+			if res.Spec.Template.Spec.Affinity != nil && res.Spec.Template.Spec.Affinity.PodAntiAffinity != nil {
+				anti := res.Spec.Template.Spec.Affinity.PodAntiAffinity
+				for i := range anti.PreferredDuringSchedulingIgnoredDuringExecution {
+					if sel := anti.PreferredDuringSchedulingIgnoredDuringExecution[i].PodAffinityTerm.LabelSelector; sel != nil {
+						replaceLabel(sel.MatchLabels)
+					}
+				}
+				for i := range anti.RequiredDuringSchedulingIgnoredDuringExecution {
+					if sel := anti.RequiredDuringSchedulingIgnoredDuringExecution[i].LabelSelector; sel != nil {
+						replaceLabel(sel.MatchLabels)
+					}
+				}
+			}
+		case *corev1.Service:
+			replaceLabel(res.Spec.Selector)
+		case *policyv1.PodDisruptionBudget:
+			if res.Spec.Selector != nil {
+				replaceLabel(res.Spec.Selector.MatchLabels)
+			}
+		case *networkingv1.NetworkPolicy:
+			replaceLabel(res.Spec.PodSelector.MatchLabels)
+		}
+	}
 }
 
 func bootstrapConfigHash(configMap *corev1.ConfigMap) (string, error) {

@@ -2268,12 +2268,21 @@ func tunnelGatewayDataplaneDrained(ctx context.Context, reader client.Reader, tu
 		return false, fmt.Errorf("list dataplane Pods: %w", err)
 	}
 	legacyLabel := tunnel.Namespace + "--" + tunnel.Status.GatewayRef.Name
+	extraLabels := make([]string, 0, 2)
 	if len(legacyLabel) <= 63 && legacyLabel != label {
-		var legacyPods corev1.PodList
-		if err := reader.List(ctx, &legacyPods, client.InNamespace(tunnel.Namespace), client.MatchingLabels{dataplaneGatewayLabel: legacyLabel}); err != nil {
+		extraLabels = append(extraLabels, legacyLabel)
+	}
+	if deploymentRelevant && deployment.Spec.Selector != nil {
+		if existingLabel := deployment.Spec.Selector.MatchLabels[dataplaneGatewayLabel]; existingLabel != "" && existingLabel != label && existingLabel != legacyLabel {
+			extraLabels = append(extraLabels, existingLabel)
+		}
+	}
+	for _, extraLabel := range extraLabels {
+		var extraPods corev1.PodList
+		if err := reader.List(ctx, &extraPods, client.InNamespace(tunnel.Namespace), client.MatchingLabels{dataplaneGatewayLabel: extraLabel}); err != nil {
 			return false, fmt.Errorf("list legacy dataplane Pods: %w", err)
 		}
-		pods.Items = append(pods.Items, legacyPods.Items...)
+		pods.Items = append(pods.Items, extraPods.Items...)
 	}
 	tokenSecretName := ""
 	if tunnel.Status.ConnectorTokenSecretRef != nil {

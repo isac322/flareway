@@ -52,6 +52,7 @@ spec:
             - --health-probe-bind-address=:8081
             - --webhook-port=-1
             - --xds-bind-address=:{{ .Values.xds.service.port }}
+            - --operator-namespace={{ include "flareway.namespace" . }}
             {{- include "flareway.controllerArgs" . | nindent 12 }}
             {{- include "flareway.reconcileArgs" . | nindent 12 }}
             {{- if .Values.metrics.enabled }}
