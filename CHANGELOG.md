@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## v0.6.0 - 2026-11-30
+
+### Changed
+
+- Default Helm `namespace.name` to `""` so templates use `.Release.Namespace`, wire `--operator-namespace` consistently across controller components, and expand `gateway.networking.k8s.io` RBAC (`gateways` `patch`/`update` and `gateways/finalizers`) for `Gateway` finalizer management (#209).
+- Add controller-owned `AccessApplication.status.revocation` (`latchDigest`, `observedGeneration`, `acknowledged`, `tokensRevoked`, `released`) and `CloudflareTunnel.status.audRevocations[].{baselineVersion,privateOnly}` fields to gate AUD revocation latch release and tombstone cleanup (#197, #208).
+- Enforce whole-host Access coverage by a single `AccessApplication` (without `pathScope` or partial-route splits, covering the hostname and all its routes) per Private HTTPS listener and hostname, and reject pod-internal reserved ports (`53`, `2000`, `18000`, `19000`, `19001`) on Private listeners with `PortUnavailable` (#206).
+- Raise `.github/workflows/release.yaml` `quality` job `timeout-minutes` from `20` to `45` so `make lint test test-envoy` completes within CI limits (#211).
+
+### Fixed
+
+- Prevent Access revocation latch deadlocks, release completed revocation tombstones cleanly, and isolate tombstones per `AccessApplication` UID across `Gateway` SSA AUD revocation and target-loss latches (#197, #208).
+- Isolate wildcard Access ports, preserve per-listener CoreDNS answers and precedence on overlapping loopback/wildcard listeners, sort `cloudflared` ingress rules by path specificity, and enforce `403` `AccessDenied` direct responses in Envoy ahead of redirects and forwarding (#206).
+- Unify tunnel freshness invalidation and clean up stale state during `Direct`/`Gateway` mode transitions (#207).
+- Isolate per-kind drift-sweep fan-out, enforce freshness-gate convergence, and allow External-DNS tunnels to pass the freshness gate once `DNSReady=True` is current and `status.dnsRecords` is empty (#204).
+- Verify `403` on a removed tunnel before pruning it from `private-tunnels-<uid>` ledgers on multi-tunnel or Worker-shared `AccessApplication`s, fix `DeviceSettings` watches, and expand namespaced Kubernetes label hash suffixes from 32-bit to 64-bit (`NamespacedLabelValue`) (#209).
+- Allow ownership-verified (`status.ownershipVerified: true`) resource deletion and Access token revocation after namespace grant revocation, clear `Gateway` platform `HostnameRoute` dependencies via the `flareway.bhyoo.com/gateway` finalizer, and wait on terminating route objects before removing parent tunnel/network references (#209, #210).
+
 ## v0.5.0 - 2026-11-26
 
 ### Changed
