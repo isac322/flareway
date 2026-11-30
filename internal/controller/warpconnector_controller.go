@@ -149,6 +149,8 @@ func (r *WARPConnectorReconciler) Reconcile(ctx context.Context, request ctrl.Re
 			return ctrl.Result{}, err
 		}
 		object.Status.TunnelID = remote.ID
+		object.Status.AccountID = remote.AccountTag
+		object.Status.Name = remote.Name
 		object.Status.OwnershipVerified = true
 	}
 
@@ -449,6 +451,8 @@ func warpConnectorConfigurationHAEnabled(mode flarecloudflare.WARPConnectorHAMod
 func (r *WARPConnectorReconciler) checkpointIdentity(ctx context.Context, object *flarewayv1alpha1.WARPConnector, remote flarecloudflare.WARPConnector) error {
 	base := client.MergeFrom(object.DeepCopy())
 	object.Status.TunnelID = remote.ID
+	object.Status.AccountID = remote.AccountTag
+	object.Status.Name = remote.Name
 	object.Status.OwnershipVerified = true
 	object.Status.CreateAttemptName = ""
 	object.Status.CreateAttemptGeneration = 0
@@ -706,19 +710,38 @@ func (r *WARPConnectorReconciler) reconcileDelete(ctx context.Context, object *f
 			}
 			return ctrl.Result{}, err
 		}
-		if object.Status.AccountID != "" && object.Status.AccountID != account.Spec.AccountID {
-			err := privateInvalid("Conflict", "refusing to delete WARP Connector %q belonging to account %q instead of %q", object.Status.TunnelID, object.Status.AccountID, account.Spec.AccountID)
+		if object.Status.AccountID == "" || object.Status.AccountID != account.Spec.AccountID {
+			err := privateInvalid("Conflict", "refusing to delete WARP Connector %q without matching account provenance (status=%q, account=%q)", object.Status.TunnelID, object.Status.AccountID, account.Spec.AccountID)
 			if patchErr := r.patchCleanupBlocked(ctx, object, "Conflict", err.Error()); patchErr != nil {
 				return ctrl.Result{}, errors.Join(err, patchErr)
 			}
 			return ctrl.Result{}, err
 		}
-		if _, err := api.DeleteWARPConnector(ctx, object.Status.TunnelID); err != nil && !flarecloudflare.IsNotFound(err) {
-			patchErr := r.patchCleanupBlocked(ctx, object, "DeleteFailed", fmt.Sprintf("remote WARP Connector deletion failed: %v", err))
+		remote, getErr := api.GetWARPConnector(ctx, object.Status.TunnelID)
+		switch {
+		case flarecloudflare.IsNotFound(getErr):
+			// Already deleted remotely; allow local finalizer removal.
+		case getErr != nil:
+			patchErr := r.patchCleanupBlocked(ctx, object, "DeleteFailed", fmt.Sprintf("read remote WARP Connector before deletion: %v", getErr))
 			if patchErr != nil {
-				return ctrl.Result{}, errors.Join(err, patchErr)
+				return ctrl.Result{}, errors.Join(getErr, patchErr)
 			}
-			return ctrl.Result{}, err
+			return ctrl.Result{}, getErr
+		default:
+			if conflict := validateWARPConnectorDeletion(object, account.Spec.AccountID, remote); conflict != "" {
+				conflictErr := privateInvalid("Conflict", "%s", conflict)
+				if patchErr := r.patchCleanupBlocked(ctx, object, "Conflict", conflictErr.Error()); patchErr != nil {
+					return ctrl.Result{}, errors.Join(conflictErr, patchErr)
+				}
+				return ctrl.Result{}, conflictErr
+			}
+			if _, err := api.DeleteWARPConnector(ctx, object.Status.TunnelID); err != nil && !flarecloudflare.IsNotFound(err) {
+				patchErr := r.patchCleanupBlocked(ctx, object, "DeleteFailed", fmt.Sprintf("remote WARP Connector deletion failed: %v", err))
+				if patchErr != nil {
+					return ctrl.Result{}, errors.Join(err, patchErr)
+				}
+				return ctrl.Result{}, err
+			}
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
@@ -727,6 +750,40 @@ func (r *WARPConnectorReconciler) reconcileDelete(ctx context.Context, object *f
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+func validateWARPConnectorDeletion(object *flarewayv1alpha1.WARPConnector, accountID string, remote flarecloudflare.WARPConnector) string {
+	if remote.Deleted() {
+		return fmt.Sprintf("refusing to delete remote WARP Connector %q because it is already soft-deleted", object.Status.TunnelID)
+	}
+	if remote.ID != object.Status.TunnelID {
+		return fmt.Sprintf("refusing to delete remote WARP Connector %q whose ID %q does not match status", object.Status.TunnelID, remote.ID)
+	}
+	if remote.TunnelType != flarecloudflare.TunnelTypeWARPConnector {
+		return fmt.Sprintf("refusing to delete remote tunnel %q with type %q instead of WARPConnector", object.Status.TunnelID, remote.TunnelType)
+	}
+	if remote.AccountTag != accountID {
+		return fmt.Sprintf("refusing to delete remote WARP Connector %q belonging to account %q instead of %q", object.Status.TunnelID, remote.AccountTag, accountID)
+	}
+	switch {
+	case strings.TrimSpace(object.Spec.Adoption.Expect.Name) != "":
+		expected := strings.TrimSpace(object.Spec.Adoption.Expect.Name)
+		if remote.Name != expected {
+			return fmt.Sprintf("refusing to delete remote WARP Connector %q with name %q instead of expected %q", object.Status.TunnelID, remote.Name, expected)
+		}
+	case object.Status.Name != "":
+		if remote.Name != object.Status.Name {
+			return fmt.Sprintf("refusing to delete remote WARP Connector %q with name %q instead of recorded %q", object.Status.TunnelID, remote.Name, object.Status.Name)
+		}
+	case normalizedWARPConnectorName(object.Spec.Name) != "":
+		desired := normalizedWARPConnectorName(object.Spec.Name)
+		if remote.Name != desired {
+			return fmt.Sprintf("refusing to delete remote WARP Connector %q with name %q instead of %q", object.Status.TunnelID, remote.Name, desired)
+		}
+	default:
+		return fmt.Sprintf("refusing to delete remote WARP Connector %q without expected name proof", object.Status.TunnelID)
+	}
+	return ""
 }
 func (r *WARPConnectorReconciler) routeReferences(ctx context.Context, object *flarewayv1alpha1.WARPConnector) ([]string, error) {
 	references := make([]string, 0)

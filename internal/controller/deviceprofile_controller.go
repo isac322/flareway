@@ -1150,14 +1150,49 @@ func (r *DeviceProfileReconciler) reconcileDelete(ctx context.Context, object *v
 			return err
 		}
 		if len(conflicts) == 0 {
-			if err := api.DeleteCustomDeviceProfile(ctx, object.Status.ProfileID); err != nil && !flarecloudflare.IsNotFound(err) {
-				return fmt.Errorf("delete custom device profile %q: %w", object.Status.ProfileID, err)
+			remote, getErr := api.GetCustomDeviceProfile(ctx, object.Status.ProfileID)
+			switch {
+			case flarecloudflare.IsNotFound(getErr):
+				// Already deleted remotely; allow local finalizer removal.
+			case getErr != nil:
+				return fmt.Errorf("read custom device profile %q for deletion: %w", object.Status.ProfileID, getErr)
+			default:
+				if err := validateCustomDeviceProfileDeletion(object, remote); err != nil {
+					return err
+				}
+				if err := api.DeleteCustomDeviceProfile(ctx, object.Status.ProfileID); err != nil && !flarecloudflare.IsNotFound(err) {
+					return fmt.Errorf("delete custom device profile %q: %w", object.Status.ProfileID, err)
+				}
 			}
 		}
 	}
 	before := object.DeepCopy()
 	controllerutil.RemoveFinalizer(object, v1alpha1.DeviceProfileFinalizer)
 	return r.Patch(ctx, object, client.MergeFrom(before))
+}
+
+func validateCustomDeviceProfileDeletion(object *v1alpha1.DeviceProfile, remote flarecloudflare.DeviceProfile) error {
+	if remote.Default || remote.PolicyID != object.Status.ProfileID {
+		return deviceProfileInvalid("Conflict", "refusing to delete device profile %q whose remote identity (%q, default=%t) does not match", object.Status.ProfileID, remote.PolicyID, remote.Default)
+	}
+	if object.Spec.ExternalRef != nil && object.Spec.ExternalRef.ProfileID != "" && object.Spec.ExternalRef.ProfileID != object.Status.ProfileID {
+		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q because externalRef.profileId %q differs", object.Status.ProfileID, object.Spec.ExternalRef.ProfileID)
+	}
+	expected := strings.TrimSpace(object.Spec.Adoption.Expect.Name)
+	fieldName := ""
+	if object.Spec.Profile.Fields != nil && object.Spec.Profile.Fields.Name != nil {
+		fieldName = strings.TrimSpace(*object.Spec.Profile.Fields.Name)
+	}
+	if expected == "" && fieldName == "" {
+		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q without an expected profile name", object.Status.ProfileID)
+	}
+	if expected != "" && remote.Name != expected {
+		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q with remote name %q instead of expected %q", object.Status.ProfileID, remote.Name, expected)
+	}
+	if fieldName != "" && remote.Name != fieldName {
+		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q with remote name %q instead of %q", object.Status.ProfileID, remote.Name, fieldName)
+	}
+	return nil
 }
 
 type deviceProfileProblem struct {

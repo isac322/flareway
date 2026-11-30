@@ -740,11 +740,14 @@ func TestWARPConnectorDeletionFailurePatchesCleanupBlocked(t *testing.T) {
 	ctx := context.Background()
 	clock := time.Date(2026, time.September, 14, 12, 0, 0, 0, time.UTC)
 	remote := newFakeWARPConnectorCloudflare()
+	remote.connector = flarecloudflare.WARPConnector{ID: "warp-id", AccountTag: "account-id", Name: "site-warp", TunnelType: flarecloudflare.TunnelTypeWARPConnector}
 	remote.deleteErr = errors.New("remote delete unavailable")
 	kube, reconciler, object := newWARPConnectorTestReconciler(t, remote, clock)
 	object.Spec.DeletionPolicy = flarewayv1alpha1.DeletionPolicyDelete
 	object.Finalizers = []string{flarewayv1alpha1.WARPConnectorFinalizer}
 	object.Status.TunnelID = "warp-id"
+	object.Status.AccountID = "account-id"
+	object.Status.Name = "site-warp"
 	object.Status.OwnershipVerified = true
 	object.Status.Conditions = []metav1.Condition{{
 		Type: flarewayv1alpha1.WARPConnectorConditionReady, Status: metav1.ConditionTrue, Reason: "Ready",

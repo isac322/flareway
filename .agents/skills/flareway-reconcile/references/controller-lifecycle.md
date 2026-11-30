@@ -165,8 +165,11 @@ and fail-closed:
    `OperatorNamespace`.
 6. Refuse while `NetworkRoute`/`HostnameRoute` (active or terminating) still
    reference the tunnel — `CleanupBlocked`/`DependenciesRemain`. (`VirtualNetwork`
-   and `WARPConnector` enforce the matching `CleanupBlocked`/`Referenced` wait
-   for any active or terminating referencing route.)
+   waits with `CleanupBlocked`/`Referenced` while any active or terminating
+   `NetworkRoute` references it via `spec.virtualNetworkRef` or
+   `spec.ipLookup.virtualNetworkRef`; `WARPConnector` waits with
+   `CleanupBlocked`/`Referenced` while any active or terminating
+   `NetworkRoute` or `HostnameRoute` references it.)
 7. `deletionPolicy: Orphan`, `ObserveOnly`, or unverified ownership → record
    `orphanedTunnelId`, keep the remote tunnel.
 8. Otherwise evict connections, poll until the edge reports zero

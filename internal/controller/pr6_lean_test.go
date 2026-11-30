@@ -19,11 +19,14 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -910,6 +913,7 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 				Status: v1alpha1.WARPConnectorStatus{
 					TunnelID:          "warp-1",
 					AccountID:         "0123456789abcdef0123456789abcdef",
+					Name:              "tenant-warp",
 					OwnershipVerified: true,
 				},
 			}
@@ -962,28 +966,169 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 				t.Fatalf("expected zero Cloudflare calls, got clientCalls=%d deletes=%d", clientCalls, remote.deletes)
 			}
 		})
+
+		t.Run("OwnershipVerified=True missing Status.AccountID fails closed with zero deletes", func(t *testing.T) {
+			remote := newFakeWARPConnectorCloudflare()
+			remote.connector = flarecloudflare.WARPConnector{
+				ID: "warp-1", Name: "tenant-warp", AccountTag: "0123456789abcdef0123456789abcdef",
+				TunnelType: flarecloudflare.TunnelTypeWARPConnector,
+			}
+			warp := &v1alpha1.WARPConnector{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "warp", Namespace: "tenant", Generation: 1,
+					DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.WARPConnectorFinalizer},
+				},
+				Spec: v1alpha1.WARPConnectorSpec{
+					AccountRef:     corev1.LocalObjectReference{Name: "account"},
+					Name:           "tenant-warp",
+					DeletionPolicy: v1alpha1.DeletionPolicyDelete,
+				},
+				Status: v1alpha1.WARPConnectorStatus{
+					TunnelID:          "warp-1",
+					Name:              "tenant-warp",
+					OwnershipVerified: true,
+				},
+			}
+			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), warp)
+			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.WARPConnector{}).WithObjects(objs...).Build()
+			reconciler := &WARPConnectorReconciler{
+				Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+				NewCloudflareClient: func(string, string) (flarecloudflare.WARPConnectorAPI, error) { return remote, nil },
+			}
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warp)}); err == nil {
+				t.Fatal("expected missing Status.AccountID to fail closed")
+			}
+			if remote.deletes != 0 {
+				t.Fatalf("expected 0 deletes, got %d", remote.deletes)
+			}
+			var stored v1alpha1.WARPConnector
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(warp), &stored); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(stored.Finalizers, v1alpha1.WARPConnectorFinalizer) {
+				t.Fatal("expected finalizer retained when Status.AccountID is missing")
+			}
+		})
+
+		t.Run("OwnershipVerified=True mismatched remote GetWARPConnector fails closed with zero deletes", func(t *testing.T) {
+			for _, tc := range []struct {
+				name   string
+				remote flarecloudflare.WARPConnector
+			}{
+				{
+					name: "mismatched remote name",
+					remote: flarecloudflare.WARPConnector{
+						ID: "warp-1", Name: "foreign-warp", AccountTag: "0123456789abcdef0123456789abcdef",
+						TunnelType: flarecloudflare.TunnelTypeWARPConnector,
+					},
+				},
+				{
+					name: "mismatched account tag",
+					remote: flarecloudflare.WARPConnector{
+						ID: "warp-1", Name: "tenant-warp", AccountTag: "ffffffffffffffffffffffffffffffff",
+						TunnelType: flarecloudflare.TunnelTypeWARPConnector,
+					},
+				},
+				{
+					name: "wrong tunnel type",
+					remote: flarecloudflare.WARPConnector{
+						ID: "warp-1", Name: "tenant-warp", AccountTag: "0123456789abcdef0123456789abcdef",
+						TunnelType: flarecloudflare.TunnelTypeCloudflared,
+					},
+				},
+				{
+					name: "soft-deleted remote",
+					remote: flarecloudflare.WARPConnector{
+						ID: "warp-1", Name: "tenant-warp", AccountTag: "0123456789abcdef0123456789abcdef",
+						TunnelType: flarecloudflare.TunnelTypeWARPConnector, DeletedAt: new(now),
+					},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					remote := newFakeWARPConnectorCloudflare()
+					remote.connector = tc.remote
+					warp := &v1alpha1.WARPConnector{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "warp", Namespace: "tenant", Generation: 1,
+							DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.WARPConnectorFinalizer},
+						},
+						Spec: v1alpha1.WARPConnectorSpec{
+							AccountRef:     corev1.LocalObjectReference{Name: "account"},
+							Name:           "tenant-warp",
+							DeletionPolicy: v1alpha1.DeletionPolicyDelete,
+						},
+						Status: v1alpha1.WARPConnectorStatus{
+							TunnelID:          "warp-1",
+							AccountID:         "0123456789abcdef0123456789abcdef",
+							Name:              "tenant-warp",
+							OwnershipVerified: true,
+						},
+					}
+					objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), warp)
+					kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.WARPConnector{}).WithObjects(objs...).Build()
+					reconciler := &WARPConnectorReconciler{
+						Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+						NewCloudflareClient: func(string, string) (flarecloudflare.WARPConnectorAPI, error) { return remote, nil },
+					}
+					if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warp)}); err == nil {
+						t.Fatal("expected mismatched remote WARPConnector to fail closed")
+					}
+					if remote.deletes != 0 {
+						t.Fatalf("expected 0 deletes, got %d", remote.deletes)
+					}
+					var stored v1alpha1.WARPConnector
+					if err := kube.Get(ctx, client.ObjectKeyFromObject(warp), &stored); err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Contains(stored.Finalizers, v1alpha1.WARPConnectorFinalizer) {
+						t.Fatal("expected finalizer retained on remote mismatch")
+					}
+				})
+			}
+		})
+
+		t.Run("OwnershipVerified=True already deleted remotely removes finalizer cleanly", func(t *testing.T) {
+			remote := newFakeWARPConnectorCloudflare()
+			warp := &v1alpha1.WARPConnector{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "warp", Namespace: "tenant", Generation: 1,
+					DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.WARPConnectorFinalizer},
+				},
+				Spec: v1alpha1.WARPConnectorSpec{
+					AccountRef:     corev1.LocalObjectReference{Name: "account"},
+					Name:           "tenant-warp",
+					DeletionPolicy: v1alpha1.DeletionPolicyDelete,
+				},
+				Status: v1alpha1.WARPConnectorStatus{
+					TunnelID:          "warp-missing",
+					AccountID:         "0123456789abcdef0123456789abcdef",
+					Name:              "tenant-warp",
+					OwnershipVerified: true,
+				},
+			}
+			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), warp)
+			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.WARPConnector{}).WithObjects(objs...).Build()
+			reconciler := &WARPConnectorReconciler{
+				Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+				NewCloudflareClient: func(string, string) (flarecloudflare.WARPConnectorAPI, error) {
+					return &pr6NotFoundWARPConnectorAPI{fakeWARPConnectorCloudflare: remote}, nil
+				},
+			}
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warp)}); err != nil {
+				t.Fatalf("expected 404 WARPConnector delete to remove finalizer cleanly, got: %v", err)
+			}
+			if remote.deletes != 0 {
+				t.Fatalf("expected 0 DeleteWARPConnector calls on 404, got %d", remote.deletes)
+			}
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(warp), new(v1alpha1.WARPConnector)); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected WARPConnector removed on 404, got err=%v", err)
+			}
+		})
 	})
 
 	t.Run("6_DeviceProfile", func(t *testing.T) {
-		t.Run("verified custom DeviceProfile cleans up after grant revocation", func(t *testing.T) {
-			api := newFakeDeviceProfileCloudflare()
-			api.custom["dp-1"] = flarecloudflare.DeviceProfile{PolicyID: "dp-1", Name: "custom-profile"}
-			profile := &v1alpha1.DeviceProfile{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "profile", Namespace: "tenant", Generation: 1,
-					DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.DeviceProfileFinalizer},
-				},
-				Spec: v1alpha1.DeviceProfileSpec{
-					AccountRef:       corev1.LocalObjectReference{Name: "account"},
-					Profile:          v1alpha1.DeviceProfileTarget{Kind: v1alpha1.DeviceProfileKindCustom},
-					SplitTunnel:      v1alpha1.DeviceProfileSplitTunnel{Mode: v1alpha1.DeviceProfileSplitTunnelModeInclude},
-					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
-					DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
-				},
-				Status: v1alpha1.DeviceProfileStatus{ProfileID: "dp-1", OwnershipVerified: true},
-			}
-			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), profile)
-			kube := accessApplicationTestClientBuilder(scheme).
+		newDeviceProfileKube := func(objs ...client.Object) client.Client {
+			return accessApplicationTestClientBuilder(scheme).
 				WithStatusSubresource(&v1alpha1.DeviceProfile{}).
 				WithIndex(&v1alpha1.DeviceProfile{}, deviceProfileAccountIndex, func(object client.Object) []string {
 					return []string{object.(*v1alpha1.DeviceProfile).Spec.AccountRef.Name}
@@ -993,6 +1138,30 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 				}).
 				WithObjects(objs...).
 				Build()
+		}
+
+		t.Run("verified custom DeviceProfile cleans up after grant revocation", func(t *testing.T) {
+			api := newFakeDeviceProfileCloudflare()
+			api.custom["dp-1"] = flarecloudflare.DeviceProfile{PolicyID: "dp-1", Name: "custom-profile"}
+			profile := &v1alpha1.DeviceProfile{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "profile", Namespace: "tenant", Generation: 1,
+					DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.DeviceProfileFinalizer},
+				},
+				Spec: v1alpha1.DeviceProfileSpec{
+					AccountRef: corev1.LocalObjectReference{Name: "account"},
+					Profile: v1alpha1.DeviceProfileTarget{
+						Kind:   v1alpha1.DeviceProfileKindCustom,
+						Fields: &v1alpha1.DeviceProfileFields{Name: new("custom-profile")},
+					},
+					SplitTunnel:      v1alpha1.DeviceProfileSplitTunnel{Mode: v1alpha1.DeviceProfileSplitTunnelModeInclude},
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+					DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+				},
+				Status: v1alpha1.DeviceProfileStatus{ProfileID: "dp-1", OwnershipVerified: true},
+			}
+			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), profile)
+			kube := newDeviceProfileKube(objs...)
 			reconciler := &DeviceProfileReconciler{Client: kube, APIReader: kube, Scheme: scheme, NewCloudflareClient: api.Client}
 			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil {
 				t.Fatalf("verified DeviceProfile delete failed after grant revocation: %v", err)
@@ -1023,7 +1192,7 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 				Status: v1alpha1.DeviceProfileStatus{ProfileID: "victim-dp", OwnershipVerified: false},
 			}
 			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), profile)
-			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.DeviceProfile{}).WithObjects(objs...).Build()
+			kube := newDeviceProfileKube(objs...)
 			clientCalls := 0
 			reconciler := &DeviceProfileReconciler{
 				Client: kube, APIReader: kube, Scheme: scheme,
@@ -1037,6 +1206,112 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			}
 			if clientCalls != 0 || len(api.calls) != 0 {
 				t.Fatalf("expected zero Cloudflare calls, got clientCalls=%d calls=%v", clientCalls, api.calls)
+			}
+		})
+
+		t.Run("OwnershipVerified=True fail-closed checks on remote DeviceProfile", func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				fields  *v1alpha1.DeviceProfileFields
+				expect  v1alpha1.AdoptionExpect
+				extRef  *v1alpha1.DeviceProfileExternalReference
+				remote  flarecloudflare.DeviceProfile
+			}{
+				{
+					name:   "wrong remote name",
+					fields: &v1alpha1.DeviceProfileFields{Name: new("expected-name")},
+					remote: flarecloudflare.DeviceProfile{PolicyID: "dp-1", Name: "foreign-name"},
+				},
+				{
+					name:   "remote default profile",
+					fields: &v1alpha1.DeviceProfileFields{Name: new("custom-profile")},
+					remote: flarecloudflare.DeviceProfile{PolicyID: "dp-1", Default: true, Name: "custom-profile"},
+				},
+				{
+					name:   "missing name proof",
+					remote: flarecloudflare.DeviceProfile{PolicyID: "dp-1", Name: "custom-profile"},
+				},
+				{
+					name:   "mismatched externalRef profileId",
+					fields: &v1alpha1.DeviceProfileFields{Name: new("custom-profile")},
+					extRef: &v1alpha1.DeviceProfileExternalReference{ProfileID: "other-dp"},
+					remote: flarecloudflare.DeviceProfile{PolicyID: "dp-1", Name: "custom-profile"},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					api := newFakeDeviceProfileCloudflare()
+					api.custom["dp-1"] = tc.remote
+					profile := &v1alpha1.DeviceProfile{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "profile", Namespace: "tenant", Generation: 1,
+							DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.DeviceProfileFinalizer},
+						},
+						Spec: v1alpha1.DeviceProfileSpec{
+							AccountRef:       corev1.LocalObjectReference{Name: "account"},
+							Profile:          v1alpha1.DeviceProfileTarget{Kind: v1alpha1.DeviceProfileKindCustom, Fields: tc.fields},
+							SplitTunnel:      v1alpha1.DeviceProfileSplitTunnel{Mode: v1alpha1.DeviceProfileSplitTunnelModeInclude},
+							ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+							Adoption:         v1alpha1.AdoptionSpec{Expect: tc.expect},
+							ExternalRef:      tc.extRef,
+							DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+						},
+						Status: v1alpha1.DeviceProfileStatus{ProfileID: "dp-1", OwnershipVerified: true},
+					}
+					objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), profile)
+					kube := newDeviceProfileKube(objs...)
+					reconciler := &DeviceProfileReconciler{Client: kube, APIReader: kube, Scheme: scheme, NewCloudflareClient: api.Client}
+					if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err == nil {
+						t.Fatal("expected invalid/mismatched DeviceProfile delete to fail closed")
+					}
+					if slices.Contains(api.calls, "DeleteCustom") {
+						t.Fatalf("expected 0 DeleteCustom calls, got calls=%v", api.calls)
+					}
+					var stored v1alpha1.DeviceProfile
+					if err := kube.Get(ctx, client.ObjectKeyFromObject(profile), &stored); err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Contains(stored.Finalizers, v1alpha1.DeviceProfileFinalizer) {
+						t.Fatal("expected finalizer retained on failed DeviceProfile verification")
+					}
+				})
+			}
+		})
+
+		t.Run("OwnershipVerified=True already deleted remotely removes finalizer cleanly", func(t *testing.T) {
+			api := newFakeDeviceProfileCloudflare()
+			profile := &v1alpha1.DeviceProfile{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "profile", Namespace: "tenant", Generation: 1,
+					DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.DeviceProfileFinalizer},
+				},
+				Spec: v1alpha1.DeviceProfileSpec{
+					AccountRef: corev1.LocalObjectReference{Name: "account"},
+					Profile: v1alpha1.DeviceProfileTarget{
+						Kind:   v1alpha1.DeviceProfileKindCustom,
+						Fields: &v1alpha1.DeviceProfileFields{Name: new("custom-profile")},
+					},
+					SplitTunnel:      v1alpha1.DeviceProfileSplitTunnel{Mode: v1alpha1.DeviceProfileSplitTunnelModeInclude},
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+					DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+				},
+				Status: v1alpha1.DeviceProfileStatus{ProfileID: "dp-missing", OwnershipVerified: true},
+			}
+			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), profile)
+			kube := newDeviceProfileKube(objs...)
+			reconciler := &DeviceProfileReconciler{
+				Client: kube, APIReader: kube, Scheme: scheme,
+				NewCloudflareClient: func(string, string) (flarecloudflare.DeviceProfileAPI, error) {
+					return &pr6NotFoundDeviceProfileAPI{fakeDeviceProfileCloudflare: api}, nil
+				},
+			}
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil {
+				t.Fatalf("expected 404 DeviceProfile delete to remove finalizer cleanly, got: %v", err)
+			}
+			if slices.Contains(api.calls, "DeleteCustom") {
+				t.Fatalf("expected 0 DeleteCustom calls on 404, got %v", api.calls)
+			}
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(profile), new(v1alpha1.DeviceProfile)); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected DeviceProfile removed on 404, got err=%v", err)
 			}
 		})
 	})
@@ -1235,4 +1510,28 @@ func TestQA4E1_VirtualNetworkAndWARPConnectorWaitForTerminatingRoutes(t *testing
 			t.Fatalf("expected WARPConnector removed, got err=%v", err)
 		}
 	})
+}
+
+func pr6CloudflareNotFound(resource, id string) error {
+	return &cloudflaresdk.Error{
+		StatusCode: http.StatusNotFound,
+		Request:    &http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/" + resource + "/" + id}},
+		Response:   &http.Response{StatusCode: http.StatusNotFound},
+	}
+}
+
+type pr6NotFoundWARPConnectorAPI struct {
+	*fakeWARPConnectorCloudflare
+}
+
+func (f *pr6NotFoundWARPConnectorAPI) GetWARPConnector(_ context.Context, id string) (flarecloudflare.WARPConnector, error) {
+	return flarecloudflare.WARPConnector{}, pr6CloudflareNotFound("warp_connector", id)
+}
+
+type pr6NotFoundDeviceProfileAPI struct {
+	*fakeDeviceProfileCloudflare
+}
+
+func (f *pr6NotFoundDeviceProfileAPI) GetCustomDeviceProfile(_ context.Context, id string) (flarecloudflare.DeviceProfile, error) {
+	return flarecloudflare.DeviceProfile{}, pr6CloudflareNotFound("devices/policy", id)
 }

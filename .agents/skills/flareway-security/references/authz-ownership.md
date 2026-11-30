@@ -46,7 +46,10 @@ Procedure:
    grant **only** when `status.ownershipVerified` is `true` and remote
    ownership markers/provenance are verified (`AccessApplication` owner/bypass
    tags or controller-owned ProxyEndpoint checkpoint Secret, private-route/VNet
-   ownership comments, account/status binding). When `ownershipVerified` is
+   ownership comments, `WARPConnector` `Status.AccountID` plus live
+   `GetWARPConnector` `AccountTag`/`TunnelType`/`Name`/non-deleted proof, and
+   `DeviceProfile` live `GetCustomDeviceProfile` `!Default`/`PolicyID`/`Name`
+   provenance). When `ownershipVerified` is
    `false` (unverified, forged, or unverified adopted), grant revocation still
    blocks remote cleanup with zero remote Cloudflare API calls — `AccessApplication`
    deletion with remote evidence (`flareway.bhyoo.com/access-remote-attempt` or
