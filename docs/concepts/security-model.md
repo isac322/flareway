@@ -60,7 +60,7 @@ The grant fields are defined in the [API reference](../reference/api.md). The Cl
 
 ## Authorize before provisioning
 
-Flareway evaluates grants before it reads a credential Secret or calls the Cloudflare API. A denied request never reaches Cloudflare. The affected object reports a `False` condition with reason `RefNotPermitted` or `UnsupportedValue`, and the condition message names the gate that failed.
+For provisioning and active configuration reconciliation, Flareway evaluates grants before it reads a credential Secret or calls the Cloudflare API. A denied request never reaches Cloudflare. The affected object reports a `False` condition with reason `RefNotPermitted` or `UnsupportedValue`, and the condition message names the gate that failed.
 
 Once a resource's ownership is verified (`status.ownershipVerified: true` together with its remote ownership marker or provenance), active `AccessApplication` token revocation and deletion cleanup for `CloudflareTunnel`, `AccessApplication`, `NetworkRoute`, `HostnameRoute`, `VirtualNetwork`, `WARPConnector`, and `DeviceProfile` remain permitted after a namespace grant is revoked. Unverified objects (`ownershipVerified: false`) make zero Cloudflare API calls on cleanup after grant revocation.
 

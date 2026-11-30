@@ -648,6 +648,12 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 	if err != nil {
 		return "", err
 	}
+	if !allowStatusFallback && application.Status.ApplicationID == "" {
+		if checkpoint == nil {
+			return "", nil
+		}
+		return "", fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lacks a verified status application ID", application.Name)
+	}
 	if checkpoint == nil {
 		if application.Status.ApplicationID == "" {
 			return "", nil
@@ -729,14 +735,20 @@ func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithF
 	application *v1alpha1.AccessApplication,
 	allowStatusFallback bool,
 ) error {
-	id, err := r.verifiedProxyEndpointApplicationID(ctx, remote, scope, application, allowStatusFallback, true)
+	id, err := r.verifiedProxyEndpointApplicationID(ctx, remote, scope, application, allowStatusFallback, allowStatusFallback)
 	if err != nil || id == "" {
 		return err
 	}
 	if err := remote.DeleteAccessApplication(ctx, scope, id); err != nil && !isRemoteNotFound(err) {
 		return fmt.Errorf("delete ProxyEndpoint Access application %s: %w", id, err)
 	}
-	return r.deleteProxyEndpointCheckpoint(ctx, application)
+	if allowStatusFallback {
+		return r.deleteProxyEndpointCheckpoint(ctx, application)
+	}
+	// When the namespace grant is revoked, retain the OwnerReference-owned
+	// checkpoint Secret across retries so finalizer recovery does not wedge;
+	// Kubernetes GC cleans it up once AccessApplication deletion finishes.
+	return nil
 }
 
 func effectiveManagementPolicy(policy v1alpha1.ManagementPolicy) v1alpha1.ManagementPolicy {

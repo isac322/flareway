@@ -94,6 +94,12 @@ func pr6RevokedAccount(now time.Time) *v1alpha1.CloudflareAccount {
 	}
 }
 
+func pr6GrantedAccount(now time.Time) *v1alpha1.CloudflareAccount {
+	account := pr6RevokedAccount(now)
+	account.Spec.Grants[0].NamespaceSelector = metav1.LabelSelector{}
+	return account
+}
+
 func pr6BaseClusterObjects() []client.Object {
 	return []client.Object{
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-uid")}},
@@ -466,6 +472,142 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			}
 			if err := kube.Get(ctx, client.ObjectKeyFromObject(app), new(v1alpha1.AccessApplication)); !apierrors.IsNotFound(err) {
 				t.Fatalf("expected ProxyEndpoint AccessApplication finalizer removed, got err=%v", err)
+			}
+		})
+
+		t.Run("verified ProxyEndpoint retains checkpoint across finalizer retry after grant revocation", func(t *testing.T) {
+			remote := newFakeAccessApplicationCloudflare()
+			remote.Put(flarecloudflare.AccessApplication{
+				ID: "proxy-1", Name: "tenant/proxy", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "proxy.example.com",
+			})
+			app := &v1alpha1.AccessApplication{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "proxy", Namespace: "tenant", UID: types.UID("proxy-retry-uid"), Generation: 1,
+					DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.AccessApplicationFinalizer},
+					Annotations: map[string]string{
+						accessApplicationRemoteAttemptAnnotation: "true",
+						accessApplicationRevocationAnnotation:    `{"claims":[]}`,
+					},
+				},
+				Spec: v1alpha1.AccessApplicationSpec{
+					AccountRef:       corev1.LocalObjectReference{Name: "account"},
+					Type:             v1alpha1.AccessApplicationTypeProxyEndpoint,
+					ProxyEndpoint:    &v1alpha1.AccessProxyEndpointApplicationSpec{},
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+					DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+				},
+				Status: v1alpha1.AccessApplicationStatus{
+					ApplicationID:     "proxy-1",
+					OwnershipVerified: true,
+					Type:              v1alpha1.AccessApplicationTypeProxyEndpoint,
+					Domain:            "proxy.example.com",
+				},
+			}
+			payload, err := json.Marshal(accessApplicationProxyCheckpoint{
+				ApplicationID: "proxy-1",
+				Type:          flarecloudflare.AccessApplicationTypeProxyEndpoint,
+				Domain:        "proxy.example.com",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			controller := true
+			checkpoint := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: proxyEndpointCheckpointName(app.UID), Namespace: app.Namespace,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: v1alpha1.GroupVersion.String(), Kind: "AccessApplication",
+						Name: app.Name, UID: app.UID, Controller: &controller,
+					}},
+				},
+				Type: corev1.SecretTypeOpaque,
+				Data: map[string][]byte{accessApplicationProxyIdentityKey: payload},
+			}
+			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), app, checkpoint)
+			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.AccessApplication{}).WithObjects(objs...).Build()
+			reconciler := &AccessApplicationReconciler{
+				Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now },
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+			}
+
+			// First pass: delete the remote app and keep the checkpoint Secret so a subsequent retry still has provenance.
+			if err := reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, remote, flarecloudflare.AccessScope{}, app, false); err != nil {
+				t.Fatalf("first ProxyEndpoint cleanup failed: %v", err)
+			}
+			if !slices.Contains(remote.Calls(), "Delete:proxy-1") {
+				t.Fatalf("expected Delete:proxy-1, got calls=%v", remote.Calls())
+			}
+			var retained corev1.Secret
+			if err := kube.Get(ctx, types.NamespacedName{Namespace: app.Namespace, Name: proxyEndpointCheckpointName(app.UID)}, &retained); err != nil {
+				t.Fatalf("expected checkpoint Secret retained across finalizer retry after grant revocation, got err=%v", err)
+			}
+
+			// Retry after remote app is already deleted (404): must still succeed and remove the finalizer.
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(app)}); err != nil {
+				t.Fatalf("ProxyEndpoint finalizer retry failed after grant revocation: %v", err)
+			}
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(app), new(v1alpha1.AccessApplication)); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected ProxyEndpoint AccessApplication deleted after retry, got err=%v", err)
+			}
+		})
+
+		t.Run("ProxyEndpoint with empty Status.ApplicationID refuses tenant Secret target selection after grant revocation", func(t *testing.T) {
+			remote := newFakeAccessApplicationCloudflare()
+			remote.Put(flarecloudflare.AccessApplication{
+				ID: "victim-proxy", Name: "other/proxy", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "victim.example.com",
+			})
+			app := &v1alpha1.AccessApplication{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "proxy", Namespace: "tenant", UID: types.UID("proxy-empty-status-uid"), Generation: 1,
+					DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.AccessApplicationFinalizer},
+					Annotations: map[string]string{
+						accessApplicationRemoteAttemptAnnotation: "true",
+						accessApplicationRevocationAnnotation:    `{"claims":[]}`,
+					},
+				},
+				Spec: v1alpha1.AccessApplicationSpec{
+					AccountRef:       corev1.LocalObjectReference{Name: "account"},
+					Type:             v1alpha1.AccessApplicationTypeProxyEndpoint,
+					ProxyEndpoint:    &v1alpha1.AccessProxyEndpointApplicationSpec{},
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+					DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+				},
+				Status: v1alpha1.AccessApplicationStatus{
+					ApplicationID:     "",
+					OwnershipVerified: true,
+				},
+			}
+			payload, err := json.Marshal(accessApplicationProxyCheckpoint{
+				ApplicationID: "victim-proxy",
+				Type:          flarecloudflare.AccessApplicationTypeProxyEndpoint,
+				Domain:        "victim.example.com",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			controller := true
+			checkpoint := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: proxyEndpointCheckpointName(app.UID), Namespace: app.Namespace,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: v1alpha1.GroupVersion.String(), Kind: "AccessApplication",
+						Name: app.Name, UID: app.UID, Controller: &controller,
+					}},
+				},
+				Type: corev1.SecretTypeOpaque,
+				Data: map[string][]byte{accessApplicationProxyIdentityKey: payload},
+			}
+			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), app, checkpoint)
+			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.AccessApplication{}).WithObjects(objs...).Build()
+			reconciler := &AccessApplicationReconciler{
+				Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now },
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+			}
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(app)}); err == nil {
+				t.Fatal("expected ProxyEndpoint with empty Status.ApplicationID to refuse tenant Secret target selection after grant revocation")
+			}
+			if slices.Contains(remote.Calls(), "Delete:victim-proxy") {
+				t.Fatalf("unexpected Delete:victim-proxy from tenant Secret alone: calls=%v", remote.Calls())
 			}
 		})
 
@@ -1037,9 +1179,9 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 					},
 				},
 				{
-					name: "soft-deleted remote",
+					name: "soft-deleted mismatched remote",
 					remote: flarecloudflare.WARPConnector{
-						ID: "warp-1", Name: "tenant-warp", AccountTag: "0123456789abcdef0123456789abcdef",
+						ID: "warp-1", Name: "foreign-warp", AccountTag: "0123456789abcdef0123456789abcdef",
 						TunnelType: flarecloudflare.TunnelTypeWARPConnector, DeletedAt: new(now),
 					},
 				},
@@ -1122,6 +1264,136 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			}
 			if err := kube.Get(ctx, client.ObjectKeyFromObject(warp), new(v1alpha1.WARPConnector)); !apierrors.IsNotFound(err) {
 				t.Fatalf("expected WARPConnector removed on 404, got err=%v", err)
+			}
+		})
+
+		t.Run("verified AdoptById renamed WARPConnector cleans up after grant revocation", func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				statusName string
+			}{
+				{name: "renamed status updated", statusName: "new-warp"},
+				{name: "interrupted pre-status rename", statusName: "old-warp"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					remote := newFakeWARPConnectorCloudflare()
+					remote.connector = flarecloudflare.WARPConnector{
+						ID: "warp-1", Name: "new-warp", AccountTag: "0123456789abcdef0123456789abcdef",
+						TunnelType: flarecloudflare.TunnelTypeWARPConnector,
+					}
+					warp := &v1alpha1.WARPConnector{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "warp", Namespace: "tenant", Generation: 1,
+							DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.WARPConnectorFinalizer},
+						},
+						Spec: v1alpha1.WARPConnectorSpec{
+							AccountRef:     corev1.LocalObjectReference{Name: "account"},
+							Name:           "new-warp",
+							ExternalRef:    &v1alpha1.WARPConnectorExternalReference{TunnelID: "warp-1"},
+							Adoption:       v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID, Expect: v1alpha1.AdoptionExpect{Name: "old-warp"}},
+							DeletionPolicy: v1alpha1.DeletionPolicyDelete,
+						},
+						Status: v1alpha1.WARPConnectorStatus{
+							TunnelID:          "warp-1",
+							AccountID:         "0123456789abcdef0123456789abcdef",
+							Name:              tc.statusName,
+							OwnershipVerified: true,
+						},
+					}
+					objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), warp)
+					kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.WARPConnector{}).WithObjects(objs...).Build()
+					reconciler := &WARPConnectorReconciler{
+						Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+						NewCloudflareClient: func(string, string) (flarecloudflare.WARPConnectorAPI, error) { return remote, nil },
+					}
+					if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warp)}); err != nil {
+						t.Fatalf("AdoptById renamed WARPConnector delete failed: %v", err)
+					}
+					if remote.deletes != 1 {
+						t.Fatalf("WARPConnector deletes = %d, want 1", remote.deletes)
+					}
+					if err := kube.Get(ctx, client.ObjectKeyFromObject(warp), new(v1alpha1.WARPConnector)); !apierrors.IsNotFound(err) {
+						t.Fatalf("expected WARPConnector deleted, got err=%v", err)
+					}
+				})
+			}
+		})
+
+		t.Run("matching soft-deleted remote retry removes finalizer without DeleteWARPConnector", func(t *testing.T) {
+			remote := newFakeWARPConnectorCloudflare()
+			remote.connector = flarecloudflare.WARPConnector{
+				ID: "warp-1", Name: "tenant-warp", AccountTag: "0123456789abcdef0123456789abcdef",
+				TunnelType: flarecloudflare.TunnelTypeWARPConnector, DeletedAt: new(now),
+			}
+			warp := &v1alpha1.WARPConnector{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "warp", Namespace: "tenant", Generation: 1,
+					DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.WARPConnectorFinalizer},
+				},
+				Spec: v1alpha1.WARPConnectorSpec{
+					AccountRef:     corev1.LocalObjectReference{Name: "account"},
+					Name:           "tenant-warp",
+					DeletionPolicy: v1alpha1.DeletionPolicyDelete,
+				},
+				Status: v1alpha1.WARPConnectorStatus{
+					TunnelID:          "warp-1",
+					AccountID:         "0123456789abcdef0123456789abcdef",
+					Name:              "tenant-warp",
+					OwnershipVerified: true,
+				},
+			}
+			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), warp)
+			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.WARPConnector{}).WithObjects(objs...).Build()
+			reconciler := &WARPConnectorReconciler{
+				Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+				NewCloudflareClient: func(string, string) (flarecloudflare.WARPConnectorAPI, error) { return remote, nil },
+			}
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warp)}); err != nil {
+				t.Fatalf("matching soft-deleted WARPConnector retry failed: %v", err)
+			}
+			if remote.deletes != 0 {
+				t.Fatalf("expected 0 DeleteWARPConnector calls on matching soft-deleted remote, got %d", remote.deletes)
+			}
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(warp), new(v1alpha1.WARPConnector)); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected WARPConnector removed on matching soft-deleted retry, got err=%v", err)
+			}
+		})
+
+		t.Run("legacy empty Status.AccountID cleans up under valid grant", func(t *testing.T) {
+			remote := newFakeWARPConnectorCloudflare()
+			remote.connector = flarecloudflare.WARPConnector{
+				ID: "warp-1", Name: "tenant-warp", AccountTag: "0123456789abcdef0123456789abcdef",
+				TunnelType: flarecloudflare.TunnelTypeWARPConnector,
+			}
+			warp := &v1alpha1.WARPConnector{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "warp", Namespace: "tenant", Generation: 1,
+					DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.WARPConnectorFinalizer},
+				},
+				Spec: v1alpha1.WARPConnectorSpec{
+					AccountRef:     corev1.LocalObjectReference{Name: "account"},
+					Name:           "tenant-warp",
+					DeletionPolicy: v1alpha1.DeletionPolicyDelete,
+				},
+				Status: v1alpha1.WARPConnectorStatus{
+					TunnelID:          "warp-1",
+					OwnershipVerified: true,
+				},
+			}
+			objs := append(pr6BaseClusterObjects(), pr6GrantedAccount(now), warp)
+			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.WARPConnector{}).WithObjects(objs...).Build()
+			reconciler := &WARPConnectorReconciler{
+				Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+				NewCloudflareClient: func(string, string) (flarecloudflare.WARPConnectorAPI, error) { return remote, nil },
+			}
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warp)}); err != nil {
+				t.Fatalf("legacy empty Status.AccountID delete under valid grant failed: %v", err)
+			}
+			if remote.deletes != 1 {
+				t.Fatalf("WARPConnector deletes = %d, want 1", remote.deletes)
+			}
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(warp), new(v1alpha1.WARPConnector)); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected legacy WARPConnector deleted, got err=%v", err)
 			}
 		})
 	})
@@ -1312,6 +1584,54 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			}
 			if err := kube.Get(ctx, client.ObjectKeyFromObject(profile), new(v1alpha1.DeviceProfile)); !apierrors.IsNotFound(err) {
 				t.Fatalf("expected DeviceProfile removed on 404, got err=%v", err)
+			}
+		})
+
+		t.Run("verified AdoptById renamed DeviceProfile cleans up under valid grant and after revocation", func(t *testing.T) {
+			for _, tc := range []struct {
+				name       string
+				remoteName string
+				account    *v1alpha1.CloudflareAccount
+			}{
+				{name: "renamed under valid grant", remoteName: "new-profile", account: pr6GrantedAccount(now)},
+				{name: "renamed after grant revocation", remoteName: "new-profile", account: pr6RevokedAccount(now)},
+				{name: "pre-rename after grant revocation", remoteName: "old-profile", account: pr6RevokedAccount(now)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					api := newFakeDeviceProfileCloudflare()
+					api.custom["dp-1"] = flarecloudflare.DeviceProfile{PolicyID: "dp-1", Name: tc.remoteName}
+					profile := &v1alpha1.DeviceProfile{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: "profile", Namespace: "tenant", Generation: 1,
+							DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.DeviceProfileFinalizer},
+						},
+						Spec: v1alpha1.DeviceProfileSpec{
+							AccountRef: corev1.LocalObjectReference{Name: "account"},
+							Profile: v1alpha1.DeviceProfileTarget{
+								Kind:   v1alpha1.DeviceProfileKindCustom,
+								Fields: &v1alpha1.DeviceProfileFields{Name: new("new-profile")},
+							},
+							SplitTunnel:      v1alpha1.DeviceProfileSplitTunnel{Mode: v1alpha1.DeviceProfileSplitTunnelModeInclude},
+							ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+							ExternalRef:      &v1alpha1.DeviceProfileExternalReference{ProfileID: "dp-1"},
+							Adoption:         v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID, Expect: v1alpha1.AdoptionExpect{Name: "old-profile"}},
+							DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+						},
+						Status: v1alpha1.DeviceProfileStatus{ProfileID: "dp-1", OwnershipVerified: true},
+					}
+					objs := append(pr6BaseClusterObjects(), tc.account, profile)
+					kube := newDeviceProfileKube(objs...)
+					reconciler := &DeviceProfileReconciler{Client: kube, APIReader: kube, Scheme: scheme, NewCloudflareClient: api.Client}
+					if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil {
+						t.Fatalf("AdoptById renamed DeviceProfile delete failed: %v", err)
+					}
+					if !slices.Contains(api.calls, "DeleteCustom") {
+						t.Fatalf("expected DeleteCustom call, got calls=%v", api.calls)
+					}
+					if err := kube.Get(ctx, client.ObjectKeyFromObject(profile), new(v1alpha1.DeviceProfile)); !apierrors.IsNotFound(err) {
+						t.Fatalf("expected DeviceProfile deleted, got err=%v", err)
+					}
+				})
 			}
 		})
 	})

@@ -1186,11 +1186,15 @@ func validateCustomDeviceProfileDeletion(object *v1alpha1.DeviceProfile, remote 
 	if expected == "" && fieldName == "" {
 		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q without an expected profile name", object.Status.ProfileID)
 	}
-	if expected != "" && remote.Name != expected {
-		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q with remote name %q instead of expected %q", object.Status.ProfileID, remote.Name, expected)
-	}
-	if fieldName != "" && remote.Name != fieldName {
-		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q with remote name %q instead of %q", object.Status.ProfileID, remote.Name, fieldName)
+	// Accept either the target spec name or the AdoptById expected name so an
+	// adopted profile can delete cleanly before or after a rename.
+	matchesName := (fieldName != "" && remote.Name == fieldName) || (expected != "" && remote.Name == expected)
+	if !matchesName {
+		wanted := fieldName
+		if wanted == "" {
+			wanted = expected
+		}
+		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q with remote name %q instead of expected %q", object.Status.ProfileID, remote.Name, wanted)
 	}
 	return nil
 }

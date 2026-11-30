@@ -135,7 +135,7 @@ spec:
       platformObjects: Allowed
 ```
 
-A matching grant is required before a controller reads a referenced Secret or calls Cloudflare. Grants independently authorize hostname, DNS zone, listener exposure, reusable policy references, custom pages, posture integrations, standalone applications, private routes, platform objects, and Kubernetes backends.
+For provisioning and active configuration reconciliation, a matching grant is required before a controller reads a referenced Secret or calls Cloudflare; once ownership is verified, active Access token revocation and deletion cleanup for owned resources remain permitted if the grant is later revoked. Grants independently authorize hostname, DNS zone, listener exposure, reusable policy references, custom pages, posture integrations, standalone applications, private routes, platform objects, and Kubernetes backends.
 
 Access applications and service tokens use the account endpoint when `spec.zone` is omitted. When `zone` is present, Flareway resolves its exact DNS name through `CloudflareAccount.status.verified.zones`; users do not place a zone ID in this field.
 
