@@ -2267,9 +2267,9 @@ func tunnelGatewayDataplaneDrained(ctx context.Context, reader client.Reader, tu
 	if err := reader.List(ctx, &pods, client.InNamespace(tunnel.Namespace), client.MatchingLabels{dataplaneGatewayLabel: label}); err != nil {
 		return false, fmt.Errorf("list dataplane Pods: %w", err)
 	}
-	legacyLabel := tunnel.Namespace + "--" + tunnel.Status.GatewayRef.Name
+	legacyLabel := dataplane.LegacyGatewayLabelValueForKey(tunnel.Namespace, tunnel.Status.GatewayRef.Name)
 	extraLabels := make([]string, 0, 2)
-	if len(legacyLabel) <= 63 && legacyLabel != label {
+	if legacyLabel != "" && legacyLabel != label {
 		extraLabels = append(extraLabels, legacyLabel)
 	}
 	if deploymentRelevant && deployment.Spec.Selector != nil {

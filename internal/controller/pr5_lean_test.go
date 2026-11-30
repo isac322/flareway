@@ -18,9 +18,13 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,6 +40,7 @@ import (
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/freshness"
+	"github.com/isac322/flareway/internal/ir"
 )
 
 func TestQA4A1_PartialDrainMultiTunnelAndWorker(t *testing.T) {
@@ -865,5 +870,233 @@ func TestQA4A3_AuthzTTLDrainsBlockedTunnelWithoutCloudflareAPICalls(t *testing.T
 	}
 	if len(got) != 1 || got[0] != "other-ns/tun-2" {
 		t.Fatalf("private-tunnels ledger inside 60s TTL = %v, want [other-ns/tun-2] (tun-ns/tun-1 drained)", got)
+	}
+}
+
+func TestHA1_RetainsLegacyGeneratedHostnameRouteAndLabel(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, gatewayv1.Install, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const (
+		nsName     = "tenant"
+		tunnelName = "gw--legacy"
+		listener   = "priv"
+		hostname   = "app.internal.example"
+	)
+	legacyName := nsName + "-" + tunnelName + "-" + listener // pre-PR5 unhashed name (<=63)
+	legacyGatewayLabel := nsName + "--" + tunnelName          // pre-PR5 legacy label (<=63 with "--")
+
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account"},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{},
+				Hostnames:         []string{"*.internal.example"},
+				Zones:             []string{"*"},
+				Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePrivate},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+			}},
+		},
+	}
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: tunnelName, Namespace: nsName},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef: corev1.LocalObjectReference{Name: account.Name},
+			Listeners:  []v1alpha1.CloudflareTunnelListener{{Name: gatewayv1.SectionName(listener), Exposure: v1alpha1.ExposurePrivate}},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "cf-tun", OwnershipVerified: true},
+	}
+	gateway := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: tunnelName, Namespace: nsName, UID: "gw-uid"},
+		Spec: gatewayv1.GatewaySpec{
+			Listeners: []gatewayv1.Listener{{
+				Name:     gatewayv1.SectionName(listener),
+				Hostname: new(gatewayv1.Hostname(hostname)),
+				Port:     443,
+				Protocol: gatewayv1.HTTPSProtocolType,
+			}},
+		},
+	}
+	legacyRoute := &v1alpha1.HostnameRoute{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      legacyName,
+			Namespace: dataplane.DefaultOperatorNamespace,
+			Generation: 1,
+			Labels: map[string]string{
+				generatedPlatformObjectLabel:  "true",
+				generatedSourceNamespaceLabel: nsName,
+				generatedGatewayLabel:         legacyGatewayLabel,
+			},
+			Annotations: map[string]string{sourceGatewayUIDAnnotation: string(gateway.UID)},
+		},
+		Spec: v1alpha1.HostnameRouteSpec{
+			AccountRef: corev1.LocalObjectReference{Name: account.Name},
+			Hostname:   hostname,
+			TunnelRef: v1alpha1.TunnelReference{
+				Kind: v1alpha1.TunnelReferenceKindCloudflareTunnel, Name: tunnelName, Namespace: nsName,
+			},
+			AllowedNamespaces: v1alpha1.AllowedNamespaces{
+				From:     v1alpha1.AllowedNamespaceFromSelector,
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": nsName}},
+			},
+			Comment:          "flareway private listener " + nsName + "/" + tunnelName + "/" + listener,
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+		},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID:            "remote-hr-1",
+			ObservedGeneration: 1,
+			Applied: v1alpha1.HostnameRouteAppliedStatus{
+				Hostname:           hostname,
+				TunnelID:           tunnel.Status.TunnelID,
+				ObservedGeneration: 1,
+			},
+			Conditions: []metav1.Condition{{
+				Type:               v1alpha1.PrivateNetworkConditionAccepted,
+				Status:             metav1.ConditionTrue,
+				ObservedGeneration: 1,
+			}},
+		},
+	}
+
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(legacyRoute).Build()
+	r := &GatewayReconciler{Client: kube, APIReader: kube, OperatorNamespace: dataplane.DefaultOperatorNamespace}
+	irGW := &ir.Gateway{
+		Key: types.NamespacedName{Namespace: nsName, Name: tunnelName},
+		UID: gateway.UID,
+		Listeners: []ir.Listener{{
+			Name: listener, Hostname: hostname, Exposure: ir.ExposurePrivate,
+		}},
+	}
+
+	changes, err := r.reconcileGeneratedHostnameRoutes(ctx, irGW, tunnel, account, []v1alpha1.HostnameRoute{*legacyRoute})
+	if err != nil {
+		t.Fatalf("reconcileGeneratedHostnameRoutes: %v", err)
+	}
+	if changes.Changed || changes.Listeners[listener] {
+		t.Fatalf("expected legacy generated HostnameRoute to be retained without churn, got changes=%#v", changes)
+	}
+	var retained v1alpha1.HostnameRoute
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(legacyRoute), &retained); err != nil {
+		t.Fatalf("legacy HostnameRoute was deleted instead of retained: %v", err)
+	}
+	if retained.Labels[generatedGatewayLabel] != legacyGatewayLabel {
+		t.Fatalf("generatedGatewayLabel = %q, want preserved legacy %q", retained.Labels[generatedGatewayLabel], legacyGatewayLabel)
+	}
+	ready, created, err := r.ensurePrivateHostnameRoute(ctx, gateway.UID, irGW.Listeners[0], tunnel, account, gatewayInputsView{
+		Namespaces:     []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: nsName}}},
+		HostnameRoutes: []v1alpha1.HostnameRoute{retained},
+	})
+	if err != nil || !ready || created {
+		t.Fatalf("ensurePrivateHostnameRoute = (ready=%v, created=%v, err=%v), want (true, false, nil)", ready, created, err)
+	}
+	if got := matchingPrivateListenerName(gateway, tunnel, legacyName, hostname); got != listener {
+		t.Fatalf("matchingPrivateListenerName = %q, want %q", got, listener)
+	}
+}
+
+func TestHA3_Legacy8HexHashedPodLookupWithoutDeployment(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	longNS := "tenant-" + strings.Repeat("a", 30)
+	longGW := "gateway-" + strings.Repeat("b", 30)
+	rawLegacy := longNS + "--" + longGW
+	digest := sha256.Sum256([]byte(rawLegacy))
+	hash := hex.EncodeToString(digest[:4])
+	keep := 63 - len(hash) - 1
+	old8HexLabel := strings.Trim(rawLegacy[:keep], "-_.") + "-" + hash
+
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: longGW, Namespace: longNS},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			GatewayRef:              &corev1.LocalObjectReference{Name: longGW},
+			GatewayUID:              "gw-uid",
+			ConnectorTokenSecretRef: &corev1.LocalObjectReference{Name: "tunnel-token"},
+		},
+	}
+	terminatingPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "terminating-pod",
+			Namespace: longNS,
+			Labels:    map[string]string{dataplane.GatewayLabelKey: old8HexLabel},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "cloudflared",
+				Env: []corev1.EnvVar{{
+					Name: "TUNNEL_TOKEN",
+					ValueFrom: &corev1.EnvVarSource{
+						SecretKeyRef: &corev1.SecretKeySelector{
+							LocalObjectReference: corev1.LocalObjectReference{Name: "tunnel-token"},
+							Key:                  "token",
+						},
+					},
+				}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// Deployment is already deleted; only the terminating Pod with the pre-PR5 8-hex hashed label remains.
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(terminatingPod).Build()
+	drained, err := tunnelGatewayDataplaneDrained(ctx, kube, tunnel)
+	if err != nil {
+		t.Fatalf("tunnelGatewayDataplaneDrained: %v", err)
+	}
+	if drained {
+		t.Fatalf("tunnelGatewayDataplaneDrained = true, want false while Pod with legacy 8-hex label %q still runs", old8HexLabel)
+	}
+}
+
+func TestHA4_OverrideGatewaySelectorLabelPreservesRequiredAntiAffinity(t *testing.T) {
+	defaultLabel := dataplane.GatewayLabelValueForKey("tenant", "edge")
+	const preserved = "legacy--preserved"
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "dep",
+			Namespace: "tenant",
+			Labels:    map[string]string{dataplane.GatewayLabelKey: defaultLabel},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{dataplane.GatewayLabelKey: defaultLabel}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{dataplane.GatewayLabelKey: defaultLabel}},
+				Spec: corev1.PodSpec{
+					Affinity: &corev1.Affinity{
+						PodAntiAffinity: &corev1.PodAntiAffinity{
+							PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
+								Weight: 100,
+								PodAffinityTerm: corev1.PodAffinityTerm{
+									TopologyKey:   "kubernetes.io/hostname",
+									LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{dataplane.GatewayLabelKey: defaultLabel}},
+								},
+							}},
+							RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+								TopologyKey:   "topology.kubernetes.io/zone",
+								LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{dataplane.GatewayLabelKey: defaultLabel}},
+							}},
+						},
+					},
+				},
+			},
+		},
+	}
+	overrideGatewaySelectorLabel([]client.Object{dep}, defaultLabel, preserved)
+	if got := dep.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels[dataplane.GatewayLabelKey]; got != preserved {
+		t.Fatalf("preferred anti-affinity label = %q, want %q", got, preserved)
+	}
+	if got := dep.Spec.Template.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].LabelSelector.MatchLabels[dataplane.GatewayLabelKey]; got != defaultLabel {
+		t.Fatalf("user-supplied required anti-affinity label was mutated to %q, want %q untouched", got, defaultLabel)
 	}
 }

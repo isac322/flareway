@@ -99,6 +99,12 @@ func GatewayLabelValueForKey(namespace, name string) string {
 	return pki.NamespacedLabelValue(namespace, name)
 }
 
+// LegacyGatewayLabelValueForKey returns the pre-PR5 namespaced Gateway label
+// value (<namespace>--<name>, or 8-hex truncated hash when exceeding 63 chars).
+func LegacyGatewayLabelValueForKey(namespace, name string) string {
+	return labelValue(namespace + "--" + name)
+}
+
 // BoundedSecretName returns a deterministic Secret name no longer than 253 characters.
 func BoundedSecretName(prefix, name, suffix string) string {
 	full := prefix + name + suffix

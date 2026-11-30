@@ -270,8 +270,10 @@ func (r *HostnameRouteReconciler) validateGeneratedRoute(ctx context.Context, ob
 func matchingPrivateListenerName(gateway *gatewayv1.Gateway, tunnel *v1alpha1.CloudflareTunnel, routeName, hostname string) string {
 	for i := range gateway.Spec.Listeners {
 		listener := &gateway.Spec.Listeners[i]
+		expectedNew := privateHostnameRouteName(tunnel.Namespace, tunnel.Name, string(listener.Name))
+		expectedLegacy := legacyPrivateHostnameRouteName(tunnel.Namespace, tunnel.Name, string(listener.Name))
 		if listener.Hostname == nil || string(*listener.Hostname) != hostname ||
-			privateHostnameRouteName(tunnel.Namespace, tunnel.Name, string(listener.Name)) != routeName {
+			(routeName != expectedNew && routeName != expectedLegacy) {
 			continue
 		}
 		for j := range tunnel.Spec.Listeners {

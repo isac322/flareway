@@ -11,6 +11,7 @@ Upgrade CRDs before the controller. Helm installs files in a chart's `crds/` dir
 5. Keep the old controller running until managed resource teardown or migration is complete.
 6. Replace any legacy `deletionPolicy: Delete` on existing `DeviceSettings` or `ZeroTrustOrganization` manifests with `Orphan` (or omit the field) before recreating or restoring them; new CRD admission rejects `Delete` on both singletons.
 7. Update any negative or fractional `connectTimeout`, `keepAliveTimeout`, or `tcpKeepAlive` durations under `spec.originRequest` on existing `GatewayClassConfig` or Gateway-mode `CloudflareTunnel` manifests to non-negative whole seconds before recreating or restoring them; new CEL admission rejects negative or fractional values.
+8. If upgrading an earlier release whose Helm release lived in a namespace other than `flareway-system` (where workloads previously defaulted into `flareway-system`), keep `--set namespace.name=flareway-system` unless intentionally migrating the operator namespace.
 
 ## Version compatibility
 

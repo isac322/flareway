@@ -362,9 +362,25 @@ func (r *GatewayReconciler) reconcileGeneratedHostnameRoutes(ctx context.Context
 	}
 	platformNamespace := r.operatorNamespace()
 	desired := make(map[types.NamespacedName]ir.Listener)
+	legacyDesired := make(map[types.NamespacedName]ir.Listener)
 	for _, listener := range gateway.Listeners {
 		if listener.Exposure == ir.ExposurePrivate && !listener.RevocationTombstone && hostnameRouteCreationEnabled(tunnel, listener.Name) {
 			desired[types.NamespacedName{Namespace: platformNamespace, Name: privateHostnameRouteName(tunnel.Namespace, tunnel.Name, listener.Name)}] = listener
+			legacyDesired[types.NamespacedName{Namespace: platformNamespace, Name: legacyPrivateHostnameRouteName(tunnel.Namespace, tunnel.Name, listener.Name)}] = listener
+		}
+	}
+	hasDesired := make(map[string]bool)
+	for index := range routes {
+		route := &routes[index]
+		if route.Namespace != platformNamespace ||
+			route.Labels[generatedPlatformObjectLabel] != "true" ||
+			route.Labels[generatedSourceNamespaceLabel] != tunnel.Namespace ||
+			!namespacedLabelMatches(route.Labels, generatedGatewayLabel, tunnel.Namespace, tunnel.Name) ||
+			!privateRouteTargetsTunnel(route.Spec.TunnelRef, route.Namespace, tunnel) {
+			continue
+		}
+		if listener, ok := desired[client.ObjectKeyFromObject(route)]; ok {
+			hasDesired[listener.Name] = true
 		}
 	}
 	changed := generatedHostnameRouteChanges{Listeners: make(map[string]bool)}
@@ -379,6 +395,12 @@ func (r *GatewayReconciler) reconcileGeneratedHostnameRoutes(ctx context.Context
 		}
 		key := client.ObjectKeyFromObject(route)
 		listener, retained := desired[key]
+		if !retained {
+			if legacyListener, isLegacy := legacyDesired[key]; isLegacy && !hasDesired[legacyListener.Name] {
+				listener = legacyListener
+				retained = true
+			}
+		}
 		if !retained {
 			// Prerequisite evaluation still sees this pass's pre-delete inputs.
 			// Deny listeners that could otherwise reuse the retiring Applied route.
@@ -413,7 +435,9 @@ func (r *GatewayReconciler) reconcileGeneratedHostnameRoutes(ctx context.Context
 			route.Labels = map[string]string{}
 		}
 		route.Labels[generatedPlatformObjectLabel] = "true"
-		route.Labels[generatedGatewayLabel] = namespacedLabelValue(tunnel.Namespace, tunnel.Name)
+		if !namespacedLabelMatches(route.Labels, generatedGatewayLabel, tunnel.Namespace, tunnel.Name) {
+			route.Labels[generatedGatewayLabel] = namespacedLabelValue(tunnel.Namespace, tunnel.Name)
+		}
 		route.Labels[generatedSourceNamespaceLabel] = tunnel.Namespace
 		if route.Annotations == nil {
 			route.Annotations = map[string]string{}
@@ -604,6 +628,15 @@ func cloudflareTunnelReference(ref v1alpha1.TunnelReference) bool {
 
 func normalizePrivateName(value string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(value), "."))
+}
+
+func legacyPrivateHostnameRouteName(namespace, tunnel, listener string) string {
+	base := sanitizePrivateName(namespace + "-" + tunnel + "-" + listener)
+	if len(base) <= 63 {
+		return base
+	}
+	sum := sha256.Sum256([]byte(base))
+	return strings.TrimRight(base[:50], "-") + fmt.Sprintf("-%x", sum[:6])
 }
 
 func privateHostnameRouteName(namespace, tunnel, listener string) string {

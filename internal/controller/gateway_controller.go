@@ -224,7 +224,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if !controllerutil.ContainsFinalizer(&gateway, gatewayFinalizer) {
 			before := gateway.DeepCopy()
 			controllerutil.AddFinalizer(&gateway, gatewayFinalizer)
-			if err := r.Patch(ctx, &gateway, client.MergeFrom(before)); err != nil {
+			if err := r.Patch(ctx, &gateway, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 				return ctrl.Result{}, fmt.Errorf("add Gateway finalizer: %w", err)
 			}
 		}
@@ -1446,11 +1446,6 @@ func overrideGatewaySelectorLabel(resources []client.Object, defaultLabel, prese
 				anti := res.Spec.Template.Spec.Affinity.PodAntiAffinity
 				for i := range anti.PreferredDuringSchedulingIgnoredDuringExecution {
 					if sel := anti.PreferredDuringSchedulingIgnoredDuringExecution[i].PodAffinityTerm.LabelSelector; sel != nil {
-						replaceLabel(sel.MatchLabels)
-					}
-				}
-				for i := range anti.RequiredDuringSchedulingIgnoredDuringExecution {
-					if sel := anti.RequiredDuringSchedulingIgnoredDuringExecution[i].LabelSelector; sel != nil {
 						replaceLabel(sel.MatchLabels)
 					}
 				}

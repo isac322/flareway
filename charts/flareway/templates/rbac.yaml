@@ -133,13 +133,13 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "flareway.serviceAccountName" . }}
-    namespace: {{ include "flareway.namespace" . }}
+    namespace: {{ include "flareway.namespace" . | quote }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "flareway.fullname" . }}-leader-election-role
-  namespace: {{ include "flareway.namespace" . }}
+  namespace: {{ include "flareway.namespace" . | quote }}
   labels:
     {{- include "flareway.labels" . | nindent 4 }}
 rules:
@@ -157,7 +157,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "flareway.fullname" . }}-leader-election-rolebinding
-  namespace: {{ include "flareway.namespace" . }}
+  namespace: {{ include "flareway.namespace" . | quote }}
   labels:
     {{- include "flareway.labels" . | nindent 4 }}
 roleRef:
@@ -167,7 +167,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "flareway.serviceAccountName" . }}
-    namespace: {{ include "flareway.namespace" . }}
+    namespace: {{ include "flareway.namespace" . | quote }}
 {{- if and .Values.metrics.enabled .Values.metrics.secure }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -197,7 +197,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "flareway.serviceAccountName" . }}
-    namespace: {{ include "flareway.namespace" . }}
+    namespace: {{ include "flareway.namespace" . | quote }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
