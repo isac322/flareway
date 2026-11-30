@@ -735,19 +735,16 @@ func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithF
 	application *v1alpha1.AccessApplication,
 	allowStatusFallback bool,
 ) error {
-	id, err := r.verifiedProxyEndpointApplicationID(ctx, remote, scope, application, allowStatusFallback, allowStatusFallback)
+	id, err := r.verifiedProxyEndpointApplicationID(ctx, remote, scope, application, allowStatusFallback, false)
 	if err != nil || id == "" {
 		return err
 	}
 	if err := remote.DeleteAccessApplication(ctx, scope, id); err != nil && !isRemoteNotFound(err) {
 		return fmt.Errorf("delete ProxyEndpoint Access application %s: %w", id, err)
 	}
-	if allowStatusFallback {
-		return r.deleteProxyEndpointCheckpoint(ctx, application)
-	}
-	// When the namespace grant is revoked, retain the OwnerReference-owned
-	// checkpoint Secret across retries so finalizer recovery does not wedge;
-	// Kubernetes GC cleans it up once AccessApplication deletion finishes.
+	// Keep the OwnerReference-owned checkpoint Secret intact across delete and
+	// finalizer retries regardless of grant state transitions; Kubernetes GC
+	// deletes it once AccessApplication finalization completes.
 	return nil
 }
 

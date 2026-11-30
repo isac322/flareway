@@ -32,10 +32,12 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -548,6 +550,101 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			}
 			if err := kube.Get(ctx, client.ObjectKeyFromObject(app), new(v1alpha1.AccessApplication)); !apierrors.IsNotFound(err) {
 				t.Fatalf("expected ProxyEndpoint AccessApplication deleted after retry, got err=%v", err)
+			}
+		})
+
+		t.Run("verified ProxyEndpoint retains checkpoint when grant is revoked between delete attempt and finalizer retry", func(t *testing.T) {
+			remote := newFakeAccessApplicationCloudflare()
+			remote.Put(flarecloudflare.AccessApplication{
+				ID: "proxy-1", Name: "tenant/proxy", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "proxy.example.com",
+			})
+			app := &v1alpha1.AccessApplication{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "proxy", Namespace: "tenant", UID: types.UID("proxy-grant-race-uid"), Generation: 1,
+					DeletionTimestamp: &deletedAt, Finalizers: []string{v1alpha1.AccessApplicationFinalizer},
+					Annotations: map[string]string{
+						accessApplicationRemoteAttemptAnnotation: "true",
+						accessApplicationRevocationAnnotation:    `{"claims":[]}`,
+					},
+				},
+				Spec: v1alpha1.AccessApplicationSpec{
+					AccountRef:       corev1.LocalObjectReference{Name: "account"},
+					Type:             v1alpha1.AccessApplicationTypeProxyEndpoint,
+					ProxyEndpoint:    &v1alpha1.AccessProxyEndpointApplicationSpec{},
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+					DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+				},
+				Status: v1alpha1.AccessApplicationStatus{
+					ApplicationID:     "proxy-1",
+					OwnershipVerified: true,
+					Type:              v1alpha1.AccessApplicationTypeProxyEndpoint,
+					Domain:            "proxy.example.com",
+				},
+			}
+			payload, err := json.Marshal(accessApplicationProxyCheckpoint{
+				ApplicationID: "proxy-1",
+				Type:          flarecloudflare.AccessApplicationTypeProxyEndpoint,
+				Domain:        "proxy.example.com",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			controller := true
+			checkpoint := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: proxyEndpointCheckpointName(app.UID), Namespace: app.Namespace,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: v1alpha1.GroupVersion.String(), Kind: "AccessApplication",
+						Name: app.Name, UID: app.UID, Controller: &controller,
+					}},
+				},
+				Type: corev1.SecretTypeOpaque,
+				Data: map[string][]byte{accessApplicationProxyIdentityKey: payload},
+			}
+			injectedFinalizerConflict := false
+			objs := append(pr6BaseClusterObjects(), pr6GrantedAccount(now), app, checkpoint)
+			kube := accessApplicationTestClientBuilder(scheme).
+				WithStatusSubresource(&v1alpha1.AccessApplication{}).
+				WithObjects(objs...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if target, ok := obj.(*v1alpha1.AccessApplication); ok && !injectedFinalizerConflict && len(target.Finalizers) == 0 {
+							injectedFinalizerConflict = true
+							return apierrors.NewConflict(schema.GroupResource{Group: v1alpha1.GroupVersion.Group, Resource: "accessapplications"}, target.Name, context.Canceled)
+						}
+						return cl.Patch(ctx, obj, patch, opts...)
+					},
+				}).
+				Build()
+			reconciler := &AccessApplicationReconciler{
+				Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now },
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+			}
+
+			// Attempt 1 under valid grant deletes the remote app, then hits finalizer removal conflict.
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(app)}); err == nil || !injectedFinalizerConflict {
+				t.Fatalf("expected attempt 1 finalizer conflict error, got err=%v injected=%v", err, injectedFinalizerConflict)
+			}
+			if !slices.Contains(remote.Calls(), "Delete:proxy-1") {
+				t.Fatalf("expected Delete:proxy-1 on attempt 1, got calls=%v", remote.Calls())
+			}
+
+			// Revoke the namespace grant before attempt 2.
+			var account v1alpha1.CloudflareAccount
+			if err := kube.Get(ctx, types.NamespacedName{Name: "account"}, &account); err != nil {
+				t.Fatal(err)
+			}
+			account.Spec = pr6RevokedAccount(now).Spec
+			if err := kube.Update(ctx, &account); err != nil {
+				t.Fatal(err)
+			}
+
+			// Attempt 2 under revoked grant must still verify the retained checkpoint (now 404 remotely) and remove the finalizer.
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(app)}); err != nil {
+				t.Fatalf("attempt 2 after grant revocation failed: %v", err)
+			}
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(app), new(v1alpha1.AccessApplication)); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected ProxyEndpoint AccessApplication deleted after grant-revoked retry, got err=%v", err)
 			}
 		})
 
