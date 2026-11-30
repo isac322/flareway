@@ -1079,6 +1079,18 @@ func declaredDeviceProfileID(profile *v1alpha1.DeviceProfile) string {
 }
 
 func (r *DeviceProfileReconciler) clientForProfile(ctx context.Context, object *v1alpha1.DeviceProfile) (flarecloudflare.DeviceProfileAPI, *v1alpha1.CloudflareAccount, *corev1.Namespace, error) {
+	return r.clientForProfileAccess(ctx, object, true)
+}
+
+func (r *DeviceProfileReconciler) clientForVerifiedDeletion(ctx context.Context, object *v1alpha1.DeviceProfile) (flarecloudflare.DeviceProfileAPI, *v1alpha1.CloudflareAccount, error) {
+	if !object.Status.OwnershipVerified {
+		return nil, nil, fmt.Errorf("%s: ownership is not verified for grant-exempt cleanup", authz.ReasonRefNotPermitted)
+	}
+	api, account, _, err := r.clientForProfileAccess(ctx, object, false)
+	return api, account, err
+}
+
+func (r *DeviceProfileReconciler) clientForProfileAccess(ctx context.Context, object *v1alpha1.DeviceProfile, requireGrant bool) (flarecloudflare.DeviceProfileAPI, *v1alpha1.CloudflareAccount, *corev1.Namespace, error) {
 	if object.Spec.AccountRef.Name == "" {
 		return nil, nil, nil, errors.New("accountRef.name is required")
 	}
@@ -1092,13 +1104,16 @@ func (r *DeviceProfileReconciler) clientForProfile(ctx context.Context, object *
 	if !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) || !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
 		return nil, nil, nil, fmt.Errorf("the CloudflareAccount %q is not ready", account.Name)
 	}
-	namespace := new(corev1.Namespace)
-	if err := r.Get(ctx, types.NamespacedName{Name: object.Namespace}, namespace); err != nil {
-		return nil, nil, nil, fmt.Errorf("get DeviceProfile namespace %q: %w", object.Namespace, err)
-	}
-	decision := authz.Evaluate(account, namespace, authz.Request{PlatformObject: true})
-	if !decision.Allowed {
-		return nil, nil, nil, fmt.Errorf("%s: %s", decision.Reason, decision.Message)
+	var namespace *corev1.Namespace
+	if requireGrant {
+		namespace = new(corev1.Namespace)
+		if err := r.Get(ctx, types.NamespacedName{Name: object.Namespace}, namespace); err != nil {
+			return nil, nil, nil, fmt.Errorf("get DeviceProfile namespace %q: %w", object.Namespace, err)
+		}
+		decision := authz.Evaluate(account, namespace, authz.Request{PlatformObject: true})
+		if !decision.Allowed {
+			return nil, nil, nil, fmt.Errorf("%s: %s", decision.Reason, decision.Message)
+		}
 	}
 	ref := account.Spec.Credentials.APITokenSecretRef
 	secret := new(corev1.Secret)
@@ -1126,7 +1141,7 @@ func (r *DeviceProfileReconciler) reconcileDelete(ctx context.Context, object *v
 	}
 	shouldDelete := object.Spec.Profile.Kind == v1alpha1.DeviceProfileKindCustom && effectiveDeviceProfileManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged && effectiveDeviceProfileDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.ProfileID != "" && object.Status.OwnershipVerified
 	if shouldDelete {
-		api, account, _, err := r.clientForProfile(ctx, object)
+		api, account, err := r.clientForVerifiedDeletion(ctx, object)
 		if err != nil {
 			return err
 		}

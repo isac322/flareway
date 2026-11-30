@@ -314,9 +314,6 @@ func (r *VirtualNetworkReconciler) reconcileDelete(ctx context.Context, object *
 		if err != nil {
 			return err
 		}
-		if _, err = authorizePrivateNamespace(ctx, r.Client, account, object.Namespace, authz.Request{PlatformObject: true}); err != nil {
-			return err
-		}
 		ownerComment, err := privateOwnerComment(ctx, r.Client, object, object.Spec.Comment)
 		if err != nil {
 			return err
@@ -495,8 +492,8 @@ func (r *VirtualNetworkReconciler) networkRouteReferences(ctx context.Context, o
 	var blockers []string
 	for i := range routes.Items {
 		route := &routes.Items[i]
-		if route.DeletionTimestamp.IsZero() && (referencesVirtualNetwork(route.Spec.VirtualNetworkRef, object.Name) ||
-			(route.Spec.IPLookup != nil && referencesVirtualNetwork(route.Spec.IPLookup.VirtualNetworkRef, object.Name))) {
+		if referencesVirtualNetwork(route.Spec.VirtualNetworkRef, object.Name) ||
+			(route.Spec.IPLookup != nil && referencesVirtualNetwork(route.Spec.IPLookup.VirtualNetworkRef, object.Name)) {
 			blockers = append(blockers, client.ObjectKeyFromObject(route).String())
 		}
 	}

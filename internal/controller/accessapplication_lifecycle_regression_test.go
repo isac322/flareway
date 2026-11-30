@@ -226,7 +226,7 @@ func TestAccessApplicationDeletionWithdrawsProgrammedAndRetainsDeniedCleanup(t *
 	application := &v1alpha1.AccessApplication{
 		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "tenant", UID: "app-uid", Generation: 2, DeletionTimestamp: &now, Finalizers: []string{v1alpha1.AccessApplicationFinalizer}},
 		Spec:       v1alpha1.AccessApplicationSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}, ManagementPolicy: v1alpha1.ManagementPolicyManaged, DeletionPolicy: v1alpha1.DeletionPolicyDelete},
-		Status:     v1alpha1.AccessApplicationStatus{ApplicationID: "remote-id", OwnershipVerified: true, Conditions: []metav1.Condition{{Type: "Programmed", Status: metav1.ConditionTrue, Reason: "Programmed", ObservedGeneration: 1, LastTransitionTime: now}}},
+		Status:     v1alpha1.AccessApplicationStatus{ApplicationID: "remote-id", OwnershipVerified: false, Conditions: []metav1.Condition{{Type: "Programmed", Status: metav1.ConditionTrue, Reason: "Programmed", ObservedGeneration: 1, LastTransitionTime: now}}},
 	}
 	account := &v1alpha1.CloudflareAccount{
 		ObjectMeta: metav1.ObjectMeta{Name: "account"},

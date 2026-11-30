@@ -33,22 +33,29 @@ Procedure:
    namespace" as authorization.
 4. Denials must surface as status/condition reasons (`RefNotPermitted` and
    friends), not panics, retries, or silent skips.
-5. Grant-gated cleanup and deletion paths — for example AccessApplication and
-   ServiceToken teardown, which build their client through
-   `accessClientForAccount` — still evaluate the namespace grant, with an empty
-   `authz.Request{}` when no operation-specific gate applies, before reading
-   credentials. `Evaluate` always requires a namespace-matching grant, so an
-   empty request is not a bypass. Do not add a "deletion mode" that skips the
-   call. CloudflareTunnel teardown is the separate, already-verified case: it
-   constructs its client directly (`cloudflareClient`) and is gated by
-   `managementPolicy != ObserveOnly` plus `status.ownershipVerified` instead of
-   a fresh grant evaluation. Keep that exception confined to tunnel teardown —
-   never extend it to provisioning or to other resources. Skipping the remote
-   step because nothing remote can exist is not a bypass: AccessApplication
-   deletion builds no client at all when it has no remote evidence (no
-   `flareway.bhyoo.com/access-remote-attempt` annotation, which is stamped
-   before the first Cloudflare write, and no status application ID, bypass
-   children, or `ownershipVerified`). With any evidence it stays grant-gated.
+5. Grant-gated cleanup and deletion paths — for example `ServiceToken` teardown,
+   which builds its client through `accessClientForAccount` — still evaluate the
+   namespace grant, with an empty `authz.Request{}` when no operation-specific
+   gate applies, before reading credentials. `Evaluate` always requires a
+   namespace-matching grant, so an empty request is not a bypass. Do not add a
+   "deletion mode" that skips the call for unverified resources.
+   Already-verified cleanup and revocation are the narrow exceptions aligned with
+   G1: `CloudflareTunnel`, `AccessApplication` (active token revocation and
+   deletion), `NetworkRoute`, `HostnameRoute`, `VirtualNetwork`,
+   `WARPConnector`, and `DeviceProfile` may proceed past a revoked namespace
+   grant **only** when `status.ownershipVerified` is `true` and remote
+   ownership markers/provenance are verified (`AccessApplication` owner/bypass
+   tags or controller-owned ProxyEndpoint checkpoint Secret, private-route/VNet
+   ownership comments, account/status binding). When `ownershipVerified` is
+   `false` (unverified, forged, or unverified adopted), grant revocation still
+   blocks remote cleanup with zero remote Cloudflare API calls — `AccessApplication`
+   deletion with remote evidence (`flareway.bhyoo.com/access-remote-attempt` or
+   recorded IDs) stays grant-gated and reports `CleanupBlocked`. Skipping the
+   remote step because nothing remote can exist is not a bypass:
+   `AccessApplication` deletion builds no client at all when it has no remote
+   evidence (no `access-remote-attempt` annotation and no status application ID,
+   bypass children, or `ownershipVerified`). Never widen verified-cleanup
+   exemptions to provisioning or to `ownershipVerified=false` objects.
 
 Verification:
 

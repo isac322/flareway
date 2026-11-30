@@ -374,16 +374,6 @@ func (r *NetworkRouteReconciler) reconcileDelete(ctx context.Context, object *v1
 		if err != nil {
 			return err
 		}
-		if _, err = authorizePrivateNamespace(ctx, r.Client, account, object.Namespace, authz.Request{PlatformObject: true}); err != nil {
-			return err
-		}
-		targetKey := namespacedReferenceKey(object.Namespace, object.Spec.TunnelRef)
-		if _, err = authorizePrivateNamespace(ctx, r.Client, account, targetKey.Namespace, authz.Request{
-			Exposure:     v1alpha1.ExposurePrivate,
-			PrivateRoute: &authz.PrivateRouteRequest{Kind: authz.PrivateRouteNetwork, Labels: object.Labels},
-		}); err != nil {
-			return err
-		}
 		ownerComment, err := privateOwnerComment(ctx, r.Client, object, object.Spec.Comment)
 		if err != nil {
 			return err

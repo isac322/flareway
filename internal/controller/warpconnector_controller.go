@@ -204,12 +204,25 @@ func (r *WARPConnectorReconciler) Reconcile(ctx context.Context, request ctrl.Re
 }
 
 func (r *WARPConnectorReconciler) clientForObject(ctx context.Context, object *flarewayv1alpha1.WARPConnector) (flarecloudflare.WARPConnectorAPI, *flarewayv1alpha1.CloudflareAccount, error) {
+	return r.clientForAccount(ctx, object, true)
+}
+
+func (r *WARPConnectorReconciler) clientForVerifiedDeletion(ctx context.Context, object *flarewayv1alpha1.WARPConnector) (flarecloudflare.WARPConnectorAPI, *flarewayv1alpha1.CloudflareAccount, error) {
+	if !object.Status.OwnershipVerified {
+		return nil, nil, privateInvalid(authz.ReasonRefNotPermitted, "ownership is not verified for grant-exempt cleanup")
+	}
+	return r.clientForAccount(ctx, object, false)
+}
+
+func (r *WARPConnectorReconciler) clientForAccount(ctx context.Context, object *flarewayv1alpha1.WARPConnector, requireGrant bool) (flarecloudflare.WARPConnectorAPI, *flarewayv1alpha1.CloudflareAccount, error) {
 	account, err := loadPrivateAccount(ctx, r.Client, object.Spec.AccountRef.Name)
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err = authorizePrivateNamespace(ctx, r.Client, account, object.Namespace, authz.Request{PlatformObject: true}); err != nil {
-		return nil, nil, err
+	if requireGrant {
+		if _, err = authorizePrivateNamespace(ctx, r.Client, account, object.Namespace, authz.Request{PlatformObject: true}); err != nil {
+			return nil, nil, err
+		}
 	}
 	if r.NewCloudflareClient == nil {
 		return nil, nil, errors.New("cloudflare WARP Connector client factory is required")
@@ -685,10 +698,17 @@ func (r *WARPConnectorReconciler) reconcileDelete(ctx context.Context, object *f
 		return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 	}
 	if needsRemoteDelete {
-		api, _, err := r.clientForObject(ctx, object)
+		api, account, err := r.clientForVerifiedDeletion(ctx, object)
 		if err != nil {
 			patchErr := r.patchCleanupBlocked(ctx, object, "ClientError", fmt.Sprintf("failed to resolve Cloudflare client for deletion: %v", err))
 			if patchErr != nil {
+				return ctrl.Result{}, errors.Join(err, patchErr)
+			}
+			return ctrl.Result{}, err
+		}
+		if object.Status.AccountID != "" && object.Status.AccountID != account.Spec.AccountID {
+			err := privateInvalid("Conflict", "refusing to delete WARP Connector %q belonging to account %q instead of %q", object.Status.TunnelID, object.Status.AccountID, account.Spec.AccountID)
+			if patchErr := r.patchCleanupBlocked(ctx, object, "Conflict", err.Error()); patchErr != nil {
 				return ctrl.Result{}, errors.Join(err, patchErr)
 			}
 			return ctrl.Result{}, err
@@ -716,7 +736,7 @@ func (r *WARPConnectorReconciler) routeReferences(ctx context.Context, object *f
 	}
 	for index := range networkRoutes.Items {
 		route := &networkRoutes.Items[index]
-		if route.DeletionTimestamp.IsZero() && warpTunnelReferenceMatches(route.Namespace, route.Spec.TunnelRef, object.Namespace, object.Name) {
+		if warpTunnelReferenceMatches(route.Namespace, route.Spec.TunnelRef, object.Namespace, object.Name) {
 			references = append(references, "NetworkRoute "+client.ObjectKeyFromObject(route).String())
 		}
 	}
@@ -726,7 +746,7 @@ func (r *WARPConnectorReconciler) routeReferences(ctx context.Context, object *f
 	}
 	for index := range hostnameRoutes.Items {
 		route := &hostnameRoutes.Items[index]
-		if route.DeletionTimestamp.IsZero() && warpTunnelReferenceMatches(route.Namespace, route.Spec.TunnelRef, object.Namespace, object.Name) {
+		if warpTunnelReferenceMatches(route.Namespace, route.Spec.TunnelRef, object.Namespace, object.Name) {
 			references = append(references, "HostnameRoute "+client.ObjectKeyFromObject(route).String())
 		}
 	}

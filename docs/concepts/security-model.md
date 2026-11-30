@@ -62,6 +62,8 @@ The grant fields are defined in the [API reference](../reference/api.md). The Cl
 
 Flareway evaluates grants before it reads a credential Secret or calls the Cloudflare API. A denied request never reaches Cloudflare. The affected object reports a `False` condition with reason `RefNotPermitted` or `UnsupportedValue`, and the condition message names the gate that failed.
 
+Once a resource's ownership is verified (`status.ownershipVerified: true` together with its remote ownership marker or provenance), active `AccessApplication` token revocation and deletion cleanup for `CloudflareTunnel`, `AccessApplication`, `NetworkRoute`, `HostnameRoute`, `VirtualNetwork`, `WARPConnector`, and `DeviceProfile` remain permitted after a namespace grant is revoked. Unverified objects (`ownershipVerified: false`) make zero Cloudflare API calls on cleanup after grant revocation.
+
 ## Access enforcement
 
 Attach an `AccessApplication` to a Gateway listener or `HTTPRoute`, and Flareway creates the Cloudflare Access application and its policy, reads the application's AUD tag, and verifies the Access JWT inside the cluster. Cloudflare Access checks the request at the edge. The Access JWT is then verified again at the origin: by `cloudflared` and Envoy for public hostnames, and by Envoy for private ones.

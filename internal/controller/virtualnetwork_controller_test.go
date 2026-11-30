@@ -239,6 +239,18 @@ func TestVirtualNetworkDeletionGuardIncludesIPLookupReference(t *testing.T) {
 	if err != nil {
 		t.Fatalf("networkRouteReferences: %v", err)
 	}
+	if blockedBy != "platform/a-deleting" {
+		t.Fatalf("networkRouteReferences = %q, want the deterministically first blocker including terminating routes platform/a-deleting", blockedBy)
+	}
+	before := deletingRoute.DeepCopy()
+	deletingRoute.Finalizers = nil
+	if err := kube.Patch(context.Background(), deletingRoute, client.MergeFrom(before)); err != nil {
+		t.Fatalf("clear deletingRoute finalizer: %v", err)
+	}
+	blockedBy, err = reconciler.networkRouteReferences(context.Background(), vnet)
+	if err != nil {
+		t.Fatalf("networkRouteReferences after terminating route gone: %v", err)
+	}
 	if blockedBy != "platform/a-lookup" {
 		t.Fatalf("networkRouteReferences = %q, want the deterministically first live blocker platform/a-lookup", blockedBy)
 	}

@@ -44,11 +44,15 @@ Run these on every change in scope, regardless of which procedure applies:
    `internal/controller/` are the canonical gate wrappers.
 2. **Exceptions stay narrow.** Cleanup, deletion, and revocation paths may bypass
    only the specific step they exist to perform (for example, skipping remote
-   mutation under `ObserveOnly`). Grant-gated cleanup paths must still evaluate
-   the namespace grant before reading credentials; CloudflareTunnel teardown is
-   the separate already-verified case gated by `ownershipVerified` instead (see
-   `references/authz-ownership.md`). Exceptions must never be widened into a
-   general authorization bypass.
+   mutation under `ObserveOnly`). Grant-gated cleanup paths evaluate the
+   namespace grant before reading credentials; only already-verified cleanup and
+   revocation (`status.ownershipVerified == true` plus remote ownership
+   marker/provenance verification on `CloudflareTunnel`, `AccessApplication`,
+   `NetworkRoute`, `HostnameRoute`, `VirtualNetwork`, `WARPConnector`, and
+   `DeviceProfile`) remain permitted after grant revocation (see
+   `references/authz-ownership.md`). Unverified objects (`ownershipVerified ==
+   false`) remain blocked with zero remote calls. Exceptions must never be
+   widened into a general authorization bypass or provisioning exemption.
 3. **Fail closed.** A missing grant, unverifiable binding, duplicate handoff, or
    unacknowledged revocation must deny or block — never fall through to allow.
 4. **No secret leakage.** Credentials, AUDs, and token material must not appear in
