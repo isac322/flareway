@@ -12,12 +12,14 @@ Upgrade CRDs before the controller. Helm installs files in a chart's `crds/` dir
 6. Replace any legacy `deletionPolicy: Delete` on existing `DeviceSettings` or `ZeroTrustOrganization` manifests with `Orphan` (or omit the field) before recreating or restoring them; new CRD admission rejects `Delete` on both singletons.
 7. Update any negative or fractional `connectTimeout`, `keepAliveTimeout`, or `tcpKeepAlive` durations under `spec.originRequest` on existing `GatewayClassConfig` or Gateway-mode `CloudflareTunnel` manifests to non-negative whole seconds before recreating or restoring them; new CEL admission rejects negative or fractional values.
 8. If upgrading an earlier release whose Helm release lived in a namespace other than `flareway-system` (where workloads previously defaulted into `flareway-system`), keep `--set namespace.name=flareway-system` unless intentionally migrating the operator namespace.
+9. Verify existing Private HTTPS `Gateway` listeners have at most one `AccessApplication` without `pathScope` per listener and hostname and do not declare pod-internal reserved ports (`53`, `2000`, `18000`, `19000`, `19001`); `v0.6.0` rejects multi-app or path-scoped Access (`Invalid`/`Conflicted`) and reserved ports (`PortUnavailable`) on Private HTTPS listeners.
+10. If managing RBAC outside the Helm chart, update the controller ClusterRole to include `patch`/`update` on `gateway.networking.k8s.io/gateways` and `gateway.networking.k8s.io/gateways/finalizers` (required by `flareway.bhyoo.com/gateway`).
 
 ## Version compatibility
 
 | Flareway version | Gateway API Standard CRDs | Kubernetes API / client-go | Envoy data plane | cloudflared connector |
 |---|---|---|---|---|
-| `v0.4.0` - `v0.5.0` | v1.7.0 (backward-compatible with v1.6.x) | v1.37 (client-go v0.37.1) | `distroless-v1.40.0` | `2026.10.2` |
+| `v0.4.0` - `v0.6.0` | v1.7.0 (backward-compatible with v1.6.x) | v1.37 (client-go v0.37.1) | `distroless-v1.40.0` | `2026.10.2` |
 | `v0.3.3` | v1.6.3 | v1.37 (client-go v0.37.1) | `distroless-v1.39.3` | `2026.10.0` |
 | `v0.1.0` - `v0.3.1` | v1.6.2 | v1.37 (client-go v0.37.0) | `distroless-v1.39.0` | `2026.9.0` |
 
@@ -86,3 +88,5 @@ helm rollback flareway <revision> --namespace flareway-system
 ```
 
 If the older controller cannot reconcile the current objects, upgrade to the newer controller again instead of removing fields by hand. Flareway keeps traffic blocked when it cannot prove that Access, xDS, tunnel configuration, DNS, or private-network prerequisites are applied.
+
+When downgrading from `v0.6.0` to an earlier release, note that `v0.6.0` attaches the `flareway.bhyoo.com/gateway` finalizer to managed `Gateway` objects; an earlier controller does not manage or clear that finalizer if a `Gateway` is later deleted while downgraded.
