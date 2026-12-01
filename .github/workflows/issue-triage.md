@@ -6,7 +6,7 @@ permissions:
   pull-requests: read
   id-token: write
 imports:
-  - shared/cpa-wif.md
+  - shared/model-wif.md
 on:
   issues:
     types: [opened]
@@ -25,7 +25,7 @@ tools:
 network:
   allowed:
     - defaults
-    - cpa-gw.bhyoo.com
+    - model-gw.bhyoo.com
 safe-outputs:
   add-comment:
     max: 1
