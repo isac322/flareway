@@ -6,7 +6,7 @@ permissions:
   pull-requests: read
   id-token: write
 imports:
-  - shared/cpa-wif.md
+  - shared/model-wif.md
 on:
   slash_command: review
   roles:
@@ -508,7 +508,7 @@ tools:
 network:
   allowed:
     - defaults
-    - cpa-gw.bhyoo.com
+    - model-gw.bhyoo.com
 pre-agent-steps:
   - name: Verify checked-out PR revision matches captured head SHA
     env:

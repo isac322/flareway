@@ -6,7 +6,7 @@ permissions:
   pull-requests: read
   id-token: write
 imports:
-  - shared/cpa-wif.md
+  - shared/model-wif.md
 on:
   pull_request:
     types: [opened, reopened, ready_for_review, synchronize]
@@ -28,7 +28,7 @@ tools:
 network:
   allowed:
     - defaults
-    - cpa-gw.bhyoo.com
+    - model-gw.bhyoo.com
     - go
 pre-agent-steps:
   - name: Verify base workflow actions were restored
