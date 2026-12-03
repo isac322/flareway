@@ -43,6 +43,7 @@ import (
 // the backend. This drives the real Gateway API translation, so it fails if
 // the per-host listeners end up sharing one route table.
 func TestEnvoyRoutesEveryHostOfAWildcardAccessApplication(t *testing.T) {
+	t.Parallel()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)

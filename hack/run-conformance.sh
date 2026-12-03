@@ -7,7 +7,6 @@ cd "${ROOT_DIR}"
 
 BIN_DIR="${LOCALBIN:-${ROOT_DIR}/bin}"
 KIND_BIN="${KIND_LOCAL:-${BIN_DIR}/kind}"
-KO_BIN="${KO:-${BIN_DIR}/ko}"
 KUSTOMIZE_BIN="${KUSTOMIZE:-${BIN_DIR}/kustomize}"
 CLOUD_PROVIDER_KIND_BIN="${CLOUD_PROVIDER_KIND:-${BIN_DIR}/cloud-provider-kind}"
 
@@ -15,17 +14,18 @@ KIND_VERSION="${KIND_VERSION:-v0.33.0}"
 KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-flareway-conf}"
 KIND_NODE_IMAGE="${KIND_NODE_IMAGE:-kindest/node:v1.37.0}"
 GATEWAY_API_VERSION="${GATEWAY_API_VERSION:-v1.7.0}"
-KO_VERSION="${KO_VERSION:-v0.19.1}"
 KUSTOMIZE_VERSION="${KUSTOMIZE_VERSION:-v5.8.3}"
 CLOUD_PROVIDER_KIND_VERSION="${CLOUD_PROVIDER_KIND_VERSION:-v0.12.0}"
 TARGET_ARCH="${TARGET_ARCH:-$(go env GOARCH)}"
 VERSION="${VERSION:-}"
 RUN_TEST="${CONFORMANCE_RUN_TEST:-}"
+CONFORMANCE_RUN_MODE="${CONFORMANCE_RUN_MODE:-auto}"
 
 if [[ -z "${VERSION}" ]]; then
   VERSION="$(git rev-parse --short=12 HEAD 2>/dev/null || true)"
   VERSION="${VERSION:-dev}"
 fi
+SAFE_VERSION="${VERSION//[^a-zA-Z0-9_.-]/-}"
 
 REPORT_OUTPUT="${REPORT_OUTPUT:-docs/conformance/${GATEWAY_API_VERSION}/flareway/standard-${VERSION}-default-report.yaml}"
 if [[ "${REPORT_OUTPUT}" != /* ]]; then
@@ -87,53 +87,39 @@ require_command kubectl
 require_command git
 
 install_tool "${KIND_BIN}" sigs.k8s.io/kind "${KIND_VERSION}"
-install_tool "${KO_BIN}" github.com/google/ko "${KO_VERSION}"
 install_tool "${KUSTOMIZE_BIN}" sigs.k8s.io/kustomize/kustomize/v5 "${KUSTOMIZE_VERSION}"
 
-if ! "${KIND_BIN}" get clusters | grep -Fxq "${KIND_CLUSTER_NAME}"; then
-  node_args=()
-  if docker image inspect "${KIND_NODE_IMAGE}" >/dev/null 2>&1 || \
-     docker manifest inspect "${KIND_NODE_IMAGE}" >/dev/null 2>&1; then
-    node_args=(--image "${KIND_NODE_IMAGE}")
-    echo "Using requested kind node image: ${KIND_NODE_IMAGE}"
+controller_tag="flareway-controller:${SAFE_VERSION}"
+runner_tag="flareway-conformance-runner:${SAFE_VERSION}"
+
+# Create/export the Kind cluster concurrently with static Go builds + Docker
+# image packaging; if in-cluster mode is requested up front, build the runner
+# image in the same parallel wave too.
+(
+  if ! "${KIND_BIN}" get clusters | grep -Fxq "${KIND_CLUSTER_NAME}"; then
+    node_args=()
+    if docker image inspect "${KIND_NODE_IMAGE}" >/dev/null 2>&1 || \
+       docker manifest inspect "${KIND_NODE_IMAGE}" >/dev/null 2>&1; then
+      node_args=(--image "${KIND_NODE_IMAGE}")
+      echo "Using requested kind node image: ${KIND_NODE_IMAGE}"
+    else
+      echo "Warning: ${KIND_NODE_IMAGE} is unavailable; using the kind ${KIND_VERSION} default node image" >&2
+    fi
+    "${KIND_BIN}" create cluster \
+      --name "${KIND_CLUSTER_NAME}" \
+      --config hack/kind-config.yaml \
+      --kubeconfig "${KUBECONFIG_FILE}" \
+      "${node_args[@]}"
   else
-    echo "Warning: ${KIND_NODE_IMAGE} is unavailable; using the kind ${KIND_VERSION} default node image" >&2
+    echo "Reusing kind cluster ${KIND_CLUSTER_NAME}"
+    "${KIND_BIN}" export kubeconfig \
+      --name "${KIND_CLUSTER_NAME}" \
+      --kubeconfig "${KUBECONFIG_FILE}"
   fi
-  "${KIND_BIN}" create cluster \
-    --name "${KIND_CLUSTER_NAME}" \
-    --config hack/kind-config.yaml \
-    --kubeconfig "${KUBECONFIG_FILE}" \
-    "${node_args[@]}"
-else
-  echo "Reusing kind cluster ${KIND_CLUSTER_NAME}"
-  "${KIND_BIN}" export kubeconfig \
-    --name "${KIND_CLUSTER_NAME}" \
-    --kubeconfig "${KUBECONFIG_FILE}"
-fi
+) &
+pid_kind=$!
 
-kubectl config use-context "kind-${KIND_CLUSTER_NAME}" >/dev/null
-CLUSTER_READY=true
-kubectl get nodes -o wide
-
-kubectl apply --server-side -f \
-  "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/standard-install.yaml"
-kubectl wait --for=condition=Established --timeout=2m \
-  customresourcedefinition/gatewayclasses.gateway.networking.k8s.io \
-  customresourcedefinition/gateways.gateway.networking.k8s.io \
-  customresourcedefinition/httproutes.gateway.networking.k8s.io \
-  customresourcedefinition/referencegrants.gateway.networking.k8s.io \
-  customresourcedefinition/backendtlspolicies.gateway.networking.k8s.io
-
-controller_image=""
-if git rev-parse --verify HEAD >/dev/null 2>&1 && controller_image="$(
-  KO_DOCKER_REPO=kind.local \
-  KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME}" \
-  "${KO_BIN}" build --platform="linux/${TARGET_ARCH}" --bare ./cmd
-)"; then
-  echo "Built controller image ${controller_image} with ko"
-else
-  echo "ko needs a committed revision and a working kind publisher; using a local Docker image instead" >&2
-  controller_tag="flareway-controller:${VERSION//[^a-zA-Z0-9_.-]/-}"
+(
   CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
     go build -o "${TMP_DIR}/manager" ./cmd
   cat > "${TMP_DIR}/ControllerDockerfile" <<'EOF'
@@ -144,13 +130,72 @@ ENTRYPOINT ["/manager"]
 EOF
   docker build --platform="linux/${TARGET_ARCH}" \
     -f "${TMP_DIR}/ControllerDockerfile" -t "${controller_tag}" "${TMP_DIR}"
-  "${KIND_BIN}" load docker-image --name "${KIND_CLUSTER_NAME}" "${controller_tag}"
-  controller_image="${controller_tag}"
+) &
+pid_ctrl=$!
+
+pid_runner=""
+if [[ "${CONFORMANCE_RUN_MODE}" == in-cluster ]]; then
+  (
+    CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
+      go test -c -tags conformance \
+      -ldflags "-X github.com/isac322/flareway/test/conformance.version=${VERSION}" \
+      -o "${TMP_DIR}/conformance.test" ./test/conformance
+    cat > "${TMP_DIR}/runner-entrypoint.sh" <<'EOF'
+#!/bin/sh
+set +e
+/usr/local/bin/conformance.test "$@"
+status=$?
+if [ -f /reports/report.yaml ]; then
+  echo "__FLAREWAY_CONFORMANCE_REPORT_BEGIN__"
+  base64 /reports/report.yaml
+  echo "__FLAREWAY_CONFORMANCE_REPORT_END__"
+fi
+exit "${status}"
+EOF
+    cat > "${TMP_DIR}/RunnerDockerfile" <<'EOF'
+FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+COPY conformance.test /usr/local/bin/conformance.test
+COPY runner-entrypoint.sh /usr/local/bin/runner-entrypoint.sh
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/runner-entrypoint.sh"]
+EOF
+    docker build --platform="linux/${TARGET_ARCH}" \
+      -f "${TMP_DIR}/RunnerDockerfile" -t "${runner_tag}" "${TMP_DIR}"
+  ) &
+  pid_runner=$!
 fi
 
+wait "${pid_kind}"
+wait "${pid_ctrl}"
+if [[ -n "${pid_runner}" ]]; then
+  wait "${pid_runner}"
+fi
+
+kubectl config use-context "kind-${KIND_CLUSTER_NAME}" >/dev/null
+CLUSTER_READY=true
+kubectl get nodes -o wide
+
+# Load built images into Kind in parallel with applying CRDs.
+load_images=("${controller_tag}")
+if [[ "${CONFORMANCE_RUN_MODE}" == in-cluster ]]; then
+  load_images+=("${runner_tag}")
+fi
+"${KIND_BIN}" load docker-image --name "${KIND_CLUSTER_NAME}" "${load_images[@]}" &
+pid_load=$!
+
+kubectl apply --server-side -f \
+  "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/standard-install.yaml"
 kubectl apply --server-side -k config/crd
+kubectl wait --for=condition=Established --timeout=2m \
+  customresourcedefinition/gatewayclasses.gateway.networking.k8s.io \
+  customresourcedefinition/gateways.gateway.networking.k8s.io \
+  customresourcedefinition/httproutes.gateway.networking.k8s.io \
+  customresourcedefinition/referencegrants.gateway.networking.k8s.io \
+  customresourcedefinition/backendtlspolicies.gateway.networking.k8s.io
+
+wait "${pid_load}"
+
 "${KUSTOMIZE_BIN}" build config/default | \
-  sed "s|image: controller:latest|image: ${controller_image}|" | \
+  sed "s|image: controller:latest|image: ${controller_tag}|" | \
   kubectl apply -f -
 kubectl -n flareway-system rollout status \
   deployment/flareway-controller-manager --timeout=5m
@@ -158,7 +203,11 @@ kubectl -n flareway-system rollout status \
 mkdir -p "$(dirname "${REPORT_OUTPUT}")" "${ARTIFACT_DIR}"
 
 run_mode=in-cluster
-if [[ "$(uname -s)" == Linux ]]; then
+if [[ "${CONFORMANCE_RUN_MODE}" == host ]]; then
+  run_mode=host
+elif [[ "${CONFORMANCE_RUN_MODE}" == in-cluster ]]; then
+  run_mode=in-cluster
+elif [[ "$(uname -s)" == Linux ]]; then
   install_tool "${CLOUD_PROVIDER_KIND_BIN}" sigs.k8s.io/cloud-provider-kind "${CLOUD_PROVIDER_KIND_VERSION}"
   "${CLOUD_PROVIDER_KIND_BIN}" > "${ARTIFACT_DIR}/cloud-provider-kind.log" 2>&1 &
   PROVIDER_PID=$!
@@ -232,12 +281,12 @@ if [[ "${run_mode}" == host ]]; then
   exit 0
 fi
 
-runner_image="flareway-conformance-runner:${VERSION}"
-CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
-  go test -c -tags conformance \
-  -ldflags "-X github.com/isac322/flareway/test/conformance.version=${VERSION}" \
-  -o "${TMP_DIR}/conformance.test" ./test/conformance
-cat > "${TMP_DIR}/runner-entrypoint.sh" <<'EOF'
+if [[ -z "${pid_runner}" ]]; then
+  CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
+    go test -c -tags conformance \
+    -ldflags "-X github.com/isac322/flareway/test/conformance.version=${VERSION}" \
+    -o "${TMP_DIR}/conformance.test" ./test/conformance
+  cat > "${TMP_DIR}/runner-entrypoint.sh" <<'EOF'
 #!/bin/sh
 set +e
 /usr/local/bin/conformance.test "$@"
@@ -249,17 +298,19 @@ if [ -f /reports/report.yaml ]; then
 fi
 exit "${status}"
 EOF
-cat > "${TMP_DIR}/Dockerfile" <<'EOF'
+  cat > "${TMP_DIR}/RunnerDockerfile" <<'EOF'
 FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
 COPY conformance.test /usr/local/bin/conformance.test
 COPY runner-entrypoint.sh /usr/local/bin/runner-entrypoint.sh
 ENTRYPOINT ["/bin/sh", "/usr/local/bin/runner-entrypoint.sh"]
 EOF
-docker build --platform="linux/${TARGET_ARCH}" -t "${runner_image}" "${TMP_DIR}"
-"${KIND_BIN}" load docker-image --name "${KIND_CLUSTER_NAME}" "${runner_image}"
+  docker build --platform="linux/${TARGET_ARCH}" \
+    -f "${TMP_DIR}/RunnerDockerfile" -t "${runner_tag}" "${TMP_DIR}"
+  "${KIND_BIN}" load docker-image --name "${KIND_CLUSTER_NAME}" "${runner_tag}"
+fi
 
 kubectl apply -f test/conformance/manifests/runner-rbac.yaml
-job_name="flareway-conformance-${VERSION//[^a-zA-Z0-9-]/-}"
+job_name="flareway-conformance-${SAFE_VERSION}"
 job_name="${job_name:0:63}"
 kubectl -n flareway-conformance-runner delete job "${job_name}" --ignore-not-found >/dev/null
 run_test_yaml=""
@@ -284,8 +335,11 @@ spec:
       serviceAccountName: runner
       containers:
         - name: runner
-          image: ${runner_image}
+          image: ${runner_tag}
           imagePullPolicy: Never
+          env:
+            - name: CONFORMANCE_CLEANUP_BASE_RESOURCES
+              value: "${CONFORMANCE_CLEANUP_BASE_RESOURCES:-true}"
           args:
             - -test.v
             - -test.timeout=60m
@@ -314,7 +368,7 @@ if [[ -z "${pod_name}" ]]; then
 fi
 
 phase=""
-for _ in $(seq 1 780); do
+for _ in $(seq 1 3600); do
   phase="$(kubectl -n flareway-conformance-runner get pod "${pod_name}" \
     -o jsonpath='{.status.phase}' 2>/dev/null || true)"
   case "${phase}" in
@@ -322,7 +376,7 @@ for _ in $(seq 1 780); do
       break
       ;;
   esac
-  sleep 5
+  sleep 1
 done
 
 runner_log="${ARTIFACT_DIR}/conformance-runner.log"

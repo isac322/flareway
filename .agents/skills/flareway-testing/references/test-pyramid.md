@@ -22,8 +22,12 @@ no Docker, no network.
 
 ## Tier 2 — envtest (`make test-envtest`)
 
-Runs `go test ./internal/controller/...` with `KUBEBUILDER_ASSETS` resolved by
-`setup-envtest` (target `setup-envtest` downloads the binaries into `bin/`).
+Compiles `./internal/controller` once and runs the suite across 5 concurrent
+shards (`hack/run-controller-tests.sh`, 4 Ginkgo file shards + 1 non-Ginkgo
+catch-all, `GOMAXPROCS=1` per shard) with `KUBEBUILDER_ASSETS` resolved by
+`setup-envtest` (target `setup-envtest` downloads the binaries into `bin/`). Pass
+`GO_TEST_FLAGS` or `CONTROLLER_TEST_SHARDS=1` to run a single `go test` process
+for focused debugging.
 
 - `internal/controller/suite_test.go` starts a real API server + etcd, loads
   the generated CRDs from `config/crd/bases` plus the Gateway API standard CRDs
@@ -65,12 +69,15 @@ pinned toolchain directive is not rewritten. Requires a working Docker daemon;
   the same creation step alone.
 - Installs the Gateway API standard CRDs at `GATEWAY_API_VERSION`, builds the
   controller image, deploys `config/default`, and waits for rollout.
-- On Linux it starts `cloud-provider-kind` and probes a LoadBalancer Service;
-  if an address is assigned, the suite runs directly from the host
-  (`go test -tags conformance`, host GatewayClassConfig). On other platforms,
-  or when the provider never assigns an address, it falls back to compiling
-  `test/conformance` (`-tags conformance`) into a runner image executed as an
-  in-cluster Job against the ClusterIP GatewayClassConfig.
+- When `CONFORMANCE_RUN_MODE` is `auto` (local default) on Linux, it starts
+  `cloud-provider-kind` and probes a LoadBalancer Service; if an address is
+  assigned, the suite runs directly from the host (`go test -tags conformance`,
+  host GatewayClassConfig). When `CONFORMANCE_RUN_MODE=in-cluster` (CI default),
+  on non-Linux platforms, or when the provider never assigns an address, it
+  compiles `test/conformance` (`-tags conformance`) into a runner image executed
+  as an in-cluster Job against the ClusterIP GatewayClassConfig.
+  `CONFORMANCE_CLEANUP_BASE_RESOURCES=false` skips base resource teardown in
+  ephemeral CI clusters.
 - Writes the report to `docs/conformance/<gateway-api-version>/flareway/`
   and runner logs to `artifacts/conformance/`. `CONFORMANCE_RUN_TEST` narrows
   to one upstream test.

@@ -106,7 +106,7 @@ var _ = ginkgo.Describe("DevicePostureIntegration Controller", func() {
 		gomega.Expect(testClient.Create(testContext, integration)).To(gomega.Succeed())
 		gomega.Eventually(func() error {
 			return testClient.Get(testContext, client.ObjectKeyFromObject(integration), new(flarewayv1alpha1.DevicePostureIntegration))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		remote := &fakeDevicePostureIntegrationCloudflare{
 			integrations: map[string]flarecloudflare.DevicePostureIntegration{},
@@ -141,7 +141,7 @@ var _ = ginkgo.Describe("DevicePostureIntegration Controller", func() {
 			g.Expect(ready).NotTo(gomega.BeNil())
 			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(ready.Reason).To(gomega.Equal("Ready"))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(remote.creates).To(gomega.Equal(1))
 		gomega.Expect(remote.lastInput.Type).To(gomega.Equal(flarewayv1alpha1.DevicePostureIntegrationTypeKolide))
 		gomega.Expect(remote.lastInput.Interval).To(gomega.Equal("1h"))
@@ -159,11 +159,11 @@ var _ = ginkgo.Describe("DevicePostureIntegration Controller", func() {
 			g.Expect(reconcileErr).NotTo(gomega.HaveOccurred())
 			g.Expect(remote.integrations).NotTo(gomega.HaveKey("integration-1"))
 			g.Expect(remote.deletes).To(gomega.Equal([]string{"integration-1"}))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			err = testClient.Get(testContext, request.NamespacedName, new(flarewayv1alpha1.DevicePostureIntegration))
 			return apierrors.IsNotFound(err)
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 	})
 })
 

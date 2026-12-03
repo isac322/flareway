@@ -1,8 +1,9 @@
 name: Go build cache
 
-# The shared Go build cache is written here and only here. A cache written on a
-# pull request branch is visible to that pull request alone, so every other
-# workflow restores the entry this job saves on main.
+# The shared Go module, pinned tool, golangci-lint, and clean-slate Go build
+# caches are written here and only here. A cache written on a pull request
+# branch is visible to that pull request alone, so every other workflow restores
+# the entries this job saves on main.
 
 on:
   push:
@@ -17,28 +18,50 @@ permissions:
 
 concurrency:
   group: go-build-cache-${{ github.ref }}
-  # A full warm pass takes longer than the interval between merges during a
-  # busy stretch on main. Cancelling in progress would let a burst of merges
-  # starve the only writer and leave the shared entry stale or missing, so a
-  # new push queues behind the running pass instead; GitHub keeps only the
-  # newest pending run, which then saves an entry for the newest commit.
   cancel-in-progress: false
 
 jobs:
   warm:
     name: Warm the shared Go build cache
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Go and restore the shared build cache
+
+      - name: Set up Go and restore module/tool caches (clean-slate GOCACHE)
         id: go
         uses: ./.github/actions/go-cache
-      - name: Compile every Go artifact CI builds
+        with:
+          restore-gocache: "false"
+
+      - name: Populate and save Go module cache on miss
+        if: steps.go.outputs.gomodcache-hit != 'true'
+        run: go mod download
+
+      - name: Save Go module cache
+        if: steps.go.outputs.gomodcache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go.outputs.gomodcache }}
+          key: ${{ steps.go.outputs.gomodcache-key }}
+
+      - name: Build and install pinned CI tools on miss
+        if: steps.go.outputs.tools-hit != 'true'
+        run: make warm-tools
+
+      - name: Save pinned CI tools cache
+        if: steps.go.outputs.tools-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin
+          key: ${{ steps.go.outputs.tools-key }}
+
+      - name: Compile every core Go artifact CI builds (clean-slate GOCACHE)
         run: make warm-build-cache
+
       - name: Report the cache about to be saved
         env:
           GOCACHE_DIR: ${{ steps.go.outputs.gocache }}
@@ -53,8 +76,20 @@ jobs:
           | cached action entries | ${entries} |
           | size | ${size} |
           EOF
-      - name: Save the shared Go build cache
+
+      - name: Save clean-slate Go build cache
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.go.outputs.gocache }}
           key: ${{ steps.go.outputs.cache-key }}
+
+      - name: Warm golangci-lint analysis cache
+        env:
+          GOLANGCI_LINT_CACHE: ${{ runner.temp }}/golangci-lint-cache
+        run: make lint
+
+      - name: Save golangci-lint analysis cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/golangci-lint-cache
+          key: golangci-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.tools-hash }}-${{ hashFiles('.golangci.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}

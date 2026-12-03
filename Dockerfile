@@ -15,15 +15,13 @@ ARG TARGETVARIANT
 WORKDIR /workspace
 
 COPY go.mod go.sum ./
-RUN --mount=type=cache,id=flareway-gomod,target=/go/pkg/mod,sharing=locked \
-    go mod download
+RUN go mod download
 
 COPY cmd/ cmd/
 COPY api/ api/
 COPY internal/ internal/
 
-RUN --mount=type=cache,id=flareway-gomod,target=/go/pkg/mod,sharing=locked \
-    --mount=type=cache,id=flareway-gobuild-${TARGETOS}-${TARGETARCH}-${TARGETVARIANT},target=/root/.cache/go-build,sharing=locked \
+RUN --mount=type=cache,id=flareway-gobuild-${TARGETOS}-${TARGETARCH}-${TARGETVARIANT},target=/root/.cache/go-build,sharing=locked \
     set -eu; \
     if [ "${TARGETARCH}" = "arm" ] && [ -n "${TARGETVARIANT}" ]; then \
       export GOARM="${TARGETVARIANT#v}"; \

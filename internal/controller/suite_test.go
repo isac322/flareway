@@ -78,6 +78,7 @@ var _ = ginkgo.BeforeSuite(func() {
 	config, err := testEnv.Start()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	gomega.Expect(config).NotTo(gomega.BeNil())
+	config.QPS = -1
 
 	scheme := runtime.NewScheme()
 	gomega.Expect(clientgoscheme.AddToScheme(scheme)).To(gomega.Succeed())

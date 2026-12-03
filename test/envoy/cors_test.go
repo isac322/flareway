@@ -34,6 +34,7 @@ import (
 )
 
 func TestEnvoyCORSRejectsNonMatchingPreflightLocally(t *testing.T) {
+	t.Parallel()
 	originPort, backendHits := startHTTPBackend(t)
 	gateway := &ir.Gateway{
 		Key:             types.NamespacedName{Namespace: "envoy-test", Name: "cors"},

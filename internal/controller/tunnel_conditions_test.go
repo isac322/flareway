@@ -44,7 +44,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -63,7 +62,6 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -77,17 +75,9 @@ import (
 // writes except the spec itself. Returns an uncached client and registers
 // env teardown.
 func startIsolatedConditionsPlane() client.Client {
-	env := &envtest.Environment{
-		CRDDirectoryPaths: []string{
-			filepath.Join("..", "..", "config", "crd", "bases"),
-			filepath.Join(gatewayAPIModuleDirectory(), "config", "crd", "standard"),
-		},
-		ErrorIfCRDPathMissing: true,
-	}
-	config, err := env.Start()
+	config, err := sharedNoMgrPool.config()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	gomega.Expect(config).NotTo(gomega.BeNil())
-	ginkgo.DeferCleanup(func() { gomega.Expect(env.Stop()).To(gomega.Succeed()) })
 
 	scheme := runtime.NewScheme()
 	gomega.Expect(clientgoscheme.AddToScheme(scheme)).To(gomega.Succeed())

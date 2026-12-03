@@ -38,6 +38,7 @@ import (
 )
 
 func TestTranslatorSnapshotValidatesWithEnvoy(t *testing.T) {
+	t.Parallel()
 	method := "GET"
 	requestTimeout := 15 * time.Second
 	backendTimeout := 5 * time.Second
@@ -128,6 +129,7 @@ func TestTranslatorSnapshotValidatesWithEnvoy(t *testing.T) {
 }
 
 func TestTranslatorMultiTLSChainsValidateWithEnvoy(t *testing.T) {
+	t.Parallel()
 	certificate, privateKey := selfSignedCertificate(t)
 	gateway := &ir.Gateway{
 		Key:             types.NamespacedName{Namespace: "envoy-test", Name: "multi-tls"},

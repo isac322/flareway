@@ -1,19 +1,51 @@
 name: Go build cache
 description: >-
-  Install the Go toolchain pinned by go.mod and restore the single Go build
-  cache entry that every Flareway workflow shares.
+  Install the Go toolchain pinned by go.mod and restore the split Go module,
+  pinned CI tool, and Go build caches shared across Flareway workflows.
+
+inputs:
+  restore-gomodcache:
+    description: Restore the shared Go module cache keyed by go.sum.
+    required: false
+    default: "true"
+  restore-tools:
+    description: Restore the pinned bin/ tools and envtest assets cache.
+    required: false
+    default: "true"
+  restore-gocache:
+    description: Restore the shared Go build cache.
+    required: false
+    default: "true"
 
 outputs:
   gocache:
     description: GOCACHE directory holding the shared Go build cache.
     value: ${{ steps.identity.outputs.gocache }}
+  gomodcache:
+    description: GOMODCACHE directory holding downloaded Go modules.
+    value: ${{ steps.identity.outputs.gomodcache }}
+  gomodcache-key:
+    description: Primary cache key for the Go module cache.
+    value: ${{ steps.identity.outputs.gomodcache-key }}
+  gomodcache-hit:
+    description: "'true' when the exact GOMODCACHE entry was restored."
+    value: ${{ steps.restore-gomod.outputs.cache-hit }}
+  tools-hash:
+    description: Content hash covering Makefile, .custom-gcl.yml, and controller-runtime version.
+    value: ${{ steps.identity.outputs.tools-hash }}
+  tools-key:
+    description: Primary cache key for bin/ CI tools and envtest binaries.
+    value: ${{ steps.identity.outputs.tools-key }}
+  tools-hit:
+    description: "'true' when the exact bin/ tools entry was restored."
+    value: ${{ steps.restore-tools.outputs.cache-hit }}
   cache-key:
     description: >-
       Key the warm job saves the shared build cache under. Unique per run and
       attempt, so a save never collides with an existing immutable entry.
     value: ${{ steps.identity.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
   restored-key:
-    description: Key of the restored shared entry, empty when nothing matched.
+    description: Key of the restored shared Go build entry, empty when nothing matched.
     value: ${{ steps.restore.outputs.cache-matched-key }}
 
 runs:
@@ -23,26 +55,53 @@ runs:
       uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
       with:
         go-version-file: go.mod
-        # setup-go's built-in cache bundles GOMODCACHE and GOCACHE into a
-        # single go.sum-keyed entry that it only writes on a miss. Every job of
-        # every workflow computes the same key, one of them wins the race, and
-        # the build cache then stays frozen at whatever that job happened to
-        # compile until go.sum changes. The shared entry restored below
-        # replaces it and carries the build cache alone.
+        # setup-go's built-in cache mixes GOMODCACHE and GOCACHE into a single
+        # go.sum-keyed entry written only on miss. Split caches are restored
+        # independently below and populated explicitly by go-build-cache.yaml.
         cache: false
 
-    - name: Resolve the shared build cache key
+    - name: Resolve cache directories and keys
       id: identity
       shell: bash
       run: |
+        goos="$(go env GOHOSTOS)"
+        goarch="$(go env GOHOSTARCH)"
+        goversion="$(go env GOVERSION)"
+        cr_ver="$(go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' sigs.k8s.io/controller-runtime 2>/dev/null || echo unknown)"
+        tools_hash="$(
+          {
+            cat Makefile .custom-gcl.yml
+            printf '%s\n' "${cr_ver}"
+          } | sha256sum | awk '{print substr($1, 1, 16)}'
+        )"
         {
           printf 'gocache=%s\n' "$(go env GOCACHE)"
-          printf 'prefix=go-build-v1-%s-%s-%s-\n' \
-            "$(go env GOHOSTOS)" "$(go env GOHOSTARCH)" "$(go env GOVERSION)"
+          printf 'gomodcache=%s\n' "$(go env GOMODCACHE)"
+          printf 'gomodcache-key=gomod-v1-%s-%s-%s\n' "${goos}" "${goarch}" "${{ hashFiles('go.sum') }}"
+          printf 'tools-hash=%s\n' "${tools_hash}"
+          printf 'tools-key=tools-v1-%s-%s-%s-%s\n' "${goos}" "${goarch}" "${goversion}" "${tools_hash}"
+          printf 'prefix=go-build-v2-%s-%s-%s-\n' "${goos}" "${goarch}" "${goversion}"
         } >> "${GITHUB_OUTPUT}"
+
+    - name: Restore the Go module cache
+      id: restore-gomod
+      if: inputs.restore-gomodcache == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.identity.outputs.gomodcache }}
+        key: ${{ steps.identity.outputs.gomodcache-key }}
+
+    - name: Restore pinned CI tools and envtest assets
+      id: restore-tools
+      if: inputs.restore-tools == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: bin
+        key: ${{ steps.identity.outputs.tools-key }}
 
     - name: Restore the shared Go build cache
       id: restore
+      if: inputs.restore-gocache == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.identity.outputs.gocache }}
@@ -53,11 +112,13 @@ runs:
         key: ${{ steps.identity.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: ${{ steps.identity.outputs.prefix }}
 
-    - name: Report the shared Go build cache state
+    - name: Report cache state
       shell: bash
       env:
         GOCACHE_DIR: ${{ steps.identity.outputs.gocache }}
         RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+        GOMOD_KEY: ${{ steps.restore-gomod.outputs.cache-matched-key }}
+        TOOLS_KEY: ${{ steps.restore-tools.outputs.cache-matched-key }}
       run: |
         entries=0
         size=0
@@ -65,12 +126,14 @@ runs:
           entries="$(find "${GOCACHE_DIR}" -type f -name '*-a' | wc -l | tr -d '[:space:]')"
           size="$(du -sh "${GOCACHE_DIR}" | cut -f1)"
         fi
-        printf 'shared Go build cache: key=%s entries=%s size=%s\n' \
-          "${RESTORED_KEY:-miss}" "${entries}" "${size}"
+        printf 'caches: gomod=%s tools=%s gocache=%s (entries=%s size=%s)\n' \
+          "${GOMOD_KEY:-miss}" "${TOOLS_KEY:-miss}" "${RESTORED_KEY:-miss}" "${entries}" "${size}"
         cat >> "${GITHUB_STEP_SUMMARY}" <<EOF
-        | Shared Go build cache | Value |
+        | Shared Go cache | Value |
         | --- | --- |
-        | restored key | \`${RESTORED_KEY:-miss}\` |
-        | cached action entries | ${entries} |
-        | restored size | ${size} |
+        | gomod | \`${GOMOD_KEY:-miss}\` |
+        | tools (\`bin/\`) | \`${TOOLS_KEY:-miss}\` |
+        | gocache | \`${RESTORED_KEY:-miss}\` |
+        | gocache action entries | ${entries} |
+        | gocache restored size | ${size} |
         EOF

@@ -1843,6 +1843,7 @@ func TestIdentityProviderReconcilerObserveOnlyPasskeysMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("start envtest: %v", err)
 	}
+	config.QPS = -1
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)

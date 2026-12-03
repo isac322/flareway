@@ -849,7 +849,7 @@ var _ = ginkgo.Describe("GatewayClassConfig scheduling propagation", ginkgo.Orde
 			}
 			gateway.Annotations["flareway.bhyoo.com/scheduling-stability"] = "trigger"
 			return testClient.Update(testContext, &gateway)
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Consistently(func(g gomega.Gomega) {
 			var current appsv1.Deployment

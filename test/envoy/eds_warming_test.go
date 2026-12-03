@@ -55,6 +55,7 @@ import (
 )
 
 func TestEnvoyActivatesUpdatedTLSClusterWithoutEDSTimeout(t *testing.T) {
+	t.Parallel()
 	requireDocker(t)
 
 	hostGatewayIP := resolveDockerHostGatewayIP(t)

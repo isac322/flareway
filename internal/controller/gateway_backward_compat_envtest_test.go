@@ -52,6 +52,7 @@ func TestGatewayBackwardCompatV163StandardCRDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	config.QPS = -1
 	defer func() {
 		if err := environment.Stop(); err != nil {
 			t.Error(err)
