@@ -76,13 +76,16 @@ resources by hand through the dashboard as the normal workflow.
 - `make conformance` → `hack/run-conformance.sh`: creates or reuses the kind
   cluster, installs Gateway API standard CRDs, builds and loads the controller
   image, applies the conformance `GatewayClass`, and runs the compiled
-  conformance suite — from the host behind cloud-provider-kind on Linux, or as
-  an in-cluster Job elsewhere. `VERSION` and `REPORT_OUTPUT` control where the
-  report lands; the release workflow sets them from the tag.
+  conformance suite — from the host behind `cloud-provider-kind` on Linux when
+  `CONFORMANCE_RUN_MODE=auto`, or as an in-cluster Job otherwise (including
+  `CONFORMANCE_RUN_MODE=in-cluster` in CI). `VERSION` and `REPORT_OUTPUT`
+  control where the report lands; the release workflow sets them from the tag.
 - `conformance.yaml` runs the same script on push/PR/dispatch with the commit
   SHA as the version; `release.yaml` re-runs it per tag and uploads the report
   plus `artifacts/conformance/` diagnostics.
 - `ci.yaml` covers generation diff, lint, unit/envtest, Envoy tests, artifact
-  verification (`make verify-artifacts`), and container verification
-  (`make verify-container`). The release `quality` job re-checks generated
-  files, lint, and tests on the tagged commit.
+  verification (`make verify-artifacts`), and container verification (building
+  with `docker/build-push-action` and BuildKit GHA cache, then running
+  `make verify-container-image`; locally `make verify-container` runs both).
+  The release `quality` job re-checks generated files, lint, and tests on the
+  tagged commit.

@@ -101,7 +101,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 			g.Expect(updateInput.SessionDuration).To(gomega.Equal("12h"))
 			g.Expect(updateInput.CustomDenyURL).To(gomega.Equal("https://deny.example.test/updated"))
 			g.Expect(updateInput.CustomNonIdentityDenyURL).To(gomega.Equal("https://deny.example.test/non-identity"))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		fixture.reconcileUntil(managed, func(g gomega.Gomega, current *v1alpha1.AccessStandaloneApplication) {
 			g.Expect(current.Status.ApplicationID).To(gomega.Equal(managedID))
 			remote := fixture.remote.application(current.Status.ApplicationID)
@@ -124,7 +124,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 			}
 			failedUpdateErr = reconcileErr
 			return true
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(failedUpdateErr).To(gomega.HaveOccurred())
 		gomega.Expect(fixture.remote.updateCount()).To(gomega.Equal(1))
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -137,7 +137,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 			g.Expect(updateInput.SessionDuration).To(gomega.Equal("8h"))
 			g.Expect(updateInput.CustomDenyURL).To(gomega.Equal("https://deny.example.test/updated"))
 			g.Expect(updateInput.CustomNonIdentityDenyURL).To(gomega.Equal("https://deny.example.test/non-identity-updated"))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		fixture.reconcileUntil(managed, func(g gomega.Gomega, current *v1alpha1.AccessStandaloneApplication) {
 			remote := fixture.remote.application(current.Status.ApplicationID)
 			g.Expect(remote.SessionDuration).To(gomega.Equal("8h"))
@@ -202,7 +202,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			g.Expect(fixture.remote.has(managedID)).To(gomega.BeFalse())
 			g.Expect(fixture.remote.deletes).To(gomega.Equal(1))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("checks expected domains before observing or adopting standalone applications", func() {
@@ -345,7 +345,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 		gomega.Eventually(func() error {
 			_, err := fixture.reconciler.Reconcile(testContext, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(observed)})
 			return err
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.SatisfyAll(
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.SatisfyAll(
 			gomega.WithTransform(apierrors.IsInvalid, gomega.BeTrue()),
 			gomega.MatchError(gomega.ContainSubstring("status.type")),
 		))
@@ -490,7 +490,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 		gomega.Eventually(func() bool {
 			_, reconcileErr = fixture.reconciler.Reconcile(testContext, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(application)})
 			return reconcileErr != nil
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(reconcileErr).To(gomega.MatchError(gomega.ContainSubstring("tag creation denied")))
 		gomega.Expect(fixture.remote.hasTag("missing-tag")).To(gomega.BeFalse())
 		gomega.Expect(fixture.remote.mutations()).To(gomega.BeZero())
@@ -535,7 +535,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 			g.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(application), &current)).To(gomega.Succeed())
 			g.Expect(current.Status.ApplicationID).To(gomega.BeEmpty())
 			g.Expect(current.Status.SaaS).To(gomega.BeNil())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		fixture.reconcileUntil(application, func(g gomega.Gomega, current *v1alpha1.AccessStandaloneApplication) {
 			g.Expect(current.Status.ApplicationID).NotTo(gomega.BeEmpty())
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
@@ -615,7 +615,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 				_, reconcileErr := fixture.reconciler.Reconcile(testContext, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(application)})
 				statusCode, isCloudflareError := flarecloudflare.StatusCode(reconcileErr)
 				return isCloudflareError && statusCode == http.StatusServiceUnavailable
-			}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+			}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 			gomega.Eventually(func(g gomega.Gomega) {
 				var current v1alpha1.AccessStandaloneApplication
 				g.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(application), &current)).To(gomega.Succeed())
@@ -623,7 +623,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 				g.Expect(ready).NotTo(gomega.BeNil())
 				g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(ready.Reason).To(gomega.Equal("CloudflareError"))
-			}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+			}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 			testCase.fail(nil)
 			fixture.reconcileUntil(application, func(g gomega.Gomega, current *v1alpha1.AccessStandaloneApplication) {
@@ -677,7 +677,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 				_, err := reconciler.Reconcile(testContext, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(application)})
 				g.Expect(err).NotTo(gomega.HaveOccurred())
 				g.Expect(fixture.remote.updateCallCount()).To(gomega.Equal(count))
-			}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+			}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		}
 
 		// Drift outside the confirmation window is repaired immediately.
@@ -762,7 +762,7 @@ func (f *standaloneControllerFixture) createPrerequisites() {
 		g.Expect(statusutil.ConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)).To(gomega.BeTrue())
 		g.Expect(statusutil.ConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)).To(gomega.BeTrue())
 		g.Expect(current.Status.Verified.Zones).To(gomega.ContainElement(v1alpha1.CloudflareVerifiedZone{ID: "zone-example", Name: "example.test"}))
-	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 
 func (f *standaloneControllerFixture) reconcileUntil(object *v1alpha1.AccessStandaloneApplication, assertion func(gomega.Gomega, *v1alpha1.AccessStandaloneApplication)) {
@@ -774,7 +774,7 @@ func (f *standaloneControllerFixture) reconcileUntil(object *v1alpha1.AccessStan
 		g.Expect(testAPIReader.Get(testContext, key, &current)).To(gomega.Succeed())
 		*object = current
 		assertion(g, &current)
-	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 
 func forceDeleteStandaloneNamespace(namespace string) {

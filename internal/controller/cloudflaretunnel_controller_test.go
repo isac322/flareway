@@ -1056,7 +1056,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			var secret corev1.Secret
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: fixture.namespace, Name: expected}, &secret)).To(gomega.Succeed())
 			g.Expect(len(secret.Name)).To(gomega.BeNumerically("<=", 253))
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("creates a managed Tunnel, token Secret, DNS record, and merged Ready status", func() {
@@ -1092,7 +1092,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: fixture.namespace, Name: "flareway-tunnel-" + fixture.tunnelKey.Name}, &secret)).To(gomega.Succeed())
 			g.Expect(secret.Data["token"]).To(gomega.Equal([]byte("token-" + tunnel.Status.TunnelID)))
 			g.Expect(secret.OwnerReferences).To(gomega.HaveLen(1))
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var tunnel v1alpha1.CloudflareTunnel
 		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
@@ -1113,7 +1113,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(current.Status.Hostnames).To(gomega.Equal([]v1alpha1.CloudflareTunnelHostnameStatus{{
 				Hostname: fixture.hostname, ProtectionDomain: "public", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1,
 			}}))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		calls := testTunnelCloudflare.Calls()
 		gomega.Expect(calls).To(gomega.ContainElement("CreateTunnel"))
@@ -1136,7 +1136,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: fixture.namespace, Name: ref.Name}, &secret)).To(gomega.Succeed())
 			g.Expect(secret.Data[v1alpha1.CloudflareTunnelManagementTokenSecretKey]).To(gomega.Equal([]byte("management-token-" + tunnel.Status.TunnelID)))
 			g.Expect(secret.OwnerReferences).To(gomega.HaveLen(1))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(countCall(testTunnelCloudflare.Calls(), "IssueTunnelManagementToken")).To(gomega.Equal(1))
 	})
 	ginkgo.It("rejects a foreign connector token Secret before retrieving the token", func() {
@@ -1156,7 +1156,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(ready.Reason).To(gomega.Equal("TokenUnavailable"))
 			g.Expect(ready.Message).To(gomega.ContainSubstring("not owned"))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var secret corev1.Secret
 		gomega.Expect(testClient.Get(testContext, secretKey, &secret)).To(gomega.Succeed())
@@ -1185,7 +1185,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(ready.Reason).To(gomega.Equal("TokenUnavailable"))
 			g.Expect(ready.Message).To(gomega.ContainSubstring("not owned"))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var secret corev1.Secret
 		gomega.Expect(testClient.Get(testContext, secretKey, &secret)).To(gomega.Succeed())
@@ -1212,7 +1212,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(accepted.Reason).To(gomega.Equal(authz.ReasonRefNotPermitted))
 			g.Expect(tunnel.Status.TunnelID).To(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElements("CreateTunnel", "GetTunnelToken"))
 	})
 
@@ -1237,7 +1237,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(accepted.Reason).To(gomega.Equal(authz.ReasonRefNotPermitted))
 			g.Expect(tunnel.Status.TunnelID).To(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElements("GetTunnel", "GetTunnelToken"))
 	})
 
@@ -1256,7 +1256,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(accepted.Reason).To(gomega.Equal(authz.ReasonRefNotPermitted))
 			g.Expect(accepted.Message).To(gomega.ContainSubstring("is not granted"))
 			g.Expect(tunnel.Status.TunnelID).To(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElements("CreateTunnel", "GetTunnelToken"))
 	})
 
@@ -1273,7 +1273,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(accepted.Reason).To(gomega.Equal("Invalid"))
 			g.Expect(accepted.Message).To(gomega.ContainSubstring("zone not found"))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("removes a user-supplied teardown annotation from an active Tunnel", func() {
@@ -1287,7 +1287,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(tunnel.Annotations).NotTo(gomega.HaveKey(v1alpha1.CloudflareTunnelTeardownAnnotation))
 			g.Expect(tunnel.DeletionTimestamp.IsZero()).To(gomega.BeTrue())
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("reports a conflict without adopting a Tunnel whose expected name differs", func() {
@@ -1307,7 +1307,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 				return fmt.Errorf("conditions=%v tunnelID=%q calls=%v", tunnel.Status.Conditions, tunnel.Status.TunnelID, testTunnelCloudflare.Calls())
 			}
 			return nil
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		expectTunnelStatusSettles(fixture.tunnelKey)
 
 		gomega.Expect(testTunnelCloudflare.Calls()).To(gomega.ContainElement("GetTunnel"))
@@ -1330,7 +1330,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(conflict.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(conflict.Message).To(gomega.ContainSubstring("deleted"))
 			g.Expect(tunnel.Status.TunnelID).To(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElements("GetTunnelToken", "CreateCNAME"))
 	})
 
@@ -1343,7 +1343,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
 			g.Expect(tunnel.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		testTunnelCloudflare.MarkTunnelDeleted(tunnel.Status.TunnelID)
 
 		var credential corev1.Secret
@@ -1362,7 +1362,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(ready).NotTo(gomega.BeNil())
 			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(ready.Message).To(gomega.ContainSubstring("deleted"))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("observes an external Tunnel and writes no remote resources", func() {
@@ -1388,7 +1388,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			var managementSecret corev1.Secret
 			err = testClient.Get(testContext, types.NamespacedName{Namespace: fixture.namespace, Name: "flareway-tunnel-" + fixture.tunnelKey.Name + "-management"}, &managementSecret)
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		calls := testTunnelCloudflare.Calls()
 		gomega.Expect(calls).To(gomega.ContainElements("GetTunnel", "ListTunnelConnections"))
@@ -1410,7 +1410,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).To(gomega.Equal("observed-managed-rejected"))
 			g.Expect(tunnel.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		before := tunnel.DeepCopy()
 		tunnel.Spec.ManagementPolicy = v1alpha1.ManagementPolicyManaged
 		tunnel.Spec.Tunnel.ExternalRef = nil
@@ -1425,7 +1425,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(conflict.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(conflict.Message).To(gomega.ContainSubstring("observed without ownership"))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(countCall(testTunnelCloudflare.Calls(), "GetTunnelToken")).To(gomega.Equal(tokenCalls))
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElement("UpdateTunnelName"))
 	})
@@ -1441,7 +1441,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).To(gomega.Equal("observed-managed-adopted"))
 			g.Expect(tunnel.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		before := tunnel.DeepCopy()
 		tunnel.Spec.ManagementPolicy = v1alpha1.ManagementPolicyManaged
 		tunnel.Spec.Adoption = v1alpha1.AdoptionSpec{
@@ -1456,7 +1456,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(current.Status.TunnelID).To(gomega.Equal("observed-managed-adopted"))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
 			g.Expect(current.Status.ConnectorTokenSecretRef).NotTo(gomega.BeNil())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testTunnelCloudflare.Calls()).To(gomega.ContainElements("GetTunnelToken", "UpdateTunnelName"))
 	})
 
@@ -1470,12 +1470,12 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testClient.Delete(testContext, &tunnel)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			var current v1alpha1.CloudflareTunnel
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.tunnelKey, &current))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testTunnelCloudflare.HasTunnel("observed-delete-preserved")).To(gomega.BeTrue())
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElements("EvictTunnelConnections", "DeleteTunnel"))
 	})
@@ -1492,7 +1492,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			dnsReady := findCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
 			g.Expect(dnsReady.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(dnsReady.Reason).To(gomega.Equal("External"))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElements("ListDNSRecords", "CreateCNAME", "UpdateCNAME"))
 	})
@@ -1515,7 +1515,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(conflict.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(conflict.Reason).To(gomega.Equal("DNSOwnership"))
 			g.Expect(dnsReady.Status).To(gomega.Equal(metav1.ConditionFalse))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElements("UpdateCNAME", "DeleteDNSRecord"))
 	})
@@ -1543,7 +1543,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(dnsReady.Status).To(gomega.Equal(metav1.ConditionTrue))
 			recordID = tunnel.Status.DNSRecords[0].RecordID
 			remoteID = tunnel.Status.TunnelID
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		record, ok := testTunnelCloudflare.DNSRecord("zone-example", recordID)
 		gomega.Expect(ok).To(gomega.BeTrue())
@@ -1561,7 +1561,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.DNSRecords).To(gomega.HaveLen(1))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		managed := tunnel.Status.DNSRecords[0]
 		record, ok := testTunnelCloudflare.DNSRecord(managed.ZoneID, managed.RecordID)
 		gomega.Expect(ok).To(gomega.BeTrue())
@@ -1586,7 +1586,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(conflict.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(testTunnelCloudflare.HasDNSRecord(managed.ZoneID, managed.RecordID)).To(gomega.BeTrue())
 			g.Expect(countCall(testTunnelCloudflare.Calls(), "DeleteDNSRecord")).To(gomega.Equal(deleteCalls))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("checkpoints a created Tunnel before DNS failure and reuses it on retry", func() {
@@ -1595,12 +1595,15 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		var dnsChecked, dnsCheckpointed atomic.Bool
 		checkStatus := func(checked, checkpointed *atomic.Bool) func() {
 			return func() {
+				var current v1alpha1.CloudflareTunnel
+				err := testAPIReader.Get(testContext, fixture.tunnelKey, &current)
+				if err != nil {
+					return
+				}
 				if !checked.CompareAndSwap(false, true) {
 					return
 				}
-				var current v1alpha1.CloudflareTunnel
-				err := testAPIReader.Get(testContext, fixture.tunnelKey, &current)
-				checkpointed.Store(err == nil && current.Status.TunnelID != "")
+				checkpointed.Store(current.Status.TunnelID != "")
 			}
 		}
 		testTunnelCloudflare.Before("GetTunnelToken", checkStatus(&tokenChecked, &tokenCheckpointed))
@@ -1617,8 +1620,9 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			dnsReady := findCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
 			g.Expect(dnsReady).NotTo(gomega.BeNil())
 			g.Expect(dnsReady.Status).To(gomega.Equal(metav1.ConditionFalse))
+			g.Expect(dnsReady.Message).To(gomega.ContainSubstring("injected DNS creation failure"))
 			remoteID = tunnel.Status.TunnelID
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(tokenChecked.Load()).To(gomega.BeTrue())
 		gomega.Expect(tokenCheckpointed.Load()).To(gomega.BeTrue(), "status.tunnelId was not persisted before GetTunnelToken")
 		gomega.Expect(dnsChecked.Load()).To(gomega.BeTrue())
@@ -1627,7 +1631,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func() bool {
 			calls := testTunnelCloudflare.Calls()
 			return slices.Contains(calls, "GetTunnel") && countCall(calls, "CreateTunnel") == 1
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testTunnelCloudflare.HasTunnel(remoteID)).To(gomega.BeTrue())
 
 		testTunnelCloudflare.ClearFailure("CreateCNAME")
@@ -1638,7 +1642,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			dnsReady := findCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
 			g.Expect(dnsReady).NotTo(gomega.BeNil())
 			g.Expect(dnsReady.Status).To(gomega.Equal(metav1.ConditionTrue))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(countCall(testTunnelCloudflare.Calls(), "CreateTunnel")).To(gomega.Equal(1))
 	})
 
@@ -1650,7 +1654,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.DNSRecords).To(gomega.HaveLen(1))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		ownedRecord := tunnel.Status.DNSRecords[0]
 
 		collisionHostname := "aaa-" + fixture.hostname
@@ -1677,7 +1681,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(current.Status.DNSRecords).To(gomega.ConsistOf(ownedRecord, v1alpha1.CloudflareTunnelDNSRecordStatus{
 				Hostname: collisionHostname, ZoneID: "zone-example", State: dnsRecordStateConflict,
 			}))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		expectTunnelStatusSettles(fixture.tunnelKey)
 
@@ -1686,7 +1690,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func() bool {
 			var current v1alpha1.CloudflareTunnel
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.tunnelKey, &current))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testTunnelCloudflare.HasDNSRecord("zone-example", ownedRecord.RecordID)).To(gomega.BeFalse())
 		gomega.Expect(testTunnelCloudflare.HasDNSRecord("zone-example", "foreign-multi-host")).To(gomega.BeTrue())
 	})
@@ -1699,7 +1703,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.DNSRecords).To(gomega.HaveLen(1))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		managed := tunnel.Status.DNSRecords[0]
 		record, ok := testTunnelCloudflare.DNSRecord(managed.ZoneID, managed.RecordID)
 		gomega.Expect(ok).To(gomega.BeTrue())
@@ -1718,12 +1722,12 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Expect(testClient.Delete(testContext, &gateway)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.gatewayKey, &gateway))
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current v1alpha1.CloudflareTunnel
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &current)).To(gomega.Succeed())
 			g.Expect(current.Status.GatewayRef).To(gomega.BeNil())
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 		gomega.Expect(testClient.Delete(testContext, &tunnel)).To(gomega.Succeed())
@@ -1743,7 +1747,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(current.Status.DNSRecords[0].OwnershipComment).To(gomega.Equal(managed.OwnershipComment))
 			g.Expect(testTunnelCloudflare.HasDNSRecord(managed.ZoneID, managed.RecordID)).To(gomega.BeTrue())
 			g.Expect(countCall(testTunnelCloudflare.Calls(), "DeleteDNSRecord")).To(gomega.Equal(deleteCalls))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("leaves out-of-band configuration drift to the Gateway writer in Gateway mode", func() {
@@ -1762,7 +1766,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		testTunnelCloudflare.SetConfigVersion(tunnel.Status.TunnelID, 8)
 		gomega.Expect(applyGatewayTunnelVersion(&tunnel, 7, 7)).To(gomega.Succeed())
 
@@ -1773,7 +1777,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &current)).To(gomega.Succeed())
 			g.Expect(current.Status.ConfigVersion.Desired).To(gomega.Equal(int64(7)))
 			g.Expect(current.Status.ConfigVersion.Applied).To(gomega.Equal(int64(7)))
-		}).WithTimeout(5 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Consistently(func(g gomega.Gomega) {
 			var current v1alpha1.CloudflareTunnel
@@ -1799,14 +1803,14 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		remoteID := tunnel.Status.TunnelID
 		gomega.Expect(testClient.Delete(testContext, &tunnel)).To(gomega.Succeed())
 
 		gomega.Eventually(func() bool {
 			var current v1alpha1.CloudflareTunnel
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.tunnelKey, &current))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testTunnelCloudflare.HasTunnel(remoteID)).To(gomega.BeTrue())
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElement("DeleteTunnel"))
 	})
@@ -1827,7 +1831,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(tunnel.Status.DNSRecords).To(gomega.HaveLen(1))
 			g.Expect(tunnel.Status.DNSRecords[0].State).To(gomega.Equal(dnsRecordStateConflict))
 			g.Expect(tunnel.Status.DNSRecords[0].RecordID).To(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var account v1alpha1.CloudflareAccount
 		gomega.Expect(testClient.Get(testContext, types.NamespacedName{Name: tunnel.Spec.AccountRef.Name}, &account)).To(gomega.Succeed())
@@ -1838,7 +1842,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func() bool {
 			var current v1alpha1.CloudflareTunnel
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.tunnelKey, &current))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 	})
 
 	ginkgo.It("continues fail-closed teardown when the owning Gateway is already absent", func() {
@@ -1849,7 +1853,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.DNSRecords).To(gomega.HaveLen(1))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		managed := tunnel.Status.DNSRecords[0]
 		record, ok := testTunnelCloudflare.DNSRecord(managed.ZoneID, managed.RecordID)
 		gomega.Expect(ok).To(gomega.BeTrue())
@@ -1868,7 +1872,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Expect(testClient.Delete(testContext, &gateway)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.gatewayKey, &gateway))
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current v1alpha1.CloudflareTunnel
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &current)).To(gomega.Succeed())
@@ -1877,7 +1881,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(current.Status.DNSRecords[0].Hostname).To(gomega.Equal(managed.Hostname))
 			g.Expect(current.Status.DNSRecords[0].RecordID).To(gomega.Equal(managed.RecordID))
 			g.Expect(current.Status.DNSRecords[0].OwnershipComment).To(gomega.Equal(managed.OwnershipComment))
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		replicas := int32(1)
 		staleDataplane := &appsv1.Deployment{
@@ -1910,7 +1914,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 				return err
 			}
 			return fmt.Errorf("still deleting: gatewayRef=%v conditions=%v calls=%v", current.Status.GatewayRef, current.Status.Conditions, testTunnelCloudflare.Calls())
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testTunnelCloudflare.Calls()).To(gomega.ContainElements("DeleteDNSRecord", "DeleteTunnel"))
 		gomega.Expect(testTunnelCloudflare.HasDNSRecord(managed.ZoneID, managed.RecordID)).To(gomega.BeFalse())
 		gomega.Expect(testTunnelCloudflare.HasDNSRecord(managed.ZoneID, "foreign-same-hostname")).To(gomega.BeTrue())
@@ -1924,8 +1928,9 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
+			g.Expect(tunnel.Status.ConnectorTokenSecretRef).NotTo(gomega.BeNil())
 			g.Expect(tunnel.Status.Hostnames).To(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		replicas := int32(1)
 		deployment := &appsv1.Deployment{
@@ -1956,11 +1961,11 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(deployment), &current)).To(gomega.Succeed())
 			g.Expect(current.Spec.Replicas).NotTo(gomega.BeNil())
 			g.Expect(*current.Spec.Replicas).To(gomega.Equal(int32(0)))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			var current v1alpha1.CloudflareTunnel
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.tunnelKey, &current))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testTunnelCloudflare.Calls()).To(gomega.ContainElement("DeleteTunnel"))
 	})
 
@@ -1972,7 +1977,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		route := &v1alpha1.HostnameRoute{
 			ObjectMeta: metav1.ObjectMeta{Name: "platform-route-" + fixture.tunnelKey.Namespace, Namespace: "flareway-system"},
@@ -1990,7 +1995,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func() bool {
 			var current v1alpha1.HostnameRoute
 			return testClient.Get(testContext, client.ObjectKeyFromObject(route), &current) == nil
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 
 		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 		gomega.Expect(testClient.Delete(testContext, &tunnel)).To(gomega.Succeed())
@@ -2003,17 +2008,17 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(blocked.Reason).To(gomega.Equal("DependenciesRemain"))
 			g.Expect(blocked.Message).To(gomega.ContainSubstring("HostnameRoute/flareway-system/" + route.Name))
 			g.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElement("DeleteTunnel"))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, route)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			var current v1alpha1.HostnameRoute
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(route), &current))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Eventually(func() bool {
 			var current v1alpha1.CloudflareTunnel
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.tunnelKey, &current))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testTunnelCloudflare.Calls()).To(gomega.ContainElement("DeleteTunnel"))
 	})
 
@@ -2025,7 +2030,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		testTunnelCloudflare.FailNext("DeleteTunnel", errors.New("injected Tunnel delete failure"))
 		gomega.Expect(testClient.Delete(testContext, &tunnel)).To(gomega.Succeed())
 
@@ -2037,13 +2042,13 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(blocked.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(blocked.Reason).To(gomega.Equal("TunnelDeleteFailed"))
 			g.Expect(deleting.Finalizers).To(gomega.ContainElement(v1alpha1.CloudflareTunnelFinalizer))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		testTunnelCloudflare.ClearFailure("DeleteTunnel")
 		gomega.Eventually(func() bool {
 			var deleting v1alpha1.CloudflareTunnel
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.tunnelKey, &deleting))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 	})
 
 	ginkgo.It("keeps the finalizer on DNS deletion failure and resumes the ordered teardown", func() {
@@ -2055,7 +2060,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
 			g.Expect(tunnel.Status.DNSRecords).To(gomega.HaveLen(1))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var tunnel v1alpha1.CloudflareTunnel
 		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
@@ -2074,7 +2079,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(blocked).NotTo(gomega.BeNil())
 			g.Expect(blocked.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(blocked.Reason).To(gomega.Equal("WaitingForBlock"))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Consistently(func() []string { return testTunnelCloudflare.Calls() }).WithTimeout(750 * time.Millisecond).ShouldNot(gomega.ContainElement("DeleteDNSRecord"))
 
 		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
@@ -2091,13 +2096,13 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(blocked.Reason).To(gomega.Equal("DNSDeleteFailed"))
 			g.Expect(deleting.Finalizers).To(gomega.ContainElement(v1alpha1.CloudflareTunnelFinalizer))
 			g.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElement("DeleteTunnel"))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		testTunnelCloudflare.ClearFailure("DeleteDNSRecord")
 		gomega.Eventually(func() bool {
 			var deleting v1alpha1.CloudflareTunnel
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.tunnelKey, &deleting))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 
 		calls := testTunnelCloudflare.Calls()
 		dnsDelete := slices.Index(calls, "DeleteDNSRecord")
@@ -2117,7 +2122,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
 			g.Expect(tunnel.Status.GatewayRef).To(gomega.Equal(&corev1.LocalObjectReference{Name: fixture.gatewayKey.Name}))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		hostname := gatewayv1.Hostname("second-" + fixture.hostname)
 		second := &gatewayv1.Gateway{
@@ -2142,7 +2147,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(conflict.Message).To(gomega.ContainSubstring("second"))
 			g.Expect(current.Status.GatewayRef).To(gomega.Equal(&corev1.LocalObjectReference{Name: fixture.gatewayKey.Name}))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("fails closed on a connector token error and recovers on retry", func() {
@@ -2159,7 +2164,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(ready.Reason).To(gomega.Equal("TokenUnavailable"))
 			g.Expect(tunnel.Status.ConnectorTokenSecretRef).To(gomega.BeNil())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		testTunnelCloudflare.ClearFailure("GetTunnelToken")
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -2169,7 +2174,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(ready).NotTo(gomega.BeNil())
 			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(tunnel.Status.ConnectorTokenSecretRef).NotTo(gomega.BeNil())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(countCall(testTunnelCloudflare.Calls(), "CreateTunnel")).To(gomega.Equal(1))
 	})
 
@@ -2182,7 +2187,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.OwnershipVerified).To(gomega.BeTrue())
 			g.Expect(tunnel.Status.ConnectorTokenSecretRef).NotTo(gomega.BeNil())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		replicas := int32(1)
 		deployment := &appsv1.Deployment{
@@ -2236,7 +2241,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(deployment), &currentDeployment)).To(gomega.Succeed())
 			g.Expect(currentDeployment.Spec.Replicas).NotTo(gomega.BeNil())
 			g.Expect(*currentDeployment.Spec.Replicas).To(gomega.Equal(int32(0)))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElement("UpdateTunnelConfiguration"))
 
 		gomega.Expect(testClient.Delete(testContext, pod)).To(gomega.Succeed())
@@ -2248,7 +2253,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(accepted).NotTo(gomega.BeNil())
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(accepted.Reason).To(gomega.Equal(authz.ReasonRefNotPermitted))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testTunnelCloudflare.Calls()).NotTo(gomega.ContainElement("UpdateTunnelConfiguration"))
 	})
 
@@ -2267,7 +2272,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(tunnel.Status.ConnectorTokenSecretRef).NotTo(gomega.BeNil())
 			g.Expect(tunnel.Status.ManagementTokenSecretRef).NotTo(gomega.BeNil())
 			g.Expect(tunnel.Status.DNSRecords).NotTo(gomega.BeEmpty())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		// A status apply built from a stale cached object omits every protected
 		// field; preservation must restore the live values into the document.
 		reconciler := &CloudflareTunnelReconciler{Client: testClient, APIReader: testAPIReader}
@@ -2310,7 +2315,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(current.Status.ConnectorTokenSecretRef).To(gomega.BeNil())
 			g.Expect(current.Status.ManagementTokenSecretRef).To(gomega.BeNil())
 			g.Expect(current.Status.DNSRecords).To(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("preserves a recorded remote deletion against a stale status apply", func() {
@@ -2322,7 +2327,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
 			g.Expect(tunnel.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		// A remote deletion is a conflict: the recorded deletedAt must land in
 		// status and keep the Gateway dataplane gates fail-closed.
@@ -2330,7 +2335,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.DeletedAt).NotTo(gomega.BeNil())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		// A status apply built from a stale cached object omits deletedAt;
 		// preservation must restore the live value into the document before the
@@ -2435,7 +2440,7 @@ func (f *tunnelFixture) create() {
 			ObservedGeneration: current.Generation, LastTransitionTime: metav1.Now(),
 		}}
 		return testClient.Status().Update(testContext, &current)
-	}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 	hostname := gatewayv1.Hostname(f.hostname)
 	gateway := &gatewayv1.Gateway{
@@ -2503,12 +2508,12 @@ func forceDeleteTunnelNamespace(namespace string) {
 	var tunnels v1alpha1.CloudflareTunnelList
 	if err := testClient.List(ctx, &tunnels, client.InNamespace(namespace)); err == nil {
 		for i := range tunnels.Items {
-			if len(tunnels.Items[i].Finalizers) == 0 {
-				continue
+			if len(tunnels.Items[i].Finalizers) > 0 {
+				before := tunnels.Items[i].DeepCopy()
+				tunnels.Items[i].Finalizers = nil
+				_ = testClient.Patch(ctx, &tunnels.Items[i], client.MergeFrom(before))
 			}
-			before := tunnels.Items[i].DeepCopy()
-			tunnels.Items[i].Finalizers = nil
-			_ = testClient.Patch(ctx, &tunnels.Items[i], client.MergeFrom(before))
+			_ = testClient.Delete(ctx, &tunnels.Items[i], client.GracePeriodSeconds(0))
 		}
 	}
 	_ = testClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})

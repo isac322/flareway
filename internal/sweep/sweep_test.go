@@ -30,6 +30,7 @@ import (
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/go-logr/logr"
+	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -44,6 +45,7 @@ import (
 )
 
 func TestGatewayOnlySweeperDoesNotListDisabledGroups(t *testing.T) {
+	t.Parallel()
 	f := newGroupSweepFixture(t, &ControllerGroups{Gateway: true}, nil)
 	// Model a Gateway-only token: every disabled group's endpoint rejects reads.
 	f.stub.Fault(http.MethodGet, `^/(accounts/[^/]+/(access|infrastructure|devices|gateway|teamnet|zerotrust|warp_connector)(/|$)|zones/[^/]+/access/)`,
@@ -141,7 +143,12 @@ func newGroupSweepFixture(t *testing.T, groups *ControllerGroups, targets []Targ
 	worker := NewSweeper(SweeperOptions{
 		Client:            kube,
 		APIReader:         kube,
-		CloudflareFactory: flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(stub.URL)),
+		CloudflareFactory: flarecloudflare.NewFactory(
+			logr.Discard(),
+			flarecloudflare.WithBaseURL(stub.URL),
+			flarecloudflare.WithLimiter(rate.NewLimiter(rate.Inf, 0)),
+			flarecloudflare.WithListLimiter(rate.NewLimiter(rate.Inf, 0)),
+		),
 		ControllerGroups:  groups,
 		Targets:           targets,
 		Logger:            logr.Discard(),
@@ -236,6 +243,7 @@ func requireGatewaySweepDrift(t *testing.T, findings map[string][]DriftItem) {
 }
 
 func TestSweeperControllerGroupOwnership(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		groups ControllerGroups
@@ -260,6 +268,7 @@ func TestSweeperControllerGroupOwnership(t *testing.T) {
 }
 
 func TestMixedControllerGroupsPreserveSelectedSweeps(t *testing.T) {
+	t.Parallel()
 	f := newGroupSweepFixture(t, &ControllerGroups{Gateway: true, PrivateNetwork: true, Device: true}, nil)
 	findings := f.runSelected(t, []string{
 		"DNSRecord", "CloudflareTunnel", "VirtualNetwork", "NetworkRoute", "HostnameRoute",
@@ -269,6 +278,7 @@ func TestMixedControllerGroupsPreserveSelectedSweeps(t *testing.T) {
 }
 
 func TestAllControllerGroupsPreserveSweepBehavior(t *testing.T) {
+	t.Parallel()
 	f := newGroupSweepFixture(t, &ControllerGroups{
 		Gateway: true, Access: true, PrivateNetwork: true, Device: true, Organization: true,
 	}, nil)
@@ -276,6 +286,7 @@ func TestAllControllerGroupsPreserveSweepBehavior(t *testing.T) {
 }
 
 func TestUnspecifiedSweepTargetsRetainDefaults(t *testing.T) {
+	t.Parallel()
 	t.Run("manager constructor", func(t *testing.T) {
 		f := newGroupSweepFixture(t, nil, nil)
 		requireGatewaySweepDrift(t, f.runSelected(t, allSweepKinds))
@@ -292,6 +303,7 @@ func TestUnspecifiedSweepTargetsRetainDefaults(t *testing.T) {
 }
 
 func TestExplicitEmptySweepTargetsRemainEmpty(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		groups  *ControllerGroups
@@ -327,6 +339,7 @@ func TestExplicitEmptySweepTargetsRemainEmpty(t *testing.T) {
 }
 
 func TestReenablingControllerGroupsRestoresTheirSweeps(t *testing.T) {
+	t.Parallel()
 	disabled := newGroupSweepFixture(t, &ControllerGroups{Gateway: true}, nil)
 	requireGatewaySweepDrift(t, disabled.runSelected(t, []string{"DNSRecord", "CloudflareTunnel"}))
 	enabled := newGroupSweepFixture(t, &ControllerGroups{Gateway: true, Access: true}, nil)
@@ -338,6 +351,7 @@ func TestReenablingControllerGroupsRestoresTheirSweeps(t *testing.T) {
 }
 
 func TestEnabledTargetForbiddenDoesNotStopHealthyTargets(t *testing.T) {
+	t.Parallel()
 	f := newGroupSweepFixture(t, &ControllerGroups{Gateway: true, Organization: true}, nil)
 	list := &v1alpha1.ZeroTrustList{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "missing-list"},
@@ -373,6 +387,7 @@ func TestEnabledTargetForbiddenDoesNotStopHealthyTargets(t *testing.T) {
 }
 
 func TestSelectedDNSSweepPreservesScopedPartialWithoutMutation(t *testing.T) {
+	t.Parallel()
 	f := newGroupSweepFixture(t, &ControllerGroups{Gateway: true}, nil)
 	f.stub.State.AddZone(cfstub.Zone{ID: "zone-2", Name: "denied.example.com", AccountID: "account-1"})
 	var tunnel v1alpha1.CloudflareTunnel

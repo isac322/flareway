@@ -48,12 +48,13 @@ func TestGatewayBackwardCompatV163StandardCRDs(t *testing.T) {
 		CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")},
 		ErrorIfCRDPathMissing: true,
 	}
-	config, err := environment.Start()
+	config, err := startManagedEnv(environment)
 	if err != nil {
 		t.Fatal(err)
 	}
+	config.QPS = -1
 	defer func() {
-		if err := environment.Stop(); err != nil {
+		if err := stopManagedEnv(environment); err != nil {
 			t.Error(err)
 		}
 	}()

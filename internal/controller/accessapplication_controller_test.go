@@ -125,14 +125,14 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			secrets, err := reconciler.listApplicationAUDSecrets(testContext, left)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			g.Expect(secrets).To(gomega.HaveLen(2))
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(reconciler.deleteAUDSecrets(testContext, left)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(leftSecret), &corev1.Secret{}))
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Eventually(func() error {
 			return testClient.Get(testContext, client.ObjectKeyFromObject(rightSecret), &corev1.Secret{})
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("converts observed Access CORS headers without losing fields", func() {
@@ -440,7 +440,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			accepted := findCondition(application.Status.Conditions, accessApplicationConditionAccepted)
 			g.Expect(accepted).NotTo(gomega.BeNil())
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionTrue))
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var gateway gatewayv1.Gateway
 		gomega.Expect(testClient.Get(testContext, fixture.gatewayKey, &gateway)).To(gomega.Succeed())
@@ -485,7 +485,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Status.ApplicationID).NotTo(gomega.BeEmpty())
 			g.Expect(application.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var application v1alpha1.AccessApplication
 		gomega.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
@@ -506,7 +506,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(accepted.Message).To(gomega.ContainSubstring("AccessPolicy"))
 			g.Expect(application.Status.ApplicationID).To(gomega.BeEmpty())
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testAccessCloudflare.Calls()).NotTo(gomega.ContainElement("Create:" + fixture.remoteName()))
 
 		// Resolution failed before any Cloudflare write, so losing the grant
@@ -518,7 +518,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		awaitRevocationLatchAndBlock(fixture, &application)
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.applicationKey, &application))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 	})
 	ginkgo.It("resolves a route-authorized private destination without publishing an AUD Secret", func() {
 		fixture := newAccessFixture("private-route", false, false)
@@ -540,7 +540,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			account.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
 			account.Spec.Grants[0].Exposures = append(account.Spec.Grants[0].Exposures, v1alpha1.ExposurePrivate)
 			g.Expect(testClient.Patch(testContext, &account, client.MergeFrom(before))).To(gomega.Succeed())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		vnet := &v1alpha1.VirtualNetwork{
 			ObjectMeta: metav1.ObjectMeta{Name: "private-vnet", Namespace: fixture.namespace},
@@ -580,7 +580,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(origin.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(origin.Reason).To(gomega.Equal("NotApplicable"))
-		}).WithTimeout(30 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(30 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var secret corev1.Secret
 		err := testClient.Get(testContext, types.NamespacedName{
@@ -615,7 +615,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 				Namespace: accessApplicationAUDNamespace, Name: privateTunnelLedgerSecretName(application.UID),
 			}, &ledger)
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
-		}).WithTimeout(25 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(25 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("revokes but orphans the remote Access application when its private route is deleted", func() {
@@ -637,7 +637,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, types.NamespacedName{
 				Namespace: accessApplicationAUDNamespace, Name: privateTunnelLedgerSecretName(application.UID),
 			}, &ledger)).To(gomega.Succeed())
-		}).WithTimeout(25 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(25 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("allows a reusable external bypass policy without changing route authorization", func() {
@@ -657,7 +657,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(testAccessCloudflare.Input(application.Status.ApplicationID).Policies).To(gomega.Equal(
 				[]flarecloudflare.AccessApplicationPolicyAttachment{{ID: "external-bypass", Precedence: 1}},
 			))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("recovers ambiguous parent and child creates by ownership tags without duplicates", func() {
@@ -682,7 +682,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 				derived = append(derived, accessBypassTag(ownerTag, childInput.Name))
 			}
 			g.Expect(derived).To(gomega.ContainElement(bypassTags[0]))
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("confirms a racing Access tag create before creating the application", func() {
@@ -694,7 +694,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Status.ApplicationID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		calls := testAccessCloudflare.Calls()
 		listIndex := indexOfAccessCall(calls, "ListTags")
@@ -722,7 +722,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(accepted.Message).To(gomega.ContainSubstring("confirm Access tag"))
 			g.Expect(application.Status.ApplicationID).To(gomega.BeEmpty())
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		calls := testAccessCloudflare.Calls()
 		listIndex := indexOfAccessCall(calls, "ListTags")
 		createTagIndex := indexOfAccessCall(calls, "CreateTag:"+accessManagedTag)
@@ -748,7 +748,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(application.Status.ApplicationID).To(gomega.Equal("external-observed"))
 			var secret corev1.Secret
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret)).To(gomega.Succeed())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testAccessCloudflare.Calls()).To(gomega.ContainElement("Get:external-observed"))
 		gomega.Expect(testAccessCloudflare.Calls()).NotTo(gomega.ContainElements("Create:"+fixture.remoteName(), "Update:external-observed"))
 	})
@@ -766,14 +766,16 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			var application v1alpha1.AccessApplication
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Status.ApplicationID).To(gomega.Equal("external-adopted"))
-			g.Expect(findCondition(application.Status.Conditions, accessApplicationConditionAccepted).Status).To(gomega.Equal(metav1.ConditionTrue))
+			accepted := findCondition(application.Status.Conditions, accessApplicationConditionAccepted)
+			g.Expect(accepted).NotTo(gomega.BeNil())
+			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionTrue))
 			input := testAccessCloudflare.Input("external-adopted")
 			g.Expect(input.Name).To(gomega.Equal(fixture.remoteName()))
 			g.Expect(input.Domain).To(gomega.Equal(fixture.hostname))
 			var secret corev1.Secret
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret)).To(gomega.Succeed())
 			g.Expect(secret.Data[v1alpha1.AccessApplicationAUDSecretKey]).To(gomega.Equal([]byte("aud-external-adopted")))
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		calls := testAccessCloudflare.Calls()
 		getIndex := indexOfAccessCall(calls, "Get:external-adopted")
@@ -795,7 +797,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			var application v1alpha1.AccessApplication
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Status.ApplicationID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		newer := fixture.application.DeepCopy()
 		newer.ResourceVersion = ""
@@ -812,7 +814,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(accepted.Reason).To(gomega.Equal("Conflicted"))
 			g.Expect(application.Status.ApplicationID).To(gomega.BeEmpty())
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testAccessCloudflare.Calls()).NotTo(gomega.ContainElement("Create:" + newer.Spec.Application.Name))
 	})
 	ginkgo.It("fans the AUD handoff and data-plane status out to every target Gateway", func() {
@@ -824,7 +826,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Status.ApplicationID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		before := application.DeepCopy()
 		section := gatewayv1.SectionName("public")
 		application.Spec.TargetRefs = append(application.Spec.TargetRefs, gatewayv1.LocalPolicyTargetReferenceWithSectionName{
@@ -841,7 +843,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 				g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, gateway)}, &secret)).To(gomega.Succeed())
 				g.Expect(string(secret.Data[accessApplicationAUDReadyKey])).To(gomega.Equal("true"))
 			}
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(secondTunnel.Name).To(gomega.Equal("tunnel-two"))
 	})
 
@@ -859,12 +861,14 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).NotTo(gomega.BeEmpty())
 			g.Expect(application.Status.DataPlanes).To(gomega.HaveLen(1))
-			g.Expect(findCondition(application.Status.Conditions, accessApplicationConditionProgrammed).Status).To(gomega.Equal(metav1.ConditionFalse))
+			programmed := findCondition(application.Status.Conditions, accessApplicationConditionProgrammed)
+			g.Expect(programmed).NotTo(gomega.BeNil())
+			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionFalse))
 			var secret corev1.Secret
 			err := testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret)
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
 			g.Expect(testAccessCloudflare.Has(parentID)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		applyBlockedAfterLatch(fixture, &application)
 		before = application.DeepCopy()
@@ -875,7 +879,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).To(gomega.BeEmpty())
 			var secret corev1.Secret
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret)).To(gomega.Succeed())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("latches a missing AUD handoff and refuses to recreate it before Blocked is acknowledged", func() {
@@ -890,14 +894,14 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).NotTo(gomega.BeEmpty())
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Consistently(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(secret), &corev1.Secret{}))
 		}).WithTimeout(time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
 		applyBlockedAfterLatch(fixture, &application)
 		gomega.Eventually(func() error {
 			return testClient.Get(testContext, client.ObjectKeyFromObject(secret), &corev1.Secret{})
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 	ginkgo.It("revokes and deletes managed remote applications when the target disappears", func() {
 		fixture := newAccessFixture("target-teardown", true, true)
@@ -911,8 +915,10 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).NotTo(gomega.BeEmpty())
-			g.Expect(findCondition(application.Status.Conditions, accessApplicationConditionProgrammed).Status).To(gomega.Equal(metav1.ConditionFalse))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+			programmed := findCondition(application.Status.Conditions, accessApplicationConditionProgrammed)
+			g.Expect(programmed).NotTo(gomega.BeNil())
+			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionFalse))
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		applyBlockedAfterLatch(fixture, &application)
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
@@ -924,7 +930,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(programmed.Reason).To(gomega.Equal("TargetNotFound"))
 			g.Expect(testAccessCloudflare.Has(parentID)).To(gomega.BeFalse())
 			g.Expect(testAccessCloudflare.Has(childID)).To(gomega.BeFalse())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("maps GatewayClass and GatewayClassConfig events to the target applications", func() {
@@ -937,13 +943,13 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			var gatewayClass gatewayv1.GatewayClass
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: fixture.gatewayClass}, &gatewayClass)).To(gomega.Succeed())
 			g.Expect(reconciler.mapGatewayClassToApplications(testContext, &gatewayClass)).To(gomega.ContainElement(expected))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			var config v1alpha1.GatewayClassConfig
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: fixture.config}, &config)).To(gomega.Succeed())
 			g.Expect(reconciler.mapGatewayClassConfigToApplications(testContext, &config)).To(gomega.ContainElement(expected))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("invalidates the AUD handoff and status when the GatewayClassConfig disappears without deleting the remote application", func() {
@@ -965,7 +971,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			err := testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret)
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
 			g.Expect(testAccessCloudflare.Has(parentID)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		applyBlockedAfterLatch(fixture, &application)
 		// TokensRevoked is persisted only after every claim acknowledges a fresh
@@ -977,7 +983,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(json.Unmarshal([]byte(application.Annotations[accessApplicationRevocationAnnotation]), &latch)).To(gomega.Succeed())
 			g.Expect(latch.TokensRevoked).To(gomega.BeTrue())
 			g.Expect(testAccessCloudflare.Calls()).To(gomega.ContainElement("Revoke:" + parentID))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		// The acknowledged pass requeues after accessApplicationRequeue; spanning two
 		// cycles observes that pass and the next one deciding to keep the parent.
 		gomega.Consistently(func(g gomega.Gomega) {
@@ -1002,7 +1008,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(application.Status.BypassApplications).To(gomega.HaveLen(1))
 			g.Expect(application.Status.BypassApplications[0].Hostname).To(gomega.Equal(fixture.hostname))
 			g.Expect(application.Status.BypassApplications[0].Path).To(gomega.Equal("/v1"))
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		parentID := application.Status.ApplicationID
 		childID := application.Status.BypassApplications[0].ApplicationID
 		parentInput := testAccessCloudflare.Input(parentID)
@@ -1031,14 +1037,16 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		}, 1)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
-			g.Expect(findCondition(application.Status.Conditions, accessApplicationConditionProgrammed).Status).To(gomega.Equal(metav1.ConditionTrue))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+			programmed := findCondition(application.Status.Conditions, accessApplicationConditionProgrammed)
+			g.Expect(programmed).NotTo(gomega.BeNil())
+			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionTrue))
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, &application)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			var secret corev1.Secret
 			return apierrors.IsNotFound(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Consistently(func() bool { return testAccessCloudflare.Has(parentID) }).WithTimeout(750 * time.Millisecond).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
 
 		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
@@ -1050,7 +1058,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func() bool {
 			var current v1alpha1.AccessApplication
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.applicationKey, &current))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		calls := testAccessCloudflare.Calls()
 		gomega.Expect(indexOfAccessCall(calls, "Delete:"+childID)).To(gomega.BeNumerically("<", indexOfAccessCall(calls, "Delete:"+parentID)))
 		gomega.Expect(indexOfAccessCall(calls, "Delete:"+parentID)).To(gomega.BeNumerically("<", indexOfAccessCall(calls, "DeleteTag:"+bypassTag)))
@@ -1069,7 +1077,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Status.DataPlanes).To(gomega.HaveLen(1))
 			g.Expect(application.Status.BypassApplications).To(gomega.HaveLen(1))
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		parentID := application.Status.ApplicationID
 		childID := application.Status.BypassApplications[0].ApplicationID
 		var tunnel v1alpha1.CloudflareTunnel
@@ -1080,15 +1088,17 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		}, 1)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
-			g.Expect(findCondition(application.Status.Conditions, accessApplicationConditionProgrammed).Status).To(gomega.Equal(metav1.ConditionTrue))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+			programmed := findCondition(application.Status.Conditions, accessApplicationConditionProgrammed)
+			g.Expect(programmed).NotTo(gomega.BeNil())
+			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionTrue))
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		testAccessCloudflare.Fail("Delete:"+childID, errors.New("injected child delete failure"))
 		gomega.Expect(testClient.Delete(testContext, &application)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			var secret corev1.Secret
 			return apierrors.IsNotFound(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 		gomega.Expect(applyAccessTunnelHandshake(&tunnel, v1alpha1.CloudflareTunnelHostnameStatus{
 			Hostname: fixture.hostname, ProtectionDomain: application.Status.DataPlanes[0].ProtectionDomain,
@@ -1107,7 +1117,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func() bool {
 			var current v1alpha1.AccessApplication
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.applicationKey, &current))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 	})
 
 	ginkgo.It("finalizes an application whose namespace the account never granted", func() {
@@ -1129,13 +1139,13 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			accepted := findCondition(application.Status.Conditions, accessApplicationConditionAccepted)
 			g.Expect(accepted).NotTo(gomega.BeNil())
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, denied)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			var application v1alpha1.AccessApplication
 			return apierrors.IsNotFound(testClient.Get(testContext, deniedKey, &application))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testAccessCloudflare.Calls()).NotTo(gomega.ContainElement("Create:" + denied.Spec.Application.Name))
 	})
 
@@ -1153,7 +1163,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(testAccessCloudflare.Calls()).To(gomega.ContainElement("Create:" + fixture.remoteName()))
 			ownerTags = slices.DeleteFunc(testAccessCloudflare.Tags(), func(tag string) bool { return tag == accessManagedTag })
 			g.Expect(ownerTags).NotTo(gomega.BeEmpty())
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		fixture.setGrantedNamespace("revoked-" + fixture.namespace)
 		var application v1alpha1.AccessApplication
@@ -1167,7 +1177,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(blocked).NotTo(gomega.BeNil())
 			g.Expect(blocked.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(blocked.Message).To(gomega.ContainSubstring("RefNotPermitted"))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Consistently(func(g gomega.Gomega) {
 			var current v1alpha1.AccessApplication
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &current)).To(gomega.Succeed())
@@ -1178,7 +1188,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func() bool {
 			var current v1alpha1.AccessApplication
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.applicationKey, &current))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testAccessCloudflare.Tags()).NotTo(gomega.ContainElement(gomega.BeElementOf(ownerTags)))
 	})
 
@@ -1189,14 +1199,17 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Status.ApplicationID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		reconciler := &AccessApplicationReconciler{Client: testClient}
 		expected := reconcile.Request{NamespacedName: fixture.applicationKey}
 		var handoff corev1.Secret
-		gomega.Expect(testClient.Get(testContext, types.NamespacedName{
+		handoffKey := types.NamespacedName{
 			Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey),
-		}, &handoff)).To(gomega.Succeed())
+		}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, handoffKey, &handoff)).To(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(reconciler.mapHandoffSecretToApplications(testContext, &handoff)).To(gomega.Equal([]reconcile.Request{expected}))
 
 		foreign := handoff.DeepCopy()
@@ -1219,7 +1232,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 
 		gomega.Eventually(func() error {
 			return testClient.Get(testContext, leaked, &corev1.Secret{})
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Satisfy(apierrors.IsNotFound))
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Satisfy(apierrors.IsNotFound))
 		gomega.Expect(testClient.Get(testContext, liveKey, &corev1.Secret{})).To(gomega.Succeed())
 	})
 
@@ -1231,7 +1244,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 
 		gomega.Eventually(func() error {
 			return testClient.Get(testContext, leaked, &corev1.Secret{})
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Satisfy(apierrors.IsNotFound))
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Satisfy(apierrors.IsNotFound))
 		gomega.Consistently(func() error {
 			return testClient.Get(testContext, liveKey, &corev1.Secret{})
 		}).WithTimeout(2 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
@@ -1266,7 +1279,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			accepted := findCondition(policy.Status.Conditions, accessApplicationConditionAccepted)
 			g.Expect(accepted).NotTo(gomega.BeNil())
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionTrue))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		before := application.DeepCopy()
 		application.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: policy.Name}}}
@@ -1275,7 +1288,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(testAccessCloudflare.Input(parentID).Policies).To(gomega.Equal(
 				[]flarecloudflare.AccessApplicationPolicyAttachment{{ID: policy.Status.PolicyID, Precedence: 1}},
 			))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, policy)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -1289,7 +1302,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			err := testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret)
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
 			g.Expect(testAccessCloudflare.Has(parentID)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		applyBlockedAfterLatch(fixture, &application)
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -1298,7 +1311,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(json.Unmarshal([]byte(application.Annotations[accessApplicationRevocationAnnotation]), &latch)).To(gomega.Succeed())
 			g.Expect(latch.TokensRevoked).To(gomega.BeTrue())
 			g.Expect(testAccessCloudflare.Calls()).To(gomega.ContainElement("Revoke:" + parentID))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		// Policy loss is not target loss: the acknowledged pass must keep the
 		// remote application instead of deleting it.
 		gomega.Consistently(func(g gomega.Gomega) {
@@ -1334,7 +1347,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(testAccessCloudflare.Has(parentID)).To(gomega.BeTrue())
 			g.Expect(testAccessCloudflare.Has(childID)).To(gomega.BeFalse())
-		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		calls := testAccessCloudflare.Calls()
 		gomega.Expect(indexOfAccessCall(calls, "Delete:"+childID)).To(gomega.BeNumerically("<", indexOfAccessCall(calls, "DeleteTag:"+bypassTag)))
 		gomega.Expect(testAccessCloudflare.Tags()).To(gomega.ContainElement(accessManagedTag))
@@ -1396,7 +1409,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func() bool {
 			var secret corev1.Secret
 			return apierrors.IsNotFound(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 
 		var tunnel v1alpha1.CloudflareTunnel
 		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
@@ -1408,7 +1421,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func() bool {
 			var current v1alpha1.AccessApplication
 			return apierrors.IsNotFound(testClient.Get(testContext, fixture.applicationKey, &current))
-		}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		calls := testAccessCloudflare.Calls()
 		gomega.Expect(calls).To(gomega.ContainElements("Revoke:"+parentID, "Revoke:"+childID))
 		gomega.Expect(accessCallsWithPrefix(calls, "Delete:")).To(gomega.BeEmpty())
@@ -1513,7 +1526,7 @@ func (f *accessFixture) create() {
 			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: current.Generation, LastTransitionTime: metav1.Now()},
 		}
 		g.Expect(testClient.Status().Update(testContext, &current)).To(gomega.Succeed())
-	}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 	config := &v1alpha1.GatewayClassConfig{ObjectMeta: metav1.ObjectMeta{Name: f.config}, Spec: v1alpha1.GatewayClassConfigSpec{AccountRef: &corev1.LocalObjectReference{Name: f.account}}}
 	gomega.Expect(testClient.Create(testContext, config)).To(gomega.Succeed())
@@ -1568,7 +1581,7 @@ func (f *accessFixture) setGrantedNamespace(tenant string) {
 		before := account.DeepCopy()
 		account.Spec.Grants[0].NamespaceSelector = metav1.LabelSelector{MatchLabels: map[string]string{"flareway.bhyoo.com/tenant": tenant}}
 		g.Expect(testClient.Patch(testContext, &account, client.MergeFrom(before))).To(gomega.Succeed())
-	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 
 func (f *accessFixture) createAdditionalGateway(gatewayName, tunnelName, hostnameValue string) (*gatewayv1.Gateway, *v1alpha1.CloudflareTunnel) {
@@ -1614,7 +1627,7 @@ func preparePrivateNetworkRouteAccess(fixture *accessFixture) (*v1alpha1.AccessA
 		account.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
 		account.Spec.Grants[0].Exposures = append(account.Spec.Grants[0].Exposures, v1alpha1.ExposurePrivate)
 		g.Expect(testClient.Patch(testContext, &account, client.MergeFrom(before))).To(gomega.Succeed())
-	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	vnet := &v1alpha1.VirtualNetwork{
 		ObjectMeta: metav1.ObjectMeta{Name: "private-vnet", Namespace: fixture.namespace},
 		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: fixture.account}, Name: "private-vnet"},
@@ -1636,8 +1649,10 @@ func preparePrivateNetworkRouteAccess(fixture *accessFixture) (*v1alpha1.AccessA
 		g.Expect(application.Status.ApplicationID).NotTo(gomega.BeEmpty())
 		g.Expect(application.Status.Destinations).To(gomega.HaveLen(1))
 		g.Expect(application.Status.Destinations[0].Type).To(gomega.Equal(v1alpha1.AccessApplicationDestinationPrivate))
-		g.Expect(findCondition(application.Status.Conditions, accessApplicationConditionProgrammed).Status).To(gomega.Equal(metav1.ConditionTrue))
-	}).WithTimeout(30 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		programmed := findCondition(application.Status.Conditions, accessApplicationConditionProgrammed)
+		g.Expect(programmed).NotTo(gomega.BeNil())
+		g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionTrue))
+	}).WithTimeout(30 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	return application, route
 }
 
@@ -1653,7 +1668,7 @@ func waitForAUDHandoff(fixture *accessFixture) types.NamespacedName {
 		var secret corev1.Secret
 		g.Expect(testClient.Get(testContext, key, &secret)).To(gomega.Succeed())
 		g.Expect(string(secret.Data[v1alpha1.AccessApplicationUIDSecretKey])).To(gomega.Equal(string(application.UID)))
-	}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	return key
 }
 
@@ -1691,7 +1706,7 @@ func programAccessFixture(fixture *accessFixture, application *v1alpha1.AccessAp
 		g.Expect(testClient.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
 		g.Expect(application.Status.ApplicationID).NotTo(gomega.BeEmpty())
 		g.Expect(application.Status.DataPlanes).To(gomega.HaveLen(1))
-	}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	var tunnel v1alpha1.CloudflareTunnel
 	gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 	gomega.Expect(applyAccessTunnelHandshake(&tunnel, v1alpha1.CloudflareTunnelHostnameStatus{
@@ -1703,7 +1718,7 @@ func programAccessFixture(fixture *accessFixture, application *v1alpha1.AccessAp
 		condition := findCondition(application.Status.Conditions, accessApplicationConditionProgrammed)
 		g.Expect(condition).NotTo(gomega.BeNil())
 		g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
-	}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 
 // awaitRevocationLatchAndBlock waits for deletion to latch revocation and then
@@ -1713,7 +1728,7 @@ func awaitRevocationLatchAndBlock(fixture *accessFixture, application *v1alpha1.
 	gomega.Eventually(func(g gomega.Gomega) {
 		g.Expect(testClient.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
 		g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).NotTo(gomega.BeEmpty())
-	}).WithTimeout(15 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	applyBlockedAfterLatch(fixture, application)
 }
 

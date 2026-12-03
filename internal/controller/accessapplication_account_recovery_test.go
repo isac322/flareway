@@ -72,7 +72,7 @@ var _ = ginkgo.Describe("AccessApplication CloudflareAccount recovery", ginkgo.O
 			g.Expect(cleanup).NotTo(gomega.BeNil())
 			g.Expect(cleanup.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(cleanup.Reason).To(gomega.Equal("AccountNotReady"))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		// Hold the outage long enough for an error-driven backoff to exceed
 		// the recovery window asserted below.
 		time.Sleep(10 * time.Second)
@@ -91,7 +91,7 @@ var _ = ginkgo.Describe("AccessApplication CloudflareAccount recovery", ginkgo.O
 			cleanup := findCondition(application.Status.Conditions, accessApplicationConditionCleanupBlocked)
 			g.Expect(cleanup).NotTo(gomega.BeNil())
 			g.Expect(cleanup.Reason).To(gomega.Equal("RemoteError"), "status still blames the recovered CloudflareAccount")
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		var secret corev1.Secret
 		gomega.Expect(application.Annotations[accessApplicationRevocationAnnotation]).NotTo(gomega.BeEmpty(), "latch released although token revocation failed")
 		gomega.Expect(apierrors.IsNotFound(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret))).To(gomega.BeTrue())
@@ -100,12 +100,12 @@ var _ = ginkgo.Describe("AccessApplication CloudflareAccount recovery", ginkgo.O
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).To(gomega.BeEmpty())
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(findCondition(application.Status.Conditions, accessApplicationConditionAccepted).Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(findCondition(application.Status.Conditions, accessApplicationConditionCleanupBlocked).Status).To(gomega.Equal(metav1.ConditionFalse))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 })
 
@@ -129,7 +129,7 @@ func setAccessFixtureAccountReady(name string, ready bool) {
 			}
 		}
 		g.Expect(testClient.Status().Update(testContext, &account)).To(gomega.Succeed())
-	}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 
 // accountWaitWorld is an AccessApplication whose revocation latch the tunnel

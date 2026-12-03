@@ -341,7 +341,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeFalse())
 			g.Expect(current.Status.WouldApply).NotTo(gomega.BeNil())
 			g.Expect(current.Status.WouldApply.Include.Add).To(gomega.Equal([]v1alpha1.DeviceProfileStatusSplitTunnelEntry{{Host: new("app.example.com"), Description: "public app"}}))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testDeviceProfileCloudflare.mutationCount()).To(gomega.BeZero())
 	})
 
@@ -364,7 +364,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 				g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(condition.Reason).To(gomega.Equal("Conflict"))
 				g.Expect(current.Status.Conflicts).NotTo(gomega.BeEmpty())
-			}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+			}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		}
 		gomega.Expect(testDeviceProfileCloudflare.mutationCount()).To(gomega.BeZero())
 	})
@@ -389,7 +389,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(current.Status.Conflicts).To(gomega.BeEmpty())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("detects competing writers through CloudflareAccount aliases with the same accountId", func() {
@@ -413,7 +413,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 				g.Expect(condition).NotTo(gomega.BeNil())
 				g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(condition.Reason).To(gomega.Equal("Conflict"))
-			}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+			}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		}
 		gomega.Expect(testDeviceProfileCloudflare.mutationCount()).To(gomega.BeZero())
 	})
@@ -436,7 +436,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(condition.Reason).To(gomega.Equal("Observed"))
 			g.Expect(current.Status.ProfileID).To(gomega.Equal(remote.PolicyID))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var current v1alpha1.DeviceProfile
 		gomega.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(profile), &current)).To(gomega.Succeed())
@@ -452,7 +452,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(condition.Reason).To(gomega.Equal("Ready"))
 			g.Expect(adopted.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testDeviceProfileCloudflare.callCount("CreateCustom")).To(gomega.Equal(0))
 	})
 
@@ -468,7 +468,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testDeviceProfileCloudflare.callCount("CreateCustom")).To(gomega.Equal(1))
 
 		var observed v1alpha1.DeviceProfile
@@ -483,7 +483,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Reason).To(gomega.Equal("Observed"))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var managed v1alpha1.DeviceProfile
 		gomega.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(profile), &managed)).To(gomega.Succeed())
@@ -498,7 +498,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(condition.Reason).To(gomega.Equal("Ready"))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testDeviceProfileCloudflare.callCount("CreateCustom")).To(gomega.Equal(1))
 	})
 
@@ -518,12 +518,12 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
 			g.Expect(current.Status.ProfileID).NotTo(gomega.BeEmpty())
 			profileID = current.Status.ProfileID
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, profile)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(profile), new(v1alpha1.DeviceProfile)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testDeviceProfileCloudflare.hasCustom(profileID)).To(gomega.BeTrue())
 		gomega.Expect(testDeviceProfileCloudflare.callsSnapshot()).NotTo(gomega.ContainElement("DeleteCustom"))
 	})
@@ -543,12 +543,12 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
 			profileID = current.Status.ProfileID
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, profile)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(profile), new(v1alpha1.DeviceProfile)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testDeviceProfileCloudflare.hasCustom(profileID)).To(gomega.BeFalse())
 		gomega.Expect(testDeviceProfileCloudflare.callsSnapshot()).To(gomega.ContainElement("DeleteCustom"))
 	})
@@ -573,7 +573,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(current.Status.AppliedFallback).NotTo(gomega.BeEmpty())
 			appliedInclude = current.Status.AppliedInclude
 			appliedFallback = current.Status.AppliedFallback
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var current v1alpha1.DeviceProfile
 		gomega.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(profile), &current)).To(gomega.Succeed())
@@ -595,7 +595,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			}
 			g.Expect(failed.Status.AppliedInclude).To(gomega.Equal(appliedInclude))
 			g.Expect(failed.Status.AppliedFallback).To(gomega.Equal(appliedFallback))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("retains the last applied lists when remote synchronization fails", func() {
@@ -614,7 +614,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
 			g.Expect(current.Status.AppliedInclude).NotTo(gomega.BeEmpty())
 			appliedInclude = current.Status.AppliedInclude
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		testDeviceProfileCloudflare.fail("ReplaceInclude", errors.New("injected replace failure"))
 		var current v1alpha1.DeviceProfile
@@ -633,7 +633,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 				g.Expect(condition.ObservedGeneration).To(gomega.Equal(failed.Generation))
 			}
 			g.Expect(failed.Status.AppliedInclude).To(gomega.Equal(appliedInclude))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testDeviceProfileCloudflare.includeSnapshot(flarecloudflare.DeviceProfileRef{Kind: flarecloudflare.DeviceProfileKindDefault, ID: "default-profile"})).To(gomega.Equal([]flarecloudflare.SplitTunnelEntry{{Host: "app.example.com", Description: "public app"}}))
 	})
 	ginkgo.It("keeps desired lists out of status when the first custom sync fails after acquisition", func() {
@@ -661,7 +661,7 @@ var _ = ginkgo.Describe("DeviceProfile controller", ginkgo.Ordered, func() {
 			g.Expect(current.Status.AppliedExclude).To(gomega.BeEmpty())
 			g.Expect(current.Status.AppliedFallback).To(gomega.BeEmpty())
 			profileID = current.Status.ProfileID
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testDeviceProfileCloudflare.callCount("CreateCustom")).To(gomega.Equal(1))
 		// The injected read failure must leave the acquired profile unconverged: no
 		// successful list replacement may have landed under this profile's ref.
@@ -713,7 +713,7 @@ func createReadyDeviceProfileAccount(name, secretNamespace, secretName, accountI
 			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now()},
 		}
 		return testClient.Status().Patch(testContext, &current, client.MergeFrom(before))
-	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 
 func (f deviceProfileFixture) profile(policy v1alpha1.ManagementPolicy) *v1alpha1.DeviceProfile {

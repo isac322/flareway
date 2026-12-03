@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -42,6 +43,7 @@ import (
 // the tunnel controller and the Gateway controller) without unrelated kind
 // subscribers stealing events, while preserving per-account isolation.
 func TestQA2A_1_SweepFanoutToAllKindSubscribers(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -114,7 +116,12 @@ func TestQA2A_1_SweepFanoutToAllKindSubscribers(t *testing.T) {
 		Client:            kube,
 		APIReader:         kube,
 		Scheme:            scheme,
-		CloudflareFactory: flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(srv.URL)),
+		CloudflareFactory: flarecloudflare.NewFactory(
+			logr.Discard(),
+			flarecloudflare.WithBaseURL(srv.URL),
+			flarecloudflare.WithLimiter(rate.NewLimiter(rate.Inf, 0)),
+			flarecloudflare.WithListLimiter(rate.NewLimiter(rate.Inf, 0)),
+		),
 		Invalidator:       latch,
 		Logger:            logr.Discard(),
 		OperatorNamespace: "operator",
