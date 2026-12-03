@@ -42,12 +42,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/gatewayapi"
+	gatewaystatus "github.com/isac322/flareway/internal/gatewayapi/status"
 )
 
 func claimRaceScheme(t *testing.T) *runtime.Scheme {
@@ -792,6 +795,17 @@ func fakeclientBuilderWithTargetIndex(scheme *runtime.Scheme) *fakeclient.Client
 }
 
 var _ = ginkgo.Describe("AccessApplication concurrent hostname claims", func() {
+	ginkgo.BeforeEach(func() {
+		// The shared Cloudflare fakes keep whatever an earlier spec in this
+		// process left there; the CloudflareAccount reconciler derives the
+		// account's status from them.
+		ensureSystemNamespace("kube-system")
+		ensureSystemNamespace(accessApplicationAUDNamespace)
+		testAccessCloudflare.Reset()
+		testTunnelCloudflare.Reset()
+		testAccountCloudflare.reset()
+	})
+
 	ginkgo.It("creates one remote application when two applications claim one hostname at once", func() {
 		fixture := newAccessFixture("claim-race", false, false)
 		// Both applications wait on a route that does not exist yet, then
@@ -800,6 +814,19 @@ var _ = ginkgo.Describe("AccessApplication concurrent hostname claims", func() {
 			LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "claim-route"},
 		}}
 		fixture.create()
+		// The waiting reason below is only meaningful once the account the
+		// applications use is accepted with valid credentials and its grant
+		// reaches their namespace, as read from the API server.
+		gomega.Eventually(func(g gomega.Gomega) {
+			var account v1alpha1.CloudflareAccount
+			g.Expect(testAPIReader.Get(testContext, types.NamespacedName{Name: fixture.account}, &account)).To(gomega.Succeed())
+			g.Expect(gatewaystatus.ConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)).To(gomega.BeTrue())
+			g.Expect(gatewaystatus.ConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)).To(gomega.BeTrue())
+			g.Expect(account.Status.Verified.Zones).To(gomega.ContainElement(gomega.HaveField("Name", "example.test")))
+			var namespace corev1.Namespace
+			g.Expect(testAPIReader.Get(testContext, types.NamespacedName{Name: fixture.namespace}, &namespace)).To(gomega.Succeed())
+			g.Expect(authz.Evaluate(&account, &namespace, authz.Request{}).Allowed).To(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
 		second := fixture.application.DeepCopy()
 		second.ResourceVersion = ""
 		second.UID = ""
@@ -811,10 +838,10 @@ var _ = ginkgo.Describe("AccessApplication concurrent hostname claims", func() {
 		waitingForRoute := func(key types.NamespacedName) func(gomega.Gomega) {
 			return func(g gomega.Gomega) {
 				var application v1alpha1.AccessApplication
-				g.Expect(testClient.Get(testContext, key, &application)).To(gomega.Succeed())
+				g.Expect(testAPIReader.Get(testContext, key, &application)).To(gomega.Succeed())
 				accepted := findCondition(application.Status.Conditions, accessApplicationConditionAccepted)
 				g.Expect(accepted).NotTo(gomega.BeNil())
-				g.Expect(accepted.Reason).To(gomega.Equal("TargetNotFound"))
+				g.Expect(accepted.Reason).To(gomega.Equal("TargetNotFound"), accepted.Message)
 			}
 		}
 		gomega.Eventually(waitingForRoute(fixture.applicationKey)).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
@@ -1810,5 +1837,247 @@ func TestAccessApplicationAdoptByIDRejectsCheckpointedProxyEndpointOwner(t *test
 	}
 	if updates := accessCallsWithPrefix(remote.Calls(), "Update:"+id); len(updates) != 0 {
 		t.Fatalf("the owned endpoint was written: %v", updates)
+	}
+}
+
+// secondAccount is another CloudflareAccount object named name for the
+// Cloudflare account accountID, whose verified zones are verified.
+func secondAccount(name, accountID string, verified []v1alpha1.CloudflareVerifiedZone) *v1alpha1.CloudflareAccount {
+	for _, object := range claimRaceObjects() {
+		if account, ok := object.(*v1alpha1.CloudflareAccount); ok {
+			account.Name = name
+			account.Spec.AccountID = accountID
+			account.Status.Verified.Zones = verified
+			return account
+		}
+	}
+	return nil
+}
+
+// adoptionOwnershipWorld is a two-listener world where adopter adopts the
+// remote application id by ID, next to candidate, a writing ProxyEndpoint
+// whose checkpoint the test sets up.
+func adoptionOwnershipWorld(t *testing.T, adopterType v1alpha1.AccessApplicationType, remoteType flarecloudflare.AccessApplicationType, candidate *v1alpha1.AccessApplication, extra ...client.Object) (*AccessApplicationReconciler, client.Client, *fakeAccessApplicationCloudflare, *v1alpha1.AccessApplication) {
+	t.Helper()
+	scheme := claimRaceScheme(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	adopter := onListener(claimRaceApplication("app-b", "b-uid", start.Add(time.Minute), adopterType), "other")
+	adopter.Spec.ExternalRef = &v1alpha1.AccessApplicationExternalReference{ApplicationID: "adopted"}
+	adopter.Spec.Adoption = v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID, Expect: v1alpha1.AdoptionExpect{Name: "adopted"}}
+	kube := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(append(append(twoListenerClaimObjects(), candidate, adopter), extra...)...).
+		Build()
+	remote := newFakeAccessApplicationCloudflare()
+	remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+	remote.Put(flarecloudflare.AccessApplication{ID: "adopted", AUD: "aud-adopted", Name: "adopted", Type: remoteType, Domain: "adopted.example.test"})
+	reconciler := &AccessApplicationReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+		Now:                 func() time.Time { return start },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         freshness.NewLatch(),
+	}
+	return reconciler, kube, remote, adopter
+}
+
+// writeRawCheckpoint stores data as application's checkpoint Secret,
+// controlled by application.
+func writeRawCheckpoint(t *testing.T, kube client.Client, scheme *runtime.Scheme, application *v1alpha1.AccessApplication, data []byte) {
+	t.Helper()
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: proxyEndpointCheckpointName(application.UID), Namespace: application.Namespace},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{accessApplicationProxyIdentityKey: data},
+	}
+	if err := controllerutil.SetControllerReference(application, secret, scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Create(context.Background(), secret); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The ownership scan reads another application's ProxyEndpoint checkpoint
+// only when that evidence can concern the adopted remote: the remote is a
+// ProxyEndpoint and the candidate writes to the same Cloudflare account.
+// Checkpoints outside that set are never read, so even an invalid one cannot
+// block an adoption.
+func TestAccessApplicationAdoptionIgnoresUnrelatedCheckpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		adopterType v1alpha1.AccessApplicationType
+		remoteType  flarecloudflare.AccessApplicationType
+		account     string
+	}{
+		{name: "unrelated account", adopterType: v1alpha1.AccessApplicationTypeProxyEndpoint, remoteType: flarecloudflare.AccessApplicationTypeProxyEndpoint, account: "unrelated"},
+		{name: "self-hosted remote", adopterType: v1alpha1.AccessApplicationTypeSelfHosted, remoteType: flarecloudflare.AccessApplicationTypeSelfHosted, account: "account"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			candidate := onListener(claimRaceApplication("app-a", "a-uid", start, v1alpha1.AccessApplicationTypeProxyEndpoint), "public")
+			candidate.Spec.AccountRef.Name = tc.account
+			reconciler, kube, _, adopter := adoptionOwnershipWorld(t, tc.adopterType, tc.remoteType, candidate,
+				secondAccount("unrelated", "fedcba9876543210fedcba9876543210", nil))
+			writeRawCheckpoint(t, kube, reconciler.Scheme, candidate, []byte("not a checkpoint"))
+
+			adopterKey := client.ObjectKeyFromObject(adopter)
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: adopterKey}); err != nil {
+				t.Fatal(err)
+			}
+			var stored v1alpha1.AccessApplication
+			if err := kube.Get(ctx, adopterKey, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status.ApplicationID != "adopted" {
+				t.Fatalf("status.applicationId = %q: an unrelated checkpoint blocked the adoption: %+v", stored.Status.ApplicationID, stored.Status.Conditions)
+			}
+		})
+	}
+}
+
+// A same-account ProxyEndpoint whose checkpoint binds the adopted remote is
+// an owner even when its scope cannot be verified right now: verification
+// can return and let that checkpoint authorize it again. The adoption is
+// withheld rather than treated as unowned.
+func TestAccessApplicationAdoptionWithheldWhenOwnerScopeUnresolvable(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	candidate := onListener(claimRaceApplication("app-a", "a-uid", start, v1alpha1.AccessApplicationTypeProxyEndpoint), "public")
+	// Another reference to the same Cloudflare account, whose verified zones
+	// were cleared.
+	candidate.Spec.AccountRef.Name = "alias"
+	candidate.Spec.Zone = "example.test"
+	reconciler, kube, remote, adopter := adoptionOwnershipWorld(t, v1alpha1.AccessApplicationTypeProxyEndpoint, flarecloudflare.AccessApplicationTypeProxyEndpoint, candidate,
+		secondAccount("alias", "0123456789abcdef0123456789abcdef", nil))
+	if err := reconciler.persistProxyEndpointCheckpoint(ctx, candidate, accessApplicationProxyCheckpoint{
+		ApplicationID: "adopted", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "adopted.example.test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	adopterKey := client.ObjectKeyFromObject(adopter)
+	_, _ = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: adopterKey})
+	var stored v1alpha1.AccessApplication
+	if err := kube.Get(ctx, adopterKey, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.ApplicationID != "" {
+		t.Fatalf("the adopter bound %q although a same-account checkpoint binds it", stored.Status.ApplicationID)
+	}
+	if updates := accessCallsWithPrefix(remote.Calls(), "Update:adopted"); len(updates) != 0 {
+		t.Fatalf("the bound endpoint was written: %v", updates)
+	}
+}
+
+// A create vetoed after its intent was promoted must withdraw that intent.
+// When the conditional delete cannot remove it, the pass returns an error
+// and requeues instead of finishing as if the intent were gone: a dispatched
+// intent left behind is indistinguishable from an ambiguous POST.
+func TestAccessApplicationProxyEndpointVetoWithdrawConflictRequeues(t *testing.T) {
+	ctx := context.Background()
+	scheme := claimRaceScheme(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	application := claimRaceApplication("app", "app-uid", start, v1alpha1.AccessApplicationTypeProxyEndpoint)
+	application.Finalizers = []string{v1alpha1.AccessApplicationFinalizer}
+	live := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(append(claimRaceObjects(), application)...).
+		Build()
+	checkpointName := proxyEndpointCheckpointName(application.UID)
+	var mu sync.Mutex
+	promoted := false
+	kube := interceptor.NewClient(live, interceptor.Funcs{
+		Patch: func(ctx context.Context, kube client.WithWatch, object client.Object, patch client.Patch, options ...client.PatchOption) error {
+			if err := kube.Patch(ctx, object, patch, options...); err != nil {
+				return err
+			}
+			if object.GetName() == checkpointName {
+				mu.Lock()
+				promoted = true
+				mu.Unlock()
+			}
+			return nil
+		},
+		Delete: func(ctx context.Context, kube client.WithWatch, object client.Object, options ...client.DeleteOption) error {
+			if object.GetName() == checkpointName {
+				return apierrors.NewConflict(corev1.Resource("secrets"), checkpointName, errors.New("modified"))
+			}
+			return kube.Delete(ctx, object, options...)
+		},
+	})
+	apiReader := interceptor.NewClient(live, interceptor.Funcs{
+		List: func(ctx context.Context, kube client.WithWatch, list client.ObjectList, options ...client.ListOption) error {
+			if err := kube.List(ctx, list, options...); err != nil {
+				return err
+			}
+			mu.Lock()
+			changed := promoted
+			mu.Unlock()
+			if applications, ok := list.(*v1alpha1.AccessApplicationList); ok && changed {
+				for index := range applications.Items {
+					applications.Items[index].Generation++
+				}
+			}
+			return nil
+		},
+	})
+	remote := newFakeAccessApplicationCloudflare()
+	remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+	reconciler := &AccessApplicationReconciler{
+		Client: kube, APIReader: apiReader, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+		Now:                 func() time.Time { return start },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         freshness.NewLatch(),
+	}
+	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(application)})
+	if err == nil {
+		t.Fatal("a vetoed create whose intent could not be withdrawn finished without an error")
+	}
+	if creates := accessCallsWithPrefix(remote.Calls(), "Create:"); len(creates) != 0 {
+		t.Fatalf("a vetoed create was dispatched: %v", creates)
+	}
+}
+
+// Recovery trusts a pending dispatched intent only as read live. A cached
+// intent that was already withdrawn proves nothing and must not be matched
+// against a peer's endpoint on the same domain.
+func TestAccessApplicationDispatchedIntentReadLiveBeforeRecovery(t *testing.T) {
+	ctx := context.Background()
+	scheme := claimRaceScheme(t)
+	application := claimRaceApplication("app", "app-uid", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), v1alpha1.AccessApplicationTypeProxyEndpoint)
+	live := accessApplicationTestClientBuilder(scheme).WithObjects(application).Build()
+	stale, err := json.Marshal(accessApplicationProxyCheckpoint{
+		Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "app.example.test", State: proxyEndpointIntentDispatched,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointName := proxyEndpointCheckpointName(application.UID)
+	// The cache still holds the withdrawn intent.
+	cached := interceptor.NewClient(live, interceptor.Funcs{
+		Get: func(ctx context.Context, kube client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+			secret, ok := object.(*corev1.Secret)
+			if !ok || key.Name != checkpointName {
+				return kube.Get(ctx, key, object, options...)
+			}
+			secret.ObjectMeta = metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}
+			if err := controllerutil.SetControllerReference(application, secret, scheme); err != nil {
+				return err
+			}
+			secret.Type = corev1.SecretTypeOpaque
+			secret.Data = map[string][]byte{accessApplicationProxyIdentityKey: stale}
+			return nil
+		},
+	})
+	reconciler := &AccessApplicationReconciler{Client: cached, APIReader: live, Scheme: scheme}
+	checkpoint, err := reconciler.activeProxyEndpointCheckpoint(ctx, application)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if checkpoint != nil {
+		t.Fatalf("recovery would trust a withdrawn intent read from the cache: %+v", *checkpoint)
 	}
 }

@@ -262,7 +262,7 @@ func (r *AccessApplicationReconciler) reconcileBypassApplications(
 					}
 					// A child carrying this resource's markers is its own
 					// adoption; any other must not take a live owner's child.
-					if err := r.verifyAdoptionUnowned(ctx, application, scope, child, ownerTags); err != nil {
+					if err := r.verifyAdoptionUnowned(ctx, application, identityAccountID(remote), scope, child, ownerTags); err != nil {
 						return err
 					}
 				}
