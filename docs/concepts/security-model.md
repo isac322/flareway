@@ -92,8 +92,8 @@ When Flareway cannot prove that the security and routing state has reached the d
 
 | Situation | What Flareway does |
 |---|---|
-| The API token Secret is missing or the token is invalid | `CloudflareAccount` reports `CredentialsValid=False`. |
-| The token is active but zone or Zero Trust organization reads fail | `CredentialsValid=True`, and `Accepted=False` with reason `CloudflareAPIError`; the message names the failed read. |
+| The API token Secret is missing or the token is invalid | `CloudflareAccount` reports `CredentialsValid=False` and retains `status.verified` only while `spec.accountId` matches the last verified account. Already-converged `AccessApplication`s (`AccountUnavailable`), `Gateway`/`CloudflareTunnel` (`ConfigApplied=False`, reason `AccountUnavailable`), and converged private listeners hold their last-known-good Envoy and `cloudflared` rules with zero Cloudflare API calls; unprovisioned workloads, spec edits, cross-account changes, grant revocations, and deletions still block fail closed (`403` / `CleanupBlocked`). |
+| The token is active but zone or Zero Trust organization reads fail | `CredentialsValid=True`, and `Accepted=False` with reason `CloudflareAPIError`; the message names the failed read. Previously converged workloads follow the same last-known-good freeze until control-plane verification recovers. |
 | A grant or reference rule denies an operation | The affected object reports it in a condition and message. An `HTTPRoute` backend denied by a `ReferenceGrant` or the account's backend grant reports `ResolvedRefs=False`, reason `RefNotPermitted`, while its `Accepted` condition can stay `True`. |
 | A remote object carries a foreign ownership marker or fails its adoption expectations | The object reports `Accepted=False`, reason `Conflict`. Flareway does not overwrite it. |
 | xDS, `cloudflared`, DNS, an Access AUD, or a private prerequisite is not ready | The Gateway reports `Programmed=False`, reason `Pending`, and the message names the missing step. |

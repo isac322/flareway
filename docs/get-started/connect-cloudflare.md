@@ -142,7 +142,7 @@ The account is ready when both the `ACCEPTED` and `CREDENTIALS` columns show `Tr
 - `CredentialsValid=False` means the token cannot be used at all. The reason is `SecretNotFound`, `SecretKeyNotFound`, or `CredentialsInvalid` (Cloudflare rejected the token or reports it inactive). Fix the Secret reference or the token.
 - `CredentialsValid=True` with `Accepted=False` means the token is active but a verification read failed. Reason `CloudflareAPIError` with the message "Cloudflare zones could not be listed" or "Cloudflare Zero Trust organization could not be read" names the call. Check the controller log for that call's error: add the read permission only if Cloudflare reports an authorization failure; for connectivity, rate-limit, or server errors, keep the token scope and let the controller retry. Reason `InvalidOrganization` means the Zero Trust organization returned an unusable auth domain.
 
-Once the account is accepted, `status.verified.zones` lists the zones the token can see. Check that the zones in your grant appear there. [Troubleshooting](../operations/troubleshooting.md) covers the other conditions.
+Once the account is accepted, `status.verified.accountId` records the verified account ID and `status.verified.zones` lists the zones the token can see. Check that the zones in your grant appear there. If token or control-plane verification later fails for that same `accountId`, Flareway retains `status.verified` and freezes already-converged Access applications and Gateway snapshots in last-known-good state until the account recovers, while blocking new provisioning and revocations fail closed. [Troubleshooting](../operations/troubleshooting.md) covers the other conditions.
 
 ## Create the GatewayClass
 

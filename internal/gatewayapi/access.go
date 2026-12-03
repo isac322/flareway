@@ -949,7 +949,7 @@ func partitionAccessVirtualHost(
 		case v1alpha1.AccessOriginJWTModeDisabled:
 			protected.OriginJWTDisabled = true
 			protected.Access = nil
-			if accessApplicationReady(in, key) {
+			if cloudflareAccountVerifiedForAccess(in.CloudflareAccount) && accessApplicationReady(in, key) {
 				protected.Guard = ir.GuardForwarding
 			} else {
 				protected.Guard = ir.GuardBlocked
@@ -957,8 +957,7 @@ func partitionAccessVirtualHost(
 			}
 		default:
 			audiences, ready := accessAudiencesForDomain(in, statuses, key, base.ListenerName, host.Hostname)
-			if ready && in.CloudflareAccount != nil &&
-				in.CloudflareAccount.Status.Verified.TeamName != "" && in.CloudflareAccount.Status.Verified.AuthDomain != "" {
+			if ready && cloudflareAccountVerifiedForAccess(in.CloudflareAccount) {
 				protected.Access = &ir.AccessGuard{
 					AUDs: audiences, TeamName: in.CloudflareAccount.Status.Verified.TeamName, AuthDomain: in.CloudflareAccount.Status.Verified.AuthDomain,
 				}
@@ -1158,6 +1157,13 @@ func validatePrivateHTTPSAccessClaims(gateway *ir.Gateway, claims []accessClaim,
 		}
 	}
 	return nil
+}
+
+func cloudflareAccountVerifiedForAccess(account *v1alpha1.CloudflareAccount) bool {
+	if account == nil || account.Status.Verified.TeamName == "" || account.Status.Verified.AuthDomain == "" {
+		return false
+	}
+	return account.Status.Verified.AccountID == "" || account.Status.Verified.AccountID == account.Spec.AccountID
 }
 
 func accessApplicationReady(in Inputs, applicationKey types.NamespacedName) bool {

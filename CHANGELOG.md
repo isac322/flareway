@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Add `CloudflareAccount.status.verified.accountId` to bind retained control-plane verification facts (`teamName`, `authDomain`, `zones`) to the verified Cloudflare account (#219).
+
+### Fixed
+
+- Preserve last-known-good `AccessApplication` AUD handoffs, Envoy xDS enforcement, and converged private listeners during transient `CloudflareAccount` verification or API outages (`AccountUnavailable`), gate `Gateway`/`CloudflareTunnel` deletion and remote writes with watch-driven readiness instead of error backoff, and restart per-account drift sweepers on the next account sync (within 30s) when the API token Secret rotates (#219).
+
 ## v0.6.1 - 2026-12-03
 
 ### Fixed

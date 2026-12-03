@@ -149,10 +149,12 @@ func (r *AccessApplicationReconciler) Reconcile(ctx context.Context, req ctrl.Re
 }
 
 type accessApplicationContext struct {
-	account     *v1alpha1.CloudflareAccount
-	scope       flarecloudflare.AccessScope
-	compilation gatewayapi.AccessApplicationCompilation
-	gateways    []types.NamespacedName
+	account      *v1alpha1.CloudflareAccount
+	accountReady bool
+	scope        flarecloudflare.AccessScope
+	scopeOK      bool
+	compilation  gatewayapi.AccessApplicationCompilation
+	gateways     []types.NamespacedName
 }
 
 func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, application *v1alpha1.AccessApplication) (ctrl.Result, error) {
@@ -176,11 +178,42 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		}
 	}
 
+	var referenceChecks remoteReferenceChecks
+	if !resolved.accountReady {
+		if _, err := r.resolvePolicies(ctx, application, resolved.account, nil, &referenceChecks); err != nil {
+			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		}
+		if _, err := r.resolveIdentityProviders(ctx, application, resolved.account, nil, &referenceChecks); err != nil {
+			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		}
+		if _, err := r.resolveCustomPages(ctx, application, resolved.account, nil, &referenceChecks); err != nil {
+			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		}
+		if _, err := r.resolveApplicationSCIMConfig(ctx, application, resolved.account, nil, &referenceChecks); err != nil {
+			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		}
+		if err := r.validateLocalBypassPolicyReferences(ctx, application, resolved.account.Name); err != nil {
+			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		}
+		handoffReady, err := r.audHandoffsPresent(ctx, application, resolved.gateways)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if canFreezeAccessApplicationOnAccountOutage(application, resolved, handoffReady) {
+			forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+			frozen := resolved.compilation
+			frozen.Accepted = false
+			frozen.Reason = "AccountUnavailable"
+			frozen.Message = fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials; preserving last-known-good Access enforcement", resolved.account.Name)
+			status := r.desiredStatus(application, frozen, application.Status.ApplicationID, application.Status.BypassApplications, false)
+			return ctrl.Result{}, r.patchStatus(ctx, application, status)
+		}
+		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "AccountUnavailable", fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", resolved.account.Name)))
+	}
 	remote, err := r.cloudflareClient(ctx, application.Namespace, resolved.account)
 	if err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "RefNotPermitted", "Cloudflare Access client is unavailable: "+err.Error()))
 	}
-	var referenceChecks remoteReferenceChecks
 	policyIDs, err := r.resolvePolicies(ctx, application, resolved.account, remote, &referenceChecks)
 	if err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
@@ -425,7 +458,11 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 				return ctrl.Result{}, err
 			}
 		}
-		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, r.desiredStatus(application, retained, "", nil, false))
+		result := ctrl.Result{RequeueAfter: accessApplicationRequeue}
+		if invalid.Reason == "AccountUnavailable" {
+			result = ctrl.Result{}
+		}
+		return result, r.patchStatus(ctx, application, r.desiredStatus(application, retained, "", nil, false))
 	}
 	if _, validLatch := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation]); !validLatch {
 		if err := r.latchRevocation(ctx, application); err != nil {
@@ -466,15 +503,24 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 			status.Revocation = &revCopy
 		}
 		cleanupStatus := metav1.ConditionFalse
-		if reason != accessRevocationPublisherUnavailable {
-			reason = "RevocationPending"
-		} else {
+		requeue := accessApplicationRequeue
+		switch reason {
+		case accessRevocationPublisherUnavailable:
 			cleanupStatus = metav1.ConditionTrue
+		case "AccountUnavailable":
+			cleanupStatus = metav1.ConditionTrue
+			requeue = 0
+		default:
+			reason = "RevocationPending"
 		}
 		setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, cleanupStatus, reason, message, r.now())
-		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
+		return ctrl.Result{RequeueAfter: requeue}, r.patchStatus(ctx, application, status)
 	}
 	if err := r.revokeApplicationTokensAfterHandoff(ctx, application); err != nil {
+		if errors.Is(err, errCloudflareAccountUnavailable) {
+			setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "AccountUnavailable", err.Error(), r.now())
+			return ctrl.Result{}, r.patchStatus(ctx, application, status)
+		}
 		return ctrl.Result{}, err
 	}
 	if application.Generation != evaluatedGeneration || application.UID != evaluatedUID {
@@ -484,6 +530,10 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		effectiveManagementPolicy(application.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged &&
 		effectiveDeletionPolicy(application.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete {
 		if err := r.deleteManagedRemoteApplications(ctx, application); err != nil {
+			if errors.Is(err, errCloudflareAccountUnavailable) {
+				setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "AccountUnavailable", err.Error(), r.now())
+				return ctrl.Result{}, r.patchStatus(ctx, application, status)
+			}
 			return ctrl.Result{}, err
 		}
 		if err := r.deletePrivateTunnelLedger(ctx, application); err != nil {
@@ -518,6 +568,9 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		} else {
 			status.Revocation = nil
 		}
+	}
+	if invalid.Reason == "AccountUnavailable" {
+		return ctrl.Result{}, r.patchStatus(ctx, application, status)
 	}
 	return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 }
@@ -609,31 +662,28 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 		}
 		return accessApplicationContext{}, fmt.Errorf("get CloudflareAccount %q: %w", application.Spec.AccountRef.Name, err)
 	}
-	if !gatewaystatus.ConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
-		!gatewaystatus.ConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
-		return accessApplicationContext{
-			account:     &account,
-			compilation: rejectedCompilation("RefNotPermitted", fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", account.Name)),
-		}, nil
-	}
+	accountReady := cloudflareAccountReady(&account)
 	// The namespace grant is checked before targets are compiled so a denied
 	// tenant sees the denial, not a TargetNotFound derived from listeners the
-	// same denial rejected.
+	// same denial rejected, even while the CloudflareAccount is unavailable.
 	var namespace corev1.Namespace
 	if err := r.Get(ctx, types.NamespacedName{Name: application.Namespace}, &namespace); err != nil {
 		return accessApplicationContext{}, fmt.Errorf("get AccessApplication namespace %q: %w", application.Namespace, err)
 	}
 	if decision := authz.Evaluate(&account, &namespace, authz.Request{}); !decision.Allowed {
 		return accessApplicationContext{
-			account:     &account,
-			compilation: rejectedCompilation(decision.Reason, decision.Message),
+			account:      &account,
+			accountReady: accountReady,
+			compilation:  rejectedCompilation(decision.Reason, decision.Message),
 		}, nil
 	}
 	scope, err := accessApplicationScope(application, &account)
-	if err != nil {
+	scopeOK := err == nil
+	if err != nil && accountReady {
 		return accessApplicationContext{
-			account:     &account,
-			compilation: rejectedCompilation("RefNotPermitted", err.Error()),
+			account:      &account,
+			accountReady: accountReady,
+			compilation:  rejectedCompilation("RefNotPermitted", err.Error()),
 		}, nil
 	}
 
@@ -643,14 +693,16 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 	}
 	if targetRes.invalidMessage != "" {
 		return accessApplicationContext{
-			account: &account, scope: scope,
+			account: &account, accountReady: accountReady, scope: scope, scopeOK: scopeOK,
 			compilation: rejectedCompilation("Invalid", targetRes.invalidMessage),
 		}, nil
 	}
 	gatewayKeys := targetRes.gatewayKeys
 	result := accessApplicationContext{
-		account: &account,
-		scope:   scope,
+		account:      &account,
+		accountReady: accountReady,
+		scope:        scope,
+		scopeOK:      scopeOK,
 		compilation: gatewayapi.AccessApplicationCompilation{
 			Accepted: true, Reason: "Accepted", Message: "Access application targets are valid",
 		},
@@ -1986,6 +2038,10 @@ func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context
 			if !publisherAvailable {
 				return false, fmt.Sprintf("Recorded Gateway for CloudflareTunnel %s is unavailable to publish revocation; preserving Access resources and finalizer", claim.Tunnel), accessRevocationPublisherUnavailable, nil
 			}
+			if cfgCond := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied); cfgCond != nil &&
+				cfgCond.Status == metav1.ConditionFalse && cfgCond.Reason == "AccountUnavailable" {
+				return false, fmt.Sprintf("Waiting for CloudflareAccount recovery before %s/%s on CloudflareTunnel %s can publish Blocked after version %d", claim.Hostname, claim.ProtectionDomain, claim.Tunnel, claim.BaselineVersion), "AccountUnavailable", nil
+			}
 			return false, fmt.Sprintf("Waiting for %s/%s on CloudflareTunnel %s to acknowledge Blocked after version %d", claim.Hostname, claim.ProtectionDomain, claim.Tunnel, claim.BaselineVersion), "", nil
 		}
 	}
@@ -2407,9 +2463,14 @@ func (r *AccessApplicationReconciler) reconcileDelete(ctx context.Context, appli
 	if !blocked {
 		status := *application.Status.DeepCopy()
 		conditionStatus := metav1.ConditionFalse
-		if reason == accessRevocationPublisherUnavailable {
+		requeue := accessApplicationRequeue
+		switch reason {
+		case accessRevocationPublisherUnavailable:
 			conditionStatus = metav1.ConditionTrue
-		} else {
+		case "AccountUnavailable":
+			conditionStatus = metav1.ConditionTrue
+			requeue = 0
+		default:
 			reason = "Pending"
 			if r.now().Sub(application.DeletionTimestamp.Time) >= accessApplicationCleanupLimit {
 				conditionStatus = metav1.ConditionTrue
@@ -2420,7 +2481,7 @@ func (r *AccessApplicationReconciler) reconcileDelete(ctx context.Context, appli
 		if err := r.patchStatus(ctx, application, status); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
 	if accessApplicationHasRemoteEvidence(application) {
 		if err := r.revokeApplicationTokensAfterHandoff(ctx, application); err != nil {
@@ -2444,11 +2505,43 @@ func (r *AccessApplicationReconciler) reconcileDelete(ctx context.Context, appli
 	return ctrl.Result{}, nil
 }
 
+func canFreezeAccessApplicationOnAccountOutage(
+	application *v1alpha1.AccessApplication,
+	resolved accessApplicationContext,
+	handoffReady bool,
+) bool {
+	if application == nil || resolved.account == nil || !resolved.scopeOK || !handoffReady {
+		return false
+	}
+	if application.Status.ApplicationID == "" || !application.Status.OwnershipVerified ||
+		application.Status.ObservedGeneration != application.Generation {
+		return false
+	}
+	if _, latched := application.Annotations[accessApplicationRevocationAnnotation]; latched {
+		return false
+	}
+	verified := resolved.account.Status.Verified
+	if verified.AccountID != "" && verified.AccountID != resolved.account.Spec.AccountID {
+		return false
+	}
+	if verified.TeamName == "" || verified.AuthDomain == "" {
+		return false
+	}
+	return true
+}
+
 func (r *AccessApplicationReconciler) finishDeleteError(ctx context.Context, application *v1alpha1.AccessApplication, cause error) (ctrl.Result, error) {
 	status := *application.Status.DeepCopy()
 	now := r.now()
-	setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", cause.Error(), now)
+	reason := "RemoteError"
+	if errors.Is(cause, errCloudflareAccountUnavailable) {
+		reason = "AccountUnavailable"
+	}
+	setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, reason, cause.Error(), now)
 	setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "CleanupBlocked", "Access application deletion is blocked", now)
+	if errors.Is(cause, errCloudflareAccountUnavailable) {
+		return ctrl.Result{}, r.patchStatus(ctx, application, status)
+	}
 	return ctrl.Result{}, errors.Join(cause, r.patchStatus(ctx, application, status))
 }
 

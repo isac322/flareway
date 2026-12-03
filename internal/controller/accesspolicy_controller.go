@@ -89,18 +89,18 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	}
 	include, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Include)
 	if err != nil {
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessPolicyReferenceReason(err), err.Error())
 	}
 	require, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Require)
 	if err != nil {
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessPolicyReferenceReason(err), err.Error())
 	}
 	if object.Spec.Require == nil {
 		require = nil
 	}
 	exclude, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Exclude)
 	if err != nil {
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessPolicyReferenceReason(err), err.Error())
 	}
 	if object.Spec.Exclude == nil {
 		exclude = nil
@@ -664,4 +664,12 @@ func (r *AccessPolicyReconciler) policiesForNamespace(ctx context.Context, objec
 		out[i] = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}}
 	}
 	return out
+}
+
+func accessPolicyReferenceReason(err error) string {
+	var pendingErr accessReferencePendingError
+	if errors.As(err, &pendingErr) {
+		return "Pending"
+	}
+	return "RefNotPermitted"
 }

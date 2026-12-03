@@ -139,6 +139,7 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 
 	base := client.MergeFromWithOptions(account.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	account.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{
+		AccountID:   account.Spec.AccountID,
 		AccountName: accountName,
 		AuthDomain:  authDomain,
 		TeamName:    teamName,
@@ -168,7 +169,13 @@ func (r *CloudflareAccountReconciler) fail(ctx context.Context, account *v1alpha
 
 func (r *CloudflareAccountReconciler) patchFailure(ctx context.Context, account *v1alpha1.CloudflareAccount, now metav1.Time, reason, message string, credentialsValid bool) error {
 	base := client.MergeFromWithOptions(account.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	account.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{}
+	// Retain previously verified control-plane facts only when they still match
+	// the reconciled account identity; clear them on cross-account transitions or
+	// spec changes before the new account was ever verified so stale AuthDomain/
+	// TeamName can never poison LKG Access guards.
+	if !verifiedStatusMatchesAccount(account) {
+		account.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{}
+	}
 	credentialsStatus := metav1.ConditionFalse
 	credentialsReason := reason
 	credentialsMessage := message
@@ -182,6 +189,31 @@ func (r *CloudflareAccountReconciler) patchFailure(ctx context.Context, account 
 		accountCondition(account, v1alpha1.CloudflareAccountConditionAccepted, metav1.ConditionFalse, reason, message),
 	)
 	return r.Status().Patch(ctx, account, base)
+}
+
+func verifiedStatusMatchesAccount(account *v1alpha1.CloudflareAccount) bool {
+	if account == nil {
+		return false
+	}
+	verified := account.Status.Verified
+	hasFacts := verified.AccountID != "" || verified.AccountName != "" ||
+		verified.AuthDomain != "" || verified.TeamName != "" || len(verified.Zones) > 0
+	if !hasFacts {
+		return false
+	}
+	if verified.AccountID != "" {
+		return verified.AccountID == account.Spec.AccountID
+	}
+	// Legacy status written before Status.Verified.AccountID existed: only trust it
+	// if Accepted has never been observed for a different generation (or is already
+	// stamped for the current generation).
+	for i := range account.Status.Conditions {
+		cond := &account.Status.Conditions[i]
+		if cond.Type == v1alpha1.CloudflareAccountConditionAccepted {
+			return cond.ObservedGeneration == account.Generation
+		}
+	}
+	return false
 }
 
 func accountCondition(account *v1alpha1.CloudflareAccount, conditionType string, conditionStatus metav1.ConditionStatus, reason, message string) metav1.Condition {

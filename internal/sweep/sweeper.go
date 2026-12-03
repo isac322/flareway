@@ -266,16 +266,28 @@ func (s *Sweeper) reconcileAccounts(ctx context.Context) {
 }
 
 func (s *Sweeper) ensureAccountSweeper(ctx context.Context, account *v1alpha1.CloudflareAccount) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.accounts[account.Name]; ok {
+	token, err := s.resolveAccountToken(ctx, account)
+	if err != nil {
+		s.mu.Lock()
+		if existing, ok := s.accounts[account.Name]; ok {
+			s.logger.Info("stopping sweeper for account: token resolution failed", "account", account.Name, "error", err.Error())
+			existing.Stop()
+			delete(s.accounts, account.Name)
+		}
+		s.mu.Unlock()
+		s.logger.Info("cannot start sweeper for account: token resolution failed", "account", account.Name, "error", err.Error())
 		return
 	}
 
-	token, err := s.resolveAccountToken(ctx, account)
-	if err != nil {
-		s.logger.Info("cannot start sweeper for account: token resolution failed", "account", account.Name, "error", err.Error())
-		return
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.accounts[account.Name]; ok {
+		if existing.token == token && existing.accountID == account.Spec.AccountID {
+			return
+		}
+		s.logger.Info("restarting sweeper for account after token or account change", "account", account.Name)
+		existing.Stop()
+		delete(s.accounts, account.Name)
 	}
 
 	accountSweeper := NewAccountSweeper(AccountSweeperOptions{

@@ -479,6 +479,22 @@ func normalizeBypassPath(value string) (string, error) {
 	return normalized, nil
 }
 
+func (r *AccessApplicationReconciler) validateLocalBypassPolicyReferences(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	accountName string,
+) error {
+	for _, child := range application.Spec.Bypass.Children {
+		if child.PolicyRef == nil {
+			continue
+		}
+		if _, err := r.resolveBypassPolicyReference(ctx, application, accountName, nil, *child.PolicyRef); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	ctx context.Context,
 	application *v1alpha1.AccessApplication,
@@ -487,6 +503,9 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	reference v1alpha1.AccessApplicationPolicyReference,
 ) (string, error) {
 	if reference.ExternalRef != nil {
+		if remote == nil {
+			return reference.ExternalRef.PolicyID, nil
+		}
 		policy, err := remote.GetAccessPolicy(ctx, reference.ExternalRef.PolicyID)
 		if err != nil {
 			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err)}
@@ -537,11 +556,13 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 			return "", fmt.Errorf("the AccessPolicy %s/%s is not permitted by CloudflareAccount grants", namespace, policy.Name)
 		}
 	}
-	if policy.Status.PolicyID == "" || !gatewaystatus.ConditionTrue(policy.Status.Conditions, accessApplicationConditionAccepted) || !policy.DeletionTimestamp.IsZero() {
+	if policy.Status.PolicyID == "" || !policy.DeletionTimestamp.IsZero() ||
+		(!gatewaystatus.ConditionTrue(policy.Status.Conditions, accessApplicationConditionAccepted) &&
+			(remote != nil || !conditionPending(policy.Status.Conditions, accessApplicationConditionAccepted))) {
 		return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name)}
 	}
 	policyID := policy.Status.PolicyID
-	if effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
+	if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		observed, err := remote.GetAccessPolicy(ctx, policyID)
 		if err != nil {
 			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err)}

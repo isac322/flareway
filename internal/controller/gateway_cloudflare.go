@@ -95,6 +95,9 @@ type cloudflareConfigResult struct {
 	// held reports that drift was detected but the configured DriftPolicy
 	// suppressed the overwrite.
 	held bool
+	// accountUnready reports that the referenced CloudflareAccount is not ready,
+	// so cloudflared config writes are paused and the data plane keeps LKG.
+	accountUnready bool
 	// remoteChanged reports that this pass issued a remote
 	// UpdateTunnelConfiguration and carries the provider-assigned version.
 	// The caller checkpoints desired=remote before the convergence gate.
@@ -705,6 +708,15 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 	const configFreshnessKind = "CloudflareTunnelConfig"
 	now := r.gatewayNow()
 	gateKey := client.ObjectKeyFromObject(tunnel)
+	if !cloudflareAccountReady(account) {
+		forgetGate(r.Invalidator, configFreshnessKind, gateKey)
+		return cloudflareConfigResult{
+			pending:         fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", account.Name),
+			remoteVersion:   tunnel.Status.ConfigVersion.Remote,
+			remoteCreatedAt: tunnel.Status.ConfigVersion.CreatedAt,
+			accountUnready:  true,
+		}, nil
+	}
 	appliedHash := tunnel.Status.ConfigVersion.DesiredHash
 	if configApplied := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied); configApplied != nil &&
 		(configApplied.Status != metav1.ConditionTrue || (configApplied.ObservedGeneration > 0 && configApplied.ObservedGeneration != tunnel.Generation)) {
@@ -868,6 +880,13 @@ func (r *GatewayReconciler) demoteTunnelConfigApplied(ctx context.Context, gatew
 }
 
 func (r *GatewayReconciler) cloudflareClient(ctx context.Context, account *v1alpha1.CloudflareAccount) (flarecloudflare.API, error) {
+	if !cloudflareAccountReady(account) {
+		accountName := "<nil>"
+		if account != nil {
+			accountName = account.Name
+		}
+		return nil, fmt.Errorf("%w: CloudflareAccount %q is not accepted with valid credentials", errCloudflareAccountUnavailable, accountName)
+	}
 	if r.CloudflareFactory == nil {
 		return nil, errors.New("gateway reconciler requires a Cloudflare client factory in Cloudflare mode")
 	}

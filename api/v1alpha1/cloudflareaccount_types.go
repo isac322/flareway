@@ -185,6 +185,7 @@ type CloudflareVerifiedZone struct {
 
 // CloudflareAccountVerifiedStatus records non-secret account information returned by Cloudflare.
 type CloudflareAccountVerifiedStatus struct {
+	AccountID   string `json:"accountId,omitempty"`
 	AccountName string `json:"accountName,omitempty"`
 	AuthDomain  string `json:"authDomain,omitempty"`
 	TeamName    string `json:"teamName,omitempty"`

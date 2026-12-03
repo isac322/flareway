@@ -178,6 +178,7 @@ type observedDeviceSettings struct {
 }
 
 func (r *GatewayReconciler) privateDeviceSettings(ctx context.Context, account *v1alpha1.CloudflareAccount) (observedDeviceSettings, string, bool, error) {
+	allowPendingLKG := allowPendingPrivateAccountLKG(account)
 	var objects v1alpha1.DeviceSettingsList
 	if err := r.List(ctx, &objects); err != nil {
 		if !apimeta.IsNoMatchError(err) {
@@ -191,7 +192,7 @@ func (r *GatewayReconciler) privateDeviceSettings(ctx context.Context, account *
 				object.Spec.AccountRef.Name != account.Name ||
 				effectivePrivateManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyManaged ||
 				object.Status.ObservedGeneration != object.Generation ||
-				!conditionTrueForGeneration(object.Status.Conditions, v1alpha1.DeviceSettingsConditionAccepted, object.Generation) {
+				!conditionTrueOrPendingLKGForGeneration(object.Status.Conditions, v1alpha1.DeviceSettingsConditionAccepted, object.Generation, allowPendingLKG) {
 				continue
 			}
 			var namespace corev1.Namespace
@@ -223,6 +224,9 @@ func (r *GatewayReconciler) privateDeviceSettings(ctx context.Context, account *
 			}, "", false, nil
 		}
 	}
+	if !cloudflareAccountReady(account) {
+		return observedDeviceSettings{}, fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials and no converged DeviceSettings/default was found", account.Name), false, nil
+	}
 	api, err := r.cloudflareClient(ctx, account)
 	if err != nil {
 		return observedDeviceSettings{}, "Cloudflare device settings could not be read: " + err.Error(), true, nil
@@ -234,13 +238,40 @@ func (r *GatewayReconciler) privateDeviceSettings(ctx context.Context, account *
 	return observedDeviceSettings{GatewayProxyEnabled: settings.GatewayProxyEnabled, GatewayUDPProxyEnabled: settings.GatewayUDPProxyEnabled}, "", true, nil
 }
 
-func conditionTrueForGeneration(conditions []metav1.Condition, conditionType string, generation int64) bool {
+func allowPendingPrivateAccountLKG(account *v1alpha1.CloudflareAccount) bool {
+	if account == nil {
+		return false
+	}
+	return conditionFalse(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
+		conditionFalse(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+}
+
+func conditionFalse(conditions []metav1.Condition, conditionType string) bool {
 	for _, condition := range conditions {
 		if condition.Type == conditionType {
-			return condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == generation
+			return condition.Status == metav1.ConditionFalse
 		}
 	}
 	return false
+}
+
+func conditionTrueOrPendingLKGForGeneration(conditions []metav1.Condition, conditionType string, generation int64, allowPendingLKG bool) bool {
+	for _, condition := range conditions {
+		if condition.Type == conditionType {
+			if condition.ObservedGeneration != generation {
+				return false
+			}
+			if condition.Status == metav1.ConditionTrue {
+				return true
+			}
+			return allowPendingLKG && condition.Status == metav1.ConditionFalse && condition.Reason == "Pending"
+		}
+	}
+	return false
+}
+
+func conditionTrueForGeneration(conditions []metav1.Condition, conditionType string, generation int64) bool {
+	return conditionTrueOrPendingLKGForGeneration(conditions, conditionType, generation, false)
 }
 
 func (r *GatewayReconciler) ensurePrivateHostnameRoute(
@@ -254,6 +285,7 @@ func (r *GatewayReconciler) ensurePrivateHostnameRoute(
 	if tunnel.Status.DeletedAt != nil {
 		return false, false, nil
 	}
+	allowPendingLKG := allowPendingPrivateAccountLKG(account)
 	hasMatchingRoute := false
 	for index := range inputs.HostnameRoutes {
 		route := &inputs.HostnameRoutes[index]
@@ -263,7 +295,7 @@ func (r *GatewayReconciler) ensurePrivateHostnameRoute(
 		}
 		hasMatchingRoute = true
 		if route.DeletionTimestamp.IsZero() &&
-			currentHostnameRouteApplied(route) &&
+			currentHostnameRouteApplied(route, allowPendingLKG) &&
 			route.Status.Applied.TunnelID == tunnel.Status.TunnelID {
 			return true, false, nil
 		}
@@ -576,6 +608,7 @@ func privateListenerHasReadyVNet(listenerName string, tunnel *v1alpha1.Cloudflar
 	if tunnel.Status.DeletedAt != nil {
 		return false
 	}
+	allowPendingLKG := allowPendingPrivateAccountLKG(account)
 	name := ""
 	for _, listener := range tunnel.Spec.Listeners {
 		if string(listener.Name) == listenerName && listener.VirtualNetworkRef != nil {
@@ -588,7 +621,7 @@ func privateListenerHasReadyVNet(listenerName string, tunnel *v1alpha1.Cloudflar
 		if vnet.Namespace != tunnel.Namespace || vnet.Spec.AccountRef.Name != account.Name || vnet.Status.VirtualNetworkID == "" ||
 			!vnet.DeletionTimestamp.IsZero() || vnet.Status.DeletedAt != nil ||
 			vnet.Status.ObservedGeneration != vnet.Generation ||
-			!conditionTrueForGeneration(vnet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, vnet.Generation) {
+			!conditionTrueOrPendingLKGForGeneration(vnet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, vnet.Generation, allowPendingLKG) {
 			continue
 		}
 		if (name != "" && vnet.Name == name) || (name == "" && vnet.Spec.IsDefault) {
@@ -728,17 +761,12 @@ func namespaceMetadata(namespaces []corev1.Namespace, name string) *corev1.Names
 	return nil
 }
 
-func currentHostnameRouteApplied(route *v1alpha1.HostnameRoute) bool {
+func currentHostnameRouteApplied(route *v1alpha1.HostnameRoute, allowPendingLKG bool) bool {
 	if route == nil || !route.DeletionTimestamp.IsZero() || route.Status.RouteID == "" ||
 		route.Status.ObservedGeneration != route.Generation ||
 		route.Status.Applied.ObservedGeneration != route.Generation ||
 		route.Status.Applied.Hostname == "" || route.Status.Applied.TunnelID == "" {
 		return false
 	}
-	for _, condition := range route.Status.Conditions {
-		if condition.Type == v1alpha1.PrivateNetworkConditionAccepted {
-			return condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == route.Generation
-		}
-	}
-	return false
+	return conditionTrueOrPendingLKGForGeneration(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, route.Generation, allowPendingLKG)
 }

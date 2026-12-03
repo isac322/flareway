@@ -132,13 +132,15 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 	for _, reference := range application.Spec.Policies {
 		if reference.ExternalRef != nil {
 			policyID := reference.ExternalRef.PolicyID
-			checks.add(func(ctx context.Context) error {
-				policy, err := remote.GetAccessPolicy(ctx, policyID)
-				if err != nil {
-					return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external Access policy %q could not be resolved: %v", policyID, err)}
-				}
-				return confirmResolvedID("external Access policy", policyID, policy.ID)
-			})
+			if remote != nil {
+				checks.add(func(ctx context.Context) error {
+					policy, err := remote.GetAccessPolicy(ctx, policyID)
+					if err != nil {
+						return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external Access policy %q could not be resolved: %v", policyID, err)}
+					}
+					return confirmResolvedID("external Access policy", policyID, policy.ID)
+				})
+			}
 			ids = append(ids, policyID)
 			continue
 		}
@@ -172,11 +174,13 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 				return nil, fmt.Errorf("the AccessPolicy %s/%s is not permitted by CloudflareAccount grants", policyNamespace, policy.Name)
 			}
 		}
-		if policy.Status.PolicyID == "" || !gatewaystatus.ConditionTrue(policy.Status.Conditions, accessApplicationConditionAccepted) || !policy.DeletionTimestamp.IsZero() {
+		if policy.Status.PolicyID == "" || !policy.DeletionTimestamp.IsZero() ||
+			(!gatewaystatus.ConditionTrue(policy.Status.Conditions, accessApplicationConditionAccepted) &&
+				(remote != nil || !conditionPending(policy.Status.Conditions, accessApplicationConditionAccepted))) {
 			return nil, fmt.Errorf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name)
 		}
 		policyID := policy.Status.PolicyID
-		if effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
+		if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 			policyName := policy.Name
 			checks.add(func(ctx context.Context) error {
 				observed, err := remote.GetAccessPolicy(ctx, policyID)
@@ -212,13 +216,15 @@ func (r *AccessApplicationReconciler) resolveIdentityProviderReference(
 ) (string, error) {
 	if reference.ExternalID != "" {
 		providerID := reference.ExternalID
-		checks.add(func(ctx context.Context) error {
-			provider, err := remote.GetIdentityProvider(ctx, providerID)
-			if err != nil {
-				return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external IdentityProvider %q could not be resolved: %v", providerID, err)}
-			}
-			return confirmResolvedID("external IdentityProvider", providerID, provider.ID)
-		})
+		if remote != nil {
+			checks.add(func(ctx context.Context) error {
+				provider, err := remote.GetIdentityProvider(ctx, providerID)
+				if err != nil {
+					return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external IdentityProvider %q could not be resolved: %v", providerID, err)}
+				}
+				return confirmResolvedID("external IdentityProvider", providerID, provider.ID)
+			})
+		}
 		return providerID, nil
 	}
 	var provider v1alpha1.IdentityProvider
@@ -234,11 +240,13 @@ func (r *AccessApplicationReconciler) resolveIdentityProviderReference(
 	if provider.Spec.AccountRef.Name != account.Name {
 		return "", fmt.Errorf("the IdentityProvider %s/%s uses CloudflareAccount %q, want %q", namespace, provider.Name, provider.Spec.AccountRef.Name, account.Name)
 	}
-	if provider.Status.IDPID == "" || !gatewaystatus.ConditionTrue(provider.Status.Conditions, accessApplicationConditionAccepted) {
+	if provider.Status.IDPID == "" ||
+		(!gatewaystatus.ConditionTrue(provider.Status.Conditions, accessApplicationConditionAccepted) &&
+			(remote != nil || !conditionPending(provider.Status.Conditions, accessApplicationConditionAccepted))) {
 		return "", fmt.Errorf("the IdentityProvider %s/%s is not accepted", namespace, provider.Name)
 	}
 	providerID := provider.Status.IDPID
-	if effectiveManagementPolicy(provider.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
+	if remote != nil && effectiveManagementPolicy(provider.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		providerName := provider.Name
 		checks.add(func(ctx context.Context) error {
 			observed, err := remote.GetIdentityProvider(ctx, providerID)
@@ -266,7 +274,7 @@ func (r *AccessApplicationReconciler) resolveApplicationSCIMConfig(
 	if err != nil {
 		return nil, err
 	}
-	authentication, err := r.resolveSCIMAuthentication(ctx, application, account, config.Authentication)
+	authentication, err := r.resolveSCIMAuthentication(ctx, application, account, config.Authentication, remote == nil)
 	if err != nil {
 		return nil, err
 	}
@@ -301,6 +309,7 @@ func (r *AccessApplicationReconciler) resolveSCIMAuthentication(
 	application *v1alpha1.AccessApplication,
 	account *v1alpha1.CloudflareAccount,
 	authentication *v1alpha1.AccessSCIMAuthentication,
+	allowPendingAccountOutage bool,
 ) ([]flarecloudflare.AccessSCIMAuthenticationInput, error) {
 	if authentication == nil {
 		return nil, nil
@@ -308,7 +317,7 @@ func (r *AccessApplicationReconciler) resolveSCIMAuthentication(
 	if len(authentication.Multiple) > 0 {
 		result := make([]flarecloudflare.AccessSCIMAuthenticationInput, 0, len(authentication.Multiple))
 		for _, method := range authentication.Multiple {
-			resolved, err := r.resolveSCIMAuthenticationMethod(ctx, application, account, method)
+			resolved, err := r.resolveSCIMAuthenticationMethod(ctx, application, account, method, allowPendingAccountOutage)
 			if err != nil {
 				return nil, err
 			}
@@ -320,7 +329,7 @@ func (r *AccessApplicationReconciler) resolveSCIMAuthentication(
 		HTTPBasic: authentication.HTTPBasic, OAuthBearerToken: authentication.OAuthBearerToken,
 		OAuth2: authentication.OAuth2, AccessServiceToken: authentication.AccessServiceToken,
 	}
-	resolved, err := r.resolveSCIMAuthenticationMethod(ctx, application, account, method)
+	resolved, err := r.resolveSCIMAuthenticationMethod(ctx, application, account, method, allowPendingAccountOutage)
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +341,7 @@ func (r *AccessApplicationReconciler) resolveSCIMAuthenticationMethod(
 	application *v1alpha1.AccessApplication,
 	account *v1alpha1.CloudflareAccount,
 	method v1alpha1.AccessSCIMAuthenticationMethod,
+	allowPendingAccountOutage bool,
 ) (flarecloudflare.AccessSCIMAuthenticationInput, error) {
 	switch {
 	case method.HTTPBasic != nil:
@@ -370,7 +380,9 @@ func (r *AccessApplicationReconciler) resolveSCIMAuthenticationMethod(
 			return flarecloudflare.AccessSCIMAuthenticationInput{}, fmt.Errorf("get ServiceToken %s/%s: %w", namespace, method.AccessServiceToken.ServiceTokenRef.Name, err)
 		}
 		if token.Spec.AccountRef.Name != account.Name || token.Status.TokenID == "" || token.Status.ClientID == "" ||
-			!gatewaystatus.ConditionTrue(token.Status.Conditions, accessApplicationConditionAccepted) || !token.DeletionTimestamp.IsZero() {
+			!token.DeletionTimestamp.IsZero() ||
+			(!gatewaystatus.ConditionTrue(token.Status.Conditions, accessApplicationConditionAccepted) &&
+				(!allowPendingAccountOutage || !conditionPending(token.Status.Conditions, accessApplicationConditionAccepted))) {
 			return flarecloudflare.AccessSCIMAuthenticationInput{}, accessValidationError{
 				reason: "TargetNotFound", message: fmt.Sprintf("the ServiceToken %s/%s is not accepted for CloudflareAccount %q", namespace, token.Name, account.Name),
 			}

@@ -106,9 +106,8 @@ func accessAccountAndClient(
 	if err := kube.Get(ctx, types.NamespacedName{Name: accountName}, account); err != nil {
 		return nil, nil, fmt.Errorf("get CloudflareAccount %q: %w", accountName, err)
 	}
-	if !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
-		!metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
-		return nil, nil, fmt.Errorf("the CloudflareAccount %q is not ready", accountName)
+	if !cloudflareAccountReady(account) {
+		return nil, nil, fmt.Errorf("%w: CloudflareAccount %q is not ready", errCloudflareAccountUnavailable, accountName)
 	}
 	if authorize != nil {
 		if err := authorize(account); err != nil {
@@ -134,6 +133,29 @@ func accessAccountAndClient(
 		return nil, nil, err
 	}
 	return api, account, nil
+}
+
+var errCloudflareAccountUnavailable = errors.New("cloudflare account is unavailable")
+
+type accessReferencePendingError struct {
+	message string
+}
+
+func (e accessReferencePendingError) Error() string { return e.message }
+
+func cloudflareAccountReady(account *v1alpha1.CloudflareAccount) bool {
+	return account != nil &&
+		metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) &&
+		metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+}
+
+func conditionPending(conditions []metav1.Condition, conditionType string) bool {
+	for i := range conditions {
+		if conditions[i].Type == conditionType {
+			return conditions[i].Status == metav1.ConditionFalse && conditions[i].Reason == "Pending"
+		}
+	}
+	return false
 }
 
 func metaConditionTrue(conditions []metav1.Condition, conditionType string) bool {
@@ -300,6 +322,9 @@ func validateAccessReference(_, _, kind, accountName string, deletionTimestamp *
 		return fmt.Errorf("referenced %s uses CloudflareAccount %q, want %q", kind, referencedAccount, accountName)
 	}
 	if !metaConditionTrue(conditions, "Accepted") {
+		if conditionPending(conditions, "Accepted") {
+			return accessReferencePendingError{message: fmt.Sprintf("referenced %s is pending", kind)}
+		}
 		return fmt.Errorf("referenced %s is not Accepted", kind)
 	}
 	return nil

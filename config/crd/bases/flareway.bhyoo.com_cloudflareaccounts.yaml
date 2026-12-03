@@ -467,6 +467,8 @@ spec:
                 description: CloudflareAccountVerifiedStatus records non-secret account
                   information returned by Cloudflare.
                 properties:
+                  accountId:
+                    type: string
                   accountName:
                     type: string
                   authDomain:

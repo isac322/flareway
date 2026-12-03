@@ -103,6 +103,24 @@ Procedure:
 6. Deletion ordering: remove the AUD handoff, wait for `Blocked` acknowledgment,
    then delete bypass children, then the parent. Never delete the remote
    application while a data plane may still serve its AUD.
+7. Account control-plane outage LKG freeze (`CloudflareAccount` `Accepted=False`
+   or `CredentialsValid=False`): `CloudflareAccountReconciler.patchFailure`
+   retains `status.verified` only while `status.verified.accountId` matches
+   `spec.accountId` (or legacy empty `accountId` at matching generation).
+   During outage, `AccessApplicationReconciler` evaluates grants, scope, targets,
+   and local dependencies first (still failing closed on grant revocation, target
+   loss, deleted dependencies, `Generation != ObservedGeneration`, or missing AUD
+   handoffs), freezes converged active applications (`Accepted=False`/
+   `Programmed=False` reason `AccountUnavailable`) without revoking AUD Secrets or
+   latching revocation, and blocks unprovisioned applications with `403`.
+   `gatewayapi.Translate` rejects mismatched `status.verified.accountId != spec.accountId`
+   even for `OriginJWTModeDisabled`. `GatewayReconciler` preserves the last Envoy
+   snapshot and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero
+   Cloudflare API calls (`cloudflareAccountReady` gates client construction and
+   `GetDeviceSettings`), while converged private `DeviceSettings`/`VirtualNetwork`/
+   `HostnameRoute`/`NetworkRoute` in `Pending` at the current generation remain
+   usable. `CloudflareTunnelReconciler.reconcileDelete` gates remote cleanup on
+   `cloudflareAccountReady` (`CredentialsUnavailable`).
 
 Verification:
 

@@ -735,6 +735,9 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 			return r.cleanupFailure(ctx, tunnel, status, clearIntent, "CredentialsUnavailable", fmt.Errorf("get CloudflareAccount for cleanup: %w", err))
 		}
 		accountID = account.Spec.AccountID
+		if !cloudflareAccountReady(&account) {
+			return r.cleanupFailure(ctx, tunnel, status, clearIntent, "CredentialsUnavailable", fmt.Errorf("%w: CloudflareAccount %q is not accepted with valid credentials", errCloudflareAccountUnavailable, account.Name))
+		}
 		cf, err = r.cloudflareClient(ctx, &account)
 		if err != nil {
 			return r.cleanupFailure(ctx, tunnel, status, clearIntent, "CredentialsUnavailable", err)
@@ -884,6 +887,10 @@ func (r *CloudflareTunnelReconciler) cleanupFailure(ctx context.Context, tunnel 
 	setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionCleanupBlocked, metav1.ConditionTrue, reason, err.Error(), tunnel.Generation, now), now)
 	if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
 		return ctrl.Result{}, patchErr
+	}
+	if errors.Is(err, errCloudflareAccountUnavailable) {
+		// Wait on CloudflareAccount/Secret watches without exponential error backoff.
+		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{}, err
 }

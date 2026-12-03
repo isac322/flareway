@@ -307,6 +307,12 @@ var _ = ginkgo.Describe("Gateway private prerequisites", func() {
 					PlatformObjects: v1alpha1.GrantPermissionAllowed,
 				}},
 			},
+			Status: v1alpha1.CloudflareAccountStatus{
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Verified"},
+				},
+			},
 		}
 		gomega.Expect(testClient.Create(testContext, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "token", Namespace: deniedNS.Name}, Data: map[string][]byte{"token": []byte("secret")}})).To(gomega.Succeed())
 		testGlobalDeviceCloudflare.reset(flarecloudflare.DeviceSettings{GatewayProxyEnabled: true, GatewayUDPProxyEnabled: true})
@@ -555,6 +561,12 @@ func privatePrerequisiteAccount(namespace string, platformObjects bool) *v1alpha
 				NamespaceSelector: metav1.LabelSelector{}, Hostnames: []string{"private.internal.example"}, Zones: []string{"*"},
 				Exposures: []v1alpha1.Exposure{v1alpha1.ExposurePrivate}, PlatformObjects: permission,
 			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Verified"},
+			},
 		},
 	}
 }

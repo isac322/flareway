@@ -547,6 +547,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			case cloudflareResult.drift:
 				reason = "OutOfBandChange"
 				message = cloudflareResult.message
+			case cloudflareResult.accountUnready:
+				reason = "AccountUnavailable"
+				if message == "" {
+					message = "CloudflareAccount is not accepted with valid credentials"
+				}
 			case message == "":
 				message = fmt.Sprintf("Waiting for cloudflared configuration version %d", config.Desired)
 			}
@@ -576,6 +581,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			if err := r.patchBackendTLSPolicyStatuses(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName); err != nil {
 				return ctrl.Result{}, err
+			}
+			if cloudflareResult.accountUnready {
+				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{RequeueAfter: programmedRequeue}, nil
 		}
