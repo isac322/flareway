@@ -59,6 +59,7 @@ var (
 
 	envRegistryMu   sync.Mutex
 	envStartWG      sync.WaitGroup
+	envStopWG       sync.WaitGroup
 	envShuttingDown bool
 	managedEnvs     = make(map[*envtest.Environment]struct{})
 )
@@ -99,11 +100,13 @@ func stopManagedEnv(env *envtest.Environment) error {
 	_, tracked := managedEnvs[env]
 	if tracked {
 		delete(managedEnvs, env)
+		envStopWG.Add(1)
 	}
 	envRegistryMu.Unlock()
 	if !tracked {
 		return nil
 	}
+	defer envStopWG.Done()
 	return env.Stop()
 }
 
@@ -120,6 +123,7 @@ func shutdownAllManagedEnvs() error {
 		envs = append(envs, env)
 		delete(managedEnvs, env)
 	}
+	envStopWG.Add(len(envs))
 	envRegistryMu.Unlock()
 
 	var firstErr error
@@ -127,7 +131,9 @@ func shutdownAllManagedEnvs() error {
 		if err := env.Stop(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		envStopWG.Done()
 	}
+	envStopWG.Wait()
 	return firstErr
 }
 
@@ -151,14 +157,16 @@ func TestMain(m *testing.M) {
 	}()
 
 	code := m.Run()
-	signal.Stop(sigCh)
-	close(done)
 	if err := stopSharedEnvPools(); err != nil {
 		fmt.Fprintf(os.Stderr, "stop shared env pools: %v\n", err)
 		if code == 0 {
 			code = 1
 		}
 	}
+	envStartWG.Wait()
+	envStopWG.Wait()
+	signal.Stop(sigCh)
+	close(done)
 	os.Exit(code)
 }
 

@@ -59,7 +59,7 @@ stop_shards() {
       kill -TERM "${pid}" 2>/dev/null || true
     fi
   done
-  deadline=$((SECONDS + 5))
+  deadline=$((SECONDS + 45))
   while (( SECONDS < deadline )); do
     still_alive=0
     for tpid in "${tracked[@]:-}"; do
@@ -143,7 +143,7 @@ run_shard() {
   local rc=0
   local t0 t1 child_pid=""
   t0=$(date +%s)
-  trap 'if [[ -n "${child_pid}" ]] && kill -0 "${child_pid}" 2>/dev/null; then signal_pid_tree "${child_pid}" TERM; wait "${child_pid}" 2>/dev/null || true; fi; trap - TERM INT; exit 143' TERM INT
+  trap 'if [[ -n "${child_pid}" ]] && kill -0 "${child_pid}" 2>/dev/null; then kill -TERM "${child_pid}" 2>/dev/null || true; wait "${child_pid}" 2>/dev/null || true; fi; trap - TERM INT; exit 143' TERM INT
   (
     cd "${ROOT_DIR}/internal/controller" &&
     exec env GOMAXPROCS="${SHARD_GOMAXPROCS}" "${BINARY}" -test.timeout="${TIMEOUT}" "$@"

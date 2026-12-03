@@ -68,9 +68,45 @@ list_descendants() {
   done <<< "${ps_table}"
 }
 
+signal_pid_tree() {
+  local root="$1"
+  local sig="$2"
+  local ps_table desc
+  ps_table="$(ps -eo pid=,ppid= 2>/dev/null || true)"
+  for desc in $(list_descendants "${root}" "${ps_table}"); do
+    kill -"${sig}" "${desc}" 2>/dev/null || true
+  done
+  if kill -0 "${root}" 2>/dev/null; then
+    kill -"${sig}" "${root}" 2>/dev/null || true
+  fi
+}
+
+signal_worker() {
+  local pgid="$1"
+  local sig="$2"
+  local sup_pgid="$3"
+  if [[ -n "${pgid}" && "${pgid}" != "${sup_pgid}" ]]; then
+    kill -"${sig}" -- "-${pgid}" 2>/dev/null || true
+  fi
+  signal_pid_tree "${pgid}" "${sig}"
+}
+
+worker_alive() {
+  local pgid="$1"
+  local sup_pgid="$2"
+  if [[ -n "${pgid}" && "${pgid}" != "${sup_pgid}" ]] && kill -0 -- "-${pgid}" 2>/dev/null; then
+    return 0
+  fi
+  if kill -0 "${pgid}" 2>/dev/null; then
+    return 0
+  fi
+  [[ -n "$(list_descendants "${pgid}")" ]]
+}
+
 stop_background() {
-  local pid desc tpid deadline ps_table still_alive
+  local pid desc tpid deadline ps_table still_alive sup_pgid drain_deadline
   local tracked=()
+  sup_pgid="$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ' || true)"
   ps_table="$(ps -eo pid=,ppid= 2>/dev/null || true)"
   for pid in "${BG_PIDS[@]:-}"; do
     [[ -n "${pid}" ]] || continue
@@ -78,27 +114,31 @@ stop_background() {
       tracked+=("${desc}")
     done
     tracked+=("${pid}")
-  done
-  for tpid in "${tracked[@]:-}"; do
-    [[ -n "${tpid}" ]] && kill -TERM "${tpid}" 2>/dev/null || true
+    signal_worker "${pid}" TERM "${sup_pgid}"
   done
   deadline=$((SECONDS + 10))
   while (( SECONDS < deadline )); do
     still_alive=0
-    for tpid in "${tracked[@]:-}"; do
-      if [[ -n "${tpid}" ]] && kill -0 "${tpid}" 2>/dev/null; then
+    for pid in "${BG_PIDS[@]:-}"; do
+      if [[ -n "${pid}" ]] && worker_alive "${pid}" "${sup_pgid}"; then
         still_alive=1
         break
       fi
     done
+    if (( still_alive == 0 )); then
+      for tpid in "${tracked[@]:-}"; do
+        if [[ -n "${tpid}" ]] && kill -0 "${tpid}" 2>/dev/null; then
+          still_alive=1
+          break
+        fi
+      done
+    fi
     (( still_alive == 0 )) && break
     sleep 0.1
   done
   for pid in "${BG_PIDS[@]:-}"; do
     [[ -n "${pid}" ]] || continue
-    for desc in $(list_descendants "${pid}"); do
-      tracked+=("${desc}")
-    done
+    signal_worker "${pid}" KILL "${sup_pgid}"
   done
   for tpid in "${tracked[@]:-}"; do
     if [[ -n "${tpid}" ]] && kill -0 "${tpid}" 2>/dev/null; then
@@ -109,6 +149,18 @@ stop_background() {
     if [[ -n "${pid}" ]]; then
       wait "${pid}" 2>/dev/null || true
     fi
+  done
+  drain_deadline=$((SECONDS + 2))
+  while (( SECONDS < drain_deadline )); do
+    still_alive=0
+    for pid in "${BG_PIDS[@]:-}"; do
+      if [[ -n "${pid}" && "${pid}" != "${sup_pgid}" ]] && kill -0 -- "-${pid}" 2>/dev/null; then
+        still_alive=1
+        break
+      fi
+    done
+    (( still_alive == 0 )) && break
+    sleep 0.1
   done
 }
 
@@ -196,29 +248,15 @@ install_tool "${KIND_BIN}" sigs.k8s.io/kind "${KIND_VERSION}"
 install_tool "${KUSTOMIZE_BIN}" sigs.k8s.io/kustomize/kustomize/v5 "${KUSTOMIZE_VERSION}"
 
 # Build controller (and runner when in-cluster is selected up front) sequentially
-# in one background worker so they reuse Go compile cache without fighting over
-# CPU/disk while Kind creates the cluster in parallel. Image tags include the
-# compiled binary hash so local VERSION=dev runs always roll out fresh code.
+# in one process-group-isolated background worker so they reuse Go compile
+# cache without fighting over CPU/disk while Kind creates the cluster in
+# parallel, and so cancellation can terminate the whole worker group cleanly.
+# Image tags include the compiled binary hash so local VERSION=dev runs always
+# roll out fresh code.
+set -m
 (
-  cancelled=0
-  child_pid=""
-  cancel_worker() {
-    cancelled=1
-    trap - TERM INT
-    if [[ -n "${child_pid}" ]] && kill -0 "${child_pid}" 2>/dev/null; then
-      kill -TERM "${child_pid}" 2>/dev/null || true
-      wait "${child_pid}" 2>/dev/null || true
-    fi
-    exit 143
-  }
-  trap cancel_worker TERM INT
-
   CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
-    go build -o "${TMP_DIR}/manager" ./cmd &
-  child_pid=$!
-  wait "${child_pid}"
-  child_pid=""
-  (( cancelled == 0 )) || exit 143
+    go build -o "${TMP_DIR}/manager" ./cmd
   ctrl_hash="$(file_hash12 "${TMP_DIR}/manager")"
   image_tag_with_hash "flareway-controller" "${ctrl_hash}" > "${TMP_DIR}/controller.tag"
   cat > "${TMP_DIR}/ControllerDockerfile" <<'EOF'
@@ -228,21 +266,13 @@ USER 65532:65532
 ENTRYPOINT ["/manager"]
 EOF
   docker build --platform="linux/${TARGET_ARCH}" \
-    -f "${TMP_DIR}/ControllerDockerfile" -t "$(cat "${TMP_DIR}/controller.tag")" "${TMP_DIR}" &
-  child_pid=$!
-  wait "${child_pid}"
-  child_pid=""
-  (( cancelled == 0 )) || exit 143
+    -f "${TMP_DIR}/ControllerDockerfile" -t "$(cat "${TMP_DIR}/controller.tag")" "${TMP_DIR}"
 
   if [[ "${CONFORMANCE_RUN_MODE}" == in-cluster ]]; then
     CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
       go test -c -tags conformance \
       -ldflags "-X github.com/isac322/flareway/test/conformance.version=${VERSION}" \
-      -o "${TMP_DIR}/conformance.test" ./test/conformance &
-    child_pid=$!
-    wait "${child_pid}"
-    child_pid=""
-    (( cancelled == 0 )) || exit 143
+      -o "${TMP_DIR}/conformance.test" ./test/conformance
     runner_hash="$(file_hash12 "${TMP_DIR}/conformance.test")"
     image_tag_with_hash "flareway-conformance-runner" "${runner_hash}" > "${TMP_DIR}/runner.tag"
     cat > "${TMP_DIR}/runner-entrypoint.sh" <<'EOF'
@@ -264,15 +294,14 @@ COPY runner-entrypoint.sh /usr/local/bin/runner-entrypoint.sh
 ENTRYPOINT ["/bin/sh", "/usr/local/bin/runner-entrypoint.sh"]
 EOF
     docker build --platform="linux/${TARGET_ARCH}" \
-      -f "${TMP_DIR}/RunnerDockerfile" -t "$(cat "${TMP_DIR}/runner.tag")" "${TMP_DIR}" &
-    child_pid=$!
-    wait "${child_pid}"
-    child_pid=""
+      -f "${TMP_DIR}/RunnerDockerfile" -t "$(cat "${TMP_DIR}/runner.tag")" "${TMP_DIR}"
   fi
-) &
+) </dev/null &
 pid_builds=$!
+set +m
 BG_PIDS+=("${pid_builds}")
 
+set -m
 (
   if ! "${KIND_BIN}" get clusters | grep -Fxq "${KIND_CLUSTER_NAME}"; then
     node_args=()
@@ -294,8 +323,9 @@ BG_PIDS+=("${pid_builds}")
       --name "${KIND_CLUSTER_NAME}" \
       --kubeconfig "${KUBECONFIG_FILE}"
   fi
-) &
+) </dev/null &
 pid_kind=$!
+set +m
 BG_PIDS+=("${pid_kind}")
 
 kind_rc=0
