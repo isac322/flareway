@@ -78,8 +78,12 @@ func (s *Server) verifyToken(w http.ResponseWriter, r *http.Request) {
 	result := s.State.token
 	owner := s.State.tokenAccountID
 	s.State.mu.RUnlock()
+	if (accountID == "") != (owner == "") {
+		WriteError(w, http.StatusUnauthorized, 1000, "Invalid API Token")
+		return
+	}
 	if accountID != owner {
-		WriteError(w, http.StatusForbidden, 10000, "Authentication error")
+		WriteError(w, http.StatusForbidden, 10000, "Token is not owned by the requested account")
 		return
 	}
 	writeResult(w, http.StatusOK, result)

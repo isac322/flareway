@@ -80,11 +80,9 @@ type Organization struct {
 func (client *Client) VerifyToken(ctx context.Context) (TokenVerification, error) {
 	result, err := client.verifyTokenAt(ctx, client.tokenKind == accountToken)
 	if err != nil && client.tokenKind == unprefixedToken && client.accountID != "" {
-		code, _ := StatusCode(err)
-		switch code {
-		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
-			// Legacy user and account tokens have the same format. A
-			// credential rejection may mean this token is account-owned.
+		if code, _ := StatusCode(err); code == http.StatusUnauthorized {
+			// Legacy user and account tokens have the same format. The user
+			// endpoint responds with 401 when given an account-owned token.
 			result, err = client.verifyTokenAt(ctx, true)
 		}
 	}

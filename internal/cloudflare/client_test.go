@@ -97,6 +97,11 @@ func TestVerifyTokenRejectsUnverifiedCredentials(t *testing.T) {
 			status: "active", wantHTTP: http.StatusForbidden, requests: 1,
 		},
 		{
+			name: "permission denied is not a token kind mismatch", token: "test-user", status: "active",
+			faultPath: userPath, fault: cfstub.Fault{Status: http.StatusForbidden},
+			wantHTTP: http.StatusForbidden, requests: 1,
+		},
+		{
 			name: "transient user error", token: "test-user", status: "active",
 			faultPath: userPath, fault: cfstub.Fault{Status: http.StatusServiceUnavailable},
 			wantHTTP: http.StatusServiceUnavailable, requests: 1,
