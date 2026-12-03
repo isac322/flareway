@@ -998,39 +998,45 @@ func equalStringSet(left, right []string) bool {
 }
 
 // EnsureBypassPolicy finds or creates the operator's shared bypass policy.
+// A same-name policy is adopted only when it has exactly the shape this
+// operator creates; anything else fails closed, whether it is found on the
+// first list or after a concurrent create conflict.
 func (client *Client) EnsureBypassPolicy(ctx context.Context, name string) (AccessPolicy, error) {
 	policies, err := client.ListAccessPolicies(ctx)
 	if err != nil {
 		return AccessPolicy{}, err
 	}
-	for _, policy := range policies {
-		if policy.Name == name {
-			if policy.Decision != "Bypass" {
-				return AccessPolicy{}, fmt.Errorf("access policy %q exists with decision %q", name, policy.Decision)
-			}
-			return policy, nil
-		}
+	if policy, found, err := findOperatorBypassPolicy(policies, name); found {
+		return policy, err
 	}
 	created, err := client.CreateAccessPolicy(ctx, AccessPolicyInput{Name: name, Decision: "Bypass", Include: []ResolvedAccessRule{{Kind: "everyone"}}})
 	if err == nil || !IsConflict(err) {
 		return created, err
 	}
-	// A concurrent reconcile created the shared policy first. Adopt it only
-	// when it has exactly the shape this operator creates; otherwise fail closed.
+	// A concurrent reconcile created the shared policy first.
 	policies, listErr := client.ListAccessPolicies(ctx)
 	if listErr != nil {
 		return AccessPolicy{}, fmt.Errorf("%w; re-list after conflict: %w", err, listErr)
 	}
+	if policy, found, shapeErr := findOperatorBypassPolicy(policies, name); found {
+		return policy, shapeErr
+	}
+	return AccessPolicy{}, fmt.Errorf("%w; access policy %q not found after conflict", err, name)
+}
+
+// findOperatorBypassPolicy reports whether policies contain name and, if so,
+// returns it only when it is the operator's exact bypass shape.
+func findOperatorBypassPolicy(policies []AccessPolicy, name string) (AccessPolicy, bool, error) {
 	for _, policy := range policies {
 		if policy.Name != name {
 			continue
 		}
 		if !isOperatorBypassPolicy(policy) {
-			return AccessPolicy{}, fmt.Errorf("access policy %q created concurrently with unexpected shape (decision %q)", name, policy.Decision)
+			return AccessPolicy{}, true, fmt.Errorf("access policy %q exists with unexpected shape (decision %q)", name, policy.Decision)
 		}
-		return policy, nil
+		return policy, true, nil
 	}
-	return AccessPolicy{}, fmt.Errorf("%w; access policy %q not found after conflict", err, name)
+	return AccessPolicy{}, false, nil
 }
 
 func isOperatorBypassPolicy(policy AccessPolicy) bool {

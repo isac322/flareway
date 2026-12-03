@@ -28,9 +28,10 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// bypassConflictServer lists no policies first, rejects the create with 409
-// (a concurrent reconcile won), then lists the winner's policy.
-func bypassConflictServer(t *testing.T, winner string) (*Client, *atomic.Int32) {
+// bypassPolicyServer lists no policies for the first emptyLists list calls,
+// then lists policy. Every create is rejected with 409, as if a concurrent
+// reconcile had already won.
+func bypassPolicyServer(t *testing.T, emptyLists int32, policy string) (*Client, *atomic.Int32) {
 	t.Helper()
 	var lists, creates atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
@@ -42,8 +43,8 @@ func bypassConflictServer(t *testing.T, winner string) (*Client, *atomic.Int32) 
 		switch request.Method {
 		case http.MethodGet:
 			result := "[]"
-			if page := request.URL.Query().Get("page"); (page == "" || page == "1") && lists.Add(1) > 1 {
-				result = "[" + winner + "]"
+			if page := request.URL.Query().Get("page"); (page == "" || page == "1") && lists.Add(1) > emptyLists {
+				result = "[" + policy + "]"
 			}
 			_, _ = fmt.Fprintf(response, `{"success":true,"errors":[],"messages":[],"result":%s,"result_info":{"page":1,"per_page":50,"count":1,"total_count":1,"total_pages":1}}`, result)
 		case http.MethodPost:
@@ -58,9 +59,15 @@ func bypassConflictServer(t *testing.T, winner string) (*Client, *atomic.Int32) 
 	return New("token", "account", logr.Discard(), WithBaseURL(server.URL), WithLimiter(rate.NewLimiter(rate.Inf, 0))), &creates
 }
 
+const operatorBypassPolicyName = "flareway/cluster/bypass-everyone"
+
+func operatorBypassPolicyJSON(id string) string {
+	return `{"id":"` + id + `","name":"` + operatorBypassPolicyName + `","decision":"bypass","include":[{"everyone":{}}]}`
+}
+
 func TestEnsureBypassPolicyAdoptsConcurrentlyCreatedPolicyOnConflict(t *testing.T) {
-	const name = "flareway/cluster/bypass-everyone"
-	client, creates := bypassConflictServer(t, `{"id":"winner","name":"`+name+`","decision":"bypass","include":[{"everyone":{}}]}`)
+	const name = operatorBypassPolicyName
+	client, creates := bypassPolicyServer(t, 1, operatorBypassPolicyJSON("winner"))
 	policy, err := client.EnsureBypassPolicy(context.Background(), name)
 	if err != nil {
 		t.Fatalf("EnsureBypassPolicy() error = %v", err)
@@ -73,19 +80,66 @@ func TestEnsureBypassPolicyAdoptsConcurrentlyCreatedPolicyOnConflict(t *testing.
 	}
 }
 
-func TestEnsureBypassPolicyConflictFailsClosedOnUnexpectedShape(t *testing.T) {
-	const name = "flareway/cluster/bypass-everyone"
-	for label, winner := range map[string]string{
-		"allow decision":    `{"id":"winner","name":"` + name + `","decision":"allow","include":[{"everyone":{}}]}`,
-		"narrowed include":  `{"id":"winner","name":"` + name + `","decision":"bypass","include":[{"email":{"email":"a@example.com"}}]}`,
-		"extra require":     `{"id":"winner","name":"` + name + `","decision":"bypass","include":[{"everyone":{}}],"require":[{"everyone":{}}]}`,
-		"policy disappears": `{"id":"other","name":"unrelated","decision":"bypass","include":[{"everyone":{}}]}`,
-	} {
+func TestEnsureBypassPolicyReusesListedOperatorPolicyWithoutCreate(t *testing.T) {
+	client, creates := bypassPolicyServer(t, 0, operatorBypassPolicyJSON("existing"))
+	policy, err := client.EnsureBypassPolicy(context.Background(), operatorBypassPolicyName)
+	if err != nil {
+		t.Fatalf("EnsureBypassPolicy() error = %v", err)
+	}
+	if policy.ID != "existing" || policy.Decision != "Bypass" {
+		t.Fatalf("EnsureBypassPolicy() = %#v, want listed operator policy", policy)
+	}
+	if got := creates.Load(); got != 0 {
+		t.Fatalf("creates = %d, want 0 when the operator policy is already listed", got)
+	}
+}
+
+// unexpectedBypassPolicies are same-name policies the operator never creates.
+// Adopting any of them would attach a policy with unreviewed semantics.
+var unexpectedBypassPolicies = map[string]string{
+	"allow decision":   `{"id":"winner","name":"` + operatorBypassPolicyName + `","decision":"allow","include":[{"everyone":{}}]}`,
+	"narrowed include": `{"id":"winner","name":"` + operatorBypassPolicyName + `","decision":"bypass","include":[{"email":{"email":"a@example.com"}}]}`,
+	"extra require":    `{"id":"winner","name":"` + operatorBypassPolicyName + `","decision":"bypass","include":[{"everyone":{}}],"require":[{"everyone":{}}]}`,
+	"extra exclude":    `{"id":"winner","name":"` + operatorBypassPolicyName + `","decision":"bypass","include":[{"everyone":{}}],"exclude":[{"email":{"email":"a@example.com"}}]}`,
+}
+
+func TestEnsureBypassPolicyInitialListFailsClosedOnUnexpectedShape(t *testing.T) {
+	for label, listed := range unexpectedBypassPolicies {
 		t.Run(label, func(t *testing.T) {
-			client, _ := bypassConflictServer(t, winner)
-			if policy, err := client.EnsureBypassPolicy(context.Background(), name); err == nil {
+			client, creates := bypassPolicyServer(t, 0, listed)
+			if policy, err := client.EnsureBypassPolicy(context.Background(), operatorBypassPolicyName); err == nil {
 				t.Fatalf("EnsureBypassPolicy() = %#v, want error", policy)
+			}
+			if got := creates.Load(); got != 0 {
+				t.Fatalf("creates = %d, want 0 for a same-name policy with an unexpected shape", got)
 			}
 		})
 	}
+}
+
+// TestEnsureBypassPolicyConflictFailsClosedOnUnexpectedShape covers the
+// conflict path and the immediate retry: once the conflict path rejects a
+// policy, the next pass finds it in the initial list and must reject it too.
+func TestEnsureBypassPolicyConflictFailsClosedOnUnexpectedShape(t *testing.T) {
+	for label, winner := range unexpectedBypassPolicies {
+		t.Run(label, func(t *testing.T) {
+			client, creates := bypassPolicyServer(t, 1, winner)
+			if policy, err := client.EnsureBypassPolicy(context.Background(), operatorBypassPolicyName); err == nil {
+				t.Fatalf("EnsureBypassPolicy() = %#v, want error", policy)
+			}
+			firstPassCreates := creates.Load()
+			if policy, err := client.EnsureBypassPolicy(context.Background(), operatorBypassPolicyName); err == nil {
+				t.Fatalf("retry EnsureBypassPolicy() = %#v, want error", policy)
+			}
+			if got := creates.Load(); firstPassCreates == 0 || got != firstPassCreates {
+				t.Fatalf("creates = %d after retry, %d after first pass; want the conflict path exercised and no retry create", got, firstPassCreates)
+			}
+		})
+	}
+	t.Run("policy disappears", func(t *testing.T) {
+		client, _ := bypassPolicyServer(t, 1, `{"id":"other","name":"unrelated","decision":"bypass","include":[{"everyone":{}}]}`)
+		if policy, err := client.EnsureBypassPolicy(context.Background(), operatorBypassPolicyName); err == nil {
+			t.Fatalf("EnsureBypassPolicy() = %#v, want error", policy)
+		}
+	})
 }
