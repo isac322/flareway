@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -77,25 +79,32 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 		if application.Spec.ExternalRef == nil {
 			return flarecloudflare.AccessApplication{}, errors.New("adoption mode AdoptById for AccessApplication requires externalRef")
 		}
-		observed, err := remote.GetAccessApplication(ctx, scope, application.Spec.ExternalRef.ApplicationID)
-		if err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		managedRecovery := observed.Name == input.Name &&
-			hasAccessTag(observed.Tags, accessManagedTag) &&
-			hasAnyAccessTag(observed.Tags, ownerTags)
-		if !managedRecovery {
-			if err := verifyAccessApplicationExpectation(observed, application.Spec.Adoption.Expect); err != nil {
+		id := application.Spec.ExternalRef.ApplicationID
+		adopt := func(ctx context.Context) (flarecloudflare.AccessApplication, error) {
+			observed, err := remote.GetAccessApplication(ctx, scope, id)
+			if err != nil {
 				return flarecloudflare.AccessApplication{}, err
 			}
+			managedRecovery := observed.Name == input.Name &&
+				hasAccessTag(observed.Tags, accessManagedTag) &&
+				hasAnyAccessTag(observed.Tags, ownerTags)
+			if !managedRecovery {
+				if err := verifyAccessApplicationExpectation(observed, application.Spec.Adoption.Expect); err != nil {
+					return flarecloudflare.AccessApplication{}, err
+				}
+			}
+			if accessApplicationMatchesInput(observed, input) {
+				return observed, nil
+			}
+			if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			return remote.UpdateAccessApplication(ctx, scope, observed.ID, input)
 		}
-		if accessApplicationMatchesInput(observed, input) {
-			return observed, nil
+		if application.Status.ApplicationID == id {
+			return adopt(ctx)
 		}
-		if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		return remote.UpdateAccessApplication(ctx, scope, observed.ID, input)
+		return r.establishParentIdentity(ctx, remote, application, adopt)
 	}
 	if application.Status.ApplicationID != "" {
 		current, err := remote.GetAccessApplication(ctx, scope, application.Status.ApplicationID)
@@ -118,40 +127,173 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	if application.Spec.ExternalRef != nil {
 		return flarecloudflare.AccessApplication{}, errors.New("managed AccessApplication externalRef requires adoption.mode AdoptById")
 	}
-	recovered, found, err := findOwnedParentApplication(ctx, remote, scope, ownerTags, input.Name)
-	if err != nil {
-		return flarecloudflare.AccessApplication{}, err
-	}
-	if found {
-		if accessApplicationMatchesInput(recovered, input) {
-			return recovered, nil
+	return r.establishParentIdentity(ctx, remote, application, func(ctx context.Context) (flarecloudflare.AccessApplication, error) {
+		recovered, found, err := findOwnedParentApplication(ctx, remote, scope, ownerTags, input.Name)
+		if err != nil {
+			return flarecloudflare.AccessApplication{}, err
+		}
+		if found {
+			if accessApplicationMatchesInput(recovered, input) {
+				return recovered, nil
+			}
+			if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			return remote.UpdateAccessApplication(ctx, scope, recovered.ID, input)
 		}
 		if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
 			return flarecloudflare.AccessApplication{}, err
 		}
-		return remote.UpdateAccessApplication(ctx, scope, recovered.ID, input)
-	}
-	if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
-		return flarecloudflare.AccessApplication{}, err
-	}
-	created, createErr := remote.CreateAccessApplication(ctx, scope, input)
-	if createErr == nil {
-		return created.Application, nil
-	}
-	// A withheld create sent nothing, and the lookup just above found no
-	// owned application to recover.
-	var withheld *accessCreateWithheldError
-	if errors.As(createErr, &withheld) {
+		created, createErr := remote.CreateAccessApplication(ctx, scope, input)
+		if createErr == nil {
+			return created.Application, nil
+		}
+		// A withheld create sent nothing, and the lookup just above found no
+		// owned application to recover.
+		var withheld *accessCreateWithheldError
+		if errors.As(createErr, &withheld) {
+			return flarecloudflare.AccessApplication{}, createErr
+		}
+		recovered, found, recoveryErr := findOwnedParentApplication(ctx, remote, scope, ownerTags, input.Name)
+		if recoveryErr != nil {
+			return flarecloudflare.AccessApplication{}, errors.Join(createErr, recoveryErr)
+		}
+		if found {
+			return recovered, nil
+		}
 		return flarecloudflare.AccessApplication{}, createErr
+	})
+}
+
+// accessIdentityWriteTimeout bounds the wait for a Cloudflare account's
+// identity lock and, separately, every hold of it. A stalled Cloudflare
+// response then ends the hold with a deadline error instead of parking the
+// workers queued behind it, and a worker that cannot get the lock in time
+// requeues.
+const accessIdentityWriteTimeout = 30 * time.Second
+
+// accountIdentityLocks gives the identity-establishing remote writes of
+// AccessApplication passes the single-worker semantics they were written for,
+// one lock per Cloudflare account: a remote create, an adoption by ID, the
+// owned-application recovery that precedes a create, and the shared bypass
+// policy ensure. Each runs its fresh read, check, write, and the record of
+// the bound ID inside one hold, so a peer on the same account never acts on
+// a read taken before that write. Reads and updates of applications already
+// bound, token revocation, and status writes run outside it, so bulk recovery
+// stays parallel. Locks are never dropped: there is one per account.
+type accountIdentityLocks struct {
+	mu    sync.Mutex
+	locks map[string]chan struct{}
+	// timeout replaces accessIdentityWriteTimeout when positive.
+	timeout time.Duration
+}
+
+// accountIdentityHoldKey marks a context that holds the identity lock of the
+// Cloudflare account ID it carries.
+type accountIdentityHoldKey struct{}
+
+func holdsAccountIdentity(ctx context.Context, accountID string) bool {
+	held, ok := ctx.Value(accountIdentityHoldKey{}).(string)
+	return ok && held == accountID
+}
+
+// acquire takes accountID's lock and returns its release, or ctx's error
+// once ctx ends first.
+func (l *accountIdentityLocks) acquire(ctx context.Context, accountID string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	recovered, found, recoveryErr := findOwnedParentApplication(ctx, remote, scope, ownerTags, input.Name)
-	if recoveryErr != nil {
-		return flarecloudflare.AccessApplication{}, errors.Join(createErr, recoveryErr)
+	l.mu.Lock()
+	if l.locks == nil {
+		l.locks = make(map[string]chan struct{})
 	}
-	if found {
-		return recovered, nil
+	lock, found := l.locks[accountID]
+	if !found {
+		lock = make(chan struct{}, 1)
+		l.locks[accountID] = lock
 	}
-	return flarecloudflare.AccessApplication{}, createErr
+	l.mu.Unlock()
+	select {
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// hold runs write holding accountID's lock under a context bounded by the
+// hold timeout. Inside a hold of the same account write runs directly. A
+// wait that times out returns an accessRequeueError.
+func (l *accountIdentityLocks) hold(ctx context.Context, accountID string, write func(context.Context) error) error {
+	if held, ok := ctx.Value(accountIdentityHoldKey{}).(string); ok {
+		if held != accountID {
+			return fmt.Errorf("identity write for Cloudflare account %s inside the identity lock of account %s", accountID, held)
+		}
+		return write(ctx)
+	}
+	timeout := l.timeout
+	if timeout <= 0 {
+		timeout = accessIdentityWriteTimeout
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, timeout)
+	release, err := l.acquire(waitCtx, accountID)
+	cancelWait()
+	if err != nil {
+		return &accessRequeueError{err: fmt.Errorf("wait for the identity lock of Cloudflare account %s: %w", accountID, err)}
+	}
+	defer release()
+	holdCtx, cancel := context.WithTimeout(context.WithValue(ctx, accountIdentityHoldKey{}, accountID), timeout)
+	defer cancel()
+	return write(holdCtx)
+}
+
+// accessRequeueError ends a pass with a plain requeue: nothing was decided,
+// so the failure neither invalidates nor revokes. A wait for an account's
+// identity lock that timed out, and a failed record of a bound parent ID,
+// take it.
+type accessRequeueError struct {
+	err error
+}
+
+func (e *accessRequeueError) Error() string { return e.err.Error() }
+
+func (e *accessRequeueError) Unwrap() error { return e.err }
+
+// holdAccountIdentity runs write holding the identity lock of the account the
+// pass's remote client was built for. A remote that is not a pass's guarded
+// writer (a unit fixture) runs write directly.
+func holdAccountIdentity(ctx context.Context, remote AccessApplicationCloudflareClient, write func(context.Context) error) error {
+	guarded, ok := remote.(createGuardedAccessClient)
+	if !ok {
+		return write(ctx)
+	}
+	return guarded.reconciler.identityLocks.hold(ctx, guarded.account.Spec.AccountID, write)
+}
+
+// establishParentIdentity runs write, a fresh read, check, and write that
+// binds application to a remote Access application, holding the account
+// identity lock, and records the bound ID before the hold ends.
+func (r *AccessApplicationReconciler) establishParentIdentity(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	application *v1alpha1.AccessApplication,
+	write func(context.Context) (flarecloudflare.AccessApplication, error),
+) (flarecloudflare.AccessApplication, error) {
+	if _, guarded := remote.(createGuardedAccessClient); !guarded {
+		return write(ctx)
+	}
+	var bound flarecloudflare.AccessApplication
+	err := holdAccountIdentity(ctx, remote, func(ctx context.Context) error {
+		var err error
+		if bound, err = write(ctx); err != nil {
+			return err
+		}
+		if err := r.recordParentID(ctx, application, bound.ID); err != nil {
+			return &accessRequeueError{err: err}
+		}
+		return nil
+	})
+	return bound, err
 }
 
 // createGuardedAccessClient is the Cloudflare client one reconcile pass hands
@@ -159,15 +301,16 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 // bypass children. The pass resolved its hostname claims against the cache,
 // which can lag behind an older application claiming the same hostname. One
 // worker would finish its create before that peer was reconciled; concurrent
-// workers create both. So every create first re-decides the claim against a
-// live listing (confirmCreate) and is withheld when the application no longer
-// wins; a ProxyEndpoint decides before it persists its create intent (see
-// createCheckpointedProxyEndpoint). The shared bypass policy ensure is
-// serialized per account and name (lockBypassPolicy).
+// workers create both. So every create runs inside the identity lock of the
+// client's Cloudflare account (accountIdentityLocks) and first re-decides the
+// claim against a live listing (confirmCreate); it is withheld when the
+// application no longer wins.
 type createGuardedAccessClient struct {
 	AccessApplicationCloudflareClient
 	reconciler *AccessApplicationReconciler
-	accountID  string
+	// account is the CloudflareAccount the remote client was built for. Its
+	// Cloudflare account ID keys the identity lock.
+	account *v1alpha1.CloudflareAccount
 	// application is the object this pass reconciles. Its patches refresh it
 	// in place, so generation and compilation record what the pass compiled
 	// and writes from.
@@ -183,15 +326,11 @@ func (c createGuardedAccessClient) CreateAccessApplication(ctx context.Context, 
 	return c.AccessApplicationCloudflareClient.CreateAccessApplication(ctx, scope, input)
 }
 
-func (c createGuardedAccessClient) EnsureBypassPolicy(ctx context.Context, name string) (flarecloudflare.AccessPolicy, error) {
-	unlock := c.reconciler.lockBypassPolicy(c.accountID, name)
-	defer unlock()
-	return c.AccessApplicationCloudflareClient.EnsureBypassPolicy(ctx, name)
-}
-
 // confirmCreate re-decides the pass's hostname claim against a live listing
 // of the namespace's AccessApplications before a create in scope, and returns
-// an accessCreateWithheldError when the create must not be sent.
+// an accessCreateWithheldError when the create must not be sent. It runs
+// inside the identity lock of the client's account; a create outside it is
+// refused.
 //
 // The decision is bound to the object this pass compiled: the live listing
 // must still hold it under the same UID and metadata.generation, not
@@ -202,8 +341,24 @@ func (c createGuardedAccessClient) EnsureBypassPolicy(ctx context.Context, name 
 // live compilation then differs from the pass's only through what the cache
 // had not observed yet, chiefly peers claiming the same hostnames. An
 // accepted live compilation must still carry the scope, destinations, and
-// bypass carve-outs the pass is writing.
+// bypass carve-outs the pass is writing. AccessScope carries only a zone, so
+// the write is also bound to the Cloudflare account the client was built
+// for: the live CloudflareAccount and the one the live compilation resolved
+// must both still be it.
 func (c createGuardedAccessClient) confirmCreate(ctx context.Context, scope flarecloudflare.AccessScope) error {
+	if !holdsAccountIdentity(ctx, c.account.Spec.AccountID) {
+		return fmt.Errorf("remote create outside the identity lock of Cloudflare account %s", c.account.Spec.AccountID)
+	}
+	var account v1alpha1.CloudflareAccount
+	if err := c.reconciler.liveReader().Get(ctx, types.NamespacedName{Name: c.account.Name}, &account); err != nil {
+		if apierrors.IsNotFound(err) {
+			return &accessCreateWithheldError{}
+		}
+		return fmt.Errorf("get CloudflareAccount %q before remote create: %w", c.account.Name, err)
+	}
+	if !sameCloudflareAccount(&account, c.account) {
+		return &accessCreateWithheldError{}
+	}
 	var live v1alpha1.AccessApplicationList
 	if err := c.reconciler.liveReader().List(ctx, &live, client.InNamespace(c.application.Namespace)); err != nil {
 		return fmt.Errorf("list AccessApplications before remote create: %w", err)
@@ -222,15 +377,24 @@ func (c createGuardedAccessClient) confirmCreate(ctx context.Context, scope flar
 	if err != nil {
 		return err
 	}
+	if resolved.account != nil && !sameCloudflareAccount(resolved.account, c.account) {
+		return &accessCreateWithheldError{}
+	}
 	if !resolved.compilation.Accepted {
 		return &accessCreateWithheldError{rejection: &resolved.compilation}
 	}
-	if resolved.scope != scope ||
+	if resolved.account == nil || resolved.scope != scope ||
 		!reflect.DeepEqual(resolved.compilation.Destinations, c.compilation.Destinations) ||
 		!reflect.DeepEqual(resolved.compilation.Bypass, c.compilation.Bypass) {
 		return &accessCreateWithheldError{}
 	}
 	return nil
+}
+
+// sameCloudflareAccount reports whether two reads of a CloudflareAccount name
+// the same object and the same Cloudflare account.
+func sameCloudflareAccount(left, right *v1alpha1.CloudflareAccount) bool {
+	return left.Name == right.Name && left.UID == right.UID && left.Spec.AccountID == right.Spec.AccountID
 }
 
 // accessCreateWithheldError reports a remote create that was never sent.
@@ -301,6 +465,20 @@ func findOwnedParentApplication(ctx context.Context, remote AccessApplicationClo
 		found = application
 	}
 	return found, found.ID != "", nil
+}
+
+// recordParentID binds application's status to the remote application id. A
+// changed binding drops the revocation recorded for the previous one.
+func (r *AccessApplicationReconciler) recordParentID(ctx context.Context, application *v1alpha1.AccessApplication, id string) error {
+	if application.Status.ApplicationID == id {
+		return nil
+	}
+	if err := r.persistParentID(ctx, application, id); err != nil {
+		return err
+	}
+	application.Status.Revocation = nil
+	application.Status.ApplicationID = id
+	return nil
 }
 
 func (r *AccessApplicationReconciler) persistParentID(ctx context.Context, application *v1alpha1.AccessApplication, id string) error {
@@ -484,27 +662,34 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 		if checkpoint != nil && checkpoint.ApplicationID != "" && checkpoint.ApplicationID != id {
 			return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint checkpoint identifies Access application %q, not adopted application %q", checkpoint.ApplicationID, id)
 		}
-		observed, err := remote.GetAccessApplication(ctx, scope, id)
-		if err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		if err := verifyAccessApplicationExpectation(observed, application.Spec.Adoption.Expect); err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		if err := verifyProxyEndpointType(observed, id); err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		if checkpoint == nil || checkpoint.ApplicationID == "" {
-			candidate := proxyEndpointCheckpointFromInput(id, input)
-			if checkpoint != nil && !proxyEndpointCheckpointMatchesInput(*checkpoint, input) {
-				return flarecloudflare.AccessApplication{}, errors.New("ownership conflict: pending ProxyEndpoint create intent does not exactly match the adopted type, domain, and destinations")
-			}
-			if err := r.persistProxyEndpointCheckpoint(ctx, application, candidate); err != nil {
+		adopt := func(ctx context.Context) (flarecloudflare.AccessApplication, error) {
+			observed, err := remote.GetAccessApplication(ctx, scope, id)
+			if err != nil {
 				return flarecloudflare.AccessApplication{}, err
 			}
-			checkpoint = &candidate
+			if err := verifyAccessApplicationExpectation(observed, application.Spec.Adoption.Expect); err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			if err := verifyProxyEndpointType(observed, id); err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			bound := checkpoint
+			if bound == nil || bound.ApplicationID == "" {
+				candidate := proxyEndpointCheckpointFromInput(id, input)
+				if bound != nil && !proxyEndpointCheckpointMatchesInput(*bound, input) {
+					return flarecloudflare.AccessApplication{}, errors.New("ownership conflict: pending ProxyEndpoint create intent does not exactly match the adopted type, domain, and destinations")
+				}
+				if err := r.persistProxyEndpointCheckpoint(ctx, application, candidate); err != nil {
+					return flarecloudflare.AccessApplication{}, err
+				}
+				bound = &candidate
+			}
+			return r.updateCheckpointedProxyEndpoint(ctx, remote, scope, application, observed, input, *bound)
 		}
-		return r.updateCheckpointedProxyEndpoint(ctx, remote, scope, application, observed, input, *checkpoint)
+		if checkpoint != nil && checkpoint.ApplicationID == id {
+			return adopt(ctx)
+		}
+		return r.establishParentIdentity(ctx, remote, application, adopt)
 	}
 	if checkpoint != nil {
 		if checkpoint.ApplicationID == "" {
@@ -514,7 +699,9 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 			if !proxyEndpointCheckpointMatchesInput(*checkpoint, input) {
 				return flarecloudflare.AccessApplication{}, errors.New("ownership conflict: pending ProxyEndpoint create intent does not exactly match the desired type, domain, and destinations")
 			}
-			return r.recoverProxyEndpointCreateIntent(ctx, remote, scope, application, input, *checkpoint)
+			return r.establishParentIdentity(ctx, remote, application, func(ctx context.Context) (flarecloudflare.AccessApplication, error) {
+				return r.recoverProxyEndpointCreateIntent(ctx, remote, scope, application, input, *checkpoint)
+			})
 		}
 		if application.Status.ApplicationID != "" && application.Status.ApplicationID != checkpoint.ApplicationID {
 			return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its checkpoint identifies %q", application.Status.ApplicationID, checkpoint.ApplicationID)
@@ -527,7 +714,9 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 			if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
 				return flarecloudflare.AccessApplication{}, err
 			}
-			return r.createCheckpointedProxyEndpoint(ctx, remote, scope, application, input, true)
+			return r.establishParentIdentity(ctx, remote, application, func(ctx context.Context) (flarecloudflare.AccessApplication, error) {
+				return r.createCheckpointedProxyEndpoint(ctx, remote, scope, application, input, true)
+			})
 		}
 		if err != nil {
 			return flarecloudflare.AccessApplication{}, err
@@ -557,7 +746,9 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 	if application.Spec.ExternalRef != nil {
 		return flarecloudflare.AccessApplication{}, errors.New("managed AccessApplication externalRef requires adoption.mode AdoptById")
 	}
-	return r.createCheckpointedProxyEndpoint(ctx, remote, scope, application, input, true)
+	return r.establishParentIdentity(ctx, remote, application, func(ctx context.Context) (flarecloudflare.AccessApplication, error) {
+		return r.createCheckpointedProxyEndpoint(ctx, remote, scope, application, input, true)
+	})
 }
 
 // createCheckpointedProxyEndpoint sends a ProxyEndpoint create and records the
@@ -565,11 +756,13 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 // intent before the POST; recovering an existing intent that matched nothing
 // passes false.
 //
-// A guarded pass decides its live hostname claim before the intent is
-// written and sends the POST that follows unguarded, so a withheld create
-// writes no intent and every persisted intent belongs to a dispatched POST.
-// Deciding after the intent could withhold the POST and leave an intent that
-// a later pass matches against a winning peer's endpoint on the same domain.
+// A guarded pass runs inside the account identity lock. It decides its live
+// hostname claim before the intent is written, so a withheld create writes no
+// intent, and decides again after the baseline listing and intent write, just
+// before the POST it sends unguarded. A create withheld there removes the
+// intent it staged: that intent belongs to no dispatched POST, and a later
+// pass would match it against a winning peer's endpoint on the same domain.
+// Only an intent whose POST may have been dispatched stays for recovery.
 func (r *AccessApplicationReconciler) createCheckpointedProxyEndpoint(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
@@ -579,7 +772,8 @@ func (r *AccessApplicationReconciler) createCheckpointedProxyEndpoint(
 	writeIntent bool,
 ) (flarecloudflare.AccessApplication, error) {
 	sender := remote
-	if guarded, ok := remote.(createGuardedAccessClient); ok {
+	guarded, isGuarded := remote.(createGuardedAccessClient)
+	if isGuarded {
 		if err := guarded.confirmCreate(ctx, scope); err != nil {
 			return flarecloudflare.AccessApplication{}, err
 		}
@@ -588,6 +782,14 @@ func (r *AccessApplicationReconciler) createCheckpointedProxyEndpoint(
 	if writeIntent {
 		if err := r.prepareProxyEndpointCreateIntent(ctx, remote, scope, application, input); err != nil {
 			return flarecloudflare.AccessApplication{}, err
+		}
+		if isGuarded {
+			if err := guarded.confirmCreate(ctx, scope); err != nil {
+				if deleteErr := r.deleteProxyEndpointCheckpoint(ctx, application); deleteErr != nil {
+					return flarecloudflare.AccessApplication{}, errors.Join(err, fmt.Errorf("remove the undispatched ProxyEndpoint create intent: %w", deleteErr))
+				}
+				return flarecloudflare.AccessApplication{}, err
+			}
 		}
 	}
 	created, err := sender.CreateAccessApplication(ctx, scope, input)
@@ -737,8 +939,10 @@ func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpoint(ctx context.
 		return errors.New("ProxyEndpoint identity checkpoint requires a non-empty AccessApplication UID")
 	}
 	key := types.NamespacedName{Namespace: application.Namespace, Name: proxyEndpointCheckpointName(application.UID)}
+	// An uncached read: a create intent staged moments ago in this pass may
+	// not have reached the cache yet.
 	var secret corev1.Secret
-	if err := r.Get(ctx, key, &secret); err != nil {
+	if err := r.liveReader().Get(ctx, key, &secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}

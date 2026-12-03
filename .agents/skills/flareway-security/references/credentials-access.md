@@ -117,28 +117,47 @@ Procedure:
    apply. A reconcile error here would grow the per-object failure backoff for
    the whole outage and delay the first retry after it. A Cloudflare failure
    after recovery is reported as `RemoteError`.
-8. `AccessApplication` passes run on several workers, so creates race across
-   applications. Every Access application or bypass child create first
-   re-decides the hostname claim against a live (uncached) listing
-   (`createGuardedAccessClient.confirmCreate`). The check is bound to the
-   object the pass compiled: the listing must hold it with the same UID and
+8. `AccessApplication` passes run on several workers, so identity-establishing
+   remote writes race across applications. They regain single-worker
+   semantics through one lock per Cloudflare account
+   (`accountIdentityLocks`), keyed by the account ID the pass's remote client
+   was built for (the `CloudflareAccount` read returned with the client, which
+   must match the one the pass compiled against). Each of these runs its fresh
+   read, check, write, and the record of the bound ID inside one hold: a parent
+   create with the owned-application recovery before and after it, a
+   ProxyEndpoint create or intent recovery, an adoption by ID of a parent,
+   ProxyEndpoint, or bypass child, a bypass child create, and the shared
+   bypass policy ensure (Cloudflare does not document policy names as unique;
+   its 409 adoption stays as defense). Reads and updates of applications
+   already bound, token revocation, and status writes stay outside it, so bulk
+   recovery stays parallel. A hold and the wait for it are each bounded
+   (`accessIdentityWriteTimeout`): a stalled Cloudflare response ends with a
+   deadline error, and a wait that times out requeues without invalidating.
+   Inside the hold every create first re-decides the hostname claim against a
+   live (uncached) listing (`createGuardedAccessClient.confirmCreate`); a
+   create outside the hold is refused. The check is bound to the object the
+   pass compiled: the listing must hold it with the same UID and
    `metadata.generation`, not terminating, and the accepted live compilation
    must carry the scope, destinations, and bypass carve-outs being written.
-   Otherwise the create is withheld and the pass requeues without a status
-   write. A lost claim sends no create and takes the live rejection through
-   `reconcileInvalidation`. A ProxyEndpoint decides before it persists its
-   create intent, so a withheld create leaves no intent that a later pass could
-   match against a peer's endpoint on the same domain. A claim change requeues
-   the applications sharing its Gateways (`mapApplicationToClaimPeers`). The
-   shared bypass policy ensure is serialized per account and name within the
-   process (`lockBypassPolicy`), because Cloudflare does not document policy
-   names as unique; its 409 adoption stays as defense. A 409 on any create
+   `AccessScope` carries only a zone, so the live `CloudflareAccount` and the
+   one the live compilation resolved must also be the account the client was
+   built for. Otherwise the create is withheld and the pass requeues without a
+   status write. A lost claim sends no create and takes the live rejection
+   through `reconcileInvalidation`; a withheld parent or bypass child create
+   returns before the owned-application fallback lookup, so that lookup cannot
+   clear the veto. A ProxyEndpoint decides before it persists its create
+   intent and again just before dispatch; a create withheld at the second
+   check removes the intent it staged, so no intent that belongs to an
+   undispatched POST is left for a later pass to match against a peer's
+   endpoint on the same domain. A claim change requeues the applications
+   sharing its Gateways (`mapApplicationToClaimPeers`). A 409 on any create
    (parent, ProxyEndpoint, or bypass child) fails closed through
-   `reconcileInvalidation`: child names derive from the parent name, hostname,
-   and path, so distinct applications do not collide, and a programmed
-   application only creates after its bound remote application vanished,
-   possibly deleted to cut access. Update conflicts and every other remote
-   failure fail closed the same way.
+   `reconcileInvalidation` once ownership recovery finds no owned application:
+   child names derive from the parent name, hostname, and path by default, but
+   an explicit bypass declaration can set the name, so distinct applications
+   can collide, and a programmed application only creates after its bound
+   remote application vanished, possibly deleted to cut access. Update
+   conflicts and every other remote failure fail closed the same way.
 
 Verification:
 

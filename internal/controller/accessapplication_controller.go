@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -84,13 +83,14 @@ const (
 	// accessApplicationMaxConcurrentReconciles lets bulk recovery after a
 	// CloudflareAccount outage reconcile applications in parallel instead of
 	// queueing every Cloudflare round trip behind one worker. The workqueue
-	// still serializes each application. Cross-application writes are guarded
-	// where they happen: a create re-decides its hostname claim against a live
-	// listing (createGuardedAccessClient), the shared bypass policy ensure is
-	// serialized per account and still accepts a concurrent winner
-	// (lockBypassPolicy, EnsureBypassPolicy), the ownership-key repair
-	// re-reads on conflict (SecretKeyProvider.GetOrCreateKey), and a claim
-	// change requeues the applications sharing its Gateways
+	// still serializes each application. Identity-establishing remote writes
+	// (creates, adoptions by ID, the owned-application recovery before a
+	// create, and the shared bypass policy ensure) hold one lock per
+	// Cloudflare account (accountIdentityLocks), so they keep single-worker
+	// semantics; a create also re-decides its hostname claim against a live
+	// listing (createGuardedAccessClient). The ownership-key repair re-reads
+	// on conflict (SecretKeyProvider.GetOrCreateKey), and a claim change
+	// requeues the applications sharing its Gateways
 	// (mapApplicationToClaimPeers). Every remote create failure, a 409
 	// included, still fails closed.
 	accessApplicationMaxConcurrentReconciles = 4
@@ -130,10 +130,9 @@ type AccessApplicationReconciler struct {
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
 
-	// bypassPolicyLocks serializes EnsureBypassPolicy per account and policy
-	// name across workers; see lockBypassPolicy.
-	bypassPolicyLocksMu sync.Mutex
-	bypassPolicyLocks   map[bypassPolicyLockKey]*sync.Mutex
+	// identityLocks serializes identity-establishing remote writes per
+	// Cloudflare account across workers; see accountIdentityLocks.
+	identityLocks accountIdentityLocks
 }
 
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=accessapplications,verbs=get;list;watch;create;update;patch;delete
@@ -205,9 +204,15 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		}
 	}
 
-	remote, err := r.cloudflareClient(ctx, application.Namespace, resolved.account)
+	remote, clientAccount, err := r.cloudflareClient(ctx, application.Namespace, resolved.account)
 	if err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "RefNotPermitted", "Cloudflare Access client is unavailable: "+err.Error()))
+	}
+	// The client comes from its own read of the CloudflareAccount, and every
+	// write of this pass goes to the Cloudflare account it was built for. A
+	// compilation resolved against another account has nothing to write.
+	if !sameCloudflareAccount(clientAccount, resolved.account) {
+		return ctrl.Result{}, fmt.Errorf("CloudflareAccount %q changed while the pass built its Cloudflare client", resolved.account.Name)
 	}
 	var referenceChecks remoteReferenceChecks
 	policyIDs, err := r.resolvePolicies(ctx, application, resolved.account, remote, &referenceChecks)
@@ -365,9 +370,11 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
 	}
 	// Every remote create in this pass first re-decides the hostname claim
-	// against a live listing; see createGuardedAccessClient.
+	// against a live listing, and every identity-establishing write holds the
+	// identity lock of the client's Cloudflare account; see
+	// createGuardedAccessClient.
 	writer := createGuardedAccessClient{
-		AccessApplicationCloudflareClient: remote, reconciler: r, accountID: resolved.account.Spec.AccountID,
+		AccessApplicationCloudflareClient: remote, reconciler: r, account: clientAccount,
 		application: application, generation: compiledGeneration, compilation: resolved.compilation,
 	}
 	observed, err := r.reconcileRemoteApplication(ctx, writer, resolved.scope, application, input, ownerTag)
@@ -378,12 +385,8 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		// issued for it must stop passing.
 		return r.reconcileRemoteFailure(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote Access application reconciliation failed: "+err.Error()), err)
 	}
-	if application.Status.ApplicationID != observed.ID {
-		if err := r.persistParentID(ctx, application, observed.ID); err != nil {
-			return ctrl.Result{}, err
-		}
-		application.Status.Revocation = nil
-		application.Status.ApplicationID = observed.ID
+	if err := r.recordParentID(ctx, application, observed.ID); err != nil {
+		return ctrl.Result{}, err
 	}
 	children, bypassState, err := r.reconcileBypassApplications(ctx, writer, resolved.scope, application, resolved.compilation.Bypass, ownerTag, clusterID)
 	if err != nil {
@@ -454,8 +457,15 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 // takes the rejection that listing produced instead, the same outcome the
 // next cached pass reaches. A create withheld because this pass's object or
 // compilation was superseded sent nothing and decides nothing: the pass that
-// compiles the current object does.
+// compiles the current object does. An accessRequeueError (a timed-out wait
+// for the account identity lock, or a failed record of a bound ID) decides
+// nothing either and requeues with the error.
 func (r *AccessApplicationReconciler) reconcileRemoteFailure(ctx context.Context, application *v1alpha1.AccessApplication, failed gatewayapi.AccessApplicationCompilation, err error) (ctrl.Result, error) {
+	var requeue *accessRequeueError
+	if errors.As(err, &requeue) {
+		forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+		return ctrl.Result{}, err
+	}
 	var withheld *accessCreateWithheldError
 	if errors.As(err, &withheld) {
 		if withheld.rejection == nil {
@@ -1427,15 +1437,17 @@ func (r *AccessApplicationReconciler) loadAUDSecrets(ctx context.Context, applic
 	return verifiedAUDSecrets(secrets, applications, &gateway), nil
 }
 
-func (r *AccessApplicationReconciler) cloudflareClient(ctx context.Context, namespace string, account *v1alpha1.CloudflareAccount) (AccessApplicationCloudflareClient, error) {
+// cloudflareClient builds the Access client for account and returns the
+// CloudflareAccount read it was built from.
+func (r *AccessApplicationReconciler) cloudflareClient(ctx context.Context, namespace string, account *v1alpha1.CloudflareAccount) (AccessApplicationCloudflareClient, *v1alpha1.CloudflareAccount, error) {
 	if account == nil {
-		return nil, errors.New("the AccessApplication has no resolved CloudflareAccount")
+		return nil, nil, errors.New("the AccessApplication has no resolved CloudflareAccount")
 	}
-	remote, _, err := accessClientForAccount(ctx, r.Client, namespace, account.Name, authz.Request{}, r.NewCloudflareClient)
+	remote, built, err := accessClientForAccount(ctx, r.Client, namespace, account.Name, authz.Request{}, r.NewCloudflareClient)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return remote, nil
+	return remote, built, nil
 }
 
 func (r *AccessApplicationReconciler) cloudflareClientForVerifiedCleanup(
@@ -1443,7 +1455,7 @@ func (r *AccessApplicationReconciler) cloudflareClientForVerifiedCleanup(
 	application *v1alpha1.AccessApplication,
 	account *v1alpha1.CloudflareAccount,
 ) (AccessApplicationCloudflareClient, bool, error) {
-	remote, err := r.cloudflareClient(ctx, application.Namespace, account)
+	remote, _, err := r.cloudflareClient(ctx, application.Namespace, account)
 	if err == nil {
 		return remote, true, nil
 	}

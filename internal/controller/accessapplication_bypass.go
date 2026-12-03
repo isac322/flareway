@@ -26,7 +26,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -42,33 +41,19 @@ import (
 	gatewaystatus "github.com/isac322/flareway/internal/gatewayapi/status"
 )
 
-// bypassPolicyLockKey names one shared bypass policy: its policy name within
-// one Cloudflare account.
-type bypassPolicyLockKey struct {
-	accountID string
-	name      string
-}
-
-// lockBypassPolicy serializes ensuring the shared bypass policy name in the
-// Cloudflare account accountID across this process's workers and returns the
-// unlock. Cloudflare does not document Access policy names as unique, so two
-// overlapping list-then-create ensures could each create the policy; the 409
-// adoption in EnsureBypassPolicy stays as defense. Locks are never dropped:
-// the policy name is fixed per cluster, so there is one per account.
-func (r *AccessApplicationReconciler) lockBypassPolicy(accountID, name string) func() {
-	key := bypassPolicyLockKey{accountID: accountID, name: name}
-	r.bypassPolicyLocksMu.Lock()
-	if r.bypassPolicyLocks == nil {
-		r.bypassPolicyLocks = make(map[bypassPolicyLockKey]*sync.Mutex)
-	}
-	lock, found := r.bypassPolicyLocks[key]
-	if !found {
-		lock = &sync.Mutex{}
-		r.bypassPolicyLocks[key] = lock
-	}
-	r.bypassPolicyLocksMu.Unlock()
-	lock.Lock()
-	return lock.Unlock
+// ensureBypassPolicy ensures the cluster's shared bypass policy name holding
+// the identity lock of the account remote writes to. Cloudflare does not
+// document Access policy names as unique, so two overlapping list-then-create
+// ensures could each create the policy; the 409 adoption in
+// EnsureBypassPolicy stays as defense.
+func ensureBypassPolicy(ctx context.Context, remote AccessApplicationCloudflareClient, name string) (flarecloudflare.AccessPolicy, error) {
+	var policy flarecloudflare.AccessPolicy
+	err := holdAccountIdentity(ctx, remote, func(ctx context.Context) error {
+		var err error
+		policy, err = remote.EnsureBypassPolicy(ctx, name)
+		return err
+	})
+	return policy, err
 }
 
 func (r *AccessApplicationReconciler) reconcileBypassApplications(
@@ -134,9 +119,7 @@ func (r *AccessApplicationReconciler) reconcileBypassApplications(
 	}
 	var defaultPolicyID string
 	if needsDefaultPolicy {
-		// remote is the pass's guarded writer, which serializes this ensure
-		// per account and name across workers (lockBypassPolicy).
-		bypassPolicy, err := remote.EnsureBypassPolicy(ctx, "flareway/"+clusterID+"/bypass-everyone")
+		bypassPolicy, err := ensureBypassPolicy(ctx, remote, "flareway/"+clusterID+"/bypass-everyone")
 		if err != nil {
 			return nil, nil, fmt.Errorf("ensure account bypass policy: %w", err)
 		}
@@ -189,118 +172,149 @@ func (r *AccessApplicationReconciler) reconcileBypassApplications(
 			AllowedIDPs:            []string{},
 			Tags:                   tags,
 		}
-
-		var child flarecloudflare.AccessApplication
-		origin := v1alpha1.AccessBypassApplicationOriginRecovered
-		selected := false
 		previous := existing[key]
-		if declaredFound && declared.ExternalRef != nil {
-			if declared.Adoption.Mode != v1alpha1.AdoptionModeAdoptByID {
-				return nil, nil, fmt.Errorf("managed bypass %s%s externalRef requires adoption.mode AdoptById", bypass.Hostname, bypass.Path)
+		var status v1alpha1.AccessBypassApplicationStatus
+		// record persists the child this bypass binds. Inside an identity
+		// hold it runs before the hold ends.
+		record := func(ctx context.Context, child flarecloudflare.AccessApplication, origin v1alpha1.AccessBypassApplicationOrigin) error {
+			status = v1alpha1.AccessBypassApplicationStatus{
+				Hostname: bypass.Hostname, Path: bypass.Path, ApplicationID: child.ID,
+				Name: child.Name, PolicyID: policyID, Origin: origin, DeletionPolicy: deletionPolicy,
 			}
-			child, err = remote.GetAccessApplication(ctx, scope, declared.ExternalRef.ApplicationID)
-			if err != nil {
-				return nil, nil, fmt.Errorf("get adopted bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err)
+			if reflect.DeepEqual(existing[key], status) {
+				return nil
 			}
-			managedRecovery := false
-			if previous.ApplicationID == declared.ExternalRef.ApplicationID &&
-				previous.Origin == v1alpha1.AccessBypassApplicationOriginAdopted &&
-				previous.Name != "" {
-				previousMarkers := accessBypassMarkersForOwners(signingKey, ownerTags, previous.Name)
-				if !ownedBypassApplication(child, ownerTags, previousMarkers, previous.Name) {
-					return nil, nil, fmt.Errorf("ownership conflict: adopted bypass Access application %q is not owned by this resource", previous.ApplicationID)
-				}
-				managedRecovery = true
-			} else if previous.ApplicationID == "" && ownedBypassApplication(child, ownerTags, bypassMarkers, childName) {
-				managedRecovery = true
+			if err := r.persistChildID(ctx, application, status); err != nil {
+				return err
 			}
-			if !managedRecovery {
-				if err := verifyAccessApplicationExpectation(child, declared.Adoption.Expect); err != nil {
-					return nil, nil, err
-				}
-			}
-			origin = v1alpha1.AccessBypassApplicationOriginAdopted
-			selected = true
+			upsertLocalBypassStatus(application, status)
+			existing[key] = status
+			return nil
 		}
-		if !selected {
-			if previous.ApplicationID != "" {
-				child, err = remote.GetAccessApplication(ctx, scope, previous.ApplicationID)
-				if err == nil {
-					if !ownedBypassApplication(child, ownerTags, bypassMarkers, childName) {
-						return nil, nil, fmt.Errorf("ownership conflict: bypass Access application %q is not owned by this resource", previous.ApplicationID)
+		// create sends the child create, recovers an owned child after an
+		// ambiguous failure, and records the child, all inside one hold of the
+		// account identity lock.
+		create := func(ctx context.Context) error {
+			return holdAccountIdentity(ctx, remote, func(ctx context.Context) error {
+				if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
+					return fmt.Errorf("ensure bypass Access tags for %s%s: %w", bypass.Hostname, bypass.Path, err)
+				}
+				created, createErr := remote.CreateAccessApplication(ctx, scope, input)
+				if createErr == nil {
+					return record(ctx, created.Application, v1alpha1.AccessBypassApplicationOriginCreated)
+				}
+				// A withheld create sent nothing. Owner recovery must not
+				// clear the veto by finding a child the first listing missed.
+				var withheld *accessCreateWithheldError
+				if errors.As(createErr, &withheld) {
+					return fmt.Errorf("reconcile bypass Access application for %s%s: %w", bypass.Hostname, bypass.Path, createErr)
+				}
+				recovered, found, recoveryErr := findOwnedBypassApplication(ctx, remote, scope, ownerTags, bypassMarkers, childName)
+				switch {
+				case recoveryErr != nil:
+					return fmt.Errorf("reconcile bypass Access application for %s%s: %w", bypass.Hostname, bypass.Path, errors.Join(createErr, recoveryErr))
+				case !found:
+					return fmt.Errorf("reconcile bypass Access application for %s%s: %w", bypass.Hostname, bypass.Path, createErr)
+				}
+				return record(ctx, recovered, v1alpha1.AccessBypassApplicationOriginRecovered)
+			})
+		}
+		reconcileChild := func(ctx context.Context) error {
+			var child flarecloudflare.AccessApplication
+			origin := v1alpha1.AccessBypassApplicationOriginRecovered
+			selected := false
+			if declaredFound && declared.ExternalRef != nil {
+				if declared.Adoption.Mode != v1alpha1.AdoptionModeAdoptByID {
+					return fmt.Errorf("managed bypass %s%s externalRef requires adoption.mode AdoptById", bypass.Hostname, bypass.Path)
+				}
+				var err error
+				child, err = remote.GetAccessApplication(ctx, scope, declared.ExternalRef.ApplicationID)
+				if err != nil {
+					return fmt.Errorf("get adopted bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err)
+				}
+				managedRecovery := false
+				if previous.ApplicationID == declared.ExternalRef.ApplicationID &&
+					previous.Origin == v1alpha1.AccessBypassApplicationOriginAdopted &&
+					previous.Name != "" {
+					previousMarkers := accessBypassMarkersForOwners(signingKey, ownerTags, previous.Name)
+					if !ownedBypassApplication(child, ownerTags, previousMarkers, previous.Name) {
+						return fmt.Errorf("ownership conflict: adopted bypass Access application %q is not owned by this resource", previous.ApplicationID)
 					}
+					managedRecovery = true
+				} else if previous.ApplicationID == "" && ownedBypassApplication(child, ownerTags, bypassMarkers, childName) {
+					managedRecovery = true
+				}
+				if !managedRecovery {
+					if err := verifyAccessApplicationExpectation(child, declared.Adoption.Expect); err != nil {
+						return err
+					}
+				}
+				origin = v1alpha1.AccessBypassApplicationOriginAdopted
+				selected = true
+			}
+			if !selected && previous.ApplicationID != "" {
+				current, err := remote.GetAccessApplication(ctx, scope, previous.ApplicationID)
+				if err == nil {
+					if !ownedBypassApplication(current, ownerTags, bypassMarkers, childName) {
+						return fmt.Errorf("ownership conflict: bypass Access application %q is not owned by this resource", previous.ApplicationID)
+					}
+					child = current
 					origin = previous.Origin
 					if origin == "" {
 						origin = v1alpha1.AccessBypassApplicationOriginRecovered
 					}
 					selected = true
 				} else if !isRemoteNotFound(err) {
-					return nil, nil, err
+					return err
 				}
 			}
-		}
-		if !selected {
-			for _, marker := range bypassMarkers {
-				recovered, found := ownedRemote[marker]
-				if !found {
-					continue
-				}
-				if recovered.Name != childName {
-					return nil, nil, fmt.Errorf("ownership conflict: bypass tag %q belongs to Access application name %q, want %q", marker, recovered.Name, childName)
-				}
-				child = recovered
-				origin = v1alpha1.AccessBypassApplicationOriginRecovered
-				selected = true
-				break
-			}
-		}
-		if selected {
-			if !accessApplicationMatchesInput(child, input) {
-				if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
-					return nil, nil, fmt.Errorf("ensure bypass Access tags for %s%s: %w", bypass.Hostname, bypass.Path, err)
-				}
-				child, err = remote.UpdateAccessApplication(ctx, scope, child.ID, input)
-			}
-		} else {
-			if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
-				return nil, nil, fmt.Errorf("ensure bypass Access tags for %s%s: %w", bypass.Hostname, bypass.Path, err)
-			}
-			var created flarecloudflare.AccessApplicationCreateResult
-			created, err = remote.CreateAccessApplication(ctx, scope, input)
-			if err == nil {
-				child = created.Application
-				origin = v1alpha1.AccessBypassApplicationOriginCreated
-			} else {
-				createErr := err
-				recovered, found, recoveryErr := findOwnedBypassApplication(ctx, remote, scope, ownerTags, bypassMarkers, childName)
-				switch {
-				case recoveryErr != nil:
-					err = errors.Join(createErr, recoveryErr)
-				case found:
+			if !selected {
+				for _, marker := range bypassMarkers {
+					recovered, found := ownedRemote[marker]
+					if !found {
+						continue
+					}
+					if recovered.Name != childName {
+						return fmt.Errorf("ownership conflict: bypass tag %q belongs to Access application name %q, want %q", marker, recovered.Name, childName)
+					}
 					child = recovered
 					origin = v1alpha1.AccessBypassApplicationOriginRecovered
-					err = nil
-				default:
-					err = createErr
+					selected = true
+					break
 				}
 			}
+			if !selected {
+				return create(ctx)
+			}
+			if !accessApplicationMatchesInput(child, input) {
+				if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
+					return fmt.Errorf("ensure bypass Access tags for %s%s: %w", bypass.Hostname, bypass.Path, err)
+				}
+				updated, err := remote.UpdateAccessApplication(ctx, scope, child.ID, input)
+				if err != nil {
+					return fmt.Errorf("reconcile bypass Access application for %s%s: %w", bypass.Hostname, bypass.Path, err)
+				}
+				child = updated
+			}
+			return record(ctx, child, origin)
+		}
+		// Adopting a declared child by ID binds an identity another
+		// application could adopt too: its fresh read, expectation check,
+		// update, and record share one hold. A child already adopted and
+		// recorded only verifies its ownership.
+		adoptionBound := declaredFound && declared.ExternalRef != nil &&
+			previous.ApplicationID == declared.ExternalRef.ApplicationID &&
+			previous.Origin == v1alpha1.AccessBypassApplicationOriginAdopted && previous.Name != ""
+		if declaredFound && declared.ExternalRef != nil && !adoptionBound {
+			err = holdAccountIdentity(ctx, remote, reconcileChild)
+		} else {
+			err = reconcileChild(ctx)
 		}
 		if err != nil {
-			return nil, nil, fmt.Errorf("reconcile bypass Access application for %s%s: %w", bypass.Hostname, bypass.Path, err)
-		}
-		status := v1alpha1.AccessBypassApplicationStatus{
-			Hostname: bypass.Hostname, Path: bypass.Path, ApplicationID: child.ID,
-			Name: child.Name, PolicyID: policyID, Origin: origin, DeletionPolicy: deletionPolicy,
-		}
-		if !reflect.DeepEqual(existing[key], status) {
-			if err := r.persistChildID(ctx, application, status); err != nil {
-				return nil, nil, err
-			}
-			upsertLocalBypassStatus(application, status)
-			existing[key] = status
+			return nil, nil, err
 		}
 		result = append(result, status)
-		expectation.children = append(expectation.children, bypassChildExpectation{id: child.ID, input: input})
+		expectation.children = append(expectation.children, bypassChildExpectation{id: status.ApplicationID, input: input})
 	}
 	expectation.desiredTags = desiredTags
 
