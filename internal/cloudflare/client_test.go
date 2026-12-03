@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -161,6 +162,28 @@ func TestVerifyTokenRejectsUnverifiedCredentials(t *testing.T) {
 				t.Fatalf("made %d verification requests, want %d", len(calls), test.requests)
 			}
 		})
+	}
+}
+
+func TestVerifyTokenPreservesTransportErrorDetail(t *testing.T) {
+	const token = "cfat_fixture-secret"
+	cause := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("fixture connection refused")}
+	transport := &http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, cause
+		},
+	}
+	client := New(token, "0123456789abcdef0123456789abcdef", logr.Discard(),
+		WithBaseURL("http://example.invalid"),
+		WithRequestOptions(option.WithHTTPClient(&http.Client{Transport: transport}), option.WithMaxRetries(0)),
+	)
+	_, err := client.VerifyToken(context.Background())
+	message := fmt.Sprint(err)
+	if strings.Contains(message, token) {
+		t.Fatal("transport error exposed the bearer token")
+	}
+	if !errors.Is(err, cause) || !strings.Contains(message, cause.Error()) {
+		t.Fatalf("verification error = %q, want the transport failure detail", message)
 	}
 }
 

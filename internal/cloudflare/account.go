@@ -18,7 +18,9 @@ package cloudflare
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 
@@ -146,6 +148,14 @@ func (err tokenVerificationError) Error() string {
 	if code, ok := StatusCode(err.cause); ok {
 		return fmt.Sprintf("verify Cloudflare API token: HTTP %d", code)
 	}
+	var networkErr *net.OpError
+	if errors.As(err.cause, &networkErr) {
+		return fmt.Sprintf("verify Cloudflare API token: %v", networkErr)
+	}
+	if errors.Is(err.cause, context.Canceled) || errors.Is(err.cause, context.DeadlineExceeded) || errors.Is(err.cause, ErrRateLimitWait) {
+		return fmt.Sprintf("verify Cloudflare API token: %v", err.cause)
+	}
+	// Other SDK errors can describe untrusted response headers or bodies.
 	return "verify Cloudflare API token failed"
 }
 
