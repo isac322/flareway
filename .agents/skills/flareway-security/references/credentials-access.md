@@ -193,17 +193,22 @@ Procedure:
    account ID and scope (zone ID, or account level) it was written in as
    annotations on the checkpoint Secret, and the scan judges a checkpoint in
    that recorded account and scope, so an owner whose zone changed still
-   protects the binding it wrote in the old scope; a checkpoint written
-   before this falls back to the candidate's current account reference and
-   zone. A checkpoint whose account or scope is known and differs from the
-   adoption's (the adopter's client account and scope) is never decoded, so
-   malformed contents there cannot block an unrelated adoption. Within the
-   adoption's account and scope, the checkpoint owns the remote when it binds
-   the ID (before status may record it) or holds a `dispatched` or stateless
-   intent the remote would complete; an invalid checkpoint, or a matching one
-   whose scope cannot be verified (for example after its account reference
-   lost its verified zones), withholds the adoption rather than reporting no
-   owner.
+   protects the binding it wrote in the old scope. A checkpoint whose
+   recorded account or scope differs from the adoption's (the adopter's
+   client account and scope) is never decoded, so malformed contents there
+   cannot block an unrelated adoption. A checkpoint written before provenance
+   was recorded is judged by the candidate's current account alone, never by
+   its current zone: its owner may still be writing in the scope it bound in.
+   A relevant checkpoint owns the remote when it binds the ID (before status
+   may record it) or holds a `dispatched` or stateless intent the remote
+   would complete; an unreadable or invalid one withholds the adoption rather
+   than reporting no owner. The same scan guards intent recovery: a pending
+   intent matches by type, domain, and baseline only, which cannot tell this
+   application's endpoint from one a live peer created after a claim
+   transfer. Every match therefore runs the ownership scan first, and matches
+   another live, writing application owns are dropped: they are never bound
+   (the active pass reports the intent unresolved and sends no new POST) nor
+   deleted (deletion proceeds as if nothing matched).
    The same namespace and name
    with a different UID is a different owner. An `ObserveOnly` application
    never writes, so the ID it records in status does not block adoption. The

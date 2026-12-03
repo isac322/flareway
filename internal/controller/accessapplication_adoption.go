@@ -264,26 +264,35 @@ func (r *AccessApplicationReconciler) verifyAdoptionUnowned(ctx context.Context,
 			}
 		}
 		if owned {
-			return fmt.Errorf("adoption conflict: Access application %q is owned by AccessApplication %s/%s", observed.ID, other.Namespace, other.Name)
+			return &accessOwnedElsewhereError{id: observed.ID, owner: client.ObjectKeyFromObject(other)}
 		}
 	}
 	return nil
 }
 
+// accessOwnedElsewhereError reports a remote application another live,
+// writing AccessApplication owns.
+type accessOwnedElsewhereError struct {
+	id    string
+	owner types.NamespacedName
+}
+
+func (e *accessOwnedElsewhereError) Error() string {
+	return fmt.Sprintf("adoption conflict: Access application %q is owned by AccessApplication %s", e.id, e.owner)
+}
+
 // proxyEndpointCheckpointOwns reports whether the ProxyEndpoint other owns
 // observed through its live checkpoint, which can bind an ID before status
-// records it. The checkpoint is judged in the Cloudflare account and scope
-// its binding recorded (accessCheckpointProvenance); a checkpoint written
-// before provenance was recorded falls back to other's current account and
-// zone. A checkpoint whose account or scope is known and differs from the
-// adoption's cannot own observed and is never decoded, so malformed contents
-// there cannot block the adoption. Within the adoption's account and scope, a
-// checkpoint that binds observed, or holds a dispatched (or legacy stateless)
-// create intent that observed would complete, owns it. Evidence that cannot
-// be judged withholds the adoption: an unreadable or invalid checkpoint, or a
-// matching one whose scope cannot be verified now (its zone may be verified
-// again and let the checkpoint authorize its owner). accounts caches
-// CloudflareAccount reads by name.
+// records it. A checkpoint that records its Cloudflare account and scope
+// (accessCheckpointProvenance) is judged in them: one whose account or scope
+// differs from the adoption's cannot own observed and is never decoded, so
+// malformed contents there cannot block the adoption. A checkpoint written
+// before provenance was recorded is judged by other's current account alone:
+// its owner may still be writing in the scope it bound in, whatever its
+// current zone. A relevant checkpoint that binds observed, or holds a
+// dispatched (or legacy stateless) create intent that observed would
+// complete, owns it; an unreadable or invalid one withholds the adoption.
+// accounts caches CloudflareAccount reads by name.
 func (r *AccessApplicationReconciler) proxyEndpointCheckpointOwns(
 	ctx context.Context,
 	other *v1alpha1.AccessApplication,
@@ -303,33 +312,15 @@ func (r *AccessApplicationReconciler) proxyEndpointCheckpointOwns(
 		}
 		return false, fmt.Errorf("adoption withheld: get ProxyEndpoint checkpoint of AccessApplication %s/%s: %w", other.Namespace, other.Name, err)
 	}
-	// The recorded account and scope, or other's current ones; a nil
-	// otherScope is a scope that cannot be verified now.
-	var otherAccountID string
-	var otherScope *flarecloudflare.AccessScope
 	if provenance := proxyEndpointCheckpointProvenance(&secret); provenance != nil && metav1.IsControlledBy(&secret, other) {
-		otherAccountID, otherScope = provenance.AccountID, &provenance.Scope
-	} else {
-		theirs, found := accounts[other.Spec.AccountRef.Name]
-		if !found {
-			var read v1alpha1.CloudflareAccount
-			if err := r.liveReader().Get(ctx, types.NamespacedName{Name: other.Spec.AccountRef.Name}, &read); err == nil {
-				theirs = &read
-			} else if !apierrors.IsNotFound(err) {
-				return false, fmt.Errorf("get CloudflareAccount %q before adoption: %w", other.Spec.AccountRef.Name, err)
-			}
-			accounts[other.Spec.AccountRef.Name] = theirs
-		}
-		if theirs == nil {
+		if provenance.AccountID != accountID || provenance.Scope != scope {
 			return false, nil
 		}
-		otherAccountID = theirs.Spec.AccountID
-		if current, err := accessApplicationScope(other, theirs); err == nil {
-			otherScope = &current
+	} else {
+		theirs, err := r.cachedAccount(ctx, other.Spec.AccountRef.Name, accounts)
+		if err != nil || theirs == nil || theirs.Spec.AccountID != accountID {
+			return false, err
 		}
-	}
-	if otherAccountID != accountID || (otherScope != nil && *otherScope != scope) {
-		return false, nil
 	}
 	checkpoint, err := decodeProxyEndpointCheckpoint(&secret, other)
 	if err != nil {
@@ -338,16 +329,26 @@ func (r *AccessApplicationReconciler) proxyEndpointCheckpointOwns(
 	if checkpoint.undispatched() {
 		return false, nil
 	}
-	switch {
-	case checkpoint.ApplicationID == observed.ID:
-	case checkpoint.ApplicationID == "" && proxyEndpointCheckpointMatchesApplication(*checkpoint, observed) && !slices.Contains(checkpoint.ExistingIDs, observed.ID):
-	default:
-		return false, nil
+	return checkpoint.ApplicationID == observed.ID ||
+		(checkpoint.ApplicationID == "" && proxyEndpointCheckpointMatchesApplication(*checkpoint, observed) && !slices.Contains(checkpoint.ExistingIDs, observed.ID)), nil
+}
+
+// cachedAccount reads the CloudflareAccount name live once per scan, or nil
+// when it does not exist.
+func (r *AccessApplicationReconciler) cachedAccount(ctx context.Context, name string, accounts map[string]*v1alpha1.CloudflareAccount) (*v1alpha1.CloudflareAccount, error) {
+	if account, found := accounts[name]; found {
+		return account, nil
 	}
-	if otherScope == nil {
-		return false, fmt.Errorf("adoption withheld: AccessApplication %s/%s checkpoints Access application %q, but its scope cannot be verified", other.Namespace, other.Name, observed.ID)
+	var read v1alpha1.CloudflareAccount
+	if err := r.liveReader().Get(ctx, types.NamespacedName{Name: name}, &read); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("get CloudflareAccount %q before adoption: %w", name, err)
+		}
+		accounts[name] = nil
+		return nil, nil
 	}
-	return true, nil
+	accounts[name] = &read
+	return &read, nil
 }
 
 // identityAccountID is the Cloudflare account a pass's guarded writer was
@@ -357,6 +358,66 @@ func identityAccountID(remote AccessApplicationCloudflareClient) string {
 		return guarded.account.Spec.AccountID
 	}
 	return ""
+}
+
+// ownershipAccountID is the Cloudflare account application's remote writes
+// go to: the guarded writer's account, or for another client (the
+// deletion-time cleanup client) the account application references, read
+// live. It is empty when that account no longer exists.
+func (r *AccessApplicationReconciler) ownershipAccountID(ctx context.Context, remote AccessApplicationCloudflareClient, application *v1alpha1.AccessApplication) (string, error) {
+	if accountID := identityAccountID(remote); accountID != "" {
+		return accountID, nil
+	}
+	account, err := r.cachedAccount(ctx, application.Spec.AccountRef.Name, map[string]*v1alpha1.CloudflareAccount{})
+	if err != nil || account == nil {
+		return "", err
+	}
+	return account.Spec.AccountID, nil
+}
+
+// unownedIntentCandidate selects the remote application a pending create
+// intent recovers: one of its type and domain absent from its baseline. Such
+// a match does not tell this application's endpoint from one another live,
+// writing AccessApplication created and owns since (after a claim transfer,
+// say), so every match runs the adoption ownership scan, and matches owned
+// elsewhere are dropped. unresolved reports that only owned matches were
+// found: the intent cannot be recovered, and nothing may bind or delete them.
+func (r *AccessApplicationReconciler) unownedIntentCandidate(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	intent accessApplicationProxyCheckpoint,
+	applications []flarecloudflare.AccessApplication,
+) (candidate flarecloudflare.AccessApplication, found, unresolved bool, err error) {
+	matches := proxyEndpointIntentMatches(intent, applications)
+	if len(matches) == 0 {
+		return flarecloudflare.AccessApplication{}, false, false, nil
+	}
+	accountID, err := r.ownershipAccountID(ctx, remote, application)
+	if err != nil {
+		return flarecloudflare.AccessApplication{}, false, false, err
+	}
+	unowned := matches[:0]
+	for _, match := range matches {
+		var owned *accessOwnedElsewhereError
+		switch err := r.verifyAdoptionUnowned(ctx, application, accountID, scope, match, nil); {
+		case errors.As(err, &owned):
+			unresolved = true
+		case err != nil:
+			return flarecloudflare.AccessApplication{}, false, false, err
+		default:
+			unowned = append(unowned, match)
+		}
+	}
+	switch len(unowned) {
+	case 0:
+		return flarecloudflare.AccessApplication{}, false, unresolved, nil
+	case 1:
+		return unowned[0], true, false, nil
+	default:
+		return flarecloudflare.AccessApplication{}, false, false, errors.New("multiple Access applications match the pending ProxyEndpoint create intent")
+	}
 }
 
 // accountIdentityLocks gives the identity-establishing remote writes of
@@ -902,26 +963,22 @@ func (r *AccessApplicationReconciler) activeProxyEndpointCheckpoint(ctx context.
 	return nil, nil
 }
 
-func findProxyEndpointIntentCandidate(
+// proxyEndpointIntentMatches lists the remote applications a pending create
+// intent could have created: its type and domain, absent from its baseline.
+func proxyEndpointIntentMatches(
 	checkpoint accessApplicationProxyCheckpoint,
 	applications []flarecloudflare.AccessApplication,
-) (flarecloudflare.AccessApplication, bool, error) {
-	existing := make(map[string]struct{}, len(checkpoint.ExistingIDs))
-	for _, id := range checkpoint.ExistingIDs {
-		existing[id] = struct{}{}
-	}
-	var found flarecloudflare.AccessApplication
+) []flarecloudflare.AccessApplication {
+	var matches []flarecloudflare.AccessApplication
 	for _, candidate := range applications {
-		if _, wasPresent := existing[candidate.ID]; wasPresent ||
-			!proxyEndpointCheckpointMatchesApplication(checkpoint, candidate) {
+		if slices.Contains(checkpoint.ExistingIDs, candidate.ID) ||
+			!proxyEndpointCheckpointMatchesApplication(checkpoint, candidate) ||
+			slices.ContainsFunc(matches, func(match flarecloudflare.AccessApplication) bool { return match.ID == candidate.ID }) {
 			continue
 		}
-		if found.ID != "" && found.ID != candidate.ID {
-			return flarecloudflare.AccessApplication{}, false, errors.New("multiple Access applications match the pending ProxyEndpoint create intent")
-		}
-		found = candidate
+		matches = append(matches, candidate)
 	}
-	return found, found.ID != "", nil
+	return matches
 }
 
 func (r *AccessApplicationReconciler) recoverProxyEndpointCreateIntent(
@@ -936,9 +993,14 @@ func (r *AccessApplicationReconciler) recoverProxyEndpointCreateIntent(
 	if err != nil {
 		return flarecloudflare.AccessApplication{}, fmt.Errorf("list Access applications for ProxyEndpoint create recovery: %w", err)
 	}
-	recovered, found, err := findProxyEndpointIntentCandidate(intent, applications)
+	recovered, found, unresolved, err := r.unownedIntentCandidate(ctx, remote, scope, application, intent, applications)
 	if err != nil {
 		return flarecloudflare.AccessApplication{}, err
+	}
+	if unresolved {
+		// Only another live application's endpoint matches: it is not
+		// recovered, and no new POST is sent while the intent is unresolved.
+		return flarecloudflare.AccessApplication{}, errors.New("pending ProxyEndpoint create intent matches only Access applications another AccessApplication owns; not recovered")
 	}
 	if !found {
 		// The intent matched nothing but stays: its POST may have been
@@ -1383,10 +1445,12 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 		if err != nil {
 			return "", fmt.Errorf("list Access applications for pending ProxyEndpoint deletion: %w", err)
 		}
-		recovered, found, err := findProxyEndpointIntentCandidate(*checkpoint, applications)
+		recovered, found, _, err := r.unownedIntentCandidate(ctx, remote, scope, application, *checkpoint, applications)
 		if err != nil {
 			return "", err
 		}
+		// A match another live application owns is neither claimed nor
+		// deleted; deletion proceeds as if nothing matched.
 		if !found {
 			if cleanupCheckpoint {
 				if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {

@@ -1937,11 +1937,11 @@ func TestAccessApplicationAdoptionIgnoresUnrelatedCheckpoints(t *testing.T) {
 	}
 }
 
-// A same-account ProxyEndpoint whose checkpoint binds the adopted remote is
-// an owner even when its scope cannot be verified right now: verification
-// can return and let that checkpoint authorize it again. The adoption is
-// withheld rather than treated as unowned.
-func TestAccessApplicationAdoptionWithheldWhenOwnerScopeUnresolvable(t *testing.T) {
+// A same-account ProxyEndpoint whose legacy checkpoint binds the adopted
+// remote is an owner even when its current scope cannot be verified:
+// verification can return and let that checkpoint authorize it again. The
+// adoption is refused rather than treated as unowned.
+func TestAccessApplicationAdoptionRefusedWhenOwnerScopeUnresolvable(t *testing.T) {
 	ctx := context.Background()
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	candidate := onListener(claimRaceApplication("app-a", "a-uid", start, v1alpha1.AccessApplicationTypeProxyEndpoint), "public")
@@ -2211,14 +2211,51 @@ func adoptedStatus(t *testing.T, reconciler *AccessApplicationReconciler, kube c
 	return stored.Status.ApplicationID
 }
 
-// A candidate whose ownership scope is known and disjoint from the adoption
-// scope cannot own the adopted remote, so its checkpoint is never decoded and
-// malformed contents cannot block the adoption.
+// A candidate whose checkpoint records an account and scope disjoint from
+// the adoption's cannot own the adopted remote, so its checkpoint is never
+// decoded and malformed contents cannot block the adoption.
 func TestAccessApplicationAdoptionSkipsDisjointScopeCheckpoint(t *testing.T) {
 	reconciler, kube, _, adopter, candidate := proxyEndpointOwnerWorld(t)
-	writeRawCheckpoint(t, kube, reconciler.Scheme, candidate, []byte("not a checkpoint"))
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: proxyEndpointCheckpointName(candidate.UID), Namespace: candidate.Namespace,
+			Annotations: map[string]string{
+				accessProxyCheckpointAccountAnnotation: "0123456789abcdef0123456789abcdef",
+				accessProxyCheckpointZoneAnnotation:    "zone-example",
+			},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{accessApplicationProxyIdentityKey: []byte("not a checkpoint")},
+	}
+	if err := controllerutil.SetControllerReference(candidate, secret, reconciler.Scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Create(context.Background(), secret); err != nil {
+		t.Fatal(err)
+	}
 	if id := adoptedStatus(t, reconciler, kube, adopter); id != "adopted" {
-		t.Fatalf("status.applicationId = %q: a checkpoint in a disjoint zone blocked the adoption", id)
+		t.Fatalf("status.applicationId = %q: a checkpoint recorded in a disjoint zone blocked the adoption", id)
+	}
+}
+
+// A checkpoint written before account and scope were recorded is judged by
+// account alone: its owner may still be writing in the scope it bound in,
+// whatever its current zone, so a matching legacy binding in the same
+// account is ownership.
+func TestAccessApplicationAdoptionLegacyCheckpointIgnoresCurrentZone(t *testing.T) {
+	reconciler, kube, remote, adopter, candidate := proxyEndpointOwnerWorld(t)
+	payload, err := json.Marshal(accessApplicationProxyCheckpoint{
+		ApplicationID: "adopted", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "adopted.example.test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRawCheckpoint(t, kube, reconciler.Scheme, candidate, payload)
+	if id := adoptedStatus(t, reconciler, kube, adopter); id != "" {
+		t.Fatalf("the adopter bound %q although a legacy checkpoint in its account binds it", id)
+	}
+	if updates := accessCallsWithPrefix(remote.Calls(), "Update:adopted"); len(updates) != 0 {
+		t.Fatalf("the bound endpoint was written: %v", updates)
 	}
 }
 
@@ -2257,4 +2294,92 @@ func TestAccessApplicationAdoptionUsesRecordedCheckpointScope(t *testing.T) {
 	if updates := accessCallsWithPrefix(remote.Calls(), "Update:adopted"); len(updates) != 0 {
 		t.Fatalf("the bound endpoint was written: %v", updates)
 	}
+}
+
+// intentRecoveryPeerWorld leaves the younger ProxyEndpoint application with a
+// live dispatched create intent whose POST never created anything, then lets
+// an older peer bind a new endpoint on the same domain, the way a claim
+// transfer would. It returns the younger application and the peer's endpoint.
+func intentRecoveryPeerWorld(t *testing.T) (*AccessApplicationReconciler, client.Client, *fakeAccessApplicationCloudflare, *v1alpha1.AccessApplication, string) {
+	t.Helper()
+	ctx := context.Background()
+	scheme := claimRaceScheme(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	younger := onListener(claimRaceApplication("app-b", "b-uid", start.Add(time.Minute), v1alpha1.AccessApplicationTypeProxyEndpoint), "other")
+	peer := onListener(claimRaceApplication("app-a", "a-uid", start, v1alpha1.AccessApplicationTypeProxyEndpoint), "public")
+	kube := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(append(twoListenerClaimObjects(), younger, peer)...).
+		Build()
+	remote := newFakeAccessApplicationCloudflare()
+	remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+	reconciler := &AccessApplicationReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+		Now:                 func() time.Time { return start },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         freshness.NewLatch(),
+	}
+	// The younger application's POST fails before creating anything; its
+	// dispatched intent stays, as it does when a vetoed create cannot
+	// withdraw it.
+	remote.Fail("Create:"+younger.Spec.Application.Name, cloudflareAPIError(http.StatusInternalServerError))
+	youngerKey := client.ObjectKeyFromObject(younger)
+	_, _ = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: youngerKey})
+	remote.ClearFailure("Create:" + younger.Spec.Application.Name)
+	intent, found := checkpointState(t, kube, younger)
+	if !found || intent.State != proxyEndpointIntentDispatched {
+		t.Fatalf("fixture: younger intent = %+v (found=%v), want dispatched", intent, found)
+	}
+	// The older peer now holds an endpoint on that domain.
+	const peerEndpoint = "peer-endpoint"
+	remote.Put(flarecloudflare.AccessApplication{ID: peerEndpoint, AUD: "aud-peer", Name: "peer", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: intent.Domain})
+	var stored v1alpha1.AccessApplication
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(peer), &stored); err != nil {
+		t.Fatal(err)
+	}
+	stored.Status.ApplicationID = peerEndpoint
+	if err := kube.Status().Update(ctx, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, youngerKey, younger); err != nil {
+		t.Fatal(err)
+	}
+	return reconciler, kube, remote, younger, peerEndpoint
+}
+
+// A dispatched intent whose POST may or may not have landed is recovered by
+// type, domain, and baseline, which does not tell this application's endpoint
+// from one another live application created and binds since. Neither the
+// active recovery nor deletion may bind or delete an endpoint that another
+// writing application owns.
+func TestAccessApplicationIntentRecoveryRespectsLiveOwner(t *testing.T) {
+	t.Run("active", func(t *testing.T) {
+		reconciler, kube, remote, younger, peerEndpoint := intentRecoveryPeerWorld(t)
+		_, _ = reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(younger)})
+		var stored v1alpha1.AccessApplication
+		if err := kube.Get(context.Background(), client.ObjectKeyFromObject(younger), &stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored.Status.ApplicationID == peerEndpoint {
+			t.Fatalf("the younger application recovered the peer's endpoint %q as its own", peerEndpoint)
+		}
+		if checkpoint, found := checkpointState(t, kube, younger); found && checkpoint.ApplicationID == peerEndpoint {
+			t.Fatalf("the younger checkpoint bound the peer's endpoint %q", peerEndpoint)
+		}
+		if writes := append(accessCallsWithPrefix(remote.Calls(), "Update:"+peerEndpoint), accessCallsWithPrefix(remote.Calls(), "Delete:"+peerEndpoint)...); len(writes) != 0 {
+			t.Fatalf("the peer's endpoint was written: %v", writes)
+		}
+	})
+	t.Run("deletion", func(t *testing.T) {
+		reconciler, _, remote, younger, peerEndpoint := intentRecoveryPeerWorld(t)
+		// The remote cleanup a deletion runs once revocation is published,
+		// through the deletion-time client.
+		if err := reconciler.deleteManagedProxyEndpointApplication(context.Background(), remote, flarecloudflare.AccessScope{}, younger); err != nil {
+			t.Fatal(err)
+		}
+		if !remote.Has(peerEndpoint) {
+			t.Fatalf("deleting the younger application deleted the peer's endpoint: %v", remote.Calls())
+		}
+	})
 }
