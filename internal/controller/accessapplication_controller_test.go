@@ -1823,6 +1823,9 @@ type fakeAccessApplicationCloudflare struct {
 	ambiguousCreates   int
 	tagCreateConflicts map[string]int
 	bypassPolicy       flarecloudflare.AccessPolicy
+	// bypassPolicyAbsent hides bypassPolicy from FindBypassPolicy until an
+	// EnsureBypassPolicy creates it.
+	bypassPolicyAbsent bool
 }
 
 func newFakeAccessApplicationCloudflare() *fakeAccessApplicationCloudflare {
@@ -2255,9 +2258,24 @@ func (f *fakeAccessApplicationCloudflare) EnsureBypassPolicy(_ context.Context, 
 	if err := f.record("EnsureBypassPolicy:" + name); err != nil {
 		return flarecloudflare.AccessPolicy{}, err
 	}
+	f.bypassPolicyAbsent = false
 	policy := f.bypassPolicy
 	policy.Name = name
 	return policy, nil
+}
+
+func (f *fakeAccessApplicationCloudflare) FindBypassPolicy(_ context.Context, name string) (flarecloudflare.AccessPolicy, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.record("FindBypassPolicy:" + name); err != nil {
+		return flarecloudflare.AccessPolicy{}, false, err
+	}
+	if f.bypassPolicyAbsent {
+		return flarecloudflare.AccessPolicy{}, false, nil
+	}
+	policy := f.bypassPolicy
+	policy.Name = name
+	return policy, true, nil
 }
 
 var _ AccessApplicationCloudflareClient = (*fakeAccessApplicationCloudflare)(nil)

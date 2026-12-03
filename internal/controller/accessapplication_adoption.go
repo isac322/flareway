@@ -263,7 +263,7 @@ func (r *AccessApplicationReconciler) verifyAdoptionUnowned(ctx context.Context,
 // AccessApplication passes the single-worker semantics they were written for,
 // one lock per Cloudflare account: a remote create, an adoption by ID, the
 // owned-application recovery that precedes a create, and the shared bypass
-// policy ensure. Each runs its fresh read, check, write, and the record of
+// policy create. Each runs its fresh read, check, write, and the record of
 // the bound ID inside one hold, so a peer on the same account never acts on
 // a read taken before that write. Reads and updates of applications already
 // bound, token revocation, and status writes run outside it, so bulk recovery

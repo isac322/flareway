@@ -1002,11 +1002,7 @@ func equalStringSet(left, right []string) bool {
 // operator creates; anything else fails closed, whether it is found on the
 // first list or after a concurrent create conflict.
 func (client *Client) EnsureBypassPolicy(ctx context.Context, name string) (AccessPolicy, error) {
-	policies, err := client.ListAccessPolicies(ctx)
-	if err != nil {
-		return AccessPolicy{}, err
-	}
-	if policy, found, err := findOperatorBypassPolicy(policies, name); found {
+	if policy, found, err := client.FindBypassPolicy(ctx, name); found || err != nil {
 		return policy, err
 	}
 	created, err := client.CreateAccessPolicy(ctx, AccessPolicyInput{Name: name, Decision: "Bypass", Include: []ResolvedAccessRule{{Kind: "everyone"}}})
@@ -1022,6 +1018,22 @@ func (client *Client) EnsureBypassPolicy(ctx context.Context, name string) (Acce
 		return policy, shapeErr
 	}
 	return AccessPolicy{}, fmt.Errorf("%w; access policy %q not found after conflict", err, name)
+}
+
+// FindBypassPolicy lists policies without writing and returns the operator's
+// shared bypass policy name when it exists with exactly the operator's shape.
+// It reports false when no policy has name, and fails closed with an error
+// when a same-name policy has any other shape.
+func (client *Client) FindBypassPolicy(ctx context.Context, name string) (AccessPolicy, bool, error) {
+	policies, err := client.ListAccessPolicies(ctx)
+	if err != nil {
+		return AccessPolicy{}, false, err
+	}
+	policy, found, err := findOperatorBypassPolicy(policies, name)
+	if err != nil {
+		return AccessPolicy{}, false, err
+	}
+	return policy, found, nil
 }
 
 // findOperatorBypassPolicy reports whether policies contain name and, if so,

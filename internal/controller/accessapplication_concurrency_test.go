@@ -344,6 +344,13 @@ type racyBypassPolicyRemote struct {
 	creates  int
 }
 
+func (r *racyBypassPolicyRemote) FindBypassPolicy(_ context.Context, name string) (flarecloudflare.AccessPolicy, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	policy, found := r.policies[name]
+	return policy, found, nil
+}
+
 func (r *racyBypassPolicyRemote) EnsureBypassPolicy(_ context.Context, name string) (flarecloudflare.AccessPolicy, error) {
 	r.mu.Lock()
 	policy, found := r.policies[name]
@@ -401,6 +408,60 @@ func TestAccessApplicationBypassPolicyEnsureHoldsAccountIdentityLock(t *testing.
 	}
 	if ids[0] != ids[1] {
 		t.Fatalf("concurrent ensures returned different bypass policies: %v", ids)
+	}
+}
+
+// An existing bypass policy is found without the account identity lock, so a
+// bypass-carrying pass never waits on a peer's identity write; a missing one
+// is created only holding that lock.
+func TestAccessApplicationBypassPolicyFoundWithoutAccountIdentityLock(t *testing.T) {
+	const name = "flareway/cluster-uid/bypass-everyone"
+	const accountID = "0123456789abcdef0123456789abcdef"
+	remote := &racyBypassPolicyRemote{fakeAccessApplicationCloudflare: newFakeAccessApplicationCloudflare(), policies: map[string]flarecloudflare.AccessPolicy{
+		name: {ID: "existing", Name: name, Decision: "Bypass"},
+	}}
+	reconciler := &AccessApplicationReconciler{}
+	writer := createGuardedAccessClient{AccessApplicationCloudflareClient: remote, reconciler: reconciler, account: &v1alpha1.CloudflareAccount{
+		Spec: v1alpha1.CloudflareAccountSpec{AccountID: accountID},
+	}}
+	held := make(chan struct{})
+	release := make(chan struct{})
+	holder := make(chan error, 1)
+	go func() {
+		holder <- reconciler.identityLocks.hold(context.Background(), accountID, func(context.Context) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	policy, err := ensureBypassPolicy(ctx, writer, name)
+	cancel()
+	if err != nil || policy.ID != "existing" {
+		t.Fatalf("ensure while a peer holds the identity lock = %#v, %v; want the existing policy without waiting", policy, err)
+	}
+
+	const missing = "flareway/cluster-uid/missing-bypass"
+	ensured := make(chan error, 1)
+	go func() {
+		_, err := ensureBypassPolicy(context.Background(), writer, missing)
+		ensured <- err
+	}()
+	select {
+	case err := <-ensured:
+		t.Fatalf("a missing bypass policy was ensured without the identity lock: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-ensured; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-holder; err != nil {
+		t.Fatal(err)
+	}
+	if remote.creates != 1 {
+		t.Fatalf("creates = %d, want exactly one create of the missing policy", remote.creates)
 	}
 }
 

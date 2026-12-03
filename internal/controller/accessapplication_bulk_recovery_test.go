@@ -553,6 +553,11 @@ func (a *bulkAccessAPI) EnsureBypassPolicy(ctx context.Context, name string) (fl
 	return a.fakeAccessApplicationCloudflare.EnsureBypassPolicy(ctx, name)
 }
 
+func (a *bulkAccessAPI) FindBypassPolicy(ctx context.Context, name string) (flarecloudflare.AccessPolicy, bool, error) {
+	defer a.rec.remote(ctx, "FindBypassPolicy")()
+	return a.fakeAccessApplicationCloudflare.FindBypassPolicy(ctx, name)
+}
+
 // ---------------------------------------------------------------------------
 // Measurement
 // ---------------------------------------------------------------------------
@@ -1238,7 +1243,7 @@ func TestAccessApplicationBulkRecoveryMeasurement(t *testing.T) {
 		if call.kind == "UpdateTunnelConfiguration" {
 			result.TunnelConfigPUTs++
 		}
-		if strings.Contains(call.kind, "Access") || call.kind == "EnsureBypassPolicy" || call.kind == "GetIdentityProvider" {
+		if strings.Contains(call.kind, "Access") || call.kind == "EnsureBypassPolicy" || call.kind == "FindBypassPolicy" || call.kind == "GetIdentityProvider" {
 			accessWrapped++
 		}
 	}

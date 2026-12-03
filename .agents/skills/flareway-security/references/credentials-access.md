@@ -126,9 +126,11 @@ Procedure:
    read, check, write, and the record of the bound ID inside one hold: a parent
    create with the owned-application recovery before and after it, a
    ProxyEndpoint create or intent recovery, an adoption by ID of a parent,
-   ProxyEndpoint, or bypass child, a bypass child create, and the shared
-   bypass policy ensure (Cloudflare does not document policy names as unique;
-   its 409 adoption stays as defense). Reads and updates of applications
+   ProxyEndpoint, or bypass child, a bypass child create, and the create of a
+   missing shared bypass policy (Cloudflare does not document policy names as
+   unique; its 409 adoption stays as defense). An existing bypass policy of
+   exactly the operator's shape is found by a read-only list without the
+   lock, and a same-name policy of any other shape fails closed. Reads and updates of applications
    already bound, token revocation, and status writes stay outside it, so bulk
    recovery stays parallel. A hold and the wait for it are each bounded
    (`accessIdentityWriteTimeout`): a stalled Cloudflare response ends with a

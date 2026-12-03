@@ -39,6 +39,7 @@ type AccessApplicationAPI interface {
 	DeleteAccessApplication(context.Context, AccessScope, string) error
 	RevokeAccessApplicationTokens(context.Context, AccessScope, string) error
 	EnsureBypassPolicy(context.Context, string) (AccessPolicy, error)
+	FindBypassPolicy(context.Context, string) (AccessPolicy, bool, error)
 }
 
 // AccessApplicationType is a Cloudflare Access application discriminator.

@@ -143,3 +143,37 @@ func TestEnsureBypassPolicyConflictFailsClosedOnUnexpectedShape(t *testing.T) {
 		}
 	})
 }
+
+func TestEnsureBypassPolicyFindBypassPolicyIsReadOnly(t *testing.T) {
+	t.Run("exact shape", func(t *testing.T) {
+		client, creates := bypassPolicyServer(t, 0, operatorBypassPolicyJSON("existing"))
+		policy, found, err := client.FindBypassPolicy(context.Background(), operatorBypassPolicyName)
+		if err != nil || !found || policy.ID != "existing" || policy.Decision != "Bypass" {
+			t.Fatalf("FindBypassPolicy() = %#v, %v, %v; want the listed operator policy", policy, found, err)
+		}
+		if got := creates.Load(); got != 0 {
+			t.Fatalf("creates = %d, want 0", got)
+		}
+	})
+	t.Run("absent", func(t *testing.T) {
+		client, creates := bypassPolicyServer(t, 0, `{"id":"other","name":"unrelated","decision":"bypass","include":[{"everyone":{}}]}`)
+		policy, found, err := client.FindBypassPolicy(context.Background(), operatorBypassPolicyName)
+		if err != nil || found {
+			t.Fatalf("FindBypassPolicy() = %#v, %v, %v; want not found", policy, found, err)
+		}
+		if got := creates.Load(); got != 0 {
+			t.Fatalf("creates = %d, want 0", got)
+		}
+	})
+	for label, listed := range unexpectedBypassPolicies {
+		t.Run(label, func(t *testing.T) {
+			client, creates := bypassPolicyServer(t, 0, listed)
+			if policy, found, err := client.FindBypassPolicy(context.Background(), operatorBypassPolicyName); err == nil || found {
+				t.Fatalf("FindBypassPolicy() = %#v, %v, %v; want error", policy, found, err)
+			}
+			if got := creates.Load(); got != 0 {
+				t.Fatalf("creates = %d, want 0", got)
+			}
+		})
+	}
+}

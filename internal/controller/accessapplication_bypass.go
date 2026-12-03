@@ -41,12 +41,19 @@ import (
 	gatewaystatus "github.com/isac322/flareway/internal/gatewayapi/status"
 )
 
-// ensureBypassPolicy ensures the cluster's shared bypass policy name holding
-// the identity lock of the account remote writes to. Cloudflare does not
-// document Access policy names as unique, so two overlapping list-then-create
-// ensures could each create the policy; the 409 adoption in
-// EnsureBypassPolicy stays as defense.
+// ensureBypassPolicy ensures the cluster's shared bypass policy name. An
+// existing policy of exactly the operator's shape is found by a read-only
+// list outside any lock, so bulk recovery of applications with bypass
+// carve-outs never serializes on it; a same-name policy of another shape
+// fails closed. Only a missing policy is created, holding the identity lock
+// of the account remote writes to: EnsureBypassPolicy re-lists inside the
+// hold, and Cloudflare does not document Access policy names as unique, so
+// two overlapping list-then-create ensures could otherwise each create it.
+// The 409 adoption in EnsureBypassPolicy stays as defense.
 func ensureBypassPolicy(ctx context.Context, remote AccessApplicationCloudflareClient, name string) (flarecloudflare.AccessPolicy, error) {
+	if policy, found, err := remote.FindBypassPolicy(ctx, name); found || err != nil {
+		return policy, err
+	}
 	var policy flarecloudflare.AccessPolicy
 	err := holdAccountIdentity(ctx, remote, func(ctx context.Context) error {
 		var err error
