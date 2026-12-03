@@ -90,6 +90,7 @@ var _ = ginkgo.Describe("AccessApplication CloudflareAccount recovery", ginkgo.O
 		gomega.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 		gomega.Expect(application.Annotations[accessApplicationRevocationAnnotation]).NotTo(gomega.BeEmpty(), "latch released although token revocation failed")
 		gomega.Expect(apierrors.IsNotFound(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret))).To(gomega.BeTrue())
+		gomega.Expect(findCondition(application.Status.Conditions, accessApplicationConditionCleanupBlocked).Reason).To(gomega.Equal("RemoteError"), "status still blames the recovered CloudflareAccount")
 		testAccessCloudflare.ClearFailure(revoke)
 
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -393,6 +394,21 @@ func TestAccessApplicationAccountWaitBoundaries(t *testing.T) {
 		}
 		if calls := w.remote.Calls(); len(calls) != 0 {
 			t.Fatalf("Cloudflare calls while the CloudflareAccount is unready = %v, want none", calls)
+		}
+
+		// The wait came from remote cleanup, not token revocation: after
+		// recovery the controller skips revocation and lists remote
+		// applications to delete them.
+		w.setAccountReady(t)
+		if _, err := w.reconciler.reconcileDelete(ctx, stored); err != nil {
+			t.Fatalf("reconcileDelete after the CloudflareAccount recovered: %v", err)
+		}
+		calls := w.remote.Calls()
+		if revokes := accessCallsWithPrefix(calls, "Revoke:"); len(revokes) != 0 {
+			t.Fatalf("Revoke calls after recovery = %v, want none for already revoked tokens", revokes)
+		}
+		if len(accessCallsWithPrefix(calls, "List")) == 0 {
+			t.Fatalf("calls after recovery = %v, want the remote cleanup listing", calls)
 		}
 	})
 

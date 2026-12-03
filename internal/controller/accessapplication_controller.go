@@ -241,7 +241,14 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 			}
 			if err := r.revokeApplicationTokensWithClient(ctx, remote, resolved.scope, application); err != nil {
-				return ctrl.Result{}, err
+				// Report the failure instead of a stale wait reason such as
+				// AccountNotReady; the latch stays until revocation succeeds.
+				status := r.desiredStatus(application, resolved.compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
+				preserveLatchedDataPlaneStatus(&status, application)
+				now := r.now()
+				setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "RevocationPending", "Access token revocation failed; the revocation latch stays in place", now)
+				setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), now)
+				return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
 			}
 			if err := r.clearRevocationLatch(ctx, application); err != nil {
 				return ctrl.Result{}, err
