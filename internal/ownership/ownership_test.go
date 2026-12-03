@@ -117,7 +117,7 @@ func TestGetOrCreateKeyRepairConflictRetriesWhenStillInvalid(t *testing.T) {
 // not observed the latest write.
 func staleCacheClient(api client.WithWatch, cached *corev1.Secret) client.Client {
 	return interceptor.NewClient(api, interceptor.Funcs{
-		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
 			if cached == nil {
 				return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, key.Name)
 			}
