@@ -86,11 +86,15 @@ var _ = ginkgo.Describe("AccessApplication CloudflareAccount recovery", ginkgo.O
 			return testAccessCloudflare.Calls()
 		}).WithTimeout(10 * time.Second).WithPolling(20 * time.Millisecond).Should(gomega.ContainElement(revoke))
 		time.Sleep(time.Second)
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
+			cleanup := findCondition(application.Status.Conditions, accessApplicationConditionCleanupBlocked)
+			g.Expect(cleanup).NotTo(gomega.BeNil())
+			g.Expect(cleanup.Reason).To(gomega.Equal("RemoteError"), "status still blames the recovered CloudflareAccount")
+		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
 		var secret corev1.Secret
-		gomega.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 		gomega.Expect(application.Annotations[accessApplicationRevocationAnnotation]).NotTo(gomega.BeEmpty(), "latch released although token revocation failed")
 		gomega.Expect(apierrors.IsNotFound(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret))).To(gomega.BeTrue())
-		gomega.Expect(findCondition(application.Status.Conditions, accessApplicationConditionCleanupBlocked).Reason).To(gomega.Equal("RemoteError"), "status still blames the recovered CloudflareAccount")
 		testAccessCloudflare.ClearFailure(revoke)
 
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -117,9 +121,12 @@ func setAccessFixtureAccountReady(name string, ready bool) {
 			status, reason = metav1.ConditionFalse, "CredentialsInvalid"
 		}
 		for i := range account.Status.Conditions {
-			account.Status.Conditions[i].Status = status
-			account.Status.Conditions[i].Reason = reason
-			account.Status.Conditions[i].LastTransitionTime = metav1.Now()
+			switch account.Status.Conditions[i].Type {
+			case v1alpha1.CloudflareAccountConditionAccepted, v1alpha1.CloudflareAccountConditionCredentialsValid:
+				account.Status.Conditions[i].Status = status
+				account.Status.Conditions[i].Reason = reason
+				account.Status.Conditions[i].LastTransitionTime = metav1.Now()
+			}
 		}
 		g.Expect(testClient.Status().Update(testContext, &account)).To(gomega.Succeed())
 	}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
@@ -421,6 +428,25 @@ func TestAccessApplicationAccountWaitBoundaries(t *testing.T) {
 		}
 		if cleanup := meta.FindStatusCondition(w.stored(t).Status.Conditions, accessApplicationConditionCleanupBlocked); cleanup == nil || cleanup.Reason != "RemoteError" {
 			t.Fatalf("CleanupBlocked = %+v, want RemoteError", cleanup)
+		}
+	})
+
+	t.Run("a Cloudflare failure after the account recovers replaces the AccountNotReady wait", func(t *testing.T) {
+		w := newAccountWaitWorld(t, false, nil)
+		result, err := w.reconciler.reconcileInvalidation(ctx, w.application, invalid)
+		stored := w.assertWaitingForAccount(t, result, err)
+
+		w.setAccountReady(t)
+		w.remote.Fail("Revoke:remote-id", errors.New("cloudflare unavailable"))
+		if _, err := w.reconciler.reconcileInvalidation(ctx, stored, invalid); err == nil {
+			t.Fatal("reconcileInvalidation swallowed a Cloudflare revocation failure")
+		}
+		stored = w.stored(t)
+		if cleanup := meta.FindStatusCondition(stored.Status.Conditions, accessApplicationConditionCleanupBlocked); cleanup == nil || cleanup.Status != metav1.ConditionTrue || cleanup.Reason != "RemoteError" {
+			t.Fatalf("CleanupBlocked = %+v, want True/RemoteError instead of a stale AccountNotReady", cleanup)
+		}
+		if latch, ok := gatewayapi.ParseAccessRevocationLatch(stored.Annotations[accessApplicationRevocationAnnotation]); !ok || latch.TokensRevoked {
+			t.Fatalf("revocation latch = %q, want it retained with tokens not revoked", stored.Annotations[accessApplicationRevocationAnnotation])
 		}
 	})
 }

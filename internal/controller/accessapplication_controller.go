@@ -489,7 +489,9 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		if account, waiting := cloudflareAccountNotReady(err); waiting {
 			return r.waitForCloudflareAccount(ctx, application, status, account)
 		}
-		return ctrl.Result{}, err
+		// Replace a stale wait reason such as AccountNotReady with the failure.
+		setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), r.now())
+		return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
 	}
 	if application.Generation != evaluatedGeneration || application.UID != evaluatedUID {
 		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
