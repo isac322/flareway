@@ -321,9 +321,15 @@ func cloudflareService(path string) string {
 		return "organization"
 	case strings.Contains(path, "/gateway/"):
 		return "gateway"
-	case strings.Contains(path, "/zones") || strings.Contains(path, "/user/tokens/verify"):
+	case strings.Contains(path, "/zones") || strings.Contains(path, "/user/tokens/verify") || isAccountTokenVerifyPath(path):
 		return "account"
 	default:
 		return "unknown"
 	}
+}
+
+func isAccountTokenVerifyPath(path string) bool {
+	path, ok := strings.CutPrefix(strings.TrimPrefix(path, "/client/v4"), "/accounts/")
+	accountID, endpoint, _ := strings.Cut(path, "/")
+	return ok && accountID != "" && endpoint == "tokens/verify"
 }

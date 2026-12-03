@@ -31,6 +31,7 @@ import (
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/dns"
+	"github.com/cloudflare/cloudflare-go/v7/option"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -38,6 +39,125 @@ import (
 
 	"github.com/isac322/flareway/test/cfstub"
 )
+
+func TestVerifyTokenSupportsUserAndAccountOwnedCredentials(t *testing.T) {
+	const accountID = "0123456789abcdef0123456789abcdef"
+	for _, test := range []struct {
+		name         string
+		token        string
+		accountOwned bool
+		requests     int
+	}{
+		{name: "user", token: "cfut_test-user", requests: 1},
+		{name: "account-owned", token: "cfat_test-account", accountOwned: true, requests: 1},
+		{name: "legacy-user", token: "test-user", requests: 1},
+		{name: "legacy-account-owned", token: "test-account", accountOwned: true, requests: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := cfstub.New(t)
+			if test.accountOwned {
+				server.State.SetAccountTokenVerification(accountID, cfstub.TokenVerification{ID: "account-token-id", Status: "active"})
+			}
+			client := New(test.token, accountID, logr.Discard(), WithBaseURL(server.URL))
+			result, err := client.VerifyToken(context.Background())
+			if err != nil || !result.Active() {
+				t.Fatalf("verification active = %v, error = %v; want active with no error", result.Active(), err)
+			}
+			if calls := server.Journal(); len(calls) != test.requests {
+				t.Fatalf("made %d verification requests, want %d", len(calls), test.requests)
+			}
+		})
+	}
+}
+
+func TestVerifyTokenRejectsUnverifiedCredentials(t *testing.T) {
+	const accountID = "0123456789abcdef0123456789abcdef"
+	const accountPath = `^/accounts/[^/]+/tokens/verify$`
+	const userPath = `^/user/tokens/verify$`
+	for _, test := range []struct {
+		name         string
+		token        string
+		accountOwner string
+		status       string
+		faultPath    string
+		fault        cfstub.Fault
+		wantStatus   string
+		wantHTTP     int
+		requests     int
+	}{
+		{
+			name: "disabled legacy user", token: "test-user", status: "disabled", wantStatus: "disabled", requests: 1,
+		},
+		{
+			name: "expired account-owned", token: "cfat_test-account", accountOwner: accountID,
+			status: "expired", wantStatus: "expired", requests: 1,
+		},
+		{
+			name: "wrong account", token: "cfat_test-account", accountOwner: "abcdef0123456789abcdef0123456789",
+			status: "active", wantHTTP: http.StatusForbidden, requests: 1,
+		},
+		{
+			name: "transient user error", token: "test-user", status: "active",
+			faultPath: userPath, fault: cfstub.Fault{Status: http.StatusServiceUnavailable},
+			wantHTTP: http.StatusServiceUnavailable, requests: 1,
+		},
+		{
+			name: "transient fallback error", token: "test-account", accountOwner: accountID, status: "active",
+			faultPath: accountPath, fault: cfstub.Fault{Status: http.StatusServiceUnavailable},
+			wantHTTP: http.StatusServiceUnavailable, requests: 2,
+		},
+		{
+			name: "rate limited user", token: "test-user", status: "active",
+			faultPath: userPath, fault: cfstub.Fault{Status: http.StatusTooManyRequests},
+			wantHTTP: http.StatusTooManyRequests, requests: 1,
+		},
+		{
+			name: "unsuccessful active response", token: "test-user", status: "active",
+			faultPath: userPath, fault: cfstub.Fault{Status: http.StatusOK, Body: `{"success":false,"result":{"status":"active"}}`},
+			wantStatus: "unknown", requests: 1,
+		},
+		{
+			name: "unexpected status redacted", token: "cfat_fixture-secret", accountOwner: accountID,
+			status: "cfat_fixture-secret", wantStatus: "unknown", requests: 1,
+		},
+		{
+			name: "error body redacted", token: "cfat_fixture-secret", accountOwner: accountID, status: "active",
+			faultPath: accountPath, fault: cfstub.Fault{Status: http.StatusServiceUnavailable, Body: `{"success":false,"errors":[{"message":"cfat_fixture-secret"}]}`},
+			wantHTTP: http.StatusServiceUnavailable, requests: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := cfstub.New(t)
+			result := cfstub.TokenVerification{ID: "test-token-id", Status: test.status}
+			if test.accountOwner == "" {
+				server.State.SetTokenVerification(result)
+			} else {
+				server.State.SetAccountTokenVerification(test.accountOwner, result)
+			}
+			if test.faultPath != "" {
+				server.Fault(http.MethodGet, test.faultPath, test.fault)
+			}
+			var logs strings.Builder
+			logger := funcr.New(func(_, args string) { logs.WriteString(args) }, funcr.Options{Verbosity: 1})
+			client := New(test.token, accountID, logger, WithBaseURL(server.URL), WithRequestOptions(option.WithMaxRetries(0)))
+			verification, err := client.VerifyToken(context.Background())
+			if strings.Contains(fmt.Sprint(err), test.token) || strings.Contains(verification.Status, test.token) ||
+				strings.Contains(logs.String(), test.token) {
+				t.Fatal("verification exposed the bearer token")
+			}
+			if verification.Active() || verification.Status != test.wantStatus {
+				t.Fatalf("verification active = %v, status = %q, want inactive with status %q", verification.Active(), verification.Status, test.wantStatus)
+			}
+			code, ok := StatusCode(err)
+			if (err != nil) != (test.wantHTTP != 0) || code != test.wantHTTP || ok != (test.wantHTTP != 0) {
+				t.Fatalf("verification HTTP status = %d (%t), error = %v, want HTTP status %d", code, ok, err, test.wantHTTP)
+			}
+			if calls := server.Journal(); len(calls) != test.requests {
+				t.Fatalf("made %d verification requests, want %d", len(calls), test.requests)
+			}
+		})
+	}
+}
 
 func TestSDKWrappersUseTypedCloudflarePayloads(t *testing.T) {
 	server := cfstub.New(t)

@@ -118,6 +118,7 @@ func WithListLimiter(limiter *rate.Limiter) ClientOption {
 type Client struct {
 	sdk         *cloudflaresdk.Client
 	accountID   string
+	tokenKind   tokenKind
 	limiter     *rate.Limiter
 	locks       *tunnelLockSet
 	listLimiter *rate.Limiter
@@ -172,8 +173,8 @@ func (factory *DefaultFactory) Client(token, accountID string) API {
 	return New(token, accountID, factory.logger, opts...)
 }
 
-// New constructs an account-scoped Cloudflare client. Tokens are passed only to
-// cloudflare-go and are never stored in logs or returned by this package.
+// New constructs an account-scoped Cloudflare client. Outside the SDK, only the
+// token's kind is retained.
 func New(token, accountID string, logger logr.Logger, opts ...ClientOption) *Client {
 	options := clientOptions{
 		limiter:     rate.NewLimiter(rate.Limit(DefaultRequestsPerSecond), DefaultRequestBurst),
@@ -194,6 +195,7 @@ func New(token, accountID string, logger logr.Logger, opts ...ClientOption) *Cli
 	return &Client{
 		sdk:         cloudflaresdk.NewClient(requestOptions...),
 		accountID:   accountID,
+		tokenKind:   tokenKindFor(token),
 		limiter:     options.limiter,
 		listLimiter: options.listLimiter,
 		locks:       options.locks,

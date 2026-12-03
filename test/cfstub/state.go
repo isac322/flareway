@@ -154,6 +154,7 @@ type State struct {
 
 	values                 map[string]any
 	token                  TokenVerification
+	tokenAccountID         string
 	zones                  map[string]Zone
 	organizations          map[string]Organization
 	tunnels                map[string]map[string]Tunnel
@@ -200,6 +201,7 @@ func (s *State) Reset() {
 func (s *State) reset() {
 	s.values = make(map[string]any)
 	s.token = TokenVerification{ID: "stub-token", Status: "active"}
+	s.tokenAccountID = ""
 	s.zones = make(map[string]Zone)
 	s.organizations = make(map[string]Organization)
 	s.tunnels = make(map[string]map[string]Tunnel)
@@ -252,6 +254,15 @@ func (s *State) SetTokenVerification(result TokenVerification) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.token = result
+	s.tokenAccountID = ""
+}
+
+// SetAccountTokenVerification configures the token as owned by accountID.
+func (s *State) SetAccountTokenVerification(accountID string, result TokenVerification) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.token = result
+	s.tokenAccountID = accountID
 }
 
 // AddZone seeds or replaces a zone.

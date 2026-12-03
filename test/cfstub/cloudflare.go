@@ -44,6 +44,7 @@ type resultInfo struct {
 
 func (s *Server) registerCloudflareRoutes() {
 	s.Handle(http.MethodGet, `^/user/tokens/verify$`, s.verifyToken)
+	s.Handle(http.MethodGet, `^/accounts/[^/]+/tokens/verify$`, s.verifyToken)
 	s.Handle(http.MethodGet, `^/zones$`, s.listZones)
 	s.Handle(http.MethodGet, `^/accounts/[^/]+/access/organizations$`, s.getOrganization)
 
@@ -68,10 +69,19 @@ func (s *Server) registerCloudflareRoutes() {
 	s.Handle(http.MethodPost, `^/zones/[^/]+/dns_records$`, s.createDNSRecord)
 }
 
-func (s *Server) verifyToken(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) verifyToken(w http.ResponseWriter, r *http.Request) {
+	accountID := ""
+	if strings.HasPrefix(r.URL.Path, "/accounts/") {
+		accountID = pathPart(r.URL.Path, 1)
+	}
 	s.State.mu.RLock()
 	result := s.State.token
+	owner := s.State.tokenAccountID
 	s.State.mu.RUnlock()
+	if accountID != owner {
+		WriteError(w, http.StatusForbidden, 10000, "Authentication error")
+		return
+	}
 	writeResult(w, http.StatusOK, result)
 }
 

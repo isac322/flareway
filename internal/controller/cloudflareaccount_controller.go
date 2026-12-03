@@ -143,7 +143,7 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 		AuthDomain:  authDomain,
 		TeamName:    teamName,
 		Zones:       verifiedZones,
-		// user/tokens/verify intentionally does not expose assigned permissions.
+		// Neither token verification endpoint returns assigned permissions.
 		TokenPermissions: nil,
 	}
 	account.Status.Conditions = statusutil.MergeConditions(account.Status.Conditions, now,
