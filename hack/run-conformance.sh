@@ -164,6 +164,9 @@ stop_background() {
   done
 }
 
+LAUNCHING=0
+PENDING_SIGNAL=""
+
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
@@ -190,6 +193,10 @@ cleanup() {
 }
 on_signal() {
   local sig="$1"
+  if (( LAUNCHING == 1 )); then
+    PENDING_SIGNAL="${sig}"
+    return 0
+  fi
   trap - EXIT INT TERM
   stop_background
   if [[ -n "${PROVIDER_PID}" ]] && kill -0 "${PROVIDER_PID}" 2>/dev/null; then
@@ -251,8 +258,7 @@ install_tool "${KUSTOMIZE_BIN}" sigs.k8s.io/kustomize/kustomize/v5 "${KUSTOMIZE_
 # in one process-group-isolated background worker so they reuse Go compile
 # cache without fighting over CPU/disk while Kind creates the cluster in
 # parallel, and so cancellation can terminate the whole worker group cleanly.
-# Image tags include the compiled binary hash so local VERSION=dev runs always
-# roll out fresh code.
+LAUNCHING=1
 set -m
 (
   CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
@@ -300,7 +306,12 @@ EOF
 pid_builds=$!
 set +m
 BG_PIDS+=("${pid_builds}")
+LAUNCHING=0
+if [[ -n "${PENDING_SIGNAL}" ]]; then
+  on_signal "${PENDING_SIGNAL}"
+fi
 
+LAUNCHING=1
 set -m
 (
   if ! "${KIND_BIN}" get clusters | grep -Fxq "${KIND_CLUSTER_NAME}"; then
@@ -327,6 +338,10 @@ set -m
 pid_kind=$!
 set +m
 BG_PIDS+=("${pid_kind}")
+LAUNCHING=0
+if [[ -n "${PENDING_SIGNAL}" ]]; then
+  on_signal "${PENDING_SIGNAL}"
+fi
 
 kind_rc=0
 wait "${pid_kind}" || kind_rc=$?

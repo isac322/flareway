@@ -89,6 +89,9 @@ stop_shards() {
   done
 }
 
+LAUNCHING=0
+PENDING_SIGNAL=""
+
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
@@ -98,6 +101,10 @@ cleanup() {
 }
 on_signal() {
   local sig="$1"
+  if (( LAUNCHING == 1 )); then
+    PENDING_SIGNAL="${sig}"
+    return 0
+  fi
   trap - EXIT INT TERM
   stop_shards
   rm -rf "${TMP_DIR}"
@@ -117,11 +124,16 @@ go test -c -o "${BINARY}" ./internal/controller
 TIMEOUT="${CONTROLLER_TEST_TIMEOUT:-20m}"
 if [[ "${USE_EXISTING_CLUSTER:-}" =~ ^[Tt][Rr][Uu][Ee]$ ]]; then
   echo "USE_EXISTING_CLUSTER=${USE_EXISTING_CLUSTER}: running controller suite serially against existing cluster."
+  LAUNCHING=1
   (
     cd "${ROOT_DIR}/internal/controller" &&
     exec "${BINARY}" -test.timeout="${TIMEOUT}"
   ) &
   SHARD_PIDS+=("$!")
+  LAUNCHING=0
+  if [[ -n "${PENDING_SIGNAL}" ]]; then
+    on_signal "${PENDING_SIGNAL}"
+  fi
   rc=0
   wait "${SHARD_PIDS[0]}" || rc=$?
   SHARD_PIDS=()
@@ -141,14 +153,23 @@ run_shard() {
   shift 2
   local log="${TMP_DIR}/shard-${idx}.log"
   local rc=0
-  local t0 t1 child_pid=""
+  local t0 t1 child_pid="" launching=1 pending_sig=""
   t0=$(date +%s)
-  trap 'if [[ -n "${child_pid}" ]] && kill -0 "${child_pid}" 2>/dev/null; then kill -TERM "${child_pid}" 2>/dev/null || true; wait "${child_pid}" 2>/dev/null || true; fi; trap - TERM INT; exit 143' TERM INT
+  trap 'if (( launching == 1 )); then pending_sig=TERM; else if [[ -n "${child_pid}" ]] && kill -0 "${child_pid}" 2>/dev/null; then kill -TERM "${child_pid}" 2>/dev/null || true; wait "${child_pid}" 2>/dev/null || true; fi; trap - TERM INT; exit 143; fi' TERM INT
   (
     cd "${ROOT_DIR}/internal/controller" &&
     exec env GOMAXPROCS="${SHARD_GOMAXPROCS}" "${BINARY}" -test.timeout="${TIMEOUT}" "$@"
   ) > "${log}" 2>&1 &
   child_pid=$!
+  launching=0
+  if [[ -n "${pending_sig}" ]]; then
+    if [[ -n "${child_pid}" ]] && kill -0 "${child_pid}" 2>/dev/null; then
+      kill -TERM "${child_pid}" 2>/dev/null || true
+      wait "${child_pid}" 2>/dev/null || true
+    fi
+    trap - TERM INT
+    exit 143
+  fi
   wait "${child_pid}" || rc=$?
   trap - TERM INT
   t1=$(date +%s)
@@ -156,6 +177,7 @@ run_shard() {
   echo "[controller-shard-${idx} (${label})] exit=${rc} elapsed=$((t1 - t0))s"
 }
 
+LAUNCHING=1
 run_shard 1 "ginkgo-access" -test.run '^TestControllers$' -ginkgo.focus-file="${SHARD1_RE}" &
 SHARD_PIDS+=("$!")
 run_shard 2 "ginkgo-tunnel-network" -test.run '^TestControllers$' -ginkgo.focus-file="${SHARD2_RE}" &
@@ -166,6 +188,10 @@ run_shard 4 "ginkgo-rest" -test.run '^TestControllers$' -ginkgo.skip-file="${GIN
 SHARD_PIDS+=("$!")
 run_shard 5 "non-ginkgo" -test.skip '^TestControllers$' &
 SHARD_PIDS+=("$!")
+LAUNCHING=0
+if [[ -n "${PENDING_SIGNAL}" ]]; then
+  on_signal "${PENDING_SIGNAL}"
+fi
 
 for i in "${!SHARD_PIDS[@]}"; do
   wait "${SHARD_PIDS[$i]}" || true
