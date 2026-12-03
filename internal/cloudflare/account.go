@@ -18,6 +18,8 @@ package cloudflare
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -147,6 +149,16 @@ type tokenVerificationError struct{ cause error }
 func (err tokenVerificationError) Error() string {
 	if code, ok := StatusCode(err.cause); ok {
 		return fmt.Sprintf("verify Cloudflare API token: HTTP %d", code)
+	}
+	var (
+		tlsErr      *tls.CertificateVerificationError
+		authority   x509.UnknownAuthorityError
+		hostname    x509.HostnameError
+		certificate x509.CertificateInvalidError
+	)
+	if errors.As(err.cause, &tlsErr) || errors.As(err.cause, &authority) ||
+		errors.As(err.cause, &hostname) || errors.As(err.cause, &certificate) {
+		return "verify Cloudflare API token: TLS certificate verification failed"
 	}
 	var networkErr *net.OpError
 	if errors.As(err.cause, &networkErr) {

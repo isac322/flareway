@@ -18,6 +18,8 @@ package cloudflare
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -184,6 +186,32 @@ func TestVerifyTokenPreservesTransportErrorDetail(t *testing.T) {
 	}
 	if !errors.Is(err, cause) || !strings.Contains(message, cause.Error()) {
 		t.Fatalf("verification error = %q, want the transport failure detail", message)
+	}
+}
+
+func TestVerifyTokenReportsTLSCertificateFailure(t *testing.T) {
+	const token = "cfat_fixture-secret"
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12},
+	}
+	client := New(token, "0123456789abcdef0123456789abcdef", logr.Discard(),
+		WithBaseURL(server.URL),
+		WithRequestOptions(option.WithHTTPClient(&http.Client{Transport: transport}), option.WithMaxRetries(0)),
+	)
+	_, err := client.VerifyToken(context.Background())
+	var tlsErr *tls.CertificateVerificationError
+	var authorityErr x509.UnknownAuthorityError
+	if !errors.As(err, &tlsErr) || !errors.As(err, &authorityErr) {
+		t.Fatal("verification error did not preserve the certificate verification cause")
+	}
+	message := err.Error()
+	if strings.Contains(message, token) {
+		t.Fatal("TLS verification error exposed the bearer token")
+	}
+	if want := "verify Cloudflare API token: TLS certificate verification failed"; message != want {
+		t.Fatalf("verification error = %q, want %q", message, want)
 	}
 }
 
