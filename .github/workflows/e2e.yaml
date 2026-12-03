@@ -50,14 +50,24 @@ jobs:
           persist-credentials: false
       - name: Set up Go and restore the shared build cache
         uses: ./.github/actions/go-cache
+      - name: Compute WARP cache key
+        id: warp-cache
+        if: contains(env.E2E_LABELS, 'warp')
+        run: |
+          codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-linux}")"
+          {
+            printf 'codename=%s\n' "${codename}"
+            printf 'epoch=%s\n' "$(date -u +%Y-W%V)"
+          } >> "${GITHUB_OUTPUT}"
       - name: Restore WARP apt cache
         if: contains(env.E2E_LABELS, 'warp')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/warp-apt-cache
-          key: warp-apt-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('hack/e2e-warp-runner.sh') }}
+          key: warp-apt-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.warp-cache.outputs.codename }}-${{ hashFiles('hack/e2e-warp-runner.sh') }}-${{ steps.warp-cache.outputs.epoch }}
           restore-keys: |
-            warp-apt-v1-${{ runner.os }}-${{ runner.arch }}-
+            warp-apt-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.warp-cache.outputs.codename }}-${{ hashFiles('hack/e2e-warp-runner.sh') }}-
+            warp-apt-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.warp-cache.outputs.codename }}-
       - name: Install test tools
         run: make kind kustomize
       - name: Set up Docker Buildx
@@ -77,9 +87,20 @@ jobs:
         run: |
           kubeconfig="${RUNNER_TEMP}/flareway-e2e.kubeconfig"
           pid_warp=""
-          trap 'if [[ -n "${pid_warp}" ]]; then wait "${pid_warp}" || true; fi' EXIT
+          cleanup_warp_install() {
+            if [[ -n "${pid_warp}" ]] && kill -0 "${pid_warp}" 2>/dev/null; then
+              kill -TERM "${pid_warp}" 2>/dev/null || true
+              local deadline=$((SECONDS + 5))
+              while (( SECONDS < deadline )) && kill -0 "${pid_warp}" 2>/dev/null; do
+                sleep 0.2
+              done
+              kill -KILL "${pid_warp}" 2>/dev/null || true
+              wait "${pid_warp}" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_warp_install EXIT
           if [[ "${E2E_LABELS}" == *warp* ]]; then
-            bash hack/e2e-warp-runner.sh install &
+            timeout 180 bash hack/e2e-warp-runner.sh install &
             pid_warp=$!
           fi
 

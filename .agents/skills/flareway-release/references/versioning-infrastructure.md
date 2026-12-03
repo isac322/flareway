@@ -38,10 +38,12 @@ contracts; do not pin those values elsewhere.
   docker-buildx`; the release workflow always uses discovery.
 - The `build-image` matrix job builds each discovered platform in parallel with
   `--provenance=mode=max`, `--sbom=true`, and BuildKit GHA caches, pushing each
-  single-platform manifest by digest (`push-by-digest=true`). `publish` then
-  assembles `ghcr.io/<owner>/flareway:<tag>` with `docker buildx imagetools
-  create` and reads the image-index digest from `dist/build-metadata.json`. It
-  then re-inspects the pushed reference and fails if the published platform set
+  platform's single-platform OCI index by digest (`push-by-digest=true`)
+  containing the platform image and its SBOM and provenance attestations.
+  `publish` then flattens those per-platform indexes into
+  `ghcr.io/<owner>/flareway:<tag>` with `docker buildx imagetools create` and
+  reads the image-index digest from `dist/build-metadata.json`. It then
+  re-inspects the pushed reference and fails if the published platform set
   differs from the discovered set, and fails if the per-platform SBOM count does
   not match.
 - Cosign signs the digest reference recursively (keyless, GitHub OIDC) and the

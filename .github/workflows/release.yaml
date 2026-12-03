@@ -281,7 +281,7 @@ jobs:
             docs/conformance/v1.7.0/flareway/
             artifacts/conformance/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 304
 
   build-image:
     name: Build platform image (${{ matrix.platform }})
@@ -336,7 +336,7 @@ jobs:
           cache-from: |
             type=gha,scope=ci-container
             type=gha,scope=release-${{ steps.meta.outputs.platform_id }}
-          cache-to: type=gha,mode=max,scope=release-${{ steps.meta.outputs.platform_id }}
+          cache-to: type=gha,mode=max,scope=release-${{ steps.meta.outputs.platform_id }},ignore-error=true
       - name: Record platform digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -354,7 +354,7 @@ jobs:
           name: release-image-digest-${{ steps.meta.outputs.platform_id }}
           path: dist/digest-${{ steps.meta.outputs.platform_id }}.txt
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
 
   publish:
     name: Publish signed image and Helm chart
