@@ -219,6 +219,13 @@ func (r *AccessApplicationReconciler) reconcileBypassApplications(
 				return record(ctx, recovered, v1alpha1.AccessBypassApplicationOriginRecovered)
 			})
 		}
+		// Adopting a declared child by ID binds an identity another
+		// application could adopt too: its fresh read, expectation and owner
+		// checks, update, and record share one hold. A child already adopted
+		// and recorded only verifies its ownership.
+		adoptionBound := declaredFound && declared.ExternalRef != nil &&
+			previous.ApplicationID == declared.ExternalRef.ApplicationID &&
+			previous.Origin == v1alpha1.AccessBypassApplicationOriginAdopted && previous.Name != ""
 		reconcileChild := func(ctx context.Context) error {
 			var child flarecloudflare.AccessApplication
 			origin := v1alpha1.AccessBypassApplicationOriginRecovered
@@ -233,9 +240,7 @@ func (r *AccessApplicationReconciler) reconcileBypassApplications(
 					return fmt.Errorf("get adopted bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err)
 				}
 				managedRecovery := false
-				if previous.ApplicationID == declared.ExternalRef.ApplicationID &&
-					previous.Origin == v1alpha1.AccessBypassApplicationOriginAdopted &&
-					previous.Name != "" {
+				if adoptionBound {
 					previousMarkers := accessBypassMarkersForOwners(signingKey, ownerTags, previous.Name)
 					if !ownedBypassApplication(child, ownerTags, previousMarkers, previous.Name) {
 						return fmt.Errorf("ownership conflict: adopted bypass Access application %q is not owned by this resource", previous.ApplicationID)
@@ -246,6 +251,11 @@ func (r *AccessApplicationReconciler) reconcileBypassApplications(
 				}
 				if !managedRecovery {
 					if err := verifyAccessApplicationExpectation(child, declared.Adoption.Expect); err != nil {
+						return err
+					}
+					// A child carrying this resource's markers is its own
+					// adoption; any other must not take a live owner's child.
+					if err := r.verifyAdoptionUnowned(ctx, application, child, ownerTags); err != nil {
 						return err
 					}
 				}
@@ -298,13 +308,6 @@ func (r *AccessApplicationReconciler) reconcileBypassApplications(
 			}
 			return record(ctx, child, origin)
 		}
-		// Adopting a declared child by ID binds an identity another
-		// application could adopt too: its fresh read, expectation check,
-		// update, and record share one hold. A child already adopted and
-		// recorded only verifies its ownership.
-		adoptionBound := declaredFound && declared.ExternalRef != nil &&
-			previous.ApplicationID == declared.ExternalRef.ApplicationID &&
-			previous.Origin == v1alpha1.AccessBypassApplicationOriginAdopted && previous.Name != ""
 		if declaredFound && declared.ExternalRef != nil && !adoptionBound {
 			err = holdAccountIdentity(ctx, remote, reconcileChild)
 		} else {

@@ -459,20 +459,28 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 // compilation was superseded sent nothing and decides nothing: the pass that
 // compiles the current object does. An accessRequeueError (a timed-out wait
 // for the account identity lock, or a failed record of a bound ID) decides
-// nothing either and requeues with the error.
+// nothing either and requeues with the error. Neither retry applies once the
+// pass read its bound remote application back as gone
+// (accessBoundApplicationLostError): protection is already lost, so a
+// replacement that cannot proceed fails closed.
 func (r *AccessApplicationReconciler) reconcileRemoteFailure(ctx context.Context, application *v1alpha1.AccessApplication, failed gatewayapi.AccessApplicationCompilation, err error) (ctrl.Result, error) {
+	var withheld *accessCreateWithheldError
+	isWithheld := errors.As(err, &withheld)
+	if isWithheld && withheld.rejection != nil {
+		return r.reconcileInvalidation(ctx, application, *withheld.rejection)
+	}
+	var lost *accessBoundApplicationLostError
+	if errors.As(err, &lost) {
+		return r.reconcileInvalidation(ctx, application, failed)
+	}
 	var requeue *accessRequeueError
 	if errors.As(err, &requeue) {
 		forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
 		return ctrl.Result{}, err
 	}
-	var withheld *accessCreateWithheldError
-	if errors.As(err, &withheld) {
-		if withheld.rejection == nil {
-			forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
-			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
-		}
-		return r.reconcileInvalidation(ctx, application, *withheld.rejection)
+	if isWithheld {
+		forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 	}
 	return r.reconcileInvalidation(ctx, application, failed)
 }

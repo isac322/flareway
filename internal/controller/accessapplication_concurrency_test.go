@@ -18,9 +18,11 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1233,5 +1235,257 @@ func TestAccessApplicationProxyEndpointCreateRecheckedAfterIntent(t *testing.T) 
 	checkpoint := types.NamespacedName{Namespace: application.Namespace, Name: proxyEndpointCheckpointName(application.UID)}
 	if err := live.Get(ctx, checkpoint, &corev1.Secret{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("the undispatched ProxyEndpoint create intent stayed: err=%v", err)
+	}
+}
+
+// ctxHonoringGet fails a read once its context ends, the way a real API
+// client does.
+func ctxHonoringGet(ctx context.Context, kube client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return kube.Get(ctx, key, object, options...)
+}
+
+// A ProxyEndpoint create whose final claim check runs into the hold deadline
+// sends no POST. The intent it staged must stay ineligible for ownership
+// recovery even though its cleanup runs after the hold expired: a later pass,
+// with a peer's endpoint now on the same domain, must not recover that
+// endpoint as its own.
+func TestAccessApplicationProxyEndpointUndispatchedIntentIsNotRecovered(t *testing.T) {
+	ctx := context.Background()
+	scheme := claimRaceScheme(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	application := claimRaceApplication("app", "app-uid", start, v1alpha1.AccessApplicationTypeProxyEndpoint)
+	application.Finalizers = []string{v1alpha1.AccessApplicationFinalizer}
+	live := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(append(claimRaceObjects(), application)...).
+		Build()
+	checkpointKey := types.NamespacedName{Namespace: application.Namespace, Name: proxyEndpointCheckpointName(application.UID)}
+	var mu sync.Mutex
+	stalled := false
+	var domain string
+	kube := interceptor.NewClient(live, interceptor.Funcs{
+		Get: ctxHonoringGet,
+		Create: func(ctx context.Context, kube client.WithWatch, object client.Object, options ...client.CreateOption) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := kube.Create(ctx, object, options...); err != nil {
+				return err
+			}
+			if secret, ok := object.(*corev1.Secret); ok && secret.Name == checkpointKey.Name {
+				var intent accessApplicationProxyCheckpoint
+				if err := json.Unmarshal(secret.Data[accessApplicationProxyIdentityKey], &intent); err != nil {
+					return err
+				}
+				mu.Lock()
+				domain = intent.Domain
+				mu.Unlock()
+			}
+			return nil
+		},
+		Delete: func(ctx context.Context, kube client.WithWatch, object client.Object, options ...client.DeleteOption) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return kube.Delete(ctx, object, options...)
+		},
+	})
+	// In the first pass the final claim check stalls on the live listing
+	// until the hold deadline.
+	apiReader := interceptor.NewClient(live, interceptor.Funcs{
+		Get: ctxHonoringGet,
+		List: func(ctx context.Context, kube client.WithWatch, list client.ObjectList, options ...client.ListOption) error {
+			mu.Lock()
+			stall := stalled && domain != ""
+			mu.Unlock()
+			if _, ok := list.(*v1alpha1.AccessApplicationList); ok && stall {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return kube.List(ctx, list, options...)
+		},
+	})
+	remote := newFakeAccessApplicationCloudflare()
+	remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+	reconciler := &AccessApplicationReconciler{
+		Client: kube, APIReader: apiReader, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+		Now:                 func() time.Time { return start },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         freshness.NewLatch(),
+	}
+	reconciler.identityLocks.timeout = 200 * time.Millisecond
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(application)}
+
+	mu.Lock()
+	stalled = true
+	mu.Unlock()
+	_, _ = reconciler.Reconcile(ctx, request)
+	mu.Lock()
+	stalled = false
+	peerDomain := domain
+	mu.Unlock()
+	if peerDomain == "" {
+		t.Fatal("the first pass staged no ProxyEndpoint create intent")
+	}
+	if creates := accessCallsWithPrefix(remote.Calls(), "Create:"); len(creates) != 0 {
+		t.Fatalf("a create whose final claim check failed was dispatched: %v", creates)
+	}
+	var secret corev1.Secret
+	if err := live.Get(ctx, checkpointKey, &secret); err == nil {
+		var intent accessApplicationProxyCheckpoint
+		if err := json.Unmarshal(secret.Data[accessApplicationProxyIdentityKey], &intent); err != nil {
+			t.Fatal(err)
+		}
+		if intent.State != proxyEndpointIntentPrepared {
+			t.Fatalf("the undispatched create intent was left in state %q, want at most %q", intent.State, proxyEndpointIntentPrepared)
+		}
+	} else if !apierrors.IsNotFound(err) {
+		t.Fatal(err)
+	}
+
+	// A peer's endpoint now holds the same domain.
+	const peerID = "peer-endpoint"
+	remote.Put(flarecloudflare.AccessApplication{ID: peerID, AUD: "aud-peer", Name: "peer", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: peerDomain})
+	for pass := range 2 {
+		if _, err := reconciler.Reconcile(ctx, request); err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+	}
+	var stored v1alpha1.AccessApplication
+	if err := live.Get(ctx, request.NamespacedName, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.ApplicationID == peerID {
+		t.Fatalf("the application recovered the peer's endpoint %q as its own", peerID)
+	}
+	if updates := accessCallsWithPrefix(remote.Calls(), "Update:"+peerID); len(updates) != 0 {
+		t.Fatalf("the peer's endpoint was written: %v", updates)
+	}
+}
+
+// A programmed application whose bound remote application is already known
+// to be gone has lost its protection. When its replacement create cannot
+// proceed because a peer holds the account identity lock past the wait
+// deadline, the pass fails closed: revocation is latched and the AUD handoff
+// withdrawn, instead of a plain retry that keeps the old handoff.
+func TestAccessApplicationBoundParentLossFailsClosedWhenReplacementWaits(t *testing.T) {
+	world, tunnelKey := newGatewayAccessWorld(t)
+	converged := convergeGatewayAccessWorld(t, world, tunnelKey)
+	gatewayKey := types.NamespacedName{Namespace: "tenant", Name: "gateway"}
+	handoffKey := types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&converged, gatewayKey)}
+	if err := world.kube.Get(context.Background(), handoffKey, &corev1.Secret{}); err != nil {
+		t.Fatalf("converged application did not publish its AUD handoff: %v", err)
+	}
+	world.remote.mu.Lock()
+	delete(world.remote.applications, converged.Status.ApplicationID)
+	world.remote.mu.Unlock()
+	world.now = world.now.Add(world.reconciler.Freshness.TTL(freshness.GradeAuthz) + time.Second)
+
+	world.reconciler.identityLocks.timeout = 100 * time.Millisecond
+	release, err := world.reconciler.identityLocks.acquire(context.Background(), "0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	_, _ = world.reconciler.Reconcile(context.Background(), world.request)
+
+	if creates := accessCallsWithPrefix(world.remote.Calls(), "Create:"+converged.Spec.Application.Name); len(creates) != 1 {
+		// Only the bootstrap create may appear.
+		t.Fatalf("creates = %v, want only the bootstrap create", creates)
+	}
+	stored := world.stored(t)
+	if _, latched := stored.Annotations[accessApplicationRevocationAnnotation]; !latched {
+		t.Fatal("a lost bound application whose replacement could not proceed did not latch revocation")
+	}
+	if err := world.kube.Get(context.Background(), handoffKey, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("a lost bound application kept its AUD handoff: err=%v", err)
+	}
+}
+
+// An adoption by ID must not take a remote application another live
+// AccessApplication owns: its owner marker is verified evidence of that
+// ownership, and the owner can keep verifying and updating it outside the
+// identity lock. Once that owner no longer exists, adoption is allowed.
+func TestAccessApplicationAdoptByIDRejectsLiveOwner(t *testing.T) {
+	for _, applicationType := range []v1alpha1.AccessApplicationType{
+		v1alpha1.AccessApplicationTypeSelfHosted,
+		v1alpha1.AccessApplicationTypeProxyEndpoint,
+	} {
+		t.Run(string(applicationType), func(t *testing.T) {
+			ctx := context.Background()
+			scheme := claimRaceScheme(t)
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			owner := onListener(claimRaceApplication("app-a", "a-uid", start, applicationType), "public")
+			adopter := onListener(claimRaceApplication("app-b", "b-uid", start.Add(time.Minute), applicationType), "other")
+			kube := accessApplicationTestClientBuilder(scheme).
+				WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+				WithObjects(append(twoListenerClaimObjects(), owner)...).
+				Build()
+			remote := newFakeAccessApplicationCloudflare()
+			remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+			reconciler := &AccessApplicationReconciler{
+				Client: kube, APIReader: kube, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+				Now:                 func() time.Time { return start },
+				Freshness:           freshness.DefaultPolicy(),
+				Invalidator:         freshness.NewLatch(),
+			}
+			ownerKey := client.ObjectKeyFromObject(owner)
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: ownerKey}); err != nil {
+				t.Fatal(err)
+			}
+			var bound v1alpha1.AccessApplication
+			if err := kube.Get(ctx, ownerKey, &bound); err != nil {
+				t.Fatal(err)
+			}
+			id := bound.Status.ApplicationID
+			if id == "" {
+				t.Fatal("the owner bound no remote application")
+			}
+			ownedInput := remote.Input(id)
+
+			adopter.Spec.ExternalRef = &v1alpha1.AccessApplicationExternalReference{ApplicationID: id}
+			adopter.Spec.Adoption = v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID, Expect: v1alpha1.AdoptionExpect{Name: ownedInput.Name}}
+			if err := kube.Create(ctx, adopter); err != nil {
+				t.Fatal(err)
+			}
+			adopterKey := client.ObjectKeyFromObject(adopter)
+			_, _ = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: adopterKey})
+			var stored v1alpha1.AccessApplication
+			if err := kube.Get(ctx, adopterKey, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status.ApplicationID != "" {
+				t.Fatalf("the adopter bound %q although a live AccessApplication owns it", stored.Status.ApplicationID)
+			}
+			if !reflect.DeepEqual(remote.Input(id), ownedInput) {
+				t.Fatalf("the owned remote application changed: %+v, want %+v", remote.Input(id), ownedInput)
+			}
+
+			// The owner goes away without deleting its remote application.
+			if err := kube.Get(ctx, ownerKey, &bound); err != nil {
+				t.Fatal(err)
+			}
+			bound.Finalizers = nil
+			if err := kube.Update(ctx, &bound); err != nil {
+				t.Fatal(err)
+			}
+			if err := kube.Delete(ctx, &bound); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: adopterKey}); err != nil {
+				t.Fatal(err)
+			}
+			if err := kube.Get(ctx, adopterKey, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Status.ApplicationID != id {
+				t.Fatalf("status.applicationId = %q after the owner was deleted, want the adopted %q", stored.Status.ApplicationID, id)
+			}
+		})
 	}
 }
