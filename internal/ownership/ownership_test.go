@@ -60,7 +60,7 @@ func TestGetOrCreateKeyRepairConflictReturnsStoredKey(t *testing.T) {
 		},
 	}).Build()
 
-	got, err := NewSecretKeyProvider(c, ns).GetOrCreateKey(ctx)
+	got, err := NewSecretKeyProvider(c, nil, ns).GetOrCreateKey(ctx)
 	if err != nil {
 		t.Fatalf("GetOrCreateKey: %v", err)
 	}
@@ -96,7 +96,7 @@ func TestGetOrCreateKeyRepairConflictRetriesWhenStillInvalid(t *testing.T) {
 		},
 	}).Build()
 
-	got, err := NewSecretKeyProvider(c, ns).GetOrCreateKey(ctx)
+	got, err := NewSecretKeyProvider(c, nil, ns).GetOrCreateKey(ctx)
 	if err != nil {
 		t.Fatalf("GetOrCreateKey: %v", err)
 	}
@@ -109,5 +109,72 @@ func TestGetOrCreateKeyRepairConflictRetriesWhenStillInvalid(t *testing.T) {
 	}
 	if updates != 2 {
 		t.Fatalf("updates = %d, want 2", updates)
+	}
+}
+
+// staleCacheClient wraps api as a cache-backed client whose Get still serves
+// cached (or NotFound when cached is nil), mirroring a manager cache that has
+// not observed the latest write.
+func staleCacheClient(api client.WithWatch, cached *corev1.Secret) client.Client {
+	return interceptor.NewClient(api, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cached == nil {
+				return apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, key.Name)
+			}
+			cached.DeepCopyInto(obj.(*corev1.Secret))
+			return nil
+		},
+	})
+}
+
+// A repair conflict caused by a stale cached Secret must reread through the
+// uncached reader so the loser returns the winner's persisted key instead of
+// retrying against the same stale resourceVersion.
+func TestGetOrCreateKeyRepairConflictRereadsUncached(t *testing.T) {
+	ctx := context.Background()
+	const ns = "flareway-system"
+	winner := bytes.Repeat([]byte{0xCD}, KeyLengthBytes)
+	api := fake.NewClientBuilder().WithObjects(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: SecretName},
+		Data:       map[string][]byte{SecretKey: []byte("short")},
+	}).Build()
+	stale := &corev1.Secret{}
+	if err := api.Get(ctx, types.NamespacedName{Namespace: ns, Name: SecretName}, stale); err != nil {
+		t.Fatal(err)
+	}
+	stored := stale.DeepCopy()
+	stored.Data = map[string][]byte{SecretKey: winner}
+	if err := api.Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	cache := staleCacheClient(api, stale)
+
+	got, err := NewSecretKeyProvider(cache, api, ns).GetOrCreateKey(ctx)
+	if err != nil {
+		t.Fatalf("GetOrCreateKey: %v", err)
+	}
+	if !bytes.Equal(got, winner) {
+		t.Fatalf("returned key %x, want stored winner key %x", got, winner)
+	}
+}
+
+// An AlreadyExists create caused by a cache that has not observed the winner's
+// Secret must reread through the uncached reader and return the winner's key.
+func TestGetOrCreateKeyAlreadyExistsRereadsUncached(t *testing.T) {
+	ctx := context.Background()
+	const ns = "flareway-system"
+	winner := bytes.Repeat([]byte{0xEF}, KeyLengthBytes)
+	api := fake.NewClientBuilder().WithObjects(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: SecretName},
+		Data:       map[string][]byte{SecretKey: winner},
+	}).Build()
+	cache := staleCacheClient(api, nil)
+
+	got, err := NewSecretKeyProvider(cache, api, ns).GetOrCreateKey(ctx)
+	if err != nil {
+		t.Fatalf("GetOrCreateKey: %v", err)
+	}
+	if !bytes.Equal(got, winner) {
+		t.Fatalf("returned key %x, want stored winner key %x", got, winner)
 	}
 }

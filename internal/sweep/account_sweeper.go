@@ -483,7 +483,7 @@ func (as *AccountSweeper) ownershipKey(ctx context.Context) []byte {
 	if as.ownershipKeyDone {
 		return as.ownershipKeyData
 	}
-	provider := ownership.NewSecretKeyProvider(as.client, as.operatorNamespace)
+	provider := ownership.NewSecretKeyProvider(as.client, as.apiReader, as.operatorNamespace)
 	key, err := provider.GetOrCreateKey(ctx)
 	if err != nil {
 		as.logger.Info("ownership key unavailable; using legacy ownership markers", "error", err.Error())

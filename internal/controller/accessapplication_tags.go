@@ -340,7 +340,7 @@ func (r *AccessApplicationReconciler) accessOwnershipKey(ctx context.Context) ([
 	if r.Client == nil {
 		return nil, nil
 	}
-	provider := ownership.NewSecretKeyProvider(r.Client, r.operatorNamespace())
+	provider := ownership.NewSecretKeyProvider(r.Client, r.APIReader, r.operatorNamespace())
 	return provider.GetOrCreateKey(ctx)
 }
 

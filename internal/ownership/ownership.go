@@ -43,14 +43,19 @@ const (
 // SecretKeyProvider loads or creates the cluster-local HMAC key backed by a
 // Kubernetes Secret in the operator namespace.
 type SecretKeyProvider struct {
-	Client            client.Client
+	Client client.Client
+	// Reader serves the rereads after a write conflict or AlreadyExists. It
+	// must be uncached: a cache-backed Client can still return the Secret a
+	// concurrent writer just replaced. Nil falls back to Client.
+	Reader            client.Reader
 	OperatorNamespace string
 }
 
 // NewSecretKeyProvider returns a SecretKeyProvider reading the ownership key
-// Secret from operatorNamespace.
-func NewSecretKeyProvider(c client.Client, operatorNamespace string) *SecretKeyProvider {
-	return &SecretKeyProvider{Client: c, OperatorNamespace: operatorNamespace}
+// Secret from operatorNamespace. reader is the uncached reader for post-write
+// rereads; nil reads through c.
+func NewSecretKeyProvider(c client.Client, reader client.Reader, operatorNamespace string) *SecretKeyProvider {
+	return &SecretKeyProvider{Client: c, Reader: reader, OperatorNamespace: operatorNamespace}
 }
 
 // GetOrCreateKey returns the cluster HMAC key, creating the backing Secret
@@ -82,7 +87,7 @@ func (p *SecretKeyProvider) GetOrCreateKey(ctx context.Context) ([]byte, error) 
 		if !apierrors.IsAlreadyExists(err) {
 			return nil, fmt.Errorf("create ownership key Secret %s: %w", key, err)
 		}
-		if err := p.Client.Get(ctx, key, current); err != nil {
+		if err := p.liveReader().Get(ctx, key, current); err != nil {
 			return nil, fmt.Errorf("get concurrently created ownership key Secret %s: %w", key, err)
 		}
 		if len(current.Data[SecretKey]) != KeyLengthBytes {
@@ -115,13 +120,21 @@ func (p *SecretKeyProvider) repairKey(ctx context.Context, key types.NamespacedN
 			return nil, fmt.Errorf("repair ownership key Secret %s: %w", key, err)
 		}
 		current = &corev1.Secret{}
-		if err := p.Client.Get(ctx, key, current); err != nil {
+		if err := p.liveReader().Get(ctx, key, current); err != nil {
 			return nil, fmt.Errorf("re-read ownership key Secret %s after repair conflict: %w", key, err)
 		}
 		if len(current.Data[SecretKey]) == KeyLengthBytes {
 			return current.Data[SecretKey], nil
 		}
 	}
+}
+
+// liveReader returns the uncached reader for post-write rereads.
+func (p *SecretKeyProvider) liveReader() client.Reader {
+	if p.Reader != nil {
+		return p.Reader
+	}
+	return p.Client
 }
 
 func newKeyMaterial() ([]byte, error) {
