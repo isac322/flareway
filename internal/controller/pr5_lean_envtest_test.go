@@ -343,9 +343,9 @@ var _ = ginkgo.Describe("Lean PR5 labels, explicit-tunnel DeviceSettings watch, 
 			},
 			ErrorIfCRDPathMissing: true,
 		}
-		isoCfg, err := isoEnv.Start()
+		isoCfg, err := startManagedEnv(isoEnv)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		ginkgo.DeferCleanup(func() { _ = isoEnv.Stop() })
+		ginkgo.DeferCleanup(func() { _ = stopManagedEnv(isoEnv) })
 		isoCfg.QPS = -1
 
 		isoScheme := runtime.NewScheme()

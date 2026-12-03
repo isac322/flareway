@@ -112,9 +112,9 @@ func newXDSEnvHarness(t *testing.T) *xdsEnvHarness {
 	if dir := managerEnvtestAssets(); dir != "" {
 		env.BinaryAssetsDirectory = dir
 	}
-	cfg, err := env.Start()
+	cfg, err := startManagedEnv(env)
 	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
+		if err := stopManagedEnv(env); err != nil {
 			t.Logf("stop envtest: %v", err)
 		}
 	})

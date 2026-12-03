@@ -94,6 +94,12 @@ stop_background() {
     (( still_alive == 0 )) && break
     sleep 0.1
   done
+  for pid in "${BG_PIDS[@]:-}"; do
+    [[ -n "${pid}" ]] || continue
+    for desc in $(list_descendants "${pid}"); do
+      tracked+=("${desc}")
+    done
+  done
   for tpid in "${tracked[@]:-}"; do
     if [[ -n "${tpid}" ]] && kill -0 "${tpid}" 2>/dev/null; then
       kill -KILL "${tpid}" 2>/dev/null || true
@@ -194,8 +200,25 @@ install_tool "${KUSTOMIZE_BIN}" sigs.k8s.io/kustomize/kustomize/v5 "${KUSTOMIZE_
 # CPU/disk while Kind creates the cluster in parallel. Image tags include the
 # compiled binary hash so local VERSION=dev runs always roll out fresh code.
 (
+  cancelled=0
+  child_pid=""
+  cancel_worker() {
+    cancelled=1
+    trap - TERM INT
+    if [[ -n "${child_pid}" ]] && kill -0 "${child_pid}" 2>/dev/null; then
+      kill -TERM "${child_pid}" 2>/dev/null || true
+      wait "${child_pid}" 2>/dev/null || true
+    fi
+    exit 143
+  }
+  trap cancel_worker TERM INT
+
   CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
-    go build -o "${TMP_DIR}/manager" ./cmd
+    go build -o "${TMP_DIR}/manager" ./cmd &
+  child_pid=$!
+  wait "${child_pid}"
+  child_pid=""
+  (( cancelled == 0 )) || exit 143
   ctrl_hash="$(file_hash12 "${TMP_DIR}/manager")"
   image_tag_with_hash "flareway-controller" "${ctrl_hash}" > "${TMP_DIR}/controller.tag"
   cat > "${TMP_DIR}/ControllerDockerfile" <<'EOF'
@@ -205,13 +228,21 @@ USER 65532:65532
 ENTRYPOINT ["/manager"]
 EOF
   docker build --platform="linux/${TARGET_ARCH}" \
-    -f "${TMP_DIR}/ControllerDockerfile" -t "$(cat "${TMP_DIR}/controller.tag")" "${TMP_DIR}"
+    -f "${TMP_DIR}/ControllerDockerfile" -t "$(cat "${TMP_DIR}/controller.tag")" "${TMP_DIR}" &
+  child_pid=$!
+  wait "${child_pid}"
+  child_pid=""
+  (( cancelled == 0 )) || exit 143
 
   if [[ "${CONFORMANCE_RUN_MODE}" == in-cluster ]]; then
     CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
       go test -c -tags conformance \
       -ldflags "-X github.com/isac322/flareway/test/conformance.version=${VERSION}" \
-      -o "${TMP_DIR}/conformance.test" ./test/conformance
+      -o "${TMP_DIR}/conformance.test" ./test/conformance &
+    child_pid=$!
+    wait "${child_pid}"
+    child_pid=""
+    (( cancelled == 0 )) || exit 143
     runner_hash="$(file_hash12 "${TMP_DIR}/conformance.test")"
     image_tag_with_hash "flareway-conformance-runner" "${runner_hash}" > "${TMP_DIR}/runner.tag"
     cat > "${TMP_DIR}/runner-entrypoint.sh" <<'EOF'
@@ -233,7 +264,10 @@ COPY runner-entrypoint.sh /usr/local/bin/runner-entrypoint.sh
 ENTRYPOINT ["/bin/sh", "/usr/local/bin/runner-entrypoint.sh"]
 EOF
     docker build --platform="linux/${TARGET_ARCH}" \
-      -f "${TMP_DIR}/RunnerDockerfile" -t "$(cat "${TMP_DIR}/runner.tag")" "${TMP_DIR}"
+      -f "${TMP_DIR}/RunnerDockerfile" -t "$(cat "${TMP_DIR}/runner.tag")" "${TMP_DIR}" &
+    child_pid=$!
+    wait "${child_pid}"
+    child_pid=""
   fi
 ) &
 pid_builds=$!
@@ -264,7 +298,14 @@ BG_PIDS+=("${pid_builds}")
 pid_kind=$!
 BG_PIDS+=("${pid_kind}")
 
-wait "${pid_kind}"
+kind_rc=0
+wait "${pid_kind}" || kind_rc=$?
+if (( kind_rc != 0 )); then
+  # Drain the build worker before EXIT cleanup deletes TMP_DIR.
+  wait "${pid_builds}" 2>/dev/null || true
+  BG_PIDS=()
+  exit "${kind_rc}"
+fi
 wait "${pid_builds}"
 BG_PIDS=()
 

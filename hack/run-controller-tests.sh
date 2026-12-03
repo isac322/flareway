@@ -71,6 +71,12 @@ stop_shards() {
     (( still_alive == 0 )) && break
     sleep 0.1
   done
+  for pid in "${SHARD_PIDS[@]:-}"; do
+    [[ -n "${pid}" ]] || continue
+    for desc in $(list_descendants "${pid}"); do
+      tracked+=("${desc}")
+    done
+  done
   for tpid in "${tracked[@]:-}"; do
     if [[ -n "${tpid}" ]] && kill -0 "${tpid}" 2>/dev/null; then
       kill -KILL "${tpid}" 2>/dev/null || true
@@ -161,9 +167,11 @@ SHARD_PIDS+=("$!")
 run_shard 5 "non-ginkgo" -test.skip '^TestControllers$' &
 SHARD_PIDS+=("$!")
 
-for pid in "${SHARD_PIDS[@]}"; do
-  wait "${pid}" || true
+for i in "${!SHARD_PIDS[@]}"; do
+  wait "${SHARD_PIDS[$i]}" || true
+  SHARD_PIDS[i]=""
 done
+SHARD_PIDS=()
 
 failed=0
 total_ran=0

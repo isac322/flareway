@@ -21,8 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -54,10 +56,103 @@ type sharedEnvPool struct {
 var (
 	sharedNoMgrPool sharedEnvPool
 	sharedMgrPool   sharedEnvPool
+
+	envRegistryMu   sync.Mutex
+	envStartWG      sync.WaitGroup
+	envShuttingDown bool
+	managedEnvs     = make(map[*envtest.Environment]struct{})
 )
 
+func startManagedEnv(env *envtest.Environment) (*rest.Config, error) {
+	envRegistryMu.Lock()
+	if envShuttingDown {
+		envRegistryMu.Unlock()
+		return nil, context.Canceled
+	}
+	envStartWG.Add(1)
+	envRegistryMu.Unlock()
+
+	defer envStartWG.Done()
+	cfg, err := env.Start()
+	if err != nil {
+		return nil, errors.Join(err, env.Stop())
+	}
+
+	envRegistryMu.Lock()
+	shuttingDown := envShuttingDown
+	if !shuttingDown {
+		managedEnvs[env] = struct{}{}
+	}
+	envRegistryMu.Unlock()
+
+	if shuttingDown {
+		return nil, errors.Join(context.Canceled, env.Stop())
+	}
+	return cfg, nil
+}
+
+func stopManagedEnv(env *envtest.Environment) error {
+	if env == nil {
+		return nil
+	}
+	envRegistryMu.Lock()
+	_, tracked := managedEnvs[env]
+	if tracked {
+		delete(managedEnvs, env)
+	}
+	envRegistryMu.Unlock()
+	if !tracked {
+		return nil
+	}
+	return env.Stop()
+}
+
+func shutdownAllManagedEnvs() error {
+	envRegistryMu.Lock()
+	envShuttingDown = true
+	envRegistryMu.Unlock()
+
+	envStartWG.Wait()
+
+	envRegistryMu.Lock()
+	envs := make([]*envtest.Environment, 0, len(managedEnvs))
+	for env := range managedEnvs {
+		envs = append(envs, env)
+		delete(managedEnvs, env)
+	}
+	envRegistryMu.Unlock()
+
+	var firstErr error
+	for _, env := range envs {
+		if err := env.Stop(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func TestMain(m *testing.M) {
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case sig, ok := <-sigCh:
+			if !ok {
+				return
+			}
+			_ = shutdownAllManagedEnvs()
+			if sig == syscall.SIGTERM {
+				os.Exit(143)
+			}
+			os.Exit(130)
+		case <-done:
+		}
+	}()
+
 	code := m.Run()
+	signal.Stop(sigCh)
+	close(done)
 	if err := stopSharedEnvPools(); err != nil {
 		fmt.Fprintf(os.Stderr, "stop shared env pools: %v\n", err)
 		if code == 0 {
@@ -85,9 +180,9 @@ func (p *sharedEnvPool) config() (*rest.Config, error) {
 	if dir := managerEnvtestAssets(); dir != "" {
 		env.BinaryAssetsDirectory = dir
 	}
-	cfg, err := env.Start()
+	cfg, err := startManagedEnv(env)
 	if err != nil {
-		return nil, errors.Join(err, env.Stop())
+		return nil, err
 	}
 	cfg.QPS = -1
 	p.env = env
@@ -104,7 +199,7 @@ func (p *sharedEnvPool) stop() error {
 	p.started = false
 	p.mu.Unlock()
 	if env != nil {
-		return env.Stop()
+		return stopManagedEnv(env)
 	}
 	return nil
 }

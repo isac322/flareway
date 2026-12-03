@@ -1834,9 +1834,9 @@ func TestIdentityProviderReconcilerObserveOnlyPasskeysMetadata(t *testing.T) {
 	if dir := managerEnvtestAssets(); dir != "" {
 		env.BinaryAssetsDirectory = dir
 	}
-	config, err := env.Start()
+	config, err := startManagedEnv(env)
 	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
+		if err := stopManagedEnv(env); err != nil {
 			t.Errorf("stop envtest: %v", err)
 		}
 	})
