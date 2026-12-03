@@ -173,7 +173,7 @@ func TestEnvoyActivatesUpdatedTLSClusterWithoutEDSTimeout(t *testing.T) {
 		t.Fatalf("SetSnapshot v1: %v", err)
 	}
 
-	containerName := "flareway-envoy-eds-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	containerName := nextEnvoyContainerName("flareway-envoy-eds")
 	cleanupTarget := containerName
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)

@@ -23,13 +23,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,10 +64,17 @@ type envoyImageFlight struct {
 	err      error
 }
 
-var envoyImageState struct {
-	mu       sync.Mutex
-	ready    map[string]bool
-	inFlight *envoyImageFlight
+var (
+	envoyContainerSeq atomic.Uint64
+	envoyImageState   struct {
+		mu       sync.Mutex
+		ready    map[string]bool
+		inFlight *envoyImageFlight
+	}
+)
+
+func nextEnvoyContainerName(prefix string) string {
+	return fmt.Sprintf("%s-%d-%d-%s", prefix, os.Getpid(), envoyContainerSeq.Add(1), strconv.FormatInt(time.Now().UnixNano(), 36))
 }
 
 func requireDocker(t *testing.T) {
@@ -192,14 +203,11 @@ func envoyImageCachedForPlatform(platform string) bool {
 		var stderr string
 		inspectOut, stderr, inspectErr = runDocker("image", "inspect", "--platform", platform, envoyImage)
 		if inspectErr != nil && (strings.Contains(stderr, "unknown flag") || strings.Contains(stderr, "requires API version")) {
-			// Tier 2 (API 1.47-1.48 containerd multi-platform store): probe
-			// `docker image ls --tree` for the requested platform manifest before
-			// falling back to Tier 3 plain `docker image inspect`.
-			treeOut, _, treeErr := runDocker("image", "ls", "--tree", envoyImage)
-			if treeErr == nil {
-				if available, decided := parseDockerTreePlatformAvailable(string(treeOut), platform); decided {
-					return available
-				}
+			// Tier 2 (API 1.47-1.48 containerd multi-platform store): query the
+			// Engine's read-only /images/json?manifests=1 endpoint so we observe
+			// each variant's typed Available flag before falling back to Tier 3.
+			if available, decided := queryDockerManifestsAvailable(ctx, platform); decided {
+				return available
 			}
 			inspectOut, _, inspectErr = runDocker("image", "inspect", envoyImage)
 		}
@@ -234,33 +242,133 @@ func envoyImageCachedForPlatform(platform string) bool {
 	return normalizeDockerPlatform(raw) == platform
 }
 
-func parseDockerTreePlatformAvailable(output, platform string) (available, decided bool) {
+func resolveDockerHost(ctx context.Context) string {
+	if envHost := strings.TrimSpace(os.Getenv("DOCKER_HOST")); envHost != "" {
+		return envHost
+	}
+	var stdout bytes.Buffer
+	cmd := exec.CommandContext(ctx, "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err == nil {
+		if resolved := strings.TrimSpace(stdout.String()); resolved != "" {
+			return resolved
+		}
+	}
+	return "unix:///var/run/docker.sock"
+}
+
+func queryDockerManifestsAvailable(ctx context.Context, platform string) (available, decided bool) {
+	if platform == "" || strings.TrimSpace(os.Getenv("DOCKER_TLS_VERIFY")) != "" || strings.TrimSpace(os.Getenv("DOCKER_CERT_PATH")) != "" {
+		return false, false
+	}
+	host := resolveDockerHost(ctx)
+	u, err := url.Parse(host)
+	if err != nil {
+		return false, false
+	}
+	var transport *http.Transport
+	var baseURL string
+	switch u.Scheme {
+	case "unix":
+		sockPath := u.Path
+		if sockPath == "" {
+			return false, false
+		}
+		transport = &http.Transport{
+			DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(dialCtx, "unix", sockPath)
+			},
+		}
+		baseURL = "http://localhost"
+	case "tcp", "http":
+		if u.Host == "" {
+			return false, false
+		}
+		transport = &http.Transport{}
+		baseURL = "http://" + u.Host
+	default:
+		return false, false
+	}
+	defer transport.CloseIdleConnections()
+
+	filtersJSON, err := json.Marshal(map[string][]string{"reference": {envoyImage}})
+	if err != nil {
+		return false, false
+	}
+	reqURL := baseURL + "/images/json?manifests=1&filters=" + url.QueryEscape(string(filtersJSON))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return false, false
+	}
+	resp, err := (&http.Client{Transport: transport}).Do(req)
+	if err != nil {
+		return false, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return false, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return false, false
+	}
+	return parseDockerManifestsAvailable(body, platform)
+}
+
+type dockerManifestPlatform struct {
+	OS           string `json:"os"`
+	Architecture string `json:"architecture"`
+	Variant      string `json:"variant"`
+}
+
+func parseDockerManifestsAvailable(body []byte, platform string) (available, decided bool) {
 	if platform == "" {
 		return false, false
 	}
-	sawChild := false
-	for _, line := range strings.Split(output, "\n") {
-		trimmed := strings.TrimSpace(line)
-		var rest string
-		switch {
-		case strings.HasPrefix(trimmed, "├─"):
-			rest = strings.TrimPrefix(trimmed, "├─")
-		case strings.HasPrefix(trimmed, "└─"):
-			rest = strings.TrimPrefix(trimmed, "└─")
-		default:
-			continue
-		}
-		fields := strings.Fields(rest)
-		if len(fields) < 4 {
-			continue
-		}
-		sawChild = true
-		if normalizeDockerPlatform(fields[0]) == platform {
-			contentSize := strings.ToUpper(fields[3])
-			return contentSize != "0B" && contentSize != "0" && contentSize != "N/A", true
+	var summaries []struct {
+		Manifests []struct {
+			Kind       string `json:"Kind"`
+			Available  bool   `json:"Available"`
+			Descriptor struct {
+				Platform dockerManifestPlatform `json:"platform"`
+			} `json:"Descriptor"`
+			ImageData *struct {
+				Platform dockerManifestPlatform `json:"Platform"`
+			} `json:"ImageData"`
+		} `json:"Manifests"`
+	}
+	if err := json.Unmarshal(body, &summaries); err != nil {
+		return false, false
+	}
+	sawImageManifest := false
+	matchedPlatform := false
+	for _, summary := range summaries {
+		for _, m := range summary.Manifests {
+			if m.Kind != "" && m.Kind != "image" {
+				continue
+			}
+			p := m.Descriptor.Platform
+			if p.OS == "" && m.ImageData != nil {
+				p = m.ImageData.Platform
+			}
+			if p.OS == "" || p.Architecture == "" {
+				continue
+			}
+			sawImageManifest = true
+			raw := p.OS + "/" + p.Architecture
+			if p.Variant != "" {
+				raw += "/" + p.Variant
+			}
+			if normalizeDockerPlatform(raw) == platform {
+				matchedPlatform = true
+				if m.Available {
+					return true, true
+				}
+			}
 		}
 	}
-	if sawChild {
+	if matchedPlatform || sawImageManifest {
 		return false, true
 	}
 	return false, false
@@ -468,7 +576,7 @@ func startEnvoy(t *testing.T, configPath string, listenerPort int, extraPorts ..
 			t.Fatalf("invalid Envoy listener port %d", port)
 		}
 	}
-	name := "flareway-envoy-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	name := nextEnvoyContainerName("flareway-envoy")
 	mount := configPath + ":/etc/envoy/envoy.json:ro"
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -634,35 +742,46 @@ func TestNormalizeDockerPlatform(t *testing.T) {
 	}
 }
 
-func TestParseDockerTreePlatformAvailable(t *testing.T) {
+func TestParseDockerManifestsAvailable(t *testing.T) {
 	t.Parallel()
-	const multiArchTree = `
-                                                            i Info →   U  In Use
-IMAGE                      ID             DISK USAGE   CONTENT SIZE   EXTRA
-envoyproxy/envoy:v1.40.0   459f2a6404c3        269MB         68.7MB        
-├─ linux/amd64             764744499999           0B             0B        
-└─ linux/arm64             0d4159022f04        269MB         68.7MB   U
-`
-	const flatClassicOutput = `
-IMAGE                      ID             DISK USAGE   CONTENT SIZE   EXTRA
-envoyproxy/envoy:v1.40.0   459f2a6404c3        269MB         68.7MB
-`
+	const multiArchJSON = `[
+		{
+			"Manifests": [
+				{
+					"Kind": "image",
+					"Available": false,
+					"Descriptor": {"platform": {"os": "linux", "architecture": "amd64"}}
+				},
+				{
+					"Kind": "image",
+					"Available": true,
+					"Descriptor": {"platform": {"os": "linux", "architecture": "arm64"}}
+				},
+				{
+					"Kind": "attestation",
+					"Available": false,
+					"Descriptor": {"platform": {"os": "unknown", "architecture": "unknown"}}
+				}
+			]
+		}
+	]`
+	const classicEngineJSON = `[{"Id": "sha256:abc", "RepoTags": ["envoyproxy/envoy:v1.40.0"]}]`
 	cases := []struct {
 		name        string
-		output      string
+		body        string
 		platform    string
 		wantAvail   bool
 		wantDecided bool
 	}{
-		{name: "pulled variant with U flag", output: multiArchTree, platform: "linux/arm64", wantAvail: true, wantDecided: true},
-		{name: "unpulled 0B variant", output: multiArchTree, platform: "linux/amd64", wantAvail: false, wantDecided: true},
-		{name: "alias resolves to unpulled 0B", output: multiArchTree, platform: "linux/x86_64", wantAvail: false, wantDecided: true},
-		{name: "missing variant in index", output: multiArchTree, platform: "linux/s390x", wantAvail: false, wantDecided: true},
-		{name: "classic flat table is undecided", output: flatClassicOutput, platform: "linux/amd64", wantAvail: false, wantDecided: false},
-		{name: "empty platform is undecided", output: multiArchTree, platform: "", wantAvail: false, wantDecided: false},
+		{name: "available variant", body: multiArchJSON, platform: "linux/arm64", wantAvail: true, wantDecided: true},
+		{name: "unavailable or downloading variant", body: multiArchJSON, platform: "linux/amd64", wantAvail: false, wantDecided: true},
+		{name: "alias resolves to unavailable variant", body: multiArchJSON, platform: "linux/x86_64", wantAvail: false, wantDecided: true},
+		{name: "missing variant in populated manifests", body: multiArchJSON, platform: "linux/s390x", wantAvail: false, wantDecided: true},
+		{name: "classic engine omitting Manifests is undecided", body: classicEngineJSON, platform: "linux/amd64", wantAvail: false, wantDecided: false},
+		{name: "empty platform is undecided", body: multiArchJSON, platform: "", wantAvail: false, wantDecided: false},
 	}
 	for _, tc := range cases {
-		gotAvail, gotDecided := parseDockerTreePlatformAvailable(tc.output, tc.platform)
+		gotAvail, gotDecided := parseDockerManifestsAvailable([]byte(tc.body), tc.platform)
 		if gotAvail != tc.wantAvail || gotDecided != tc.wantDecided {
 			t.Errorf("%s: got (%v, %v), want (%v, %v)", tc.name, gotAvail, gotDecided, tc.wantAvail, tc.wantDecided)
 		}
