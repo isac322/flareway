@@ -26,11 +26,13 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -64,6 +66,46 @@ func (b *managerCacheBarrier) release() {
 	}
 }
 
+// managerCapturingStatusClient wraps a client.Client to record the decoded
+// CloudflareTunnel object returned by the API server on a successful
+// Status().Apply call.
+type managerCapturingStatusClient struct {
+	client.Client
+	applied *v1alpha1.CloudflareTunnel
+	convErr error
+}
+
+func (c *managerCapturingStatusClient) Status() client.SubResourceWriter {
+	return &managerCapturingStatusWriter{
+		SubResourceWriter: c.Client.Status(),
+		parent:            c,
+	}
+}
+
+type managerCapturingStatusWriter struct {
+	client.SubResourceWriter
+	parent *managerCapturingStatusClient
+}
+
+func (w *managerCapturingStatusWriter) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+	err := w.SubResourceWriter.Apply(ctx, obj, opts...)
+	if err != nil {
+		return err
+	}
+	u, ok := obj.(runtime.Unstructured)
+	if !ok {
+		w.parent.convErr = runtime.NewMissingKindErr("apply response does not implement runtime.Unstructured")
+		return nil
+	}
+	var tunnel v1alpha1.CloudflareTunnel
+	if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(u.UnstructuredContent(), &tunnel); convErr != nil {
+		w.parent.convErr = convErr
+		return nil
+	}
+	w.parent.applied = &tunnel
+	return nil
+}
+
 func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 	barrier := newManagerCacheBarrier()
 	h := newManagerHarnessOpts(t, managerHarnessOpts{
@@ -90,27 +132,19 @@ func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 		return index[v1alpha1.CloudflareTunnelConditionConfigApplied].Status == metav1.ConditionTrue, nil
 	})
 
-	// Wait for post-convergence trailing reconciles to drain so a queued pass
-	// cannot re-derive Ready=Pending immediately after our StaleCompute delta.
-	h.waitFor(t, 15*time.Second, "quiet controllers before barrier", func() (bool, error) {
+	// Hold new Gateway reconciles across the demotion and stale-write interval
+	// so a delayed Pod watch event cannot promote ConfigApplied=True before the
+	// assertions read the object back; drain any already-admitted passes first.
+	releaseGatewayGate := h.trace.armGate(t, "gateway")
+	defer releaseGatewayGate()
+
+	h.waitFor(t, 15*time.Second, "admitted reconciles to settle", func() (bool, error) {
 		for _, name := range []string{"gateway", "cloudflaretunnel"} {
 			for _, entry := range h.trace.snapshot(name) {
 				if !entry.ResultSeen {
 					return false, nil
 				}
 			}
-		}
-		start := time.Now()
-		baseGW := h.trace.countSince("gateway", start)
-		baseTun := h.trace.countSince("cloudflaretunnel", start)
-		deadline := start.Add(500 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			if h.trace.countSince("gateway", start) != baseGW ||
-				h.trace.countSince("cloudflaretunnel", start) != baseTun ||
-				len(h.recorder.modifiedAfter(managerTunnelGVR, f.tunnelKey, start)) != 0 {
-				return false, nil
-			}
-			time.Sleep(50 * time.Millisecond)
 		}
 		return true, nil
 	})
@@ -163,8 +197,8 @@ func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 	// wiring the reconciler uses. The stale snapshot computed Ready=True; the
 	// authored delta must land (its reason survives the clamp) while the
 	// status is clamped to False against the live unmet input.
-	beforeStaleWrite := time.Now()
-	err := patchTunnelConditions(h.ctx, h.client, h.mgr.GetAPIReader(), tunnelConditionUpdate{
+	capturingClient := &managerCapturingStatusClient{Client: h.client}
+	err := patchTunnelConditions(h.ctx, capturingClient, h.mgr.GetAPIReader(), tunnelConditionUpdate{
 		Observed: &stale,
 		Conditions: []metav1.Condition{{
 			Type:               v1alpha1.CloudflareTunnelConditionReady,
@@ -178,6 +212,23 @@ func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stale-writer conditions update: %v", err)
 	}
+	if capturingClient.convErr != nil {
+		t.Fatalf("decode Status().Apply response: %v", capturingClient.convErr)
+	}
+	if capturingClient.applied == nil {
+		t.Fatalf("expected stale-writer Status().Apply call to persist a response")
+	}
+
+	appliedIndex := managerConditionIndex(capturingClient.applied.Status.Conditions)
+	appliedReady := appliedIndex[v1alpha1.CloudflareTunnelConditionReady]
+	if appliedReady.Status != metav1.ConditionFalse || appliedReady.Reason != "StaleCompute" {
+		t.Fatalf("authored Ready delta did not land in Apply response: reason=%q status=%s",
+			appliedReady.Reason, appliedReady.Status)
+	}
+	if appliedIndex[v1alpha1.CloudflareTunnelConditionConfigApplied].Status != metav1.ConditionFalse {
+		t.Fatalf("stale observed resurrected ConfigApplied=%s in Apply response",
+			appliedIndex[v1alpha1.CloudflareTunnelConditionConfigApplied].Status)
+	}
 
 	final := h.getTunnel(t, f.tunnelKey)
 	index := managerConditionIndex(final.Status.Conditions)
@@ -189,46 +240,9 @@ func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 		t.Fatalf("stale observed resurrected ConfigApplied=%s",
 			index[v1alpha1.CloudflareTunnelConditionConfigApplied].Status)
 	}
-	if ready.Reason != "StaleCompute" {
-		// If a periodic reconcile re-derived Ready immediately after the patch,
-		// verify in the watch stream that our clamped StaleCompute delta was
-		// persisted and no revision ever resurrected Ready=True/ConfigApplied=True.
-		var sawStaleCompute bool
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			events := h.recorder.modifiedAfter(managerTunnelGVR, f.tunnelKey, beforeStaleWrite)
-			sawStaleCompute = false
-			for _, ev := range events {
-				tun, convErr := managerTunnelOf(ev)
-				if convErr != nil {
-					t.Fatalf("decode modified tunnel revision: %v", convErr)
-				}
-				idx := managerConditionIndex(tun.Status.Conditions)
-				if idx[v1alpha1.CloudflareTunnelConditionReady].Status == metav1.ConditionTrue {
-					h.dumpTunnelSequence(t, f, beforeStaleWrite)
-					t.Fatalf("watch revision resurrected Ready=True over live ConfigApplied=False (rv=%s)", tun.ResourceVersion)
-				}
-				if idx[v1alpha1.CloudflareTunnelConditionConfigApplied].Status == metav1.ConditionTrue {
-					h.dumpTunnelSequence(t, f, beforeStaleWrite)
-					t.Fatalf("watch revision resurrected ConfigApplied=True (rv=%s)", tun.ResourceVersion)
-				}
-				r := idx[v1alpha1.CloudflareTunnelConditionReady]
-				if r.Status == metav1.ConditionFalse && r.Reason == "StaleCompute" {
-					sawStaleCompute = true
-				}
-			}
-			if sawStaleCompute {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		if !sawStaleCompute {
-			h.dumpTunnelSequence(t, f, beforeStaleWrite)
-			t.Fatalf("authored Ready delta did not land: reason=%q status=%s", ready.Reason, ready.Status)
-		}
-	}
 
-	// After release the informer drains and the controller reconverges the
-	// fixture on its own; teardown still asserts a clean delete path.
+	// After release the informer and gated Gateway controller drain and
+	// reconverge the fixture; teardown still asserts a clean delete path.
+	releaseGatewayGate()
 	barrier.release()
 }
