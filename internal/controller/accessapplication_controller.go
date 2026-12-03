@@ -57,6 +57,9 @@ const (
 	accessApplicationFieldManager = "flareway-accessapplication"
 	accessApplicationRequeue      = 2 * time.Second
 	accessApplicationCleanupLimit = 2 * time.Minute
+	// accessApplicationAccountWaitRequeue backs up the CloudflareAccount watch,
+	// which already requeues dependents the moment the account recovers.
+	accessApplicationAccountWaitRequeue = time.Minute
 
 	accessApplicationTargetIndex          = "flareway.accessApplication.target"
 	accessApplicationPolicyIndex          = "flareway.accessApplication.policy"
@@ -70,6 +73,7 @@ const (
 	// it; without either, deletion has nothing remote to clean up.
 	accessApplicationRemoteAttemptAnnotation = "flareway.bhyoo.com/access-remote-attempt"
 	accessRevocationPublisherUnavailable  = "RevocationPublisherUnavailable"
+	accessApplicationAccountNotReady      = "AccountNotReady"
 	accessApplicationPrivateTunnelsLabel  = "flareway.bhyoo.com/private-tunnels-for"
 	accessApplicationPrivateTunnelsKey    = "tunnels"
 	accessApplicationAUDReadyKey          = "ready"
@@ -475,6 +479,9 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 	}
 	if err := r.revokeApplicationTokensAfterHandoff(ctx, application); err != nil {
+		if account, waiting := cloudflareAccountNotReady(err); waiting {
+			return r.waitForCloudflareAccount(ctx, application, status, account)
+		}
 		return ctrl.Result{}, err
 	}
 	if application.Generation != evaluatedGeneration || application.UID != evaluatedUID {
@@ -2447,9 +2454,30 @@ func (r *AccessApplicationReconciler) reconcileDelete(ctx context.Context, appli
 func (r *AccessApplicationReconciler) finishDeleteError(ctx context.Context, application *v1alpha1.AccessApplication, cause error) (ctrl.Result, error) {
 	status := *application.Status.DeepCopy()
 	now := r.now()
+	if account, waiting := cloudflareAccountNotReady(cause); waiting {
+		setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "CleanupBlocked", "Access application deletion is blocked", now)
+		return r.waitForCloudflareAccount(ctx, application, status, account)
+	}
 	setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", cause.Error(), now)
 	setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "CleanupBlocked", "Access application deletion is blocked", now)
 	return ctrl.Result{}, errors.Join(cause, r.patchStatus(ctx, application, status))
+}
+
+// waitForCloudflareAccount records that Access token revocation or remote
+// cleanup is waiting for an unready CloudflareAccount and requeues without a
+// reconcile error, so the wait does not grow the object's failure backoff.
+// The revocation latch, tombstones, and unrevoked tokens stay recorded and the
+// hold stays unreleased (fail closed); the CloudflareAccount watch requeues the
+// application as soon as the account recovers.
+func (r *AccessApplicationReconciler) waitForCloudflareAccount(ctx context.Context, application *v1alpha1.AccessApplication, status v1alpha1.AccessApplicationStatus, account string) (ctrl.Result, error) {
+	if status.Revocation != nil {
+		revocation := *status.Revocation
+		revocation.Released = false
+		status.Revocation = &revocation
+	}
+	message := fmt.Sprintf("Access token revocation and cleanup are waiting for CloudflareAccount %q to be Accepted with valid credentials", account)
+	setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, accessApplicationAccountNotReady, message, r.now())
+	return ctrl.Result{RequeueAfter: accessApplicationAccountWaitRequeue}, r.patchStatus(ctx, application, status)
 }
 
 // accessApplicationHasRemoteEvidence reports whether a Cloudflare object may
