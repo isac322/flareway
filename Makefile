@@ -298,7 +298,8 @@ verify-container-image: ## Verify an already-built container image filesystem, m
 	CONTAINER_TOOL="$(CONTAINER_TOOL)" IMG="$(IMG)" MAX_COMPRESSED_IMAGE_SIZE_BYTES="$(MAX_COMPRESSED_IMAGE_SIZE_BYTES)" hack/verify-container.sh
 
 .PHONY: verify-container
-verify-container: docker-build verify-container-image ## Verify the image filesystem, metadata, startup, and compressed size.
+verify-container: docker-build ## Verify the image filesystem, metadata, startup, and compressed size.
+	@$(MAKE) verify-container-image
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
@@ -384,51 +385,44 @@ ENVTEST_VERSION = $(shell v='$(call gomodver,sigs.k8s.io/controller-runtime)'; \
   printf '%s\n' "$$v")
 
 .PHONY: kustomize
-kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
-$(KUSTOMIZE): $(KUSTOMIZE)-$(KUSTOMIZE_VERSION)
-	@ln -sf "$$(realpath "$(KUSTOMIZE)-$(KUSTOMIZE_VERSION)")" "$(KUSTOMIZE)"
+kustomize: $(KUSTOMIZE)-$(KUSTOMIZE_VERSION) ## Download kustomize locally if necessary.
+	$(call ensure-tool-link,$(KUSTOMIZE),$(KUSTOMIZE_VERSION))
 $(KUSTOMIZE)-$(KUSTOMIZE_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(KUSTOMIZE),sigs.k8s.io/kustomize/kustomize/v5,$(KUSTOMIZE_VERSION))
 
 .PHONY: controller-gen
-controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
-$(CONTROLLER_GEN): $(CONTROLLER_GEN)-$(CONTROLLER_TOOLS_VERSION)
-	@ln -sf "$$(realpath "$(CONTROLLER_GEN)-$(CONTROLLER_TOOLS_VERSION)")" "$(CONTROLLER_GEN)"
+controller-gen: $(CONTROLLER_GEN)-$(CONTROLLER_TOOLS_VERSION) ## Download controller-gen locally if necessary.
+	$(call ensure-tool-link,$(CONTROLLER_GEN),$(CONTROLLER_TOOLS_VERSION))
 $(CONTROLLER_GEN)-$(CONTROLLER_TOOLS_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
 
 .PHONY: kind
-kind: $(KIND_LOCAL) ## Download Kind locally if necessary.
-$(KIND_LOCAL): $(KIND_LOCAL)-$(KIND_VERSION)
-	@ln -sf "$$(realpath "$(KIND_LOCAL)-$(KIND_VERSION)")" "$(KIND_LOCAL)"
+kind: $(KIND_LOCAL)-$(KIND_VERSION) ## Download Kind locally if necessary.
+	$(call ensure-tool-link,$(KIND_LOCAL),$(KIND_VERSION))
 $(KIND_LOCAL)-$(KIND_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(KIND_LOCAL),sigs.k8s.io/kind,$(KIND_VERSION))
 
 .PHONY: ko
-ko: $(KO) ## Download ko locally if necessary.
-$(KO): $(KO)-$(KO_VERSION)
-	@ln -sf "$$(realpath "$(KO)-$(KO_VERSION)")" "$(KO)"
+ko: $(KO)-$(KO_VERSION) ## Download ko locally if necessary.
+	$(call ensure-tool-link,$(KO),$(KO_VERSION))
 $(KO)-$(KO_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(KO),github.com/google/ko,$(KO_VERSION))
 
 .PHONY: helm
-helm: $(HELM) ## Download Helm locally if necessary.
-$(HELM): $(HELM)-$(HELM_VERSION)
-	@ln -sf "$$(realpath "$(HELM)-$(HELM_VERSION)")" "$(HELM)"
+helm: $(HELM)-$(HELM_VERSION) ## Download Helm locally if necessary.
+	$(call ensure-tool-link,$(HELM),$(HELM_VERSION))
 $(HELM)-$(HELM_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(HELM),helm.sh/helm/v4/cmd/helm,$(HELM_VERSION))
 
 .PHONY: cosign
-cosign: $(COSIGN) ## Download cosign locally if necessary.
-$(COSIGN): $(COSIGN)-$(COSIGN_VERSION)
-	@ln -sf "$$(realpath "$(COSIGN)-$(COSIGN_VERSION)")" "$(COSIGN)"
+cosign: $(COSIGN)-$(COSIGN_VERSION) ## Download cosign locally if necessary.
+	$(call ensure-tool-link,$(COSIGN),$(COSIGN_VERSION))
 $(COSIGN)-$(COSIGN_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(COSIGN),github.com/sigstore/cosign/v3/cmd/cosign,$(COSIGN_VERSION))
 
 .PHONY: cloud-provider-kind
-cloud-provider-kind: $(CLOUD_PROVIDER_KIND) ## Download cloud-provider-kind locally if necessary.
-$(CLOUD_PROVIDER_KIND): $(CLOUD_PROVIDER_KIND)-$(CLOUD_PROVIDER_KIND_VERSION)
-	@ln -sf "$$(realpath "$(CLOUD_PROVIDER_KIND)-$(CLOUD_PROVIDER_KIND_VERSION)")" "$(CLOUD_PROVIDER_KIND)"
+cloud-provider-kind: $(CLOUD_PROVIDER_KIND)-$(CLOUD_PROVIDER_KIND_VERSION) ## Download cloud-provider-kind locally if necessary.
+	$(call ensure-tool-link,$(CLOUD_PROVIDER_KIND),$(CLOUD_PROVIDER_KIND_VERSION))
 $(CLOUD_PROVIDER_KIND)-$(CLOUD_PROVIDER_KIND_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(CLOUD_PROVIDER_KIND),sigs.k8s.io/cloud-provider-kind,$(CLOUD_PROVIDER_KIND_VERSION))
 
@@ -445,8 +439,7 @@ envtest: | $(LOCALBIN) ## Download setup-envtest locally if necessary.
 	$(call go-install-tool,$(ENVTEST),sigs.k8s.io/controller-runtime/tools/setup-envtest,$(ENVTEST_VERSION))
 
 .PHONY: golangci-lint
-golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
-$(GOLANGCI_LINT): .custom-gcl.yml | $(LOCALBIN)
+golangci-lint: | $(LOCALBIN) ## Download golangci-lint locally if necessary.
 	@if [ -x "$(GOLANGCI_LINT)" ] && cmp -s .custom-gcl.yml "$(GOLANGCI_LINT).gcl.yml" && [ "$$(cat "$(GOLANGCI_LINT).version" 2>/dev/null)" = "$(GOLANGCI_LINT_VERSION)" ]; then \
 		exit 0; \
 	fi; \
@@ -461,6 +454,11 @@ $(GOLANGCI_LINT): .custom-gcl.yml | $(LOCALBIN)
 	cp .custom-gcl.yml "$(GOLANGCI_LINT).gcl.yml"; \
 	printf '%s\n' "$(GOLANGCI_LINT_VERSION)" > "$(GOLANGCI_LINT).version"; \
 	rm -f "$(GOLANGCI_LINT)-$(GOLANGCI_LINT_VERSION)"
+
+define ensure-tool-link
+@target="$$(realpath "$(1)-$(2)")"; \
+[ "$$(realpath -- "$(1)" 2>/dev/null)" = "$$target" ] || ln -sf "$$target" "$(1)"
+endef
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary

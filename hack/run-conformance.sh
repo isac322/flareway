@@ -34,6 +34,11 @@ if [[ -z "${VERSION}" ]]; then
   VERSION="${VERSION:-dev}"
 fi
 SAFE_VERSION="${VERSION//[^a-zA-Z0-9_.-]/-}"
+TAG_VERSION_PREFIX="${SAFE_VERSION:0:115}"
+while [[ "${TAG_VERSION_PREFIX}" == *[-.] ]]; do
+  TAG_VERSION_PREFIX="${TAG_VERSION_PREFIX%[-.]}"
+done
+TAG_VERSION_PREFIX="${TAG_VERSION_PREFIX:-dev}"
 JOB_VERSION="$(printf '%s' "${VERSION}" | tr '[:upper:]_' '[:lower:]-' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
 JOB_VERSION="${JOB_VERSION:-dev}"
 
@@ -50,22 +55,56 @@ PROVIDER_PID=""
 BG_PIDS=()
 CLUSTER_READY=false
 
-stop_background() {
-  local pid
-  for pid in "${BG_PIDS[@]:-}"; do
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-      kill "${pid}" 2>/dev/null || true
+list_descendants() {
+  local parent="$1"
+  local ps_table child
+  ps_table="$(ps -eo pid=,ppid= 2>/dev/null || true)"
+  while read -r pid ppid; do
+    [[ -n "${pid}" && -n "${ppid}" ]] || continue
+    if [[ "${ppid}" == "${parent}" ]]; then
+      list_descendants "${pid}"
+      printf '%s\n' "${pid}"
     fi
+  done <<< "${ps_table}"
+}
+
+signal_pid_tree() {
+  local root="$1"
+  local sig="$2"
+  local desc
+  for desc in $(list_descendants "${root}"); do
+    kill -"${sig}" "${desc}" 2>/dev/null || true
   done
+  if kill -0 "${root}" 2>/dev/null; then
+    kill -"${sig}" "${root}" 2>/dev/null || true
+  fi
+}
+
+stop_background() {
+  local pid deadline desc
   for pid in "${BG_PIDS[@]:-}"; do
     if [[ -n "${pid}" ]]; then
-      wait "${pid}" 2>/dev/null || true
+      signal_pid_tree "${pid}" TERM
     fi
+  done
+  deadline=$((SECONDS + 10))
+  for pid in "${BG_PIDS[@]:-}"; do
+    [[ -n "${pid}" ]] || continue
+    while (( SECONDS < deadline )); do
+      desc="$(list_descendants "${pid}")"
+      if ! kill -0 "${pid}" 2>/dev/null && [[ -z "${desc}" ]]; then
+        break
+      fi
+      sleep 0.1
+    done
+    signal_pid_tree "${pid}" KILL
+    wait "${pid}" 2>/dev/null || true
   done
 }
 
 cleanup() {
   local status=$?
+  trap - EXIT INT TERM
   stop_background
   if [[ -n "${PROVIDER_PID}" ]] && kill -0 "${PROVIDER_PID}" 2>/dev/null; then
     kill "${PROVIDER_PID}" 2>/dev/null || true
@@ -87,7 +126,24 @@ cleanup() {
   rm -rf "${TMP_DIR}"
   exit "${status}"
 }
-trap cleanup EXIT INT TERM
+on_signal() {
+  local sig="$1"
+  trap - EXIT INT TERM
+  stop_background
+  if [[ -n "${PROVIDER_PID}" ]] && kill -0 "${PROVIDER_PID}" 2>/dev/null; then
+    kill "${PROVIDER_PID}" 2>/dev/null || true
+    wait "${PROVIDER_PID}" 2>/dev/null || true
+  fi
+  rm -rf "${TMP_DIR}"
+  case "${sig}" in
+    INT) exit 130 ;;
+    TERM) exit 143 ;;
+    *) exit 1 ;;
+  esac
+}
+trap cleanup EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
 
 require_command() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -102,6 +158,12 @@ file_hash12() {
   else
     shasum -a 256 "$1" | awk '{print substr($1, 1, 12)}'
   fi
+}
+
+image_tag_with_hash() {
+  local repo="$1"
+  local hash="$2"
+  printf '%s:%s-%s\n' "${repo}" "${TAG_VERSION_PREFIX}" "${hash}"
 }
 
 install_tool() {
@@ -131,7 +193,7 @@ install_tool "${KUSTOMIZE_BIN}" sigs.k8s.io/kustomize/kustomize/v5 "${KUSTOMIZE_
   CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
     go build -o "${TMP_DIR}/manager" ./cmd
   ctrl_hash="$(file_hash12 "${TMP_DIR}/manager")"
-  printf 'flareway-controller:%s-%s\n' "${SAFE_VERSION}" "${ctrl_hash}" > "${TMP_DIR}/controller.tag"
+  image_tag_with_hash "flareway-controller" "${ctrl_hash}" > "${TMP_DIR}/controller.tag"
   cat > "${TMP_DIR}/ControllerDockerfile" <<'EOF'
 FROM cgr.dev/chainguard/static:latest@sha256:17367e4d3ae2b46c3290858e483fac09be085c92b372360fe3bf6a6150848fde
 COPY manager /manager
@@ -147,7 +209,7 @@ EOF
       -ldflags "-X github.com/isac322/flareway/test/conformance.version=${VERSION}" \
       -o "${TMP_DIR}/conformance.test" ./test/conformance
     runner_hash="$(file_hash12 "${TMP_DIR}/conformance.test")"
-    printf 'flareway-conformance-runner:%s-%s\n' "${SAFE_VERSION}" "${runner_hash}" > "${TMP_DIR}/runner.tag"
+    image_tag_with_hash "flareway-conformance-runner" "${runner_hash}" > "${TMP_DIR}/runner.tag"
     cat > "${TMP_DIR}/runner-entrypoint.sh" <<'EOF'
 #!/bin/sh
 set +e
@@ -320,7 +382,7 @@ if [[ "${CONFORMANCE_RUN_MODE}" != in-cluster ]]; then
     -ldflags "-X github.com/isac322/flareway/test/conformance.version=${VERSION}" \
     -o "${TMP_DIR}/conformance.test" ./test/conformance
   runner_hash="$(file_hash12 "${TMP_DIR}/conformance.test")"
-  runner_tag="flareway-conformance-runner:${SAFE_VERSION}-${runner_hash}"
+  runner_tag="$(image_tag_with_hash "flareway-conformance-runner" "${runner_hash}")"
   cat > "${TMP_DIR}/runner-entrypoint.sh" <<'EOF'
 #!/bin/sh
 set +e
@@ -347,7 +409,9 @@ fi
 kubectl apply -f test/conformance/manifests/runner-rbac.yaml
 job_name="flareway-conformance-${JOB_VERSION}"
 job_name="${job_name:0:63}"
-job_name="${job_name%-}"
+while [[ "${job_name}" == *- ]]; do
+  job_name="${job_name%-}"
+done
 kubectl -n flareway-conformance-runner delete job "${job_name}" --ignore-not-found >/dev/null
 run_test_yaml=""
 if [[ -n "${RUN_TEST}" ]]; then

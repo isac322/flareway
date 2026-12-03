@@ -84,6 +84,8 @@ resources by hand through the dashboard as the normal workflow.
   SHA as the version; `release.yaml` re-runs it per tag and uploads the report
   plus `artifacts/conformance/` diagnostics.
 - `ci.yaml` covers generation diff, lint, unit/envtest, Envoy tests, artifact
-  verification (`make verify-artifacts`), and container verification
-  (`make verify-container`). The release `quality` job re-checks generated
-  files, lint, and tests on the tagged commit.
+  verification (`make verify-artifacts`), and container verification (building
+  with `docker/build-push-action` and BuildKit GHA cache, then running
+  `make verify-container-image`; locally `make verify-container` runs both).
+  The release `quality` job re-checks generated files, lint, and tests on the
+  tagged commit.

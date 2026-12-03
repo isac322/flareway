@@ -45,8 +45,10 @@ contracts; do not pin those values elsewhere.
   workflow immediately verifies it, storing the verification JSON as a release
   asset. Consumers verify with the workflow certificate identity and the
   `token.actions.githubusercontent.com` issuer.
-- `make verify-container` (CI) checks the image filesystem, metadata, startup,
-  and compressed size against `MAX_COMPRESSED_IMAGE_SIZE_BYTES`.
+- `make verify-container-image` (in CI after `docker/build-push-action` with
+  BuildKit GHA cache; locally `make verify-container`) checks the image
+  filesystem, metadata, startup, and compressed size against
+  `MAX_COMPRESSED_IMAGE_SIZE_BYTES`.
 
 ## Helm chart (OCI)
 

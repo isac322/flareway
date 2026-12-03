@@ -17,28 +17,63 @@ fi
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/flareway-controller-shards.XXXXXX")"
 SHARD_PIDS=()
 
+list_descendants() {
+  local parent="$1"
+  local ps_table
+  ps_table="$(ps -eo pid=,ppid= 2>/dev/null || true)"
+  while read -r pid ppid; do
+    [[ -n "${pid}" && -n "${ppid}" ]] || continue
+    if [[ "${ppid}" == "${parent}" ]]; then
+      list_descendants "${pid}"
+      printf '%s\n' "${pid}"
+    fi
+  done <<< "${ps_table}"
+}
+
+signal_pid_tree() {
+  local root="$1"
+  local sig="$2"
+  local desc
+  for desc in $(list_descendants "${root}"); do
+    kill -"${sig}" "${desc}" 2>/dev/null || true
+  done
+  if kill -0 "${root}" 2>/dev/null; then
+    kill -"${sig}" "${root}" 2>/dev/null || true
+  fi
+}
+
 stop_shards() {
-  local pid
+  local pid deadline desc
   for pid in "${SHARD_PIDS[@]:-}"; do
     if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
       kill -TERM "${pid}" 2>/dev/null || true
     fi
   done
+  deadline=$((SECONDS + 15))
   for pid in "${SHARD_PIDS[@]:-}"; do
-    if [[ -n "${pid}" ]]; then
-      wait "${pid}" 2>/dev/null || true
-    fi
+    [[ -n "${pid}" ]] || continue
+    while (( SECONDS < deadline )); do
+      desc="$(list_descendants "${pid}")"
+      if ! kill -0 "${pid}" 2>/dev/null && [[ -z "${desc}" ]]; then
+        break
+      fi
+      sleep 0.1
+    done
+    signal_pid_tree "${pid}" KILL
+    wait "${pid}" 2>/dev/null || true
   done
 }
 
 cleanup() {
   local status=$?
+  trap - EXIT INT TERM
   stop_shards
   rm -rf "${TMP_DIR}"
   exit "${status}"
 }
 on_signal() {
   local sig="$1"
+  trap - EXIT INT TERM
   stop_shards
   rm -rf "${TMP_DIR}"
   case "${sig}" in
@@ -54,13 +89,26 @@ trap 'on_signal TERM' TERM
 BINARY="${TMP_DIR}/controller.test"
 go test -c -o "${BINARY}" ./internal/controller
 
+TIMEOUT="${CONTROLLER_TEST_TIMEOUT:-20m}"
+if [[ "${USE_EXISTING_CLUSTER:-}" =~ ^([Tt][Rr][Uu][Ee]|[Tt]|1)$ ]]; then
+  echo "USE_EXISTING_CLUSTER=${USE_EXISTING_CLUSTER}: running controller suite serially against existing cluster."
+  (
+    cd "${ROOT_DIR}/internal/controller" &&
+    exec "${BINARY}" -test.timeout="${TIMEOUT}"
+  ) &
+  SHARD_PIDS+=("$!")
+  rc=0
+  wait "${SHARD_PIDS[0]}" || rc=$?
+  SHARD_PIDS=()
+  exit "${rc}"
+fi
+
 SHARD1_RE='(accessapplication_controller_test|accessstandaloneapplication_controller_test|access_resources_controller_test|accessinfrastructuretarget_controller_test|accessapplication_account_recovery_test|pr4_lean_envtest_test)\.go'
 SHARD2_RE='(cloudflaretunnel_controller_test|private_network_controller_test|deviceprofile_controller_test|tunnel_conditions_test|tunnel_identity_checkpoint_test|devicepostureintegration_controller_test)\.go'
 SHARD3_RE='(gateway_controller_test|gateway_status_consistency_test|gateway_cloudflare_envtest_test|gateway_private_envtest_test)\.go'
 GINKGO_SKIP_RE="(${SHARD1_RE}|${SHARD2_RE}|${SHARD3_RE})"
 
 SHARD_GOMAXPROCS="${CONTROLLER_SHARD_GOMAXPROCS:-1}"
-TIMEOUT="${CONTROLLER_TEST_TIMEOUT:-20m}"
 
 run_shard() {
   local idx="$1"
@@ -68,12 +116,16 @@ run_shard() {
   shift 2
   local log="${TMP_DIR}/shard-${idx}.log"
   local rc=0
-  local t0 t1
+  local t0 t1 child_pid=""
   t0=$(date +%s)
+  trap 'if [[ -n "${child_pid}" ]] && kill -0 "${child_pid}" 2>/dev/null; then signal_pid_tree "${child_pid}" TERM; wait "${child_pid}" 2>/dev/null || true; fi; trap - TERM INT; exit 143' TERM INT
   (
-    cd "${ROOT_DIR}/internal/controller"
-    GOMAXPROCS="${SHARD_GOMAXPROCS}" "${BINARY}" -test.timeout="${TIMEOUT}" "$@"
-  ) > "${log}" 2>&1 || rc=$?
+    cd "${ROOT_DIR}/internal/controller" &&
+    exec env GOMAXPROCS="${SHARD_GOMAXPROCS}" "${BINARY}" -test.timeout="${TIMEOUT}" "$@"
+  ) > "${log}" 2>&1 &
+  child_pid=$!
+  wait "${child_pid}" || rc=$?
+  trap - TERM INT
   t1=$(date +%s)
   printf '%s %s\n' "${rc}" "$((t1 - t0))" > "${TMP_DIR}/shard-${idx}.meta"
   echo "[controller-shard-${idx} (${label})] exit=${rc} elapsed=$((t1 - t0))s"

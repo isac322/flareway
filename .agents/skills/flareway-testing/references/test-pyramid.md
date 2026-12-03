@@ -113,7 +113,8 @@ pinned toolchain directive is not rewritten. Requires a working Docker daemon;
 ## Adjacent verification (not test tiers)
 
 `make verify-artifacts` (parity, Go build, Helm, Kustomize, runtime defaults),
-`make verify-generated`, `make verify-container`, and `make lint` are CI gates.
+`make verify-generated`, `make verify-container-image` (after the cached image build
+in CI, or `make verify-container` locally), and `make lint` are CI gates.
 They complement the pyramid; they do not replace any tier.
 
 `make test-exploratory` is Rapid state-machine search against envtest and
