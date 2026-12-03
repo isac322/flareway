@@ -176,7 +176,7 @@ func envoyImageCachedForPlatform(platform string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	runInspect := func(args ...string) ([]byte, string, error) {
+	runDocker := func(args ...string) ([]byte, string, error) {
 		var stdout, stderr bytes.Buffer
 		cmd := exec.CommandContext(ctx, "docker", args...)
 		cmd.WaitDelay = 5 * time.Second
@@ -190,12 +190,21 @@ func envoyImageCachedForPlatform(platform string) bool {
 	var inspectErr error
 	if platform != "" {
 		var stderr string
-		inspectOut, stderr, inspectErr = runInspect("image", "inspect", "--platform", platform, envoyImage)
+		inspectOut, stderr, inspectErr = runDocker("image", "inspect", "--platform", platform, envoyImage)
 		if inspectErr != nil && (strings.Contains(stderr, "unknown flag") || strings.Contains(stderr, "requires API version")) {
-			inspectOut, _, inspectErr = runInspect("image", "inspect", envoyImage)
+			// Tier 2 (API 1.47-1.48 containerd multi-platform store): probe
+			// `docker image ls --tree` for the requested platform manifest before
+			// falling back to Tier 3 plain `docker image inspect`.
+			treeOut, _, treeErr := runDocker("image", "ls", "--tree", envoyImage)
+			if treeErr == nil {
+				if available, decided := parseDockerTreePlatformAvailable(string(treeOut), platform); decided {
+					return available
+				}
+			}
+			inspectOut, _, inspectErr = runDocker("image", "inspect", envoyImage)
 		}
 	} else {
-		inspectOut, _, inspectErr = runInspect("image", "inspect", envoyImage)
+		inspectOut, _, inspectErr = runDocker("image", "inspect", envoyImage)
 	}
 	if inspectErr != nil {
 		return false
@@ -223,6 +232,38 @@ func envoyImageCachedForPlatform(platform string) bool {
 		raw += "/" + inspected[0].Variant
 	}
 	return normalizeDockerPlatform(raw) == platform
+}
+
+func parseDockerTreePlatformAvailable(output, platform string) (available, decided bool) {
+	if platform == "" {
+		return false, false
+	}
+	sawChild := false
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		var rest string
+		switch {
+		case strings.HasPrefix(trimmed, "├─"):
+			rest = strings.TrimPrefix(trimmed, "├─")
+		case strings.HasPrefix(trimmed, "└─"):
+			rest = strings.TrimPrefix(trimmed, "└─")
+		default:
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) < 4 {
+			continue
+		}
+		sawChild = true
+		if normalizeDockerPlatform(fields[0]) == platform {
+			contentSize := strings.ToUpper(fields[3])
+			return contentSize != "0B" && contentSize != "0" && contentSize != "N/A", true
+		}
+	}
+	if sawChild {
+		return false, true
+	}
+	return false, false
 }
 
 func pullEnvoyImageIfMissing(platform string) error {
@@ -565,6 +606,65 @@ func waitForHTTP(ctx context.Context, interval time.Duration, request func() (in
 		case <-ctx.Done():
 			return fmt.Errorf("wait for HTTP status %d: last status=%d body=%q error=%v: %w", wantStatus, lastStatus, lastBody, lastErr, ctx.Err())
 		case <-ticker.C:
+		}
+	}
+}
+
+func TestNormalizeDockerPlatform(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "", want: ""},
+		{raw: "/", want: ""},
+		{raw: "linux/amd64", want: "linux/amd64"},
+		{raw: "linux/x86_64", want: "linux/amd64"},
+		{raw: "LINUX/X86_64", want: "linux/amd64"},
+		{raw: "linux/aarch64", want: "linux/arm64"},
+		{raw: "linux/arm64/v8", want: "linux/arm64"},
+		{raw: "linux/i386", want: "linux/386"},
+		{raw: "linux/armhf", want: "linux/arm/v7"},
+		{raw: "linux/armel", want: "linux/arm/v6"},
+	}
+	for _, tc := range cases {
+		if got := normalizeDockerPlatform(tc.raw); got != tc.want {
+			t.Errorf("normalizeDockerPlatform(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestParseDockerTreePlatformAvailable(t *testing.T) {
+	t.Parallel()
+	const multiArchTree = `
+                                                            i Info →   U  In Use
+IMAGE                      ID             DISK USAGE   CONTENT SIZE   EXTRA
+envoyproxy/envoy:v1.40.0   459f2a6404c3        269MB         68.7MB        
+├─ linux/amd64             764744499999           0B             0B        
+└─ linux/arm64             0d4159022f04        269MB         68.7MB   U
+`
+	const flatClassicOutput = `
+IMAGE                      ID             DISK USAGE   CONTENT SIZE   EXTRA
+envoyproxy/envoy:v1.40.0   459f2a6404c3        269MB         68.7MB
+`
+	cases := []struct {
+		name        string
+		output      string
+		platform    string
+		wantAvail   bool
+		wantDecided bool
+	}{
+		{name: "pulled variant with U flag", output: multiArchTree, platform: "linux/arm64", wantAvail: true, wantDecided: true},
+		{name: "unpulled 0B variant", output: multiArchTree, platform: "linux/amd64", wantAvail: false, wantDecided: true},
+		{name: "alias resolves to unpulled 0B", output: multiArchTree, platform: "linux/x86_64", wantAvail: false, wantDecided: true},
+		{name: "missing variant in index", output: multiArchTree, platform: "linux/s390x", wantAvail: false, wantDecided: true},
+		{name: "classic flat table is undecided", output: flatClassicOutput, platform: "linux/amd64", wantAvail: false, wantDecided: false},
+		{name: "empty platform is undecided", output: multiArchTree, platform: "", wantAvail: false, wantDecided: false},
+	}
+	for _, tc := range cases {
+		gotAvail, gotDecided := parseDockerTreePlatformAvailable(tc.output, tc.platform)
+		if gotAvail != tc.wantAvail || gotDecided != tc.wantDecided {
+			t.Errorf("%s: got (%v, %v), want (%v, %v)", tc.name, gotAvail, gotDecided, tc.wantAvail, tc.wantDecided)
 		}
 	}
 }
