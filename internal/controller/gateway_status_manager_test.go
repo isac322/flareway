@@ -627,10 +627,17 @@ func (tr *managerTrace) invoked(controllerName string, id types.UID) {
 	tr.mu.Lock()
 	gate := tr.gateRelease
 	gated := tr.gateController == controllerName && gate != nil
-	tr.mu.Unlock()
-	if gated {
-		<-gate
+	if !gated {
+		// Record admitted workers under the same lock that checks the gate so
+		// armGate callers draining snapshot() cannot miss a worker admitted
+		// right before the gate was armed.
+		entry := tr.entryFor(controllerName, id)
+		entry.InvokedAt = time.Now()
+		tr.mu.Unlock()
+		return
 	}
+	tr.mu.Unlock()
+	<-gate
 	invokedAt := time.Now()
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
