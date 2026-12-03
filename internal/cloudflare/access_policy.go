@@ -19,6 +19,7 @@ package cloudflare
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
@@ -1010,5 +1011,31 @@ func (client *Client) EnsureBypassPolicy(ctx context.Context, name string) (Acce
 			return policy, nil
 		}
 	}
-	return client.CreateAccessPolicy(ctx, AccessPolicyInput{Name: name, Decision: "Bypass", Include: []ResolvedAccessRule{{Kind: "everyone"}}})
+	created, err := client.CreateAccessPolicy(ctx, AccessPolicyInput{Name: name, Decision: "Bypass", Include: []ResolvedAccessRule{{Kind: "everyone"}}})
+	if err == nil || !IsConflict(err) {
+		return created, err
+	}
+	// A concurrent reconcile created the shared policy first. Adopt it only
+	// when it has exactly the shape this operator creates; otherwise fail closed.
+	policies, listErr := client.ListAccessPolicies(ctx)
+	if listErr != nil {
+		return AccessPolicy{}, fmt.Errorf("%w; re-list after conflict: %w", err, listErr)
+	}
+	for _, policy := range policies {
+		if policy.Name != name {
+			continue
+		}
+		if !isOperatorBypassPolicy(policy) {
+			return AccessPolicy{}, fmt.Errorf("access policy %q created concurrently with unexpected shape (decision %q)", name, policy.Decision)
+		}
+		return policy, nil
+	}
+	return AccessPolicy{}, fmt.Errorf("%w; access policy %q not found after conflict", err, name)
+}
+
+func isOperatorBypassPolicy(policy AccessPolicy) bool {
+	return policy.Decision == "Bypass" &&
+		len(policy.Include) == 1 && reflect.DeepEqual(policy.Include[0], ResolvedAccessRule{Kind: "everyone"}) &&
+		len(policy.Require) == 0 && len(policy.Exclude) == 0 &&
+		!policy.ApprovalRequired && !policy.PurposeJustificationRequired && !policy.IsolationRequired
 }
