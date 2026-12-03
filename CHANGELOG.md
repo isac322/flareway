@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.6.1 - 2026-12-03
+
 ### Fixed
 
 - Verify account-owned API tokens for `CloudflareAccount` while continuing to accept user API tokens (#217).
