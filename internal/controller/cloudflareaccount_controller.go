@@ -139,11 +139,12 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 
 	base := client.MergeFromWithOptions(account.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	account.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{
-		AccountID:   account.Spec.AccountID,
-		AccountName: accountName,
-		AuthDomain:  authDomain,
-		TeamName:    teamName,
-		Zones:       verifiedZones,
+		AccountID:             account.Spec.AccountID,
+		AccountName:           accountName,
+		AuthDomain:            authDomain,
+		TeamName:              teamName,
+		SecretResourceVersion: secret.ResourceVersion,
+		Zones:                 verifiedZones,
 		// Neither token verification endpoint returns assigned permissions.
 		TokenPermissions: nil,
 	}

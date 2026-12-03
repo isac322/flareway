@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"sync/atomic"
@@ -115,7 +116,9 @@ func TestAccountRecoveryWakesFrozenControllersWithoutBackoff(t *testing.T) {
 	acctCF.organization = flarecloudflare.Organization{Name: "Example", AuthDomain: "team.cloudflareaccess.com"}
 	appCF := newFakeAccessApplicationCloudflare()
 	gwAPI := &recordingOutageGatewayAPI{tunnelFreshnessGatewayAPI: &tunnelFreshnessGatewayAPI{accountID: acctID}}
-	prober := &staticGatewayProber{version: 1, ready: true}
+	prober := &atomicGatewayProber{}
+	prober.version.Store(1)
+	prober.ready.Store(true)
 	snapshots := newFakeSnapshotPublisher()
 	latch := freshness.NewLatch()
 	policy := freshness.DefaultPolicy()
@@ -175,7 +178,7 @@ func TestAccountRecoveryWakesFrozenControllersWithoutBackoff(t *testing.T) {
 				_ = snapshots.ACK("apps/edge")
 				var tun v1alpha1.CloudflareTunnel
 				if err := direct.Get(mgrCtx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &tun); err == nil && tun.Status.ConfigVersion.Desired > 0 {
-					prober.version = tun.Status.ConfigVersion.Desired
+					prober.version.Store(tun.Status.ConfigVersion.Desired)
 				}
 			}
 		}
@@ -342,4 +345,20 @@ func TestAccountRecoveryWakesFrozenControllersWithoutBackoff(t *testing.T) {
 	if len(appCF.Calls()) <= cfCallsBeforeRecovery {
 		t.Fatal("expected fresh Cloudflare read on AccessApplication recovery after forgetGate")
 	}
+}
+
+type atomicGatewayProber struct {
+	version atomic.Int64
+	ready   atomic.Bool
+}
+
+func (prober *atomicGatewayProber) ConfigVersion(context.Context, string) (int64, error) {
+	return prober.version.Load(), nil
+}
+
+func (prober *atomicGatewayProber) Ready(context.Context, string) error {
+	if !prober.ready.Load() {
+		return fmt.Errorf("not ready")
+	}
+	return nil
 }

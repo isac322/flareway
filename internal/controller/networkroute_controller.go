@@ -81,11 +81,14 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if err != nil {
 		return r.finishError(ctx, object, privateInvalid("Invalid", "%v", err))
 	}
-	account, err := loadPrivateAccount(ctx, r.Client, object.Spec.AccountRef.Name)
+	account, err := loadPrivateAccountObject(ctx, r.Client, object.Spec.AccountRef.Name)
 	if err != nil {
 		return r.finishError(ctx, object, err)
 	}
 	if _, err = authorizePrivateNamespace(ctx, r.Client, account, object.Namespace, authz.Request{PlatformObject: true}); err != nil {
+		return r.finishError(ctx, object, err)
+	}
+	if err = requirePrivateAccountReady(account); err != nil {
 		return r.finishError(ctx, object, err)
 	}
 	tunnel, err := resolvePrivateTunnel(ctx, r.Client, account, object.Namespace, object.Spec.TunnelRef, object.Spec.AllowedNamespaces, authz.PrivateRouteNetwork, object.Labels, "")
@@ -125,13 +128,13 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			return r.finishRemoteError(ctx, object, getErr)
 		}
 		if conflict := validateObservedNetworkRoute(input, remote); conflict != "" {
-			return ctrl.Result{}, r.patchStatus(ctx, object, remote, false, false, metav1.ConditionFalse, "Conflict", conflict)
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, false, false, metav1.ConditionFalse, "Conflict", conflict)
 		}
 		lookup, lookupErr := r.resolveNetworkRouteIPLookup(ctx, api, object, account)
 		if lookupErr != nil {
-			return r.finishIPLookupError(ctx, object, remote, false, true, lookupErr)
+			return r.finishIPLookupError(ctx, object, account.Spec.AccountID, remote, false, true, lookupErr)
 		}
-		return ctrl.Result{}, r.patchStatusWithIPLookup(ctx, object, remote, lookup, false, true, metav1.ConditionTrue, "Observed", "Network route is observed without mutation")
+		return ctrl.Result{}, r.patchStatusWithIPLookup(ctx, object, account.Spec.AccountID, remote, lookup, false, true, metav1.ConditionTrue, "Observed", "Network route is observed without mutation")
 	}
 	clusterID := gateClusterID(ctx, r.Client)
 	decision := evaluateGate(r.Freshness, r.Invalidator, freshness.GradeTraffic, gateInput{
@@ -153,7 +156,7 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if err != nil {
 		if privateIsValidationError(err) && remote.ID != "" {
 			owned := object.Status.OwnershipVerified || privateCommentOwnedBy(remote.Comment, input.Comment)
-			return ctrl.Result{}, r.patchStatus(ctx, object, remote, owned, false, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, owned, false, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
 		}
 		if privateIsValidationError(err) {
 			return r.finishError(ctx, object, err)
@@ -162,9 +165,9 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	}
 	lookup, lookupErr := r.resolveNetworkRouteIPLookup(ctx, api, object, account)
 	if lookupErr != nil {
-		return r.finishIPLookupError(ctx, object, remote, true, true, lookupErr)
+		return r.finishIPLookupError(ctx, object, account.Spec.AccountID, remote, true, true, lookupErr)
 	}
-	if err := r.patchStatusWithIPLookup(ctx, object, remote, lookup, true, true, metav1.ConditionTrue, "Ready", "Network route is synchronized"); err != nil {
+	if err := r.patchStatusWithIPLookup(ctx, object, account.Spec.AccountID, remote, lookup, true, true, metav1.ConditionTrue, "Ready", "Network route is synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	stamp := newGateStamp(decision.DesiredHash, r.now())
@@ -488,8 +491,8 @@ func (r *NetworkRouteReconciler) resolveNetworkRouteIPLookup(ctx context.Context
 	}, nil
 }
 
-func (r *NetworkRouteReconciler) finishIPLookupError(ctx context.Context, object *v1alpha1.NetworkRoute, remote flarecloudflare.NetworkRoute, owned, applied bool, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, remote, owned, applied, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
+func (r *NetworkRouteReconciler) finishIPLookupError(ctx context.Context, object *v1alpha1.NetworkRoute, accountID string, remote flarecloudflare.NetworkRoute, owned, applied bool, err error) (ctrl.Result, error) {
+	if patchErr := r.patchStatus(ctx, object, accountID, remote, owned, applied, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	if privateIsValidationError(err) {
@@ -501,7 +504,7 @@ func (r *NetworkRouteReconciler) finishIPLookupError(ctx context.Context, object
 	return ctrl.Result{}, err
 }
 func (r *NetworkRouteReconciler) finishError(ctx context.Context, object *v1alpha1.NetworkRoute, err error) (ctrl.Result, error) {
-	patchErr := r.patchStatus(ctx, object, networkRouteFromStatus(object), object.Status.OwnershipVerified, false, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
+	patchErr := r.patchStatus(ctx, object, "", networkRouteFromStatus(object), object.Status.OwnershipVerified, false, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
 	if patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
@@ -515,21 +518,21 @@ func (r *NetworkRouteReconciler) finishError(ctx context.Context, object *v1alph
 }
 
 func (r *NetworkRouteReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.NetworkRoute, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, networkRouteFromStatus(object), object.Status.OwnershipVerified, false, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", networkRouteFromStatus(object), object.Status.OwnershipVerified, false, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
 }
 
-func (r *NetworkRouteReconciler) patchStatus(ctx context.Context, object *v1alpha1.NetworkRoute, remote flarecloudflare.NetworkRoute, owned, applied bool, status metav1.ConditionStatus, reason, message string) error {
-	return r.patchStatusInternal(ctx, object, remote, object.Status.IPLookup, false, owned, applied, status, reason, message)
+func (r *NetworkRouteReconciler) patchStatus(ctx context.Context, object *v1alpha1.NetworkRoute, accountID string, remote flarecloudflare.NetworkRoute, owned, applied bool, status metav1.ConditionStatus, reason, message string) error {
+	return r.patchStatusInternal(ctx, object, accountID, remote, object.Status.IPLookup, false, owned, applied, status, reason, message)
 }
 
-func (r *NetworkRouteReconciler) patchStatusWithIPLookup(ctx context.Context, object *v1alpha1.NetworkRoute, remote flarecloudflare.NetworkRoute, lookup *v1alpha1.NetworkRouteIPLookupStatus, owned, applied bool, status metav1.ConditionStatus, reason, message string) error {
-	return r.patchStatusInternal(ctx, object, remote, lookup, true, owned, applied, status, reason, message)
+func (r *NetworkRouteReconciler) patchStatusWithIPLookup(ctx context.Context, object *v1alpha1.NetworkRoute, accountID string, remote flarecloudflare.NetworkRoute, lookup *v1alpha1.NetworkRouteIPLookupStatus, owned, applied bool, status metav1.ConditionStatus, reason, message string) error {
+	return r.patchStatusInternal(ctx, object, accountID, remote, lookup, true, owned, applied, status, reason, message)
 }
 
-func (r *NetworkRouteReconciler) patchStatusInternal(ctx context.Context, object *v1alpha1.NetworkRoute, remote flarecloudflare.NetworkRoute, lookup *v1alpha1.NetworkRouteIPLookupStatus, updateLookup, owned, applied bool, status metav1.ConditionStatus, reason, message string) error {
+func (r *NetworkRouteReconciler) patchStatusInternal(ctx context.Context, object *v1alpha1.NetworkRoute, accountID string, remote flarecloudflare.NetworkRoute, lookup *v1alpha1.NetworkRouteIPLookupStatus, updateLookup, owned, applied bool, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "NetworkRoute", client.ObjectKeyFromObject(object))
 	}
@@ -550,9 +553,13 @@ func (r *NetworkRouteReconciler) patchStatusInternal(ctx context.Context, object
 		object.Status.OwnershipVerified = owned
 	}
 	if applied && remote.ID != "" {
+		if accountID == "" {
+			accountID = object.Status.Applied.AccountID
+		}
 		object.Status.Applied = v1alpha1.NetworkRouteAppliedStatus{
 			Network: remote.Network, TunnelID: remote.TunnelID,
 			TunnelType: privateTunnelRemoteType(remote.TunnelType), VirtualNetworkID: remote.VirtualNetworkID,
+			AccountID:          accountID,
 			ObservedGeneration: object.Generation,
 		}
 	}

@@ -65,7 +65,26 @@ func TestSweeperRefreshesTokenOnInPlaceRotation(t *testing.T) {
 		},
 	}
 
-	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(secret, account).Build()
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.CloudflareAccount{}).WithObjects(secret, account).Build()
+	ctx := context.Background()
+	var initialSecret corev1.Secret
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "cf-token"}, &initialSecret); err != nil {
+		t.Fatal(err)
+	}
+	account.Status = v1alpha1.CloudflareAccountStatus{
+		Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+			AccountID:             "acct-1",
+			SecretResourceVersion: initialSecret.ResourceVersion,
+		},
+		Conditions: []metav1.Condition{
+			{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+		},
+	}
+	if err := kube.Status().Update(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+
 	stub := cfstub.New(t)
 	sweeper := NewSweeper(SweeperOptions{
 		Client:            kube,
@@ -78,19 +97,35 @@ func TestSweeperRefreshesTokenOnInPlaceRotation(t *testing.T) {
 	})
 	defer sweeper.stopAll()
 
-	ctx := context.Background()
 	sweeper.reconcileAccounts(ctx)
 	first := sweeper.accounts["acct"]
 	if first == nil || first.token != "tok-v1" {
 		t.Fatalf("expected initial AccountSweeper with tok-v1, got %+v", first)
 	}
 
+	// Rotate Secret before CloudflareAccountReconciler verifies the new Secret revision:
+	// the stale worker must stop and no replacement worker may start yet.
 	var storedSecret corev1.Secret
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "cf-token"}, &storedSecret); err != nil {
 		t.Fatal(err)
 	}
 	storedSecret.Data["token"] = []byte("tok-v2")
 	if err := kube.Update(ctx, &storedSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	sweeper.reconcileAccounts(ctx)
+	if sweeper.accounts["acct"] != nil {
+		t.Fatalf("expected sweeper to stay stopped until rotated Secret resourceVersion is verified, got %+v", sweeper.accounts["acct"])
+	}
+
+	// Once CloudflareAccountReconciler verifies the new Secret revision, the replacement worker starts with tok-v2.
+	var storedAccount v1alpha1.CloudflareAccount
+	if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, &storedAccount); err != nil {
+		t.Fatal(err)
+	}
+	storedAccount.Status.Verified.SecretResourceVersion = storedSecret.ResourceVersion
+	if err := kube.Status().Update(ctx, &storedAccount); err != nil {
 		t.Fatal(err)
 	}
 
@@ -105,7 +140,42 @@ func TestSweeperRefreshesTokenOnInPlaceRotation(t *testing.T) {
 		}())
 	}
 
+	// Changing CloudflareAccount.Spec.AccountID before re-verification must also stop the existing worker
+	// until Conditions[].ObservedGeneration and Verified.AccountID cover the new generation.
+	if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, &storedAccount); err != nil {
+		t.Fatal(err)
+	}
+	storedAccount.Generation = 2
+	storedAccount.Spec.AccountID = "acct-2"
+	if err := kube.Update(ctx, &storedAccount); err != nil {
+		t.Fatal(err)
+	}
+	sweeper.reconcileAccounts(ctx)
+	if sweeper.accounts["acct"] != nil {
+		t.Fatalf("expected sweeper to stop while AccountID change is unverified, got %+v", sweeper.accounts["acct"])
+	}
+
+	if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, &storedAccount); err != nil {
+		t.Fatal(err)
+	}
+	storedAccount.Status.Verified.AccountID = "acct-2"
+	storedAccount.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 2},
+		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, ObservedGeneration: 2},
+	}
+	if err := kube.Status().Update(ctx, &storedAccount); err != nil {
+		t.Fatal(err)
+	}
+	sweeper.reconcileAccounts(ctx)
+	third := sweeper.accounts["acct"]
+	if third == nil || third.accountID != "acct-2" || third.token != "tok-v2" {
+		t.Fatalf("expected replaced AccountSweeper for acct-2, got %+v", third)
+	}
+
 	// Removing token key while account is listed must stop the stale sweeper cleanly.
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "cf-token"}, &storedSecret); err != nil {
+		t.Fatal(err)
+	}
 	storedSecret.Data["token"] = nil
 	if err := kube.Update(ctx, &storedSecret); err != nil {
 		t.Fatal(err)

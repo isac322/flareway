@@ -83,11 +83,14 @@ func (r *HostnameRouteReconciler) Reconcile(ctx context.Context, request ctrl.Re
 	if err != nil {
 		return r.finishError(ctx, object, privateInvalid("Invalid", "%v", err))
 	}
-	account, err := loadPrivateAccount(ctx, r.Client, object.Spec.AccountRef.Name)
+	account, err := loadPrivateAccountObject(ctx, r.Client, object.Spec.AccountRef.Name)
 	if err != nil {
 		return r.finishError(ctx, object, err)
 	}
 	if err = r.authorizeManagement(ctx, object, account, hostname); err != nil {
+		return r.finishError(ctx, object, err)
+	}
+	if err = requirePrivateAccountReady(account); err != nil {
 		return r.finishError(ctx, object, err)
 	}
 	tunnel, err := resolvePrivateTunnel(ctx, r.Client, account, object.Namespace, object.Spec.TunnelRef, object.Spec.AllowedNamespaces, authz.PrivateRouteHostname, object.Labels, hostname)
@@ -119,9 +122,9 @@ func (r *HostnameRouteReconciler) Reconcile(ctx context.Context, request ctrl.Re
 			return r.finishRemoteError(ctx, object, getErr)
 		}
 		if conflict := validateObservedHostnameRoute(input, remote); conflict != "" {
-			return ctrl.Result{}, r.patchStatus(ctx, object, remote, hostname, false, false, metav1.ConditionFalse, "Conflict", conflict)
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, hostname, false, false, metav1.ConditionFalse, "Conflict", conflict)
 		}
-		return ctrl.Result{}, r.patchStatus(ctx, object, remote, hostname, false, true, metav1.ConditionTrue, "Observed", "Hostname route is observed without mutation")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, hostname, false, true, metav1.ConditionTrue, "Observed", "Hostname route is observed without mutation")
 	}
 	clusterID := gateClusterID(ctx, r.Client)
 	decision := evaluateGate(r.Freshness, r.Invalidator, freshness.GradeTraffic, gateInput{
@@ -143,14 +146,14 @@ func (r *HostnameRouteReconciler) Reconcile(ctx context.Context, request ctrl.Re
 	if err != nil {
 		if privateIsValidationError(err) && remote.ID != "" {
 			owned := object.Status.OwnershipVerified || privateCommentOwnedBy(remote.Comment, input.Comment)
-			return ctrl.Result{}, r.patchStatus(ctx, object, remote, hostname, owned, false, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, hostname, owned, false, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
 		}
 		if privateIsValidationError(err) {
 			return r.finishError(ctx, object, err)
 		}
 		return r.finishRemoteError(ctx, object, err)
 	}
-	if err := r.patchStatus(ctx, object, remote, hostname, true, true, metav1.ConditionTrue, "Ready", "Hostname route is synchronized"); err != nil {
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, hostname, true, true, metav1.ConditionTrue, "Ready", "Hostname route is synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	stamp := newGateStamp(decision.DesiredHash, r.now())
@@ -534,7 +537,7 @@ func (r *HostnameRouteReconciler) deletionManagementNamespace(object *v1alpha1.H
 }
 
 func (r *HostnameRouteReconciler) finishError(ctx context.Context, object *v1alpha1.HostnameRoute, err error) (ctrl.Result, error) {
-	patchErr := r.patchStatus(ctx, object, hostnameRouteFromStatus(object), object.Status.Applied.Hostname, object.Status.OwnershipVerified, false, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
+	patchErr := r.patchStatus(ctx, object, "", hostnameRouteFromStatus(object), object.Status.Applied.Hostname, object.Status.OwnershipVerified, false, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
 	if patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
@@ -548,13 +551,13 @@ func (r *HostnameRouteReconciler) finishError(ctx context.Context, object *v1alp
 }
 
 func (r *HostnameRouteReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.HostnameRoute, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, hostnameRouteFromStatus(object), object.Status.Applied.Hostname, object.Status.OwnershipVerified, false, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", hostnameRouteFromStatus(object), object.Status.Applied.Hostname, object.Status.OwnershipVerified, false, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
 }
 
-func (r *HostnameRouteReconciler) patchStatus(ctx context.Context, object *v1alpha1.HostnameRoute, remote flarecloudflare.HostnameRoute, hostname string, owned, applied bool, status metav1.ConditionStatus, reason, message string) error {
+func (r *HostnameRouteReconciler) patchStatus(ctx context.Context, object *v1alpha1.HostnameRoute, accountID string, remote flarecloudflare.HostnameRoute, hostname string, owned, applied bool, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "HostnameRoute", client.ObjectKeyFromObject(object))
 	}
@@ -573,9 +576,12 @@ func (r *HostnameRouteReconciler) patchStatus(ctx context.Context, object *v1alp
 		object.Status.OwnershipVerified = owned
 	}
 	if applied && remote.ID != "" {
+		if accountID == "" {
+			accountID = object.Status.Applied.AccountID
+		}
 		object.Status.Applied = v1alpha1.HostnameRouteAppliedStatus{
 			Hostname: hostname, TunnelID: remote.TunnelID,
-			TunnelType: privateTunnelRemoteType(remote.TunnelType), ObservedGeneration: object.Generation,
+			TunnelType: privateTunnelRemoteType(remote.TunnelType), AccountID: accountID, ObservedGeneration: object.Generation,
 		}
 	}
 	object.Status.ObservedGeneration = object.Generation

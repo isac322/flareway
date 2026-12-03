@@ -98,7 +98,7 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 		return pendingPrivatePrerequisites(gateway, "Private listeners require an ownership-verified CloudflareTunnel and CloudflareAccount"), nil
 	}
 
-	settings, message, fallbackUsed, err := r.privateDeviceSettings(ctx, account)
+	settings, message, fallbackUsed, fromOutageCache, err := r.privateDeviceSettingsForTunnel(ctx, account, tunnel)
 	if err != nil {
 		return privatePrerequisiteResult{}, err
 	}
@@ -123,9 +123,12 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 			continue
 		}
 		message := ""
-		if !privateListenerHasReadyVNet(listener.Name, tunnel, account, inputs.VirtualNetworks) {
+		switch {
+		case fromOutageCache && !privateListenerHasConvergenceProof(gateway, listener, tunnel, account.Spec.AccountID):
+			message = fmt.Sprintf("Private listener %q has no converged tunnel state and CloudflareAccount %q is not ready to read DeviceSettings", listener.Name, account.Name)
+		case !r.privateListenerHasReadyVNetForInputs(listener.Name, tunnel, account, inputs):
 			message = fmt.Sprintf("Private listener %q requires a ready VirtualNetwork in the same account", listener.Name)
-		} else {
+		default:
 			ready, created, err := r.ensurePrivateHostnameRoute(ctx, gateway.UID, listener, tunnel, account, inputs)
 			if err != nil {
 				return privatePrerequisiteResult{}, err
@@ -177,12 +180,47 @@ type observedDeviceSettings struct {
 	GatewayUDPProxyEnabled bool
 }
 
+type cachedDeviceSettings struct {
+	accountID string
+	settings  observedDeviceSettings
+}
+
+func (r *GatewayReconciler) recordObservedDeviceSettings(accountName, accountID string, settings observedDeviceSettings) {
+	if r == nil || accountName == "" || accountID == "" {
+		return
+	}
+	r.deviceSettingsMu.Lock()
+	defer r.deviceSettingsMu.Unlock()
+	if r.deviceSettingsCache == nil {
+		r.deviceSettingsCache = make(map[string]cachedDeviceSettings)
+	}
+	r.deviceSettingsCache[accountName] = cachedDeviceSettings{accountID: accountID, settings: settings}
+}
+
+func (r *GatewayReconciler) cachedObservedDeviceSettings(accountName, accountID string) (observedDeviceSettings, bool) {
+	if r == nil || accountName == "" || accountID == "" {
+		return observedDeviceSettings{}, false
+	}
+	r.deviceSettingsMu.RLock()
+	defer r.deviceSettingsMu.RUnlock()
+	entry, ok := r.deviceSettingsCache[accountName]
+	if !ok || entry.accountID != accountID {
+		return observedDeviceSettings{}, false
+	}
+	return entry.settings, true
+}
+
 func (r *GatewayReconciler) privateDeviceSettings(ctx context.Context, account *v1alpha1.CloudflareAccount) (observedDeviceSettings, string, bool, error) {
-	allowPendingLKG := allowPendingPrivateAccountLKG(account)
+	settings, message, fallbackUsed, _, err := r.privateDeviceSettingsForTunnel(ctx, account, nil)
+	return settings, message, fallbackUsed, err
+}
+
+func (r *GatewayReconciler) privateDeviceSettingsForTunnel(ctx context.Context, account *v1alpha1.CloudflareAccount, tunnel *v1alpha1.CloudflareTunnel) (observedDeviceSettings, string, bool, bool, error) {
+	allowPendingLKG := allowPendingPrivateAccountLKG(account, tunnel)
 	var objects v1alpha1.DeviceSettingsList
 	if err := r.List(ctx, &objects); err != nil {
 		if !apimeta.IsNoMatchError(err) {
-			return observedDeviceSettings{}, "", false, fmt.Errorf("list DeviceSettings: %w", err)
+			return observedDeviceSettings{}, "", false, false, fmt.Errorf("list DeviceSettings: %w", err)
 		}
 	} else {
 		candidates := make([]v1alpha1.DeviceSettings, 0, len(objects.Items))
@@ -191,8 +229,19 @@ func (r *GatewayReconciler) privateDeviceSettings(ctx context.Context, account *
 			if object.Name != "default" || !object.DeletionTimestamp.IsZero() ||
 				object.Spec.AccountRef.Name != account.Name ||
 				effectivePrivateManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyManaged ||
-				object.Status.ObservedGeneration != object.Generation ||
-				!conditionTrueOrPendingLKGForGeneration(object.Status.Conditions, v1alpha1.DeviceSettingsConditionAccepted, object.Generation, allowPendingLKG) {
+				object.Status.ObservedGeneration != object.Generation {
+				continue
+			}
+			if conditionTrueForGeneration(object.Status.Conditions, v1alpha1.DeviceSettingsConditionAccepted, object.Generation) {
+				if object.Status.AppliedAccountID != "" && account.Spec.AccountID != "" && object.Status.AppliedAccountID != account.Spec.AccountID {
+					continue
+				}
+			} else if !allowPendingLKG ||
+				!conditionPendingAtGeneration(object.Status.Conditions, v1alpha1.DeviceSettingsConditionAccepted, object.Generation) ||
+				object.Status.AppliedGeneration != object.Generation ||
+				(object.Generation > 0 && object.Status.AppliedGeneration == 0) ||
+				object.Status.AppliedAccountID == "" || account.Spec.AccountID == "" ||
+				object.Status.AppliedAccountID != account.Spec.AccountID {
 				continue
 			}
 			var namespace corev1.Namespace
@@ -200,7 +249,7 @@ func (r *GatewayReconciler) privateDeviceSettings(ctx context.Context, account *
 				if apierrors.IsNotFound(err) {
 					continue
 				}
-				return observedDeviceSettings{}, "", false, fmt.Errorf("get DeviceSettings namespace %q: %w", object.Namespace, err)
+				return observedDeviceSettings{}, "", false, false, fmt.Errorf("get DeviceSettings namespace %q: %w", object.Namespace, err)
 			}
 			if !authz.Evaluate(account, &namespace, authz.Request{PlatformObject: true}).Allowed {
 				continue
@@ -216,62 +265,121 @@ func (r *GatewayReconciler) privateDeviceSettings(ctx context.Context, account *
 		if len(candidates) > 0 {
 			object := &candidates[0]
 			if object.Status.Observed.GatewayProxyEnabled == nil || object.Status.Observed.GatewayUDPProxyEnabled == nil {
-				return observedDeviceSettings{}, "Authorized DeviceSettings/default has not observed the remote account settings yet", false, nil
+				return observedDeviceSettings{}, "Authorized DeviceSettings/default has not observed the remote account settings yet", false, false, nil
 			}
 			return observedDeviceSettings{
 				GatewayProxyEnabled:    *object.Status.Observed.GatewayProxyEnabled,
 				GatewayUDPProxyEnabled: *object.Status.Observed.GatewayUDPProxyEnabled,
-			}, "", false, nil
+			}, "", false, false, nil
 		}
 	}
 	if !cloudflareAccountReady(account) {
-		return observedDeviceSettings{}, fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials and no converged DeviceSettings/default was found", account.Name), false, nil
+		if allowPendingLKG {
+			if cached, ok := r.cachedObservedDeviceSettings(account.Name, account.Spec.AccountID); ok {
+				return cached, "", true, true, nil
+			}
+		}
+		return observedDeviceSettings{}, fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials and no converged DeviceSettings/default was found", account.Name), false, false, nil
 	}
 	api, err := r.cloudflareClient(ctx, account)
 	if err != nil {
-		return observedDeviceSettings{}, "Cloudflare device settings could not be read: " + err.Error(), true, nil
+		return observedDeviceSettings{}, "Cloudflare device settings could not be read: " + err.Error(), true, false, nil
 	}
 	settings, err := api.GetDeviceSettings(ctx)
 	if err != nil {
-		return observedDeviceSettings{}, "Cloudflare device settings could not be read: " + err.Error(), true, nil
+		return observedDeviceSettings{}, "Cloudflare device settings could not be read: " + err.Error(), true, false, nil
 	}
-	return observedDeviceSettings{GatewayProxyEnabled: settings.GatewayProxyEnabled, GatewayUDPProxyEnabled: settings.GatewayUDPProxyEnabled}, "", true, nil
+	observed := observedDeviceSettings{GatewayProxyEnabled: settings.GatewayProxyEnabled, GatewayUDPProxyEnabled: settings.GatewayUDPProxyEnabled}
+	r.recordObservedDeviceSettings(account.Name, account.Spec.AccountID, observed)
+	return observed, "", true, false, nil
 }
 
-func allowPendingPrivateAccountLKG(account *v1alpha1.CloudflareAccount) bool {
-	if account == nil {
+func allowPendingPrivateAccountLKG(account *v1alpha1.CloudflareAccount, tunnel *v1alpha1.CloudflareTunnel) bool {
+	if account == nil || account.Spec.AccountID == "" {
 		return false
 	}
-	return conditionFalse(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
-		conditionFalse(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
-}
-
-func conditionFalse(conditions []metav1.Condition, conditionType string) bool {
-	for _, condition := range conditions {
-		if condition.Type == conditionType {
-			return condition.Status == metav1.ConditionFalse
+	verified := account.Status.Verified
+	hasFacts := verified.AccountID != "" || verified.AccountName != "" ||
+		verified.AuthDomain != "" || verified.TeamName != "" || len(verified.Zones) > 0
+	if !hasFacts {
+		return false
+	}
+	if verified.AccountID != "" {
+		if verified.AccountID != account.Spec.AccountID {
+			return false
+		}
+	} else if account.Generation > 0 {
+		accepted := apimeta.FindStatusCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)
+		if accepted == nil || accepted.ObservedGeneration != account.Generation {
+			return false
 		}
 	}
-	return false
+	if tunnel != nil && (!tunnel.Status.OwnershipVerified || tunnel.Status.AccountID == "" || tunnel.Status.AccountID != account.Spec.AccountID) {
+		return false
+	}
+	return true
 }
 
-func conditionTrueOrPendingLKGForGeneration(conditions []metav1.Condition, conditionType string, generation int64, allowPendingLKG bool) bool {
+func conditionPendingAtGeneration(conditions []metav1.Condition, conditionType string, generation int64) bool {
 	for _, condition := range conditions {
 		if condition.Type == conditionType {
-			if condition.ObservedGeneration != generation {
-				return false
-			}
-			if condition.Status == metav1.ConditionTrue {
-				return true
-			}
-			return allowPendingLKG && condition.Status == metav1.ConditionFalse && condition.Reason == "Pending"
+			return condition.ObservedGeneration == generation &&
+				condition.Status == metav1.ConditionFalse &&
+				condition.Reason == "Pending"
 		}
 	}
 	return false
 }
 
 func conditionTrueForGeneration(conditions []metav1.Condition, conditionType string, generation int64) bool {
-	return conditionTrueOrPendingLKGForGeneration(conditions, conditionType, generation, false)
+	for _, condition := range conditions {
+		if condition.Type == conditionType {
+			return condition.ObservedGeneration == generation && condition.Status == metav1.ConditionTrue
+		}
+	}
+	return false
+}
+
+func privateListenerHasConvergenceProof(gateway *ir.Gateway, listener ir.Listener, tunnel *v1alpha1.CloudflareTunnel, accountID string) bool {
+	if tunnel == nil || tunnel.Status.DeletedAt != nil || !tunnel.Status.OwnershipVerified ||
+		accountID == "" || tunnel.Status.AccountID != accountID || tunnel.Status.ConfigVersion.Applied <= 0 {
+		return false
+	}
+	hasListener := false
+	for _, statusListener := range tunnel.Status.Listeners {
+		if string(statusListener.Name) == listener.Name && statusListener.Exposure == v1alpha1.ExposurePrivate {
+			hasListener = true
+			break
+		}
+	}
+	if !hasListener {
+		return false
+	}
+	if gateway != nil {
+		domainNames := make(map[string]struct{})
+		for _, domain := range gateway.Domains {
+			if domain.ListenerName == listener.Name {
+				domainNames[domain.Name] = struct{}{}
+			}
+		}
+		if len(domainNames) > 0 {
+			for _, hostname := range tunnel.Status.Hostnames {
+				if _, match := domainNames[hostname.ProtectionDomain]; match &&
+					hostname.Guard == v1alpha1.HostnameGuardForwarding && hostname.AppliedVersion > 0 {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	normalized := normalizePrivateName(listener.Hostname)
+	for _, hostname := range tunnel.Status.Hostnames {
+		if normalizePrivateName(hostname.Hostname) == normalized &&
+			hostname.Guard == v1alpha1.HostnameGuardForwarding && hostname.AppliedVersion > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *GatewayReconciler) ensurePrivateHostnameRoute(
@@ -285,7 +393,7 @@ func (r *GatewayReconciler) ensurePrivateHostnameRoute(
 	if tunnel.Status.DeletedAt != nil {
 		return false, false, nil
 	}
-	allowPendingLKG := allowPendingPrivateAccountLKG(account)
+	allowPendingLKG := allowPendingPrivateAccountLKG(account, tunnel)
 	hasMatchingRoute := false
 	for index := range inputs.HostnameRoutes {
 		route := &inputs.HostnameRoutes[index]
@@ -295,7 +403,7 @@ func (r *GatewayReconciler) ensurePrivateHostnameRoute(
 		}
 		hasMatchingRoute = true
 		if route.DeletionTimestamp.IsZero() &&
-			currentHostnameRouteApplied(route, allowPendingLKG) &&
+			currentHostnameRouteAppliedForAccount(route, account, inputs.Namespaces, r.operatorNamespace(), allowPendingLKG) &&
 			route.Status.Applied.TunnelID == tunnel.Status.TunnelID {
 			return true, false, nil
 		}
@@ -604,11 +712,11 @@ func effectivePrivateOriginJWTMode(application *v1alpha1.AccessApplication) v1al
 	return application.Spec.OriginJWT.Mode
 }
 
-func privateListenerHasReadyVNet(listenerName string, tunnel *v1alpha1.CloudflareTunnel, account *v1alpha1.CloudflareAccount, vnets []v1alpha1.VirtualNetwork) bool {
+func (r *GatewayReconciler) privateListenerHasReadyVNetForInputs(listenerName string, tunnel *v1alpha1.CloudflareTunnel, account *v1alpha1.CloudflareAccount, inputs gatewayInputsView) bool {
 	if tunnel.Status.DeletedAt != nil {
 		return false
 	}
-	allowPendingLKG := allowPendingPrivateAccountLKG(account)
+	allowPendingLKG := allowPendingPrivateAccountLKG(account, tunnel)
 	name := ""
 	for _, listener := range tunnel.Spec.Listeners {
 		if string(listener.Name) == listenerName && listener.VirtualNetworkRef != nil {
@@ -616,19 +724,41 @@ func privateListenerHasReadyVNet(listenerName string, tunnel *v1alpha1.Cloudflar
 			break
 		}
 	}
-	for index := range vnets {
-		vnet := &vnets[index]
+	for index := range inputs.VirtualNetworks {
+		vnet := &inputs.VirtualNetworks[index]
 		if vnet.Namespace != tunnel.Namespace || vnet.Spec.AccountRef.Name != account.Name || vnet.Status.VirtualNetworkID == "" ||
 			!vnet.DeletionTimestamp.IsZero() || vnet.Status.DeletedAt != nil ||
-			vnet.Status.ObservedGeneration != vnet.Generation ||
-			!conditionTrueOrPendingLKGForGeneration(vnet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, vnet.Generation, allowPendingLKG) {
+			vnet.Status.ObservedGeneration != vnet.Generation {
 			continue
+		}
+		if conditionTrueForGeneration(vnet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, vnet.Generation) {
+			if vnet.Status.AppliedAccountID != "" && account.Spec.AccountID != "" && vnet.Status.AppliedAccountID != account.Spec.AccountID {
+				continue
+			}
+		} else {
+			if !allowPendingLKG ||
+				!conditionPendingAtGeneration(vnet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, vnet.Generation) ||
+				vnet.Status.AppliedGeneration != vnet.Generation ||
+				(vnet.Generation > 0 && vnet.Status.AppliedGeneration == 0) ||
+				vnet.Status.AppliedAccountID == "" || account.Spec.AccountID == "" ||
+				vnet.Status.AppliedAccountID != account.Spec.AccountID ||
+				vnet.Status.IsDefault != vnet.Spec.IsDefault {
+				continue
+			}
+			ns := namespaceMetadata(inputs.Namespaces, vnet.Namespace)
+			if ns == nil || !authz.Evaluate(account, ns, authz.Request{PlatformObject: true}).Allowed {
+				continue
+			}
 		}
 		if (name != "" && vnet.Name == name) || (name == "" && vnet.Spec.IsDefault) {
 			return true
 		}
 	}
 	return false
+}
+
+func privateListenerHasReadyVNet(listenerName string, tunnel *v1alpha1.CloudflareTunnel, account *v1alpha1.CloudflareAccount, vnets []v1alpha1.VirtualNetwork) bool {
+	return (&GatewayReconciler{}).privateListenerHasReadyVNetForInputs(listenerName, tunnel, account, gatewayInputsView{VirtualNetworks: vnets})
 }
 
 func hostnameRouteCreationEnabled(tunnel *v1alpha1.CloudflareTunnel, listenerName string) bool {
@@ -761,12 +891,41 @@ func namespaceMetadata(namespaces []corev1.Namespace, name string) *corev1.Names
 	return nil
 }
 
-func currentHostnameRouteApplied(route *v1alpha1.HostnameRoute, allowPendingLKG bool) bool {
+func currentHostnameRouteAppliedForAccount(route *v1alpha1.HostnameRoute, account *v1alpha1.CloudflareAccount, namespaces []corev1.Namespace, operatorNamespace string, allowPendingLKG bool) bool {
 	if route == nil || !route.DeletionTimestamp.IsZero() || route.Status.RouteID == "" ||
 		route.Status.ObservedGeneration != route.Generation ||
 		route.Status.Applied.ObservedGeneration != route.Generation ||
 		route.Status.Applied.Hostname == "" || route.Status.Applied.TunnelID == "" {
 		return false
 	}
-	return conditionTrueOrPendingLKGForGeneration(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, route.Generation, allowPendingLKG)
+	accountID := ""
+	if account != nil {
+		accountID = account.Spec.AccountID
+	}
+	if conditionTrueForGeneration(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, route.Generation) {
+		return route.Status.Applied.AccountID == "" || accountID == "" || route.Status.Applied.AccountID == accountID
+	}
+	if !allowPendingLKG || account == nil ||
+		!conditionPendingAtGeneration(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, route.Generation) ||
+		route.Status.Applied.AccountID == "" || accountID == "" ||
+		route.Status.Applied.AccountID != accountID {
+		return false
+	}
+	nsName := route.Namespace
+	req := authz.Request{PlatformObject: true}
+	if route.Namespace == operatorNamespace && route.Labels[generatedPlatformObjectLabel] == "true" {
+		sourceNS := route.Labels[generatedSourceNamespaceLabel]
+		if sourceNS == "" {
+			return false
+		}
+		nsName = sourceNS
+		req = authz.Request{
+			Hostname:       normalizePrivateName(route.Spec.Hostname),
+			Exposure:       v1alpha1.ExposurePrivate,
+			PlatformObject: true,
+			PrivateRoute:   &authz.PrivateRouteRequest{Kind: authz.PrivateRouteHostname, Labels: route.Labels},
+		}
+	}
+	ns := namespaceMetadata(namespaces, nsName)
+	return ns != nil && authz.Evaluate(account, ns, req).Allowed
 }

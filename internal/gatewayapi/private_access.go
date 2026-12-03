@@ -105,7 +105,7 @@ func CompilePrivateDestinations(in Inputs, application *v1alpha1.AccessApplicati
 				recordFailure(*failure)
 				continue
 			}
-			if !networkRouteAppliedCurrent(route, allowPendingPrivateLKG(in.CloudflareAccount)) {
+			if !networkRouteAppliedCurrentForInputs(route, in, allowPendingPrivateLKG(in.CloudflareAccount, in.CloudflareTunnel)) {
 				recordFailure(accessLossFailure(fmt.Sprintf("NetworkRoute %s/%s is not ready", route.Namespace, route.Name), AccessTargetLossNetworkRoute))
 				continue
 			}
@@ -136,7 +136,7 @@ func CompilePrivateDestinations(in Inputs, application *v1alpha1.AccessApplicati
 			recordFailure(*failure)
 			continue
 		}
-		if !hostnameRouteAppliedCurrent(route, allowPendingPrivateLKG(in.CloudflareAccount)) {
+		if !hostnameRouteAppliedCurrentForInputs(route, in, allowPendingPrivateLKG(in.CloudflareAccount, in.CloudflareTunnel)) {
 			recordFailure(accessLossFailure(fmt.Sprintf("HostnameRoute %s/%s is not ready", route.Namespace, route.Name), AccessTargetLossHostnameRoute))
 			continue
 		}
@@ -252,7 +252,11 @@ func privateListenerVNetID(in Inputs, listenerName string) string {
 	if in.CloudflareTunnel == nil || in.CloudflareTunnel.Status.DeletedAt != nil {
 		return ""
 	}
-	allowPendingLKG := allowPendingPrivateLKG(in.CloudflareAccount)
+	allowPendingLKG := allowPendingPrivateLKG(in.CloudflareAccount, in.CloudflareTunnel)
+	accountID := ""
+	if in.CloudflareAccount != nil {
+		accountID = in.CloudflareAccount.Spec.AccountID
+	}
 	vnetName := ""
 	for _, listener := range in.CloudflareTunnel.Spec.Listeners {
 		if string(listener.Name) == listenerName && listener.VirtualNetworkRef != nil {
@@ -265,9 +269,27 @@ func privateListenerVNetID(in Inputs, listenerName string) string {
 		if vnet.Namespace != in.CloudflareTunnel.Namespace ||
 			vnet.Spec.AccountRef.Name != in.CloudflareTunnel.Spec.AccountRef.Name ||
 			!vnet.DeletionTimestamp.IsZero() || vnet.Status.DeletedAt != nil ||
-			vnet.Status.VirtualNetworkID == "" || vnet.Status.ObservedGeneration != vnet.Generation ||
-			!acceptedOrPendingLKGForGeneration(vnet.Status.Conditions, vnet.Generation, allowPendingLKG) {
+			vnet.Status.VirtualNetworkID == "" || vnet.Status.ObservedGeneration != vnet.Generation {
 			continue
+		}
+		if acceptedForGeneration(vnet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, vnet.Generation) {
+			if vnet.Status.AppliedAccountID != "" && accountID != "" && vnet.Status.AppliedAccountID != accountID {
+				continue
+			}
+		} else {
+			if !allowPendingLKG ||
+				!pendingLKGConditionForGeneration(vnet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, vnet.Generation) ||
+				vnet.Status.AppliedGeneration != vnet.Generation ||
+				(vnet.Generation > 0 && vnet.Status.AppliedGeneration == 0) ||
+				vnet.Status.AppliedAccountID == "" || accountID == "" ||
+				vnet.Status.AppliedAccountID != accountID ||
+				vnet.Status.IsDefault != vnet.Spec.IsDefault {
+				continue
+			}
+			ns := namespaceByName(in.Namespaces, vnet.Namespace)
+			if ns == nil || !authz.Evaluate(in.CloudflareAccount, ns, authz.Request{PlatformObject: true}).Allowed {
+				continue
+			}
 		}
 		if (vnetName != "" && vnet.Name == vnetName) || (vnetName == "" && vnet.Spec.IsDefault) {
 			return vnet.Status.VirtualNetworkID
@@ -276,12 +298,38 @@ func privateListenerVNetID(in Inputs, listenerName string) string {
 	return ""
 }
 
-func allowPendingPrivateLKG(account *v1alpha1.CloudflareAccount) bool {
-	if account == nil {
+func accountVerifiedMatchesPrivateSpec(account *v1alpha1.CloudflareAccount) bool {
+	if account == nil || account.Spec.AccountID == "" {
 		return false
 	}
-	return conditionFalse(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
-		conditionFalse(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+	verified := account.Status.Verified
+	hasFacts := verified.AccountID != "" || verified.AccountName != "" ||
+		verified.AuthDomain != "" || verified.TeamName != "" || len(verified.Zones) > 0
+	if !hasFacts {
+		return false
+	}
+	if verified.AccountID != "" {
+		return verified.AccountID == account.Spec.AccountID
+	}
+	if account.Generation > 0 {
+		for i := range account.Status.Conditions {
+			if account.Status.Conditions[i].Type == v1alpha1.CloudflareAccountConditionAccepted {
+				return account.Status.Conditions[i].ObservedGeneration == account.Generation
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func allowPendingPrivateLKG(account *v1alpha1.CloudflareAccount, tunnel *v1alpha1.CloudflareTunnel) bool {
+	if !accountVerifiedMatchesPrivateSpec(account) {
+		return false
+	}
+	if tunnel != nil && (!tunnel.Status.OwnershipVerified || tunnel.Status.AccountID == "" || tunnel.Status.AccountID != account.Spec.AccountID) {
+		return false
+	}
+	return true
 }
 
 func conditionFalse(conditions []metav1.Condition, conditionType string) bool {
@@ -293,35 +341,88 @@ func conditionFalse(conditions []metav1.Condition, conditionType string) bool {
 	return false
 }
 
-func networkRouteAppliedCurrent(route *v1alpha1.NetworkRoute, allowPendingLKG bool) bool {
-	return route != nil && route.DeletionTimestamp.IsZero() && route.Status.RouteID != "" &&
-		route.Status.ObservedGeneration == route.Generation &&
-		route.Status.Applied.ObservedGeneration == route.Generation &&
-		route.Status.Applied.Network != "" && route.Status.Applied.TunnelID != "" &&
-		route.Status.Applied.VirtualNetworkID != "" && acceptedOrPendingLKGForGeneration(route.Status.Conditions, route.Generation, allowPendingLKG)
-}
-
-func hostnameRouteAppliedCurrent(route *v1alpha1.HostnameRoute, allowPendingLKG bool) bool {
-	return route != nil && route.DeletionTimestamp.IsZero() && route.Status.RouteID != "" &&
-		route.Status.ObservedGeneration == route.Generation &&
-		route.Status.Applied.ObservedGeneration == route.Generation &&
-		route.Status.Applied.Hostname != "" && route.Status.Applied.TunnelID != "" &&
-		acceptedOrPendingLKGForGeneration(route.Status.Conditions, route.Generation, allowPendingLKG)
-}
-
-func acceptedOrPendingLKGForGeneration(conditions []metav1.Condition, generation int64, allowPendingLKG bool) bool {
+func acceptedForGeneration(conditions []metav1.Condition, conditionType string, generation int64) bool {
 	for _, condition := range conditions {
-		if condition.Type == v1alpha1.PrivateNetworkConditionAccepted {
-			if condition.ObservedGeneration != generation {
-				return false
-			}
-			if condition.Status == metav1.ConditionTrue {
-				return true
-			}
-			return allowPendingLKG && condition.Status == metav1.ConditionFalse && condition.Reason == "Pending"
+		if condition.Type == conditionType {
+			return condition.ObservedGeneration == generation && condition.Status == metav1.ConditionTrue
 		}
 	}
 	return false
+}
+
+func pendingLKGConditionForGeneration(conditions []metav1.Condition, conditionType string, generation int64) bool {
+	for _, condition := range conditions {
+		if condition.Type == conditionType {
+			return condition.ObservedGeneration == generation &&
+				condition.Status == metav1.ConditionFalse &&
+				condition.Reason == "Pending"
+		}
+	}
+	return false
+}
+
+func networkRouteAppliedCurrentForInputs(route *v1alpha1.NetworkRoute, in Inputs, allowPendingLKG bool) bool {
+	if route == nil || !route.DeletionTimestamp.IsZero() || route.Status.RouteID == "" ||
+		route.Status.ObservedGeneration != route.Generation ||
+		route.Status.Applied.ObservedGeneration != route.Generation ||
+		route.Status.Applied.Network == "" || route.Status.Applied.TunnelID == "" ||
+		route.Status.Applied.VirtualNetworkID == "" {
+		return false
+	}
+	accountID := ""
+	if in.CloudflareAccount != nil {
+		accountID = in.CloudflareAccount.Spec.AccountID
+	}
+	if acceptedForGeneration(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, route.Generation) {
+		return route.Status.Applied.AccountID == "" || accountID == "" || route.Status.Applied.AccountID == accountID
+	}
+	if !allowPendingLKG || in.CloudflareAccount == nil ||
+		!pendingLKGConditionForGeneration(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, route.Generation) ||
+		route.Status.Applied.AccountID == "" || accountID == "" ||
+		route.Status.Applied.AccountID != accountID {
+		return false
+	}
+	ns := namespaceByName(in.Namespaces, route.Namespace)
+	return ns != nil && authz.Evaluate(in.CloudflareAccount, ns, authz.Request{PlatformObject: true}).Allowed
+}
+
+func hostnameRouteAppliedCurrentForInputs(route *v1alpha1.HostnameRoute, in Inputs, allowPendingLKG bool) bool {
+	if route == nil || !route.DeletionTimestamp.IsZero() || route.Status.RouteID == "" ||
+		route.Status.ObservedGeneration != route.Generation ||
+		route.Status.Applied.ObservedGeneration != route.Generation ||
+		route.Status.Applied.Hostname == "" || route.Status.Applied.TunnelID == "" {
+		return false
+	}
+	accountID := ""
+	if in.CloudflareAccount != nil {
+		accountID = in.CloudflareAccount.Spec.AccountID
+	}
+	if acceptedForGeneration(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, route.Generation) {
+		return route.Status.Applied.AccountID == "" || accountID == "" || route.Status.Applied.AccountID == accountID
+	}
+	if !allowPendingLKG || in.CloudflareAccount == nil ||
+		!pendingLKGConditionForGeneration(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, route.Generation) ||
+		route.Status.Applied.AccountID == "" || accountID == "" ||
+		route.Status.Applied.AccountID != accountID {
+		return false
+	}
+	nsName := route.Namespace
+	req := authz.Request{PlatformObject: true}
+	if route.Labels["flareway.bhyoo.com/platform-object"] == "true" {
+		sourceNS := route.Labels["flareway.bhyoo.com/source-namespace"]
+		if sourceNS == "" {
+			return false
+		}
+		nsName = sourceNS
+		req = authz.Request{
+			Hostname:       normalizePrivateHostname(route.Spec.Hostname),
+			Exposure:       v1alpha1.ExposurePrivate,
+			PlatformObject: true,
+			PrivateRoute:   &authz.PrivateRouteRequest{Kind: authz.PrivateRouteHostname, Labels: route.Labels},
+		}
+	}
+	ns := namespaceByName(in.Namespaces, nsName)
+	return ns != nil && authz.Evaluate(in.CloudflareAccount, ns, req).Allowed
 }
 
 func privateRoutesRequireWARP(in Inputs) bool {
@@ -330,17 +431,17 @@ func privateRoutesRequireWARP(in Inputs) bool {
 		in.CloudflareTunnel.Status.TunnelID == "" || !in.CloudflareTunnel.Status.OwnershipVerified {
 		return false
 	}
-	allowPendingLKG := allowPendingPrivateLKG(in.CloudflareAccount)
+	allowPendingLKG := allowPendingPrivateLKG(in.CloudflareAccount, in.CloudflareTunnel)
 	tunnelID := in.CloudflareTunnel.Status.TunnelID
 	for index := range in.NetworkRoutes {
 		route := &in.NetworkRoutes[index]
-		if networkRouteAppliedCurrent(route, allowPendingLKG) && route.Status.Applied.TunnelID == tunnelID {
+		if networkRouteAppliedCurrentForInputs(route, in, allowPendingLKG) && route.Status.Applied.TunnelID == tunnelID {
 			return true
 		}
 	}
 	for index := range in.HostnameRoutes {
 		route := &in.HostnameRoutes[index]
-		if hostnameRouteAppliedCurrent(route, allowPendingLKG) && route.Status.Applied.TunnelID == tunnelID {
+		if hostnameRouteAppliedCurrentForInputs(route, in, allowPendingLKG) && route.Status.Applied.TunnelID == tunnelID {
 			return true
 		}
 	}

@@ -266,16 +266,15 @@ func (s *Sweeper) reconcileAccounts(ctx context.Context) {
 }
 
 func (s *Sweeper) ensureAccountSweeper(ctx context.Context, account *v1alpha1.CloudflareAccount) {
-	token, err := s.resolveAccountToken(ctx, account)
+	token, secretRV, err := s.resolveAccountToken(ctx, account)
 	if err != nil {
-		s.mu.Lock()
-		if existing, ok := s.accounts[account.Name]; ok {
-			s.logger.Info("stopping sweeper for account: token resolution failed", "account", account.Name, "error", err.Error())
-			existing.Stop()
-			delete(s.accounts, account.Name)
-		}
-		s.mu.Unlock()
+		s.stopAccountSweeper(account.Name)
 		s.logger.Info("cannot start sweeper for account: token resolution failed", "account", account.Name, "error", err.Error())
+		return
+	}
+	if !secretRevisionVerified(account, secretRV) {
+		s.stopAccountSweeper(account.Name)
+		s.logger.Info("deferring sweeper until CloudflareAccount verifies current Secret revision", "account", account.Name)
 		return
 	}
 
@@ -310,12 +309,22 @@ func (s *Sweeper) ensureAccountSweeper(ctx context.Context, account *v1alpha1.Cl
 	accountSweeper.Start(ctx)
 }
 
-// resolveAccountToken reads the API token Secret through the cached client.
-func (s *Sweeper) resolveAccountToken(ctx context.Context, account *v1alpha1.CloudflareAccount) (string, error) {
+func (s *Sweeper) stopAccountSweeper(accountName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.accounts[accountName]; ok {
+		existing.Stop()
+		delete(s.accounts, accountName)
+	}
+}
+
+// resolveAccountToken reads the API token Secret and its metadata.resourceVersion
+// through the cached client.
+func (s *Sweeper) resolveAccountToken(ctx context.Context, account *v1alpha1.CloudflareAccount) (string, string, error) {
 	ref := account.Spec.Credentials.APITokenSecretRef
 	var secret corev1.Secret
 	if err := s.client.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, &secret); err != nil {
-		return "", err
+		return "", "", err
 	}
 	key := ref.Key
 	if key == "" {
@@ -323,24 +332,47 @@ func (s *Sweeper) resolveAccountToken(ctx context.Context, account *v1alpha1.Clo
 	}
 	value := secret.Data[key]
 	if len(value) == 0 {
-		return "", apierrors.NewNotFound(corev1.Resource("secretKey"), key)
+		return "", "", apierrors.NewNotFound(corev1.Resource("secretKey"), key)
 	}
-	return string(value), nil
+	return string(value), secret.ResourceVersion, nil
 }
 
-// isAccountReadyForSweep requires both the Accepted and CredentialsValid
-// conditions so an account with a broken token never starts a sweeper.
+// secretRevisionVerified reports whether CloudflareAccount.status.verified
+// already covers the live Secret resourceVersion. When Generation > 0 and
+// the Secret carries a resourceVersion, an unverified or stale Secret revision
+// keeps the sweeper stopped until CloudflareAccountReconciler verifies it.
+func secretRevisionVerified(account *v1alpha1.CloudflareAccount, secretRV string) bool {
+	if account == nil {
+		return false
+	}
+	if account.Status.Verified.SecretResourceVersion != "" {
+		return secretRV == account.Status.Verified.SecretResourceVersion
+	}
+	if account.Generation > 0 && secretRV != "" {
+		return false
+	}
+	return true
+}
+
+// isAccountReadyForSweep requires both Accepted and CredentialsValid at the
+// current generation, and matching verified account identity when recorded.
 func isAccountReadyForSweep(account *v1alpha1.CloudflareAccount) bool {
 	var accepted, credentialsValid bool
 	for _, condition := range account.Status.Conditions {
 		switch condition.Type {
 		case v1alpha1.CloudflareAccountConditionAccepted:
-			accepted = condition.Status == metav1.ConditionTrue
+			accepted = condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == account.Generation
 		case v1alpha1.CloudflareAccountConditionCredentialsValid:
-			credentialsValid = condition.Status == metav1.ConditionTrue
+			credentialsValid = condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == account.Generation
 		}
 	}
-	return accepted && credentialsValid
+	if !accepted || !credentialsValid {
+		return false
+	}
+	if account.Status.Verified.AccountID != "" && account.Status.Verified.AccountID != account.Spec.AccountID {
+		return false
+	}
+	return true
 }
 
 // stopAll terminates every account sweeper and waits for their goroutines.

@@ -149,12 +149,13 @@ func (r *AccessApplicationReconciler) Reconcile(ctx context.Context, req ctrl.Re
 }
 
 type accessApplicationContext struct {
-	account      *v1alpha1.CloudflareAccount
-	accountReady bool
-	scope        flarecloudflare.AccessScope
-	scopeOK      bool
-	compilation  gatewayapi.AccessApplicationCompilation
-	gateways     []types.NamespacedName
+	account             *v1alpha1.CloudflareAccount
+	accountReady        bool
+	tunnelAccountsMatch bool
+	scope               flarecloudflare.AccessScope
+	scopeOK             bool
+	compilation         gatewayapi.AccessApplicationCompilation
+	gateways            []types.NamespacedName
 }
 
 func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, application *v1alpha1.AccessApplication) (ctrl.Result, error) {
@@ -192,10 +193,10 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		if _, err := r.resolveApplicationSCIMConfig(ctx, application, resolved.account, nil, &referenceChecks); err != nil {
 			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
 		}
-		if err := r.validateLocalBypassPolicyReferences(ctx, application, resolved.account.Name); err != nil {
+		if err := r.validateLocalBypassPolicyReferences(ctx, application, resolved.account, false); err != nil {
 			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
 		}
-		handoffReady, err := r.audHandoffsPresent(ctx, application, resolved.gateways)
+		handoffReady, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -214,21 +215,46 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "RefNotPermitted", "Cloudflare Access client is unavailable: "+err.Error()))
 	}
+	handleDependencyError := func(depErr error) (ctrl.Result, error) {
+		var pendingErr accessDependencyPendingError
+		if errors.As(depErr, &pendingErr) {
+			handoffReady, handoffErr := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
+			if handoffErr != nil {
+				return ctrl.Result{}, handoffErr
+			}
+			if canFreezeAccessApplicationOnAccountOutage(application, resolved, handoffReady) {
+				forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+				frozen := resolved.compilation
+				frozen.Accepted = false
+				frozen.Reason = "Pending"
+				frozen.Message = pendingErr.Error() + "; preserving last-known-good Access enforcement"
+				status := r.desiredStatus(application, frozen, application.Status.ApplicationID, application.Status.BypassApplications, false)
+				if patchErr := r.patchStatus(ctx, application, status); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+				return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+			}
+		}
+		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(depErr), depErr.Error()))
+	}
 	policyIDs, err := r.resolvePolicies(ctx, application, resolved.account, remote, &referenceChecks)
 	if err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		return handleDependencyError(err)
 	}
 	idpIDs, err := r.resolveIdentityProviders(ctx, application, resolved.account, remote, &referenceChecks)
 	if err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		return handleDependencyError(err)
 	}
 	customPageIDs, err := r.resolveCustomPages(ctx, application, resolved.account, remote, &referenceChecks)
 	if err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		return handleDependencyError(err)
 	}
 	scimConfig, err := r.resolveApplicationSCIMConfig(ctx, application, resolved.account, remote, &referenceChecks)
 	if err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		return handleDependencyError(err)
+	}
+	if err := r.validateLocalBypassPolicyReferences(ctx, application, resolved.account, true); err != nil {
+		return handleDependencyError(err)
 	}
 
 	if rawLatch, latched := application.Annotations[accessApplicationRevocationAnnotation]; latched {
@@ -278,7 +304,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 			return ctrl.Result{}, nil
 		}
 	}
-	handoffReady, err := r.audHandoffsPresent(ctx, application, resolved.gateways)
+	handoffReady, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, false)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -329,6 +355,10 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+		handoffAccountBound, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 		decision := evaluateGate(r.Freshness, r.Invalidator, freshness.GradeAuthz, gateInput{
 			Kind: "AccessApplication", Namespace: application.Namespace, Name: application.Name,
 			UID: application.UID, RemoteID: application.Status.ApplicationID,
@@ -338,11 +368,12 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				Input any `json:"input"`
 				Local any `json:"local"`
 			}{Spec: application.Spec, Input: input, Local: struct {
-				Compilation    gatewayapi.AccessApplicationCompilation `json:"compilation"`
-				Gateways       []types.NamespacedName                  `json:"gateways"`
-				PrivateTunnels any                                     `json:"privateTunnels"`
-				Forwarding     bool                                    `json:"forwarding"`
-			}{Compilation: resolved.compilation, Gateways: resolved.gateways, PrivateTunnels: desiredPrivateTunnels, Forwarding: forwarding}},
+				Compilation         gatewayapi.AccessApplicationCompilation `json:"compilation"`
+				Gateways            []types.NamespacedName                  `json:"gateways"`
+				PrivateTunnels      any                                     `json:"privateTunnels"`
+				Forwarding          bool                                    `json:"forwarding"`
+				HandoffAccountBound bool                                    `json:"handoffAccountBound"`
+			}{Compilation: resolved.compilation, Gateways: resolved.gateways, PrivateTunnels: desiredPrivateTunnels, Forwarding: forwarding, HandoffAccountBound: handoffAccountBound}},
 			Generation:         application.Generation,
 			ObservedGeneration: application.Status.ObservedGeneration,
 			Conditions:         application.Status.Conditions,
@@ -372,14 +403,14 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		application.Status.Revocation = nil
 		application.Status.ApplicationID = observed.ID
 	}
-	children, bypassState, err := r.reconcileBypassApplications(ctx, remote, resolved.scope, application, resolved.compilation.Bypass, ownerTag, clusterID)
+	children, bypassState, err := r.reconcileBypassApplicationsForAccount(ctx, remote, resolved.scope, resolved.account, application, resolved.compilation.Bypass, ownerTag, clusterID)
 	if err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote bypass application reconciliation failed: "+err.Error()))
 	}
 	if err := r.commitPrivateTunnelLedger(ctx, application, desiredPrivateTunnels); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.ensureAUDSecrets(ctx, application, observed, resolved.gateways); err != nil {
+	if err := r.ensureAUDSecretsForAccount(ctx, application, observed, resolved.account.Spec.AccountID, resolved.gateways); err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Access handoff publication failed: "+err.Error()))
 	}
 	programmed, err := r.forwardingApplied(ctx, application, resolved.compilation)
@@ -699,10 +730,11 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 	}
 	gatewayKeys := targetRes.gatewayKeys
 	result := accessApplicationContext{
-		account:      &account,
-		accountReady: accountReady,
-		scope:        scope,
-		scopeOK:      scopeOK,
+		account:             &account,
+		accountReady:        accountReady,
+		tunnelAccountsMatch: true,
+		scope:               scope,
+		scopeOK:             scopeOK,
 		compilation: gatewayapi.AccessApplicationCompilation{
 			Accepted: true, Reason: "Accepted", Message: "Access application targets are valid",
 		},
@@ -833,6 +865,9 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 		if tunnel.Spec.AccountRef.Name != account.Name {
 			recordHardFailure(rejectedCompilation("RefNotPermitted", fmt.Sprintf("AccessApplication accountRef %q does not match target account %q", account.Name, tunnel.Spec.AccountRef.Name)))
 			continue
+		}
+		if !tunnel.Status.OwnershipVerified || tunnel.Status.AccountID == "" || tunnel.Status.AccountID != account.Spec.AccountID {
+			result.tunnelAccountsMatch = false
 		}
 		inputs.CloudflareTunnel = tunnel
 		inputs.CloudflareAccount = &account
@@ -1428,6 +1463,10 @@ func (r *AccessApplicationReconciler) cloudflareClientForVerifiedCleanup(
 }
 
 func (r *AccessApplicationReconciler) ensureAUDSecrets(ctx context.Context, application *v1alpha1.AccessApplication, remote flarecloudflare.AccessApplication, gatewayKeys []types.NamespacedName) error {
+	return r.ensureAUDSecretsForAccount(ctx, application, remote, "", gatewayKeys)
+}
+
+func (r *AccessApplicationReconciler) ensureAUDSecretsForAccount(ctx context.Context, application *v1alpha1.AccessApplication, remote flarecloudflare.AccessApplication, accountID string, gatewayKeys []types.NamespacedName) error {
 	if len(gatewayKeys) > 0 && application.Spec.OriginJWT.Mode != v1alpha1.AccessOriginJWTModeDisabled && remote.AUD == "" {
 		return errors.New("cloudflare Access application response did not include an AUD")
 	}
@@ -1470,18 +1509,22 @@ func (r *AccessApplicationReconciler) ensureAUDSecrets(ctx context.Context, appl
 			v1alpha1.AccessApplicationGatewayAUDLabel: gatewayAUDIdentityLabel(gateway),
 		}
 		secretKey := accessAUDSecretKey(r.operatorNamespace(), application, gatewayKey)
+		data := map[string][]byte{
+			v1alpha1.AccessApplicationAUDSecretKey:                   []byte(remote.AUD),
+			v1alpha1.AccessApplicationIDSecretKey:                    []byte(remote.ID),
+			v1alpha1.AccessApplicationNamespacedNameSecretKey:        []byte(applicationKey.String()),
+			v1alpha1.AccessApplicationUIDSecretKey:                   []byte(application.UID),
+			v1alpha1.AccessApplicationGatewayNamespacedNameSecretKey: []byte(gatewayKey.String()),
+			v1alpha1.AccessApplicationGatewayUIDSecretKey:            []byte(gateway.UID),
+			accessApplicationAUDReadyKey:                             []byte("true"),
+		}
+		if accountID != "" {
+			data[v1alpha1.AccessApplicationAccountIDSecretKey] = []byte(accountID)
+		}
 		secret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: secretKey.Name, Namespace: secretKey.Namespace, Labels: labels},
 			Type:       corev1.SecretTypeOpaque,
-			Data: map[string][]byte{
-				v1alpha1.AccessApplicationAUDSecretKey:                   []byte(remote.AUD),
-				v1alpha1.AccessApplicationIDSecretKey:                    []byte(remote.ID),
-				v1alpha1.AccessApplicationNamespacedNameSecretKey:        []byte(applicationKey.String()),
-				v1alpha1.AccessApplicationUIDSecretKey:                   []byte(application.UID),
-				v1alpha1.AccessApplicationGatewayNamespacedNameSecretKey: []byte(gatewayKey.String()),
-				v1alpha1.AccessApplicationGatewayUIDSecretKey:            []byte(gateway.UID),
-				accessApplicationAUDReadyKey:                             []byte("true"),
-			},
+			Data:       data,
 		}
 		var current corev1.Secret
 		key := client.ObjectKeyFromObject(secret)
@@ -1568,6 +1611,10 @@ func audSecretOwnedByApplication(secret *corev1.Secret, application *v1alpha1.Ac
 }
 
 func (r *AccessApplicationReconciler) audHandoffsPresent(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName) (bool, error) {
+	return r.audHandoffsPresentForAccount(ctx, application, gatewayKeys, "", false)
+}
+
+func (r *AccessApplicationReconciler) audHandoffsPresentForAccount(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName, expectedAccountID string, requireAccountID bool) (bool, error) {
 	recordedTunnels := make(map[string]struct{}, len(application.Status.DataPlanes))
 	for _, dp := range application.Status.DataPlanes {
 		if dp.Tunnel != "" {
@@ -1607,6 +1654,13 @@ func (r *AccessApplicationReconciler) audHandoffsPresent(ctx context.Context, ap
 		}
 		if !audSecretIdentityMatches(&secrets[0], application, &gateway) ||
 			string(secrets[0].Data[accessApplicationAUDReadyKey]) != "true" {
+			return false, nil
+		}
+		gotAccountID := string(secrets[0].Data[v1alpha1.AccessApplicationAccountIDSecretKey])
+		if gotAccountID != "" && expectedAccountID != "" && gotAccountID != expectedAccountID {
+			return false, nil
+		}
+		if requireAccountID && (expectedAccountID == "" || gotAccountID != expectedAccountID) {
 			return false, nil
 		}
 	}
@@ -2513,6 +2567,9 @@ func canFreezeAccessApplicationOnAccountOutage(
 	if application == nil || resolved.account == nil || !resolved.scopeOK || !handoffReady {
 		return false
 	}
+	if len(resolved.gateways) > 0 && !resolved.tunnelAccountsMatch {
+		return false
+	}
 	if application.Status.ApplicationID == "" || !application.Status.OwnershipVerified ||
 		application.Status.ObservedGeneration != application.Generation {
 		return false
@@ -2521,8 +2578,15 @@ func canFreezeAccessApplicationOnAccountOutage(
 		return false
 	}
 	verified := resolved.account.Status.Verified
-	if verified.AccountID != "" && verified.AccountID != resolved.account.Spec.AccountID {
-		return false
+	if verified.AccountID != "" {
+		if verified.AccountID != resolved.account.Spec.AccountID {
+			return false
+		}
+	} else if resolved.account.Generation > 0 {
+		accepted := meta.FindStatusCondition(resolved.account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)
+		if accepted == nil || accepted.ObservedGeneration != resolved.account.Generation {
+			return false
+		}
 	}
 	if verified.TeamName == "" || verified.AuthDomain == "" {
 		return false

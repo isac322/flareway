@@ -173,7 +173,7 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
 			return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", "remote service token name does not match expectation", serviceTokenStatusUpdate{})
 		}
-		return ctrl.Result{RequeueAfter: r.requeueAfter(remote.ExpiresAt, remote.Duration, nil)}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionTrue, "Ready", "Service token is observed", serviceTokenStatusUpdate{})
+		return ctrl.Result{RequeueAfter: r.requeueAfter(remote.ExpiresAt, remote.Duration, nil)}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionTrue, "Ready", "Service token is observed", serviceTokenStatusUpdate{AppliedAccountID: account.Spec.AccountID})
 	}
 	if scope.ZoneID != "" && object.Spec.Rotation.Mode == v1alpha1.ServiceTokenRotationOnExpiry {
 		return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Invalid", "OnExpiry refresh is supported only for account-scoped service tokens", serviceTokenStatusUpdate{OwnershipVerified: object.Status.OwnershipVerified})
@@ -242,7 +242,7 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			if getErr != nil {
 				return ctrl.Result{}, r.finishRemoteError(ctx, object, getErr)
 			}
-			return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionTrue, "Recovered", "Recovered service token ownership from its Secret", serviceTokenStatusUpdate{OwnershipVerified: true})
+			return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionTrue, "Recovered", "Recovered service token ownership from its Secret", serviceTokenStatusUpdate{OwnershipVerified: true, AppliedAccountID: account.Spec.AccountID})
 		}
 	}
 
@@ -268,7 +268,7 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				}
 			}
 			previousExpiry, secretErr := r.cleanupPreviousCredentials(ctx, object)
-			update := serviceTokenStatusUpdate{OwnershipVerified: true, ObserveRotationRequest: true}
+			update := serviceTokenStatusUpdate{OwnershipVerified: true, ObserveRotationRequest: true, AppliedAccountID: account.Spec.AccountID}
 			if secretErr != nil {
 				if apierrors.IsNotFound(secretErr) {
 					return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "SecretMissing", "adopted service token Secret is missing; adoption never rotates credentials", update)
@@ -306,7 +306,7 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "SecretMissing", "service token Secret is missing; update rotation.requestedAt to rotate explicitly", serviceTokenStatusUpdate{OwnershipVerified: true})
 	}
 
-	update := serviceTokenStatusUpdate{OwnershipVerified: true}
+	update := serviceTokenStatusUpdate{OwnershipVerified: true, AppliedAccountID: account.Spec.AccountID}
 	if object.Spec.Rotation.Mode == v1alpha1.ServiceTokenRotationManual && rotationRequested(object) {
 		if scope.ZoneID != "" {
 			return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Invalid", "rotation is supported only for account-scoped service tokens", update)
@@ -385,6 +385,7 @@ type serviceTokenStatusUpdate struct {
 	OwnershipVerified      bool
 	ObserveRotationRequest bool
 	RotatedAt              *metav1.Time
+	AppliedAccountID       string
 }
 
 func rotationRequested(object *v1alpha1.ServiceToken) bool {
@@ -657,6 +658,12 @@ func (r *ServiceTokenReconciler) patchStatus(ctx context.Context, object *v1alph
 	}
 	if update.ObserveRotationRequest && object.Spec.Rotation.RequestedAt != nil {
 		object.Status.ObservedRotationRequest = object.Spec.Rotation.RequestedAt.DeepCopy()
+	}
+	if status == metav1.ConditionTrue {
+		object.Status.AppliedGeneration = object.Generation
+		if update.AppliedAccountID != "" {
+			object.Status.AppliedAccountID = update.AppliedAccountID
+		}
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), accessCondition(object.Generation, "Accepted", status, reason, message), accessCondition(object.Generation, "Ready", status, reason, message))

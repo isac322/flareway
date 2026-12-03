@@ -84,24 +84,24 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	recordedScope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
 	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 	if err != nil {
-		_ = r.patchStatus(ctx, object, recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, privateErrorReason(err), err.Error())
+		_ = r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, privateErrorReason(err), err.Error())
 		return ctrl.Result{}, err
 	}
 	scope, err := accessGroupScope(object.Spec.Zone, account.Status.Verified.Zones)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "Invalid", err.Error())
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "Invalid", err.Error())
 	}
 	include, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Include)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "RefNotPermitted", err.Error())
 	}
 	require, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Require)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "RefNotPermitted", err.Error())
 	}
 	exclude, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Exclude)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "RefNotPermitted", err.Error())
 	}
 
 	name := object.Spec.Name
@@ -117,12 +117,12 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	}
 	if object.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly {
 		if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.GroupID == "" {
-			return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.AccessGroup{}, false, metav1.ConditionFalse, "Invalid", "ObserveOnly requires externalRef.groupId")
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", scope, flarecloudflare.AccessGroup{}, false, metav1.ConditionFalse, "Invalid", "ObserveOnly requires externalRef.groupId")
 		}
 		remote, getErr := api.GetAccessGroup(ctx, scope, object.Spec.ExternalRef.GroupID)
 		if getErr != nil {
 			reason := accessGroupErrorReason(getErr)
-			if patchErr := r.patchStatus(ctx, object, scope, flarecloudflare.AccessGroup{ID: object.Spec.ExternalRef.GroupID}, false, metav1.ConditionFalse, reason, getErr.Error()); patchErr != nil {
+			if patchErr := r.patchStatus(ctx, object, "", scope, flarecloudflare.AccessGroup{ID: object.Spec.ExternalRef.GroupID}, false, metav1.ConditionFalse, reason, getErr.Error()); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
 			if reason == "Unsupported" {
@@ -131,9 +131,9 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 			return ctrl.Result{}, getErr
 		}
 		if conflict := validateObservedAccessGroup(object, input, remote); conflict != "" {
-			return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, false, metav1.ConditionFalse, "Conflict", conflict)
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", scope, remote, false, metav1.ConditionFalse, "Conflict", conflict)
 		}
-		return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, false, metav1.ConditionTrue, "Observed", "Access group is observed without mutation")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, scope, remote, false, metav1.ConditionTrue, "Observed", "Access group is observed without mutation")
 	}
 
 	// T1 gate: the managed path below reads the remote group before any write.
@@ -161,7 +161,7 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	remote, owned, conflict, ensureErr := r.ensureManaged(ctx, api, scope, object, input)
 	if ensureErr != nil {
 		reason := accessGroupErrorReason(ensureErr)
-		if patchErr := r.patchStatus(ctx, object, scope, remote, owned, metav1.ConditionFalse, reason, ensureErr.Error()); patchErr != nil {
+		if patchErr := r.patchStatus(ctx, object, "", scope, remote, owned, metav1.ConditionFalse, reason, ensureErr.Error()); patchErr != nil {
 			return ctrl.Result{}, patchErr
 		}
 		if reason == "Unsupported" {
@@ -170,9 +170,9 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		return ctrl.Result{}, ensureErr
 	}
 	if conflict != "" {
-		return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, false, metav1.ConditionFalse, "Conflict", conflict)
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", scope, remote, false, metav1.ConditionFalse, "Conflict", conflict)
 	}
-	if err := r.patchStatus(ctx, object, scope, remote, owned, metav1.ConditionTrue, "Ready", "Access group is synchronized"); err != nil {
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, scope, remote, owned, metav1.ConditionTrue, "Ready", "Access group is synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	// The sweep's group listing carries every field accessGroupMatchesInput
@@ -366,7 +366,7 @@ func accessGroupObservedState(remote flarecloudflare.AccessGroup) (*v1alpha1.Acc
 	}, nil
 }
 
-func (r *AccessGroupReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessGroup, scope flarecloudflare.AccessScope, remote flarecloudflare.AccessGroup, owned bool, status metav1.ConditionStatus, reason, message string) error {
+func (r *AccessGroupReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessGroup, accountID string, scope flarecloudflare.AccessScope, remote flarecloudflare.AccessGroup, owned bool, status metav1.ConditionStatus, reason, message string) error {
 	generation := object.Generation
 	persistIdentity := remote.ID != "" && (status == metav1.ConditionTrue || owned || object.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly)
 	if status == metav1.ConditionTrue && remote.ID == "" {
@@ -404,6 +404,12 @@ func (r *AccessGroupReconciler) patchStatus(ctx context.Context, object *v1alpha
 			current.Status.GroupID = remote.ID
 			current.Status.ZoneID = scope.ZoneID
 			current.Status.OwnershipVerified = owned
+		}
+		if status == metav1.ConditionTrue {
+			current.Status.AppliedGeneration = generation
+			if accountID != "" {
+				current.Status.AppliedAccountID = accountID
+			}
 		}
 		current.Status.AppliedHash = object.Status.AppliedHash
 		current.Status.AppliedAt = object.Status.AppliedAt

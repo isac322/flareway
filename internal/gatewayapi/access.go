@@ -43,6 +43,7 @@ const allowOriginJWTDisableLabel = "flareway.bhyoo.com/allow-origin-jwt-disable"
 type AUDSecret struct {
 	AUD           string
 	ApplicationID string
+	AccountID     string
 	Ready         bool
 }
 
@@ -1163,12 +1164,47 @@ func cloudflareAccountVerifiedForAccess(account *v1alpha1.CloudflareAccount) boo
 	if account == nil || account.Status.Verified.TeamName == "" || account.Status.Verified.AuthDomain == "" {
 		return false
 	}
-	return account.Status.Verified.AccountID == "" || account.Status.Verified.AccountID == account.Spec.AccountID
+	if account.Status.Verified.AccountID != "" {
+		return account.Status.Verified.AccountID == account.Spec.AccountID
+	}
+	if account.Generation > 0 {
+		for i := range account.Status.Conditions {
+			if account.Status.Conditions[i].Type == v1alpha1.CloudflareAccountConditionAccepted {
+				return account.Status.Conditions[i].ObservedGeneration == account.Generation
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
+	if !handoff.Ready || handoff.ApplicationID == "" || in.CloudflareAccount == nil {
+		return false
+	}
+	accountID := in.CloudflareAccount.Spec.AccountID
+	if handoff.AccountID != "" && accountID != "" && handoff.AccountID != accountID {
+		return false
+	}
+	if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.AccountID != "" && accountID != "" &&
+		in.CloudflareTunnel.Status.AccountID != accountID {
+		return false
+	}
+	accountOutage := conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
+		conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+	if accountOutage {
+		if accountID == "" || handoff.AccountID != accountID {
+			return false
+		}
+		if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.AccountID != accountID {
+			return false
+		}
+	}
+	return true
 }
 
 func accessApplicationReady(in Inputs, applicationKey types.NamespacedName) bool {
-	handoff := in.AUDSecrets[applicationKey]
-	return handoff.Ready && handoff.ApplicationID != ""
+	return accessHandoffMatchesAccount(in, in.AUDSecrets[applicationKey])
 }
 
 func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey types.NamespacedName, listener, hostname string) ([]string, bool) {

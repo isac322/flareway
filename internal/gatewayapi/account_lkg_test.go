@@ -101,8 +101,8 @@ func TestTranslateRejectsMismatchedVerifiedAccountID(t *testing.T) {
 					AccountID: verifiedAccountID, TeamName: "team", AuthDomain: "team.cloudflareaccess.com",
 				},
 				Conditions: []metav1.Condition{
-					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid"},
-					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid"},
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
 				},
 			},
 		}
@@ -110,7 +110,7 @@ func TestTranslateRejectsMismatchedVerifiedAccountID(t *testing.T) {
 
 	appKey := types.NamespacedName{Namespace: "apps", Name: "app"}
 	auds := map[types.NamespacedName]AUDSecret{
-		appKey: {AUD: "aud-1", ApplicationID: "cf-app-1", Ready: true},
+		appKey: {AUD: "aud-1", ApplicationID: "cf-app-1", AccountID: "acct-new", Ready: true},
 	}
 
 	requiredApp := v1alpha1.AccessApplication{
@@ -156,6 +156,33 @@ func TestTranslateRejectsMismatchedVerifiedAccountID(t *testing.T) {
 				t.Fatalf("expected GuardBlocked when Status.Verified is cleared, got %#v", gw.Domains)
 			}
 		})
+		t.Run(tc.name+"/legacy-stale-generation", func(t *testing.T) {
+			staleLegacy := acct("")
+			staleLegacy.Generation = 2
+			staleLegacy.Status.Conditions[0].ObservedGeneration = 1
+			in := testOutageGatewayInputs(staleLegacy, []v1alpha1.AccessApplication{tc.app}, auds)
+			if tc.allowDisabledLabel {
+				in.Namespaces[0].Labels[allowOriginJWTDisableLabel] = "true"
+			}
+			gw, _ := Translate(in)
+			if len(gw.Domains) == 0 || gw.Domains[0].Guard != ir.GuardBlocked {
+				t.Fatalf("expected GuardBlocked for legacy empty Verified.AccountID when Accepted.ObservedGeneration lags Spec.Generation, got %#v", gw.Domains)
+			}
+		})
+		t.Run(tc.name+"/handoff-old-account", func(t *testing.T) {
+			oldAUDs := map[types.NamespacedName]AUDSecret{
+				appKey: {AUD: "aud-1", ApplicationID: "cf-app-1", AccountID: "acct-old", Ready: true},
+			}
+			in := testOutageGatewayInputs(acct("acct-new"), []v1alpha1.AccessApplication{tc.app}, oldAUDs)
+			in.CloudflareTunnel.Status.AccountID = "acct-old"
+			if tc.allowDisabledLabel {
+				in.Namespaces[0].Labels[allowOriginJWTDisableLabel] = "true"
+			}
+			gw, _ := Translate(in)
+			if len(gw.Domains) == 0 || gw.Domains[0].Guard != ir.GuardBlocked {
+				t.Fatalf("expected GuardBlocked when AUD handoff / tunnel carry old AccountID, got %#v", gw.Domains)
+			}
+		})
 	}
 
 	// Matching AccountID and legacy empty AccountID both allow LKG forwarding during outage.
@@ -178,6 +205,7 @@ func TestTranslateMixedAndPrivateAccountOutageLKG(t *testing.T) {
 				Hostnames:         []string{"*.example.com"},
 				Zones:             []string{"example.com"},
 				Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic, v1alpha1.ExposurePrivate},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
 				PrivateRoutes: &v1alpha1.CloudflarePrivateRouteGrant{
 					NetworkRouteSelector:  &metav1.LabelSelector{},
 					HostnameRouteSelector: &metav1.LabelSelector{},
@@ -205,13 +233,14 @@ func TestTranslateMixedAndPrivateAccountOutageLKG(t *testing.T) {
 			AccountRef: corev1.LocalObjectReference{Name: "acct"}, ManagementPolicy: v1alpha1.ManagementPolicyManaged,
 			Listeners: []v1alpha1.CloudflareTunnelListener{{Name: "private", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "prod"}}},
 		},
-		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tunnel", OwnershipVerified: true},
+		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tunnel", AccountID: acct.Spec.AccountID, OwnershipVerified: true},
 	}
 	inputs.VirtualNetworks = []v1alpha1.VirtualNetwork{{
 		ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "tenant", Generation: 1},
 		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}},
 		Status: v1alpha1.VirtualNetworkStatus{
 			VirtualNetworkID: "vnet-prod", ObservedGeneration: 1,
+			AppliedGeneration: 1, AppliedAccountID: acct.Spec.AccountID,
 			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
 		},
 	}}
@@ -220,6 +249,7 @@ func TestTranslateMixedAndPrivateAccountOutageLKG(t *testing.T) {
 		inputs.NetworkRoutes[i].Generation = 1
 		inputs.NetworkRoutes[i].Status.ObservedGeneration = 1
 		inputs.NetworkRoutes[i].Status.Applied.ObservedGeneration = 1
+		inputs.NetworkRoutes[i].Status.Applied.AccountID = acct.Spec.AccountID
 		inputs.NetworkRoutes[i].Status.Conditions = []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}}
 	}
 	if got := privateListenerVNetID(inputs, "private"); got != "vnet-prod" {
@@ -243,6 +273,42 @@ func TestTranslateMixedAndPrivateAccountOutageLKG(t *testing.T) {
 	compiled := CompilePrivateDestinations(inputs, app)
 	if !compiled.Accepted {
 		t.Fatalf("expected converged Pending private route to stay accepted during outage, got %#v", compiled)
+	}
+
+	// Dependency recovery race: CloudflareAccount just recovered to Accepted=True while
+	// VirtualNetwork and NetworkRoute are still Pending from the outage.
+	inputs.CloudflareAccount.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Verified", ObservedGeneration: 1},
+	}
+	if got := privateListenerVNetID(inputs, "private"); got != "vnet-prod" {
+		t.Fatalf("expected Pending VirtualNetwork LKG to hold during account recovery race, got %q", got)
+	}
+	if compiled := CompilePrivateDestinations(inputs, app); !compiled.Accepted {
+		t.Fatalf("expected Pending NetworkRoute LKG to stay accepted during account recovery race, got %#v", compiled)
+	}
+
+	// Withdrawing the namespace grant must reject Pending VirtualNetwork and NetworkRoute even during account outage.
+	revokedAcct := acct.DeepCopy()
+	revokedAcct.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+	}
+	revokedAcct.Spec.Grants = nil
+	revokedInputs := inputs
+	revokedInputs.CloudflareAccount = revokedAcct
+	if got := privateListenerVNetID(revokedInputs, "private"); got != "" {
+		t.Fatalf("expected Pending VirtualNetwork LKG to fail closed when grant is withdrawn, got %q", got)
+	}
+	if compiled := CompilePrivateDestinations(revokedInputs, app); compiled.Accepted {
+		t.Fatalf("expected Pending NetworkRoute LKG to fail closed when grant is withdrawn, got %#v", compiled)
+	}
+
+	// Unapplied spec edit on VirtualNetwork (AppliedGeneration lags Generation) must fail closed.
+	inputs.VirtualNetworks[0].Generation = 2
+	inputs.VirtualNetworks[0].Status.ObservedGeneration = 2
+	inputs.VirtualNetworks[0].Status.Conditions[0].ObservedGeneration = 2
+	if got := privateListenerVNetID(inputs, "private"); got != "" {
+		t.Fatalf("expected VirtualNetwork with unapplied spec edit (AppliedGeneration=1, Generation=2) to be rejected, got %q", got)
 	}
 
 	// Non-Pending rejection on NetworkRoute must still fail closed even during account outage.
@@ -277,7 +343,7 @@ func TestTranslateMixedAndPrivateAccountOutageLKG(t *testing.T) {
 		},
 	}
 	mixedInputs := testOutageGatewayInputs(acct, []v1alpha1.AccessApplication{activeApp, newApp}, map[types.NamespacedName]AUDSecret{
-		{Namespace: "apps", Name: "app-a"}: {AUD: "aud-a", ApplicationID: "cf-a", Ready: true},
+		{Namespace: "apps", Name: "app-a"}: {AUD: "aud-a", ApplicationID: "cf-a", AccountID: acct.Spec.AccountID, Ready: true},
 	})
 	p80 := gatewayv1.PortNumber(80)
 	mixedInputs.HTTPRoutes = append(mixedInputs.HTTPRoutes, gatewayv1.HTTPRoute{

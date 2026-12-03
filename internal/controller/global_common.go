@@ -83,11 +83,14 @@ func GatewayClientFromFactory(factory flarecloudflare.ClientFactory) NewGatewayC
 }
 
 func globalAccountToken(ctx context.Context, kube client.Client, namespace, accountName string) (*v1alpha1.CloudflareAccount, string, error) {
-	account, err := loadPrivateAccount(ctx, kube, accountName)
+	account, err := loadPrivateAccountObject(ctx, kube, accountName)
 	if err != nil {
 		return nil, "", err
 	}
 	if _, err = authorizePrivateNamespace(ctx, kube, account, namespace, authz.Request{PlatformObject: true}); err != nil {
+		return nil, "", err
+	}
+	if err = requirePrivateAccountReady(account); err != nil {
 		return nil, "", err
 	}
 	ref := account.Spec.Credentials.APITokenSecretRef

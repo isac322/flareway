@@ -115,6 +115,12 @@ type VirtualNetworkStatus struct {
 	DeletedAt          *metav1.Time `json:"deletedAt,omitempty"`
 	OwnershipVerified  bool         `json:"ownershipVerified,omitempty"`
 	ObservedGeneration int64        `json:"observedGeneration,omitempty"`
+	// AppliedGeneration is the spec generation that last converged with Cloudflare.
+	// +optional
+	AppliedGeneration int64 `json:"appliedGeneration,omitempty"`
+	// AppliedAccountID is the Cloudflare account ID that last converged this VirtualNetwork.
+	// +optional
+	AppliedAccountID string `json:"appliedAccountId,omitempty"`
 	// +kubebuilder:validation:MaxItems=16
 	// +listType=map
 	// +listMapKey=type
@@ -224,6 +230,7 @@ type NetworkRouteAppliedStatus struct {
 	TunnelID           string           `json:"tunnelId,omitempty"`
 	TunnelType         TunnelRemoteType `json:"tunnelType,omitempty"`
 	VirtualNetworkID   string           `json:"virtualNetworkId,omitempty"`
+	AccountID          string           `json:"accountId,omitempty"`
 	ObservedGeneration int64            `json:"observedGeneration,omitempty"`
 }
 
@@ -315,6 +322,7 @@ type HostnameRouteAppliedStatus struct {
 	Hostname           string           `json:"hostname,omitempty"`
 	TunnelID           string           `json:"tunnelId,omitempty"`
 	TunnelType         TunnelRemoteType `json:"tunnelType,omitempty"`
+	AccountID          string           `json:"accountId,omitempty"`
 	ObservedGeneration int64            `json:"observedGeneration,omitempty"`
 }
 

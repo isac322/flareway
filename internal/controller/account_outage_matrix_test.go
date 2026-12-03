@@ -298,9 +298,11 @@ func TestAccessDependencyPendingPreservesLKGAndAvoidsRecoveryRace(t *testing.T) 
 			Include:  []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
 		},
 		Status: v1alpha1.AccessPolicyStatus{
-			PolicyID: "cf-pol-1",
+			PolicyID:          "cf-pol-1",
+			AppliedGeneration: 1,
+			AppliedAccountID:  "0123456789abcdef0123456789abcdef",
 			Conditions: []metav1.Condition{
-				{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"},
+				{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
 			},
 		},
 	}
@@ -308,16 +310,20 @@ func TestAccessDependencyPendingPreservesLKGAndAvoidsRecoveryRace(t *testing.T) 
 		ObjectMeta: metav1.ObjectMeta{Name: "okta", Namespace: "apps", Generation: 1},
 		Spec:       v1alpha1.IdentityProviderSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, Name: "okta", Type: v1alpha1.IdentityProviderTypeOneTimePIN},
 		Status: v1alpha1.IdentityProviderStatus{
-			IDPID:      "idp-1",
-			Conditions: []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"}},
+			IDPID:             "idp-1",
+			AppliedGeneration: 1,
+			AppliedAccountID:  "0123456789abcdef0123456789abcdef",
+			Conditions:        []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
 		},
 	}
 	page := &v1alpha1.AccessCustomPage{
 		ObjectMeta: metav1.ObjectMeta{Name: "page-1", Namespace: "apps", Generation: 1},
 		Spec:       v1alpha1.AccessCustomPageSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, Name: "page-1", Type: v1alpha1.AccessCustomPageTypeIdentityDenied, HTML: "<p>denied</p>"},
 		Status: v1alpha1.AccessCustomPageStatus{
-			CustomPageID: "pg-1",
-			Conditions:   []metav1.Condition{{Type: v1alpha1.AccessCustomPageConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"}},
+			CustomPageID:      "pg-1",
+			AppliedGeneration: 1,
+			AppliedAccountID:  "0123456789abcdef0123456789abcdef",
+			Conditions:        []metav1.Condition{{Type: v1alpha1.AccessCustomPageConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
 		},
 	}
 	bypassPolicy := &v1alpha1.AccessPolicy{
@@ -328,12 +334,22 @@ func TestAccessDependencyPendingPreservesLKGAndAvoidsRecoveryRace(t *testing.T) 
 			Include:  []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
 		},
 		Status: v1alpha1.AccessPolicyStatus{
-			PolicyID:   "cf-bypass-1",
-			Conditions: []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"}},
+			PolicyID:          "cf-bypass-1",
+			AppliedGeneration: 1,
+			AppliedAccountID:  "0123456789abcdef0123456789abcdef",
+			Conditions:        []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
 		},
 	}
 
 	h := newAccountOutageHarness(t, pendingPolicy, idp, page, bypassPolicy)
+	var acctGrant v1alpha1.CloudflareAccount
+	if err := h.kube.Get(ctx, types.NamespacedName{Name: "acct"}, &acctGrant); err != nil {
+		t.Fatal(err)
+	}
+	acctGrant.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+	if err := h.kube.Update(ctx, &acctGrant); err != nil {
+		t.Fatal(err)
+	}
 	h.appCF.mu.Lock()
 	if h.appCF.customPages == nil {
 		h.appCF.customPages = make(map[string]flarecloudflare.AccessCustomPage)
@@ -368,13 +384,13 @@ func TestAccessDependencyPendingPreservesLKGAndAvoidsRecoveryRace(t *testing.T) 
 	}
 	pendingCond := metav1.ConditionFalse
 	_ = h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "pol-allow"}, pendingPolicy)
-	pendingPolicy.Status.Conditions = []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: pendingCond, Reason: "Pending"}}
+	pendingPolicy.Status.Conditions = []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: pendingCond, Reason: "Pending", ObservedGeneration: 1}}
 	_ = h.kube.Status().Update(ctx, pendingPolicy)
 	_ = h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "okta"}, idp)
-	idp.Status.Conditions = []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: pendingCond, Reason: "Pending"}}
+	idp.Status.Conditions = []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: pendingCond, Reason: "Pending", ObservedGeneration: 1}}
 	_ = h.kube.Status().Update(ctx, idp)
 	_ = h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "page-1"}, page)
-	page.Status.Conditions = []metav1.Condition{{Type: v1alpha1.AccessCustomPageConditionAccepted, Status: pendingCond, Reason: "Pending"}}
+	page.Status.Conditions = []metav1.Condition{{Type: v1alpha1.AccessCustomPageConditionAccepted, Status: pendingCond, Reason: "Pending", ObservedGeneration: 1}}
 	_ = h.kube.Status().Update(ctx, page)
 
 	if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
@@ -507,9 +523,11 @@ func TestPrivateListenersLKGAndDeviceSettingsGateDuringAccountOutage(t *testing.
 	ctx := context.Background()
 	scheme := tunnelFreshnessScheme(t)
 	account := privatePrerequisiteAccount("tenant", true)
+	account.Generation = 1
+	account.Status.Verified.AccountID = account.Spec.AccountID
 	account.Status.Conditions = []metav1.Condition{
-		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid"},
-		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid"},
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
 	}
 	tunnel := &v1alpha1.CloudflareTunnel{
 		ObjectMeta: metav1.ObjectMeta{Name: "tunnel", Namespace: "tenant"},
@@ -517,14 +535,14 @@ func TestPrivateListenersLKGAndDeviceSettingsGateDuringAccountOutage(t *testing.
 			AccountRef: corev1.LocalObjectReference{Name: account.Name}, ManagementPolicy: v1alpha1.ManagementPolicyManaged,
 			Listeners: []v1alpha1.CloudflareTunnelListener{{Name: "private", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "prod"}}},
 		},
-		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tunnel-id", OwnershipVerified: true},
+		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tunnel-id", AccountID: account.Spec.AccountID, OwnershipVerified: true},
 	}
 	enabled := true
 	ds := &v1alpha1.DeviceSettings{
 		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "tenant", Generation: 1},
 		Spec:       v1alpha1.DeviceSettingsSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
 		Status: v1alpha1.DeviceSettingsStatus{
-			ObservedGeneration: 1,
+			ObservedGeneration: 1, AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID,
 			Observed:           v1alpha1.DeviceSettingsValues{GatewayProxyEnabled: &enabled, GatewayUDPProxyEnabled: &enabled},
 			Conditions:         []metav1.Condition{{Type: v1alpha1.DeviceSettingsConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
 		},
@@ -534,6 +552,7 @@ func TestPrivateListenersLKGAndDeviceSettingsGateDuringAccountOutage(t *testing.
 		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
 		Status: v1alpha1.VirtualNetworkStatus{
 			VirtualNetworkID: "vnet-prod", ObservedGeneration: 1,
+			AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID,
 			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
 		},
 	}}
@@ -545,7 +564,7 @@ func TestPrivateListenersLKGAndDeviceSettingsGateDuringAccountOutage(t *testing.
 		},
 		Status: v1alpha1.HostnameRouteStatus{
 			RouteID: "hr-1", ObservedGeneration: 1,
-			Applied:    v1alpha1.HostnameRouteAppliedStatus{ObservedGeneration: 1, Hostname: "private.internal.example", TunnelID: "tunnel-id"},
+			Applied:    v1alpha1.HostnameRouteAppliedStatus{ObservedGeneration: 1, AccountID: account.Spec.AccountID, Hostname: "private.internal.example", TunnelID: "tunnel-id"},
 			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
 		},
 	}}
@@ -563,8 +582,9 @@ func TestPrivateListenersLKGAndDeviceSettingsGateDuringAccountOutage(t *testing.
 		Client: kube, Scheme: scheme,
 		CloudflareFactory: gatewayCloudflareFactory{api: &privatePrerequisiteAPI{}, calls: &factoryCalls},
 	}
+	namespaces := []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}}
 	gateway := privatePrerequisiteIR("tenant")
-	state, err := r.reconcilePrivatePrerequisites(ctx, gateway, tunnel, account, privateInputsView(nil, vnets, nil, routes, apps))
+	state, err := r.reconcilePrivatePrerequisites(ctx, gateway, tunnel, account, privateInputsView(namespaces, vnets, nil, routes, apps))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -578,7 +598,7 @@ func TestPrivateListenersLKGAndDeviceSettingsGateDuringAccountOutage(t *testing.
 	// Without converged DeviceSettings/default, privateDeviceSettings still blocks WITHOUT calling Cloudflare API.
 	_ = kube.Delete(ctx, ds)
 	gateway2 := privatePrerequisiteIR("tenant")
-	state2, err := r.reconcilePrivatePrerequisites(ctx, gateway2, tunnel, account, privateInputsView(nil, vnets, nil, routes, apps))
+	state2, err := r.reconcilePrivatePrerequisites(ctx, gateway2, tunnel, account, privateInputsView(namespaces, vnets, nil, routes, apps))
 	if err != nil {
 		t.Fatal(err)
 	}

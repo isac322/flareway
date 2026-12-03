@@ -106,13 +106,13 @@ func accessAccountAndClient(
 	if err := kube.Get(ctx, types.NamespacedName{Name: accountName}, account); err != nil {
 		return nil, nil, fmt.Errorf("get CloudflareAccount %q: %w", accountName, err)
 	}
-	if !cloudflareAccountReady(account) {
-		return nil, nil, fmt.Errorf("%w: CloudflareAccount %q is not ready", errCloudflareAccountUnavailable, accountName)
-	}
 	if authorize != nil {
 		if err := authorize(account); err != nil {
 			return nil, nil, err
 		}
+	}
+	if !cloudflareAccountReady(account) {
+		return nil, nil, fmt.Errorf("%w: CloudflareAccount %q is not ready", errCloudflareAccountUnavailable, accountName)
 	}
 
 	ref := account.Spec.Credentials.APITokenSecretRef
@@ -458,14 +458,23 @@ func resolveListID(ctx context.Context, kube client.Client, namespace string, ac
 		return "", err
 	}
 	accepted := false
+	pending := false
 	for _, raw := range conditions {
 		condition, ok := raw.(map[string]any)
-		if ok && condition["type"] == "Accepted" && condition["status"] == "True" {
-			accepted = true
-			break
+		if ok && condition["type"] == "Accepted" {
+			if condition["status"] == "True" {
+				accepted = true
+				break
+			}
+			if condition["status"] == "False" && condition["reason"] == "Pending" {
+				pending = true
+			}
 		}
 	}
 	if !accepted {
+		if pending {
+			return "", accessReferencePendingError{message: "referenced ZeroTrustList is pending"}
+		}
 		return "", errors.New("referenced ZeroTrustList is not Accepted")
 	}
 	id, found, err := unstructured.NestedString(object.Object, "status", "listId")

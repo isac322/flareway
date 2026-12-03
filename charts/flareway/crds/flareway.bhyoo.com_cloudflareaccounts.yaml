@@ -473,6 +473,8 @@ spec:
                     type: string
                   authDomain:
                     type: string
+                  secretResourceVersion:
+                    type: string
                   teamName:
                     type: string
                   tokenPermissions:

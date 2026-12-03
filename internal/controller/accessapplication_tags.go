@@ -191,10 +191,21 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 		if object.Spec.AccountRef.Name != account.Name {
 			return nil, accessValidationError{reason: "RefNotPermitted", message: fmt.Sprintf("the AccessCustomPage %s uses CloudflareAccount %q, want %q", key, object.Spec.AccountRef.Name, account.Name)}
 		}
-		if object.Status.CustomPageID == "" ||
-			(!metaConditionTrue(object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted) &&
-				(remote != nil || !conditionPending(object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted))) {
+		if object.Status.CustomPageID == "" {
 			return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is not accepted", key)}
+		}
+		accepted := metaConditionTrue(object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted) &&
+			dependencyAccountMatches(object.Status.AppliedAccountID, account.Spec.AccountID)
+		if !accepted {
+			if !isConvergedPendingDependency(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID, object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted) {
+				return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is not accepted", key)}
+			}
+			if err := authorizeAccessNamespacePlatformObject(ctx, r.Client, object.Namespace, account, authz.Request{PlatformObject: true}); err != nil {
+				return nil, err
+			}
+			if remote != nil {
+				return nil, accessDependencyPendingError{message: fmt.Sprintf("the AccessCustomPage %s is recovering after account verification", key)}
+			}
 		}
 		references = append(references, pageReference{id: object.Status.CustomPageID, missing: fmt.Sprintf("the AccessCustomPage %s remote page", key)})
 	}

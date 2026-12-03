@@ -120,7 +120,7 @@ func privateIsValidationError(err error) bool {
 	return errors.As(err, &validation)
 }
 
-func loadPrivateAccount(ctx context.Context, kube client.Client, accountName string) (*v1alpha1.CloudflareAccount, error) {
+func loadPrivateAccountObject(ctx context.Context, kube client.Client, accountName string) (*v1alpha1.CloudflareAccount, error) {
 	if accountName == "" {
 		return nil, privateInvalid("InvalidAccountRef", "accountRef.name is required")
 	}
@@ -131,8 +131,27 @@ func loadPrivateAccount(ctx context.Context, kube client.Client, accountName str
 		}
 		return nil, fmt.Errorf("get CloudflareAccount %q: %w", accountName, err)
 	}
-	if !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) || !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
-		return nil, privateInvalid("Pending", "the CloudflareAccount %q is not accepted with valid credentials", accountName)
+	return account, nil
+}
+
+func requirePrivateAccountReady(account *v1alpha1.CloudflareAccount) error {
+	if account == nil || !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) || !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
+		name := ""
+		if account != nil {
+			name = account.Name
+		}
+		return privateInvalid("Pending", "the CloudflareAccount %q is not accepted with valid credentials", name)
+	}
+	return nil
+}
+
+func loadPrivateAccount(ctx context.Context, kube client.Client, accountName string) (*v1alpha1.CloudflareAccount, error) {
+	account, err := loadPrivateAccountObject(ctx, kube, accountName)
+	if err != nil {
+		return nil, err
+	}
+	if err := requirePrivateAccountReady(account); err != nil {
+		return nil, err
 	}
 	return account, nil
 }

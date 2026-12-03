@@ -54,7 +54,11 @@ blocked rules; they do not prove all managed DNS records or private routing
 prerequisites are ready. A missing private VirtualNetwork, HostnameRoute, or
 origin-JWT TLS-decryption contract blocks its listener, while healthy
 listeners can still converge. Shared account and DeviceSettings failures
-affect all private listeners. Inspect each listener's `Programmed` condition
+deny unprovisioned and uncached private listeners; during a transient
+CloudflareAccount outage, already-converged private listeners keep
+last-known-good forwarding only when an authorized converged
+`DeviceSettings/default` object or a cached healthy `DeviceSettings`
+observation exists for the same account. Inspect each listener's `Programmed` condition
 for its prerequisite message; Tunnel `Ready` alone does not prove private
 routing availability.
 

@@ -97,7 +97,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 
 	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 	if err != nil {
-		_ = r.patchStatus(ctx, object, flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, privateErrorReason(err), err.Error())
+		_ = r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, privateErrorReason(err), err.Error())
 		return ctrl.Result{}, err
 	}
 	if object.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly {
@@ -106,22 +106,22 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 			return ctrl.Result{}, r.finishRemoteError(ctx, object, getErr)
 		}
 		if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
-			return ctrl.Result{}, r.patchStatus(ctx, object, remote, nil, metav1.ConditionFalse, "Conflict", "remote identity provider name does not match expectation")
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "Conflict", "remote identity provider name does not match expectation")
 		}
 		directory, directoryErr := r.readSCIMDirectory(ctx, api, remote)
 		if directoryErr != nil {
-			_ = r.patchStatus(ctx, object, remote, nil, metav1.ConditionFalse, "Pending", directoryErr.Error())
+			_ = r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "Pending", directoryErr.Error())
 			return ctrl.Result{}, directoryErr
 		}
-		return ctrl.Result{}, r.patchStatus(ctx, object, remote, directory, metav1.ConditionTrue, "Ready", "Identity provider is observed")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, directory, metav1.ConditionTrue, "Ready", "Identity provider is observed")
 	}
 	if identityProviderSCIMEnabled(object.Spec.SCIMConfig) && (object.Spec.SCIMConfig.SecretRef == nil || object.Spec.SCIMConfig.SecretRef.Name == "") {
-		return ctrl.Result{}, r.patchStatus(ctx, object, flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, "Invalid", "SCIM secretRef is required when SCIM is enabled")
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, "Invalid", "SCIM secretRef is required when SCIM is enabled")
 	}
 
 	secretValue, err := r.clientSecret(ctx, object)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, "SecretNotFound", err.Error())
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, "SecretNotFound", err.Error())
 	}
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
@@ -171,7 +171,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		}
 		if recoveredID != "" {
 			if id != "" && id != recoveredID {
-				return ctrl.Result{}, r.patchStatus(ctx, object, flarecloudflare.IdentityProvider{ID: id}, nil, metav1.ConditionFalse, "Conflict", "status and the owned SCIM Secret identify different remote identity providers")
+				return ctrl.Result{}, r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: id}, nil, metav1.ConditionFalse, "Conflict", "status and the owned SCIM Secret identify different remote identity providers")
 			}
 			id = recoveredID
 			remote, err = api.GetIdentityProvider(ctx, id)
@@ -189,7 +189,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 				return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
 			}
 			if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
-				return ctrl.Result{}, r.patchStatus(ctx, object, remote, nil, metav1.ConditionFalse, "Conflict", "remote identity provider name does not match adoption expectation")
+				return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "Conflict", "remote identity provider name does not match adoption expectation")
 			}
 			if err = r.checkpointIdentityProvider(ctx, object, id); err != nil {
 				return ctrl.Result{}, err
@@ -264,7 +264,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		}
 	} else {
 		if !recovered && !object.Status.OwnershipVerified {
-			return ctrl.Result{}, r.patchStatus(ctx, object, flarecloudflare.IdentityProvider{ID: id}, nil, metav1.ConditionFalse, "Conflict", "remote identity provider ID is not verified as owned or adopted")
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: id}, nil, metav1.ConditionFalse, "Conflict", "remote identity provider ID is not verified as owned or adopted")
 		}
 		if remote.ID == "" {
 			remote, err = api.GetIdentityProvider(ctx, id)
@@ -280,7 +280,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 	}
 
 	if remote.ReadOnly {
-		return ctrl.Result{}, r.patchStatus(ctx, object, remote, nil, metav1.ConditionFalse, "ReadOnly", "remote identity provider is read-only and cannot be managed")
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "ReadOnly", "remote identity provider is read-only and cannot be managed")
 	}
 
 	if identityProviderWantsSAMLEncryption(input) {
@@ -328,15 +328,15 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 					return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 				}
 			}
-			return ctrl.Result{}, r.patchStatus(ctx, object, remote, nil, metav1.ConditionFalse, "SecretMissing", "SCIM is enabled, but its one-time credential Secret is unavailable")
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "SecretMissing", "SCIM is enabled, but its one-time credential Secret is unavailable")
 		}
 	}
 	directory, err := r.readSCIMDirectory(ctx, api, remote)
 	if err != nil {
-		_ = r.patchStatus(ctx, object, remote, nil, metav1.ConditionFalse, "Pending", err.Error())
+		_ = r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "Pending", err.Error())
 		return ctrl.Result{}, err
 	}
-	if err := r.patchStatus(ctx, object, remote, directory, metav1.ConditionTrue, "Ready", "Identity provider is synchronized"); err != nil {
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, directory, metav1.ConditionTrue, "Ready", "Identity provider is synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	stamp := newGateStamp(decision.DesiredHash, r.now())
@@ -932,7 +932,7 @@ func (r *IdentityProviderReconciler) reconcileDelete(ctx context.Context, object
 	controllerutil.RemoveFinalizer(object, v1alpha1.IdentityProviderFinalizer)
 	return r.Patch(ctx, object, base)
 }
-func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1alpha1.IdentityProvider, remote flarecloudflare.IdentityProvider, directory *v1alpha1.IdentityProviderSCIMDirectoryStatus, status metav1.ConditionStatus, reason, message string) error {
+func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1alpha1.IdentityProvider, accountID string, remote flarecloudflare.IdentityProvider, directory *v1alpha1.IdentityProviderSCIMDirectoryStatus, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
 	}
@@ -941,6 +941,10 @@ func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1
 	if status == metav1.ConditionTrue {
 		object.Status.IDPID = remote.ID
 		object.Status.OwnershipVerified = object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && !remote.ReadOnly
+		object.Status.AppliedGeneration = object.Generation
+		if accountID != "" {
+			object.Status.AppliedAccountID = accountID
+		}
 	}
 	object.Status.ReadOnly = remote.ReadOnly
 	switch remote.Type {

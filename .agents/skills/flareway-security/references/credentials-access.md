@@ -104,23 +104,39 @@ Procedure:
    then delete bypass children, then the parent. Never delete the remote
    application while a data plane may still serve its AUD.
 7. Account control-plane outage LKG freeze (`CloudflareAccount` `Accepted=False`
-   or `CredentialsValid=False`): `CloudflareAccountReconciler.patchFailure`
-   retains `status.verified` only while `status.verified.accountId` matches
-   `spec.accountId` (or legacy empty `accountId` at matching generation).
-   During outage, `AccessApplicationReconciler` evaluates grants, scope, targets,
-   and local dependencies first (still failing closed on grant revocation, target
-   loss, deleted dependencies, `Generation != ObservedGeneration`, or missing AUD
-   handoffs), freezes converged active applications (`Accepted=False`/
-   `Programmed=False` reason `AccountUnavailable`) without revoking AUD Secrets or
+   or `CredentialsValid=False`, and transient dependency recovery races):
+   `CloudflareAccountReconciler.patchFailure` retains `status.verified` only while
+   `status.verified.accountId` matches `spec.accountId` (or legacy empty
+   `accountId` when `Accepted.observedGeneration == account.generation`).
+   Dependency controllers evaluate namespace authorization before checking
+   `cloudflareAccountReady` and record `appliedGeneration`/`appliedAccountId`
+   (or `status.applied.accountId` on routes) only when true remote changes
+   converge. During outage or dependency recovery, `AccessApplicationReconciler`
+   evaluates grants, scope, targets, local rule dependencies (`AccessGroup`,
+   `IdentityProvider`, `DevicePostureRule`, `ServiceToken`, `ZeroTrustList`),
+   and applied checkpoints first (failing closed on grant revocation, target loss,
+   deleted dependencies, unapplied edits, cross-account mismatches, or missing
+   `accountId`-bound AUD handoffs), freezes converged active applications
+   (`Accepted=False`/`Programmed=False` reason `AccountUnavailable`, or `Pending`
+   with requeue during dependency recovery) without revoking AUD Secrets or
    latching revocation, and blocks unprovisioned applications with `403`.
    `gatewayapi.Translate` rejects mismatched `status.verified.accountId != spec.accountId`
-   even for `OriginJWTModeDisabled`. `GatewayReconciler` preserves the last Envoy
-   snapshot and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero
-   Cloudflare API calls (`cloudflareAccountReady` gates client construction and
+   or legacy stale `Accepted.observedGeneration` even for `OriginJWTModeDisabled`,
+   and `accessHandoffMatchesAccount` enforces AUD handoff and tunnel `AccountID`
+   agreement. `GatewayReconciler` preserves `DriftDetected`, forces Envoy `403`
+   `Blocked` locally on teardown tunnels during outage (0 CF calls, updating
+   `status.hostnames` on Pod ACK), otherwise preserves the last Envoy snapshot
+   and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero Cloudflare
+   API calls (`cloudflareAccountReady` gates client construction and
    `GetDeviceSettings`), while converged private `DeviceSettings`/`VirtualNetwork`/
-   `HostnameRoute`/`NetworkRoute` in `Pending` at the current generation remain
-   usable. `CloudflareTunnelReconciler.reconcileDelete` gates remote cleanup on
-   `cloudflareAccountReady` (`CredentialsUnavailable`).
+   `HostnameRoute`/`NetworkRoute` (`Pending` at converged `appliedGeneration` and
+   `appliedAccountId`, including `VirtualNetwork.status.isDefault == spec.isDefault`
+   and namespace grants; or cached healthy `GetDeviceSettings` observation for
+   per-listener-converged private listeners only) remain usable.
+   `CloudflareTunnelReconciler.reconcileDelete` gates remote cleanup on
+   `cloudflareAccountReady` (`CredentialsUnavailable`). Per-account drift
+   sweepers stop and refuse restarts when a rotated Secret `resourceVersion` or
+   changed `AccountID` has not yet been verified on `CloudflareAccount.status.verified`.
 
 Verification:
 

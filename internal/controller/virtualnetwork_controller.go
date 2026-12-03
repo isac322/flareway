@@ -76,11 +76,14 @@ func (r *VirtualNetworkReconciler) Reconcile(ctx context.Context, request ctrl.R
 		return ctrl.Result{}, nil
 	}
 
-	account, err := loadPrivateAccount(ctx, r.Client, object.Spec.AccountRef.Name)
+	account, err := loadPrivateAccountObject(ctx, r.Client, object.Spec.AccountRef.Name)
 	if err != nil {
 		return r.finishError(ctx, object, err)
 	}
 	if _, err = authorizePrivateNamespace(ctx, r.Client, account, object.Namespace, authz.Request{PlatformObject: true}); err != nil {
+		return r.finishError(ctx, object, err)
+	}
+	if err = requirePrivateAccountReady(account); err != nil {
 		return r.finishError(ctx, object, err)
 	}
 	if err = r.checkSingleWriter(ctx, account, object); err != nil {
@@ -105,9 +108,9 @@ func (r *VirtualNetworkReconciler) Reconcile(ctx context.Context, request ctrl.R
 			return r.finishRemoteError(ctx, object, getErr)
 		}
 		if conflict := validateObservedVirtualNetwork(object, remote); conflict != "" {
-			return ctrl.Result{}, r.patchStatus(ctx, object, remote, false, metav1.ConditionFalse, "Conflict", conflict)
+			return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, false, metav1.ConditionFalse, "Conflict", conflict)
 		}
-		return ctrl.Result{}, r.patchStatus(ctx, object, remote, false, metav1.ConditionTrue, "Observed", "Virtual network is observed without mutation")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, false, metav1.ConditionTrue, "Observed", "Virtual network is observed without mutation")
 	}
 
 	input := flarecloudflare.VirtualNetworkInput{Name: object.Spec.Name, IsDefault: object.Spec.IsDefault, Comment: ownerComment}
@@ -128,14 +131,14 @@ func (r *VirtualNetworkReconciler) Reconcile(ctx context.Context, request ctrl.R
 	if err != nil {
 		if privateIsValidationError(err) && remote.ID != "" {
 			owned := object.Status.OwnershipVerified || privateCommentOwnedBy(remote.Comment, input.Comment)
-			return ctrl.Result{}, r.patchStatus(ctx, object, remote, owned, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
+			return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, owned, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
 		}
 		if privateIsValidationError(err) {
 			return r.finishError(ctx, object, err)
 		}
 		return r.finishRemoteError(ctx, object, err)
 	}
-	if err := r.patchStatus(ctx, object, remote, true, metav1.ConditionTrue, "Ready", "Virtual network is synchronized"); err != nil {
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, true, metav1.ConditionTrue, "Ready", "Virtual network is synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	stamp := newGateStamp(decision.DesiredHash, r.now())
@@ -358,7 +361,7 @@ func (r *VirtualNetworkReconciler) patchCleanupBlocked(ctx context.Context, obje
 }
 
 func (r *VirtualNetworkReconciler) finishError(ctx context.Context, object *v1alpha1.VirtualNetwork, err error) (ctrl.Result, error) {
-	patchErr := r.patchStatus(ctx, object, virtualNetworkFromStatus(object), object.Status.OwnershipVerified, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
+	patchErr := r.patchStatus(ctx, object, "", virtualNetworkFromStatus(object), object.Status.OwnershipVerified, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
 	if patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
@@ -372,13 +375,13 @@ func (r *VirtualNetworkReconciler) finishError(ctx context.Context, object *v1al
 }
 
 func (r *VirtualNetworkReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.VirtualNetwork, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, virtualNetworkFromStatus(object), object.Status.OwnershipVerified, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", virtualNetworkFromStatus(object), object.Status.OwnershipVerified, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
 }
 
-func (r *VirtualNetworkReconciler) patchStatus(ctx context.Context, object *v1alpha1.VirtualNetwork, remote flarecloudflare.VirtualNetwork, owned bool, status metav1.ConditionStatus, reason, message string) error {
+func (r *VirtualNetworkReconciler) patchStatus(ctx context.Context, object *v1alpha1.VirtualNetwork, accountID string, remote flarecloudflare.VirtualNetwork, owned bool, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "VirtualNetwork", client.ObjectKeyFromObject(object))
 	}
@@ -393,6 +396,12 @@ func (r *VirtualNetworkReconciler) patchStatus(ctx context.Context, object *v1al
 		object.Status.CreatedAt = privateMetaTime(remote.CreatedAt)
 		object.Status.DeletedAt = privateMetaTimePointer(remote.DeletedAt)
 		object.Status.OwnershipVerified = owned
+	}
+	if status == metav1.ConditionTrue {
+		object.Status.AppliedGeneration = object.Generation
+		if accountID != "" {
+			object.Status.AppliedAccountID = accountID
+		}
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = privateConditions(object.Status.Conditions, object.Generation, status, reason, message, r.now())

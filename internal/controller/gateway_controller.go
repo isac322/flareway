@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
@@ -137,6 +138,9 @@ type GatewayReconciler struct {
 	// Programmed drops when a dataplane stream closes. When nil no raw source
 	// is registered in SetupWithManager.
 	XDSEvents <-chan event.GenericEvent
+
+	deviceSettingsMu    sync.RWMutex
+	deviceSettingsCache map[string]cachedDeviceSettings
 }
 
 func (r *GatewayReconciler) operatorNamespace() string {
@@ -312,6 +316,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, fmt.Errorf("reconcile private listener prerequisites: %w", err)
 		}
 	}
+	blockDomainsForTeardown(compiled)
 
 	r.prepareGatewayStatus(&statuses.Gateway, &gateway)
 	accepted := meta.FindStatusCondition(statuses.Gateway.Conditions, string(gatewayv1.GatewayConditionAccepted))
@@ -363,6 +368,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{}, err
 			}
 		}
+		blockDomainsForTeardown(compiled)
 		r.prepareGatewayStatus(&statuses.Gateway, &gateway)
 		accepted = meta.FindStatusCondition(statuses.Gateway.Conditions, string(gatewayv1.GatewayConditionAccepted))
 	}
@@ -555,20 +561,41 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			case message == "":
 				message = fmt.Sprintf("Waiting for cloudflared configuration version %d", config.Desired)
 			}
-			driftCondition := gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionFalse, "Synchronized", "Cloudflare Tunnel configuration matches the applied state", now)
-			if cloudflareResult.drift {
-				driftCondition = gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionTrue, "OutOfBandChangeDetected", cloudflareResult.message, now)
+			hostnames := tunnel.Status.Hostnames
+			teardownWaitingLocalACK := false
+			if cloudflareResult.accountUnready && compiled.Cloudflare != nil && compiled.Cloudflare.Teardown {
+				teardownNodeIDs, err := r.activeDataplaneEnvoyNodeIDs(ctx, compiled, true)
+				if err != nil {
+					if demoteErr := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "GateError", "Cloudflare programming gate observation failed; see controller logs"); demoteErr != nil {
+						return ctrl.Result{}, fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", err, demoteErr)
+					}
+					return ctrl.Result{}, err
+				}
+				if len(teardownNodeIDs) == 0 || r.Snapshots.IsACKedForNodes(key, version, teardownNodeIDs) {
+					hostnames = desiredTunnelHostnames(compiled, tunnel.Status.ConfigVersion.Applied)
+				} else {
+					teardownWaitingLocalACK = true
+				}
+			}
+			conditions := []metav1.Condition{
+				gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, reason, message, now),
+				privateListenerCondition(compiled, privateState, now),
+			}
+			if !cloudflareResult.accountUnready {
+				driftCondition := gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionFalse, "Synchronized", "Cloudflare Tunnel configuration matches the applied state", now)
+				if cloudflareResult.drift {
+					driftCondition = gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionTrue, "OutOfBandChangeDetected", cloudflareResult.message, now)
+				}
+				conditions = append(conditions, driftCondition)
 			}
 			if err := r.patchTunnelGatewayStatus(
 				ctx,
 				compiled,
 				tunnel,
 				config,
-				tunnel.Status.Hostnames,
+				hostnames,
 				desiredTunnelListeners(compiled),
-				gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, reason, message, now),
-				privateListenerCondition(compiled, privateState, now),
-				driftCondition,
+				conditions...,
 			); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -582,7 +609,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if err := r.patchBackendTLSPolicyStatuses(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName); err != nil {
 				return ctrl.Result{}, err
 			}
-			if cloudflareResult.accountUnready {
+			if cloudflareResult.accountUnready && !teardownWaitingLocalACK {
 				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{RequeueAfter: programmedRequeue}, nil
@@ -1163,6 +1190,7 @@ func verifiedAUDSecrets(
 		result[key] = gatewayapi.AUDSecret{
 			AUD:           string(secret.Data[v1alpha1.AccessApplicationAUDSecretKey]),
 			ApplicationID: string(secret.Data[v1alpha1.AccessApplicationIDSecretKey]),
+			AccountID:     string(secret.Data[v1alpha1.AccessApplicationAccountIDSecretKey]),
 			Ready:         string(secret.Data[accessApplicationAUDReadyKey]) == "true",
 		}
 	}

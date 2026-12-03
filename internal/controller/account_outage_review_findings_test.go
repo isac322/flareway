@@ -1,0 +1,692 @@
+/*
+Copyright 2026 Byeonghoon Yoo.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+
+	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/ir"
+)
+
+func TestReviewFinding1AccessDependencyRecoveryRace(t *testing.T) {
+	ctx := context.Background()
+	const acctID = "0123456789abcdef0123456789abcdef"
+
+	pol := &v1alpha1.AccessPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "pol-allow", Namespace: "apps", Generation: 1},
+		Spec: v1alpha1.AccessPolicySpec{
+			AccountRef: corev1.LocalObjectReference{Name: "acct"},
+			Name:       "apps/pol-allow",
+			Decision:   v1alpha1.AccessPolicyDecisionAllow,
+			Include:    []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+		},
+		Status: v1alpha1.AccessPolicyStatus{
+			PolicyID:          "cf-pol-1",
+			AppliedGeneration: 1,
+			AppliedAccountID:  acctID,
+			Conditions: []metav1.Condition{
+				{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+			},
+		},
+	}
+
+	h := newAccountOutageHarness(t, pol)
+	var acct v1alpha1.CloudflareAccount
+	if err := h.kube.Get(ctx, types.NamespacedName{Name: "acct"}, &acct); err != nil {
+		t.Fatal(err)
+	}
+	acct.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionAllowed
+	acct.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+	if err := h.kube.Update(ctx, &acct); err != nil {
+		t.Fatal(err)
+	}
+
+	h.appCF.mu.Lock()
+	h.appCF.policies["cf-pol-1"] = flarecloudflare.AccessPolicy{ID: "cf-pol-1", Name: "apps/pol-allow", Decision: string(v1alpha1.AccessPolicyDecisionAllow)}
+	h.appCF.mu.Unlock()
+
+	var app v1alpha1.AccessApplication
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "app"}, &app); err != nil {
+		t.Fatal(err)
+	}
+	app.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "pol-allow"}}}
+	if err := h.kube.Update(ctx, &app); err != nil {
+		t.Fatal(err)
+	}
+	h.convergeHealthy(t)
+
+	// Simulate recovery race: CloudflareAccount is already healthy (accountReady=true),
+	// while referenced AccessPolicy is momentarily Accepted=False(Pending) at converged generation.
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "pol-allow"}, pol); err != nil {
+		t.Fatal(err)
+	}
+	pol.Status.Conditions = []metav1.Condition{
+		{Type: accessApplicationConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1},
+	}
+	if err := h.kube.Status().Update(ctx, pol); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}})
+	if err != nil {
+		t.Fatalf("dependency recovery race returned error: %v", err)
+	}
+	if res.RequeueAfter != accessApplicationRequeue {
+		t.Fatalf("expected RequeueAfter=%v during dependency recovery freeze, got %v", accessApplicationRequeue, res.RequeueAfter)
+	}
+	if len(listAppAUDSecrets(t, h.kube)) != 1 {
+		t.Fatal("dependency recovery race must keep AUD handoff Secret frozen without revocation")
+	}
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "app"}, &app); err != nil {
+		t.Fatal(err)
+	}
+	if app.Annotations[accessApplicationRevocationAnnotation] != "" {
+		t.Fatalf("expected no revocation latch during dependency recovery race, got %q", app.Annotations[accessApplicationRevocationAnnotation])
+	}
+	if acc := conditionByType(app.Status.Conditions, accessApplicationConditionAccepted); acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != "Pending" {
+		t.Fatalf("expected Accepted=False(Pending), got %+v", acc)
+	}
+
+	// Recover AccessPolicy -> AccessApplication returns cleanly to Programmed=True.
+	pol.Status.Conditions = []metav1.Condition{
+		{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+	}
+	if err := h.kube.Status().Update(ctx, pol); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+			t.Fatalf("recovery app reconcile %d failed: %v", i, err)
+		}
+		_, _ = h.gwR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "edge"}})
+		_ = h.snapshots.ACK("apps/edge")
+		var tun v1alpha1.CloudflareTunnel
+		_ = h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &tun)
+		h.gwR.Prober = &staticGatewayProber{version: tun.Status.ConfigVersion.Desired, ready: true}
+	}
+	if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+		t.Fatalf("recovery reconcile failed: %v", err)
+	}
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "app"}, &app); err != nil {
+		t.Fatal(err)
+	}
+	if prog := conditionByType(app.Status.Conditions, accessApplicationConditionProgrammed); prog == nil || prog.Status != metav1.ConditionTrue {
+		t.Fatalf("expected Programmed=True after dependency recovery, got %+v", prog)
+	}
+}
+
+func TestReviewFinding2OutageEarlyLocalAuthzAndRuleDeps(t *testing.T) {
+	ctx := context.Background()
+	const acctID = "0123456789abcdef0123456789abcdef"
+
+	// Part A: AccessPolicy grant revoked while CloudflareAccount is unready -> RefNotPermitted (0 CF calls).
+	kubePol, schemePol := accessPolicyTestFixture(t, v1alpha1.GrantPermissionDenied)
+	var polAcct v1alpha1.CloudflareAccount
+	if err := kubePol.Get(ctx, types.NamespacedName{Name: "account"}, &polAcct); err != nil {
+		t.Fatal(err)
+	}
+	polAcct.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid"},
+		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid"},
+	}
+	if err := kubePol.Update(ctx, &polAcct); err != nil {
+		t.Fatal(err)
+	}
+	pol := accessPolicyTestObject("pol-ungranted")
+	if err := kubePol.Create(ctx, pol); err != nil {
+		t.Fatal(err)
+	}
+	polCF := 0
+	polR := &AccessPolicyReconciler{
+		Client: kubePol, Scheme: schemePol,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+			polCF++
+			return newFakeAccessResourceCloudflare(), nil
+		},
+	}
+	if _, err := polR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pol)}); err == nil || !strings.Contains(err.Error(), "RefNotPermitted") {
+		t.Fatalf("expected RefNotPermitted error during outage with denied grant, got %v", err)
+	}
+	if polCF != 0 {
+		t.Fatalf("expected 0 CF calls, got %d", polCF)
+	}
+	if err := kubePol.Get(ctx, client.ObjectKeyFromObject(pol), pol); err != nil {
+		t.Fatal(err)
+	}
+	if acc := meta.FindStatusCondition(pol.Status.Conditions, accessApplicationConditionAccepted); acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != "RefNotPermitted" {
+		t.Fatalf("expected AccessPolicy Accepted=False(RefNotPermitted) during outage with missing grant, got %+v", acc)
+	}
+
+	// Part B: VirtualNetwork grant revoked while CloudflareAccount is unready -> RefNotPermitted (0 CF calls).
+	vnetScheme := virtualNetworkTestScheme(t)
+	vnetAcct := virtualNetworkTestAccount()
+	vnetAcct.Spec.Grants = nil
+	vnetAcct.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid"},
+		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid"},
+	}
+	vnet := &v1alpha1.VirtualNetwork{
+		ObjectMeta: metav1.ObjectMeta{Name: "vnet-a", Namespace: "tenant", Generation: 1, Finalizers: []string{v1alpha1.VirtualNetworkFinalizer}},
+		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: vnetAcct.Name}, Name: "vnet-a"},
+	}
+	kubeVNet := fake.NewClientBuilder().WithScheme(vnetScheme).
+		WithStatusSubresource(&v1alpha1.VirtualNetwork{}, &v1alpha1.CloudflareAccount{}).
+		WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "api-token", Namespace: "tenant"}, Data: map[string][]byte{"token": []byte("tok")}},
+			vnetAcct, vnet,
+		).Build()
+	vnetCF := 0
+	vnetR := &VirtualNetworkReconciler{
+		Client: kubeVNet, Scheme: vnetScheme,
+		NewCloudflareClient: func(string, string) (flarecloudflare.NetworkAPI, error) {
+			vnetCF++
+			return nil, nil
+		},
+	}
+	if _, err := vnetR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(vnet)}); err != nil && !strings.Contains(err.Error(), "RefNotPermitted") {
+		t.Fatalf("unexpected VirtualNetwork reconcile error: %v", err)
+	}
+	if vnetCF != 0 {
+		t.Fatalf("expected 0 CF calls, got %d", vnetCF)
+	}
+	if err := kubeVNet.Get(ctx, client.ObjectKeyFromObject(vnet), vnet); err != nil {
+		t.Fatal(err)
+	}
+	if acc := meta.FindStatusCondition(vnet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted); acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != "RefNotPermitted" {
+		t.Fatalf("expected VirtualNetwork Accepted=False(RefNotPermitted) during outage with revoked grant, got %+v", acc)
+	}
+
+	// Part C: AccessPolicy referencing an AccessGroup whose grant is revoked during outage
+	// causes AccessApplication to fail closed and revoke AUD immediately.
+	grp := &v1alpha1.AccessGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "grp-1", Namespace: "grp-ns", Generation: 1},
+		Spec: v1alpha1.AccessGroupSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "acct"},
+			Name:       "grp-1",
+			Include:    []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+		},
+		Status: v1alpha1.AccessGroupStatus{
+			GroupID:           "cf-grp-1",
+			ObservedGeneration: 1,
+			AppliedGeneration: 1,
+			AppliedAccountID:  acctID,
+			Conditions:        []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+		},
+	}
+	polWithGroup := &v1alpha1.AccessPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "pol-grp", Namespace: "apps", Generation: 1},
+		Spec: v1alpha1.AccessPolicySpec{
+			AccountRef: corev1.LocalObjectReference{Name: "acct"},
+			Name:       "apps/pol-grp",
+			Decision:   v1alpha1.AccessPolicyDecisionAllow,
+			Include:    []v1alpha1.AccessRule{{Group: &v1alpha1.AccessGroupRule{GroupRef: v1alpha1.AccessObjectReference{Namespace: "grp-ns", Name: "grp-1"}}}},
+		},
+		Status: v1alpha1.AccessPolicyStatus{
+			PolicyID:          "cf-pol-grp",
+			AppliedGeneration: 1,
+			AppliedAccountID:  acctID,
+			Conditions:        []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+		},
+	}
+	h := newAccountOutageHarness(t,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "grp-ns", Labels: map[string]string{"grp": "true"}}},
+		grp,
+		polWithGroup,
+	)
+	var appAcct v1alpha1.CloudflareAccount
+	if err := h.kube.Get(ctx, types.NamespacedName{Name: "acct"}, &appAcct); err != nil {
+		t.Fatal(err)
+	}
+	appAcct.Spec.Grants[0].NamespaceSelector = metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "apps"}}
+	appAcct.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionAllowed
+	appAcct.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+	appAcct.Spec.Grants = append(appAcct.Spec.Grants, v1alpha1.CloudflareAccountGrant{
+		NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"grp": "true"}},
+		PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+	})
+	if err := h.kube.Update(ctx, &appAcct); err != nil {
+		t.Fatal(err)
+	}
+	h.appCF.mu.Lock()
+	h.appCF.policies["cf-pol-grp"] = flarecloudflare.AccessPolicy{ID: "cf-pol-grp", Name: "apps/pol-grp", Decision: string(v1alpha1.AccessPolicyDecisionAllow)}
+	h.appCF.mu.Unlock()
+	var app v1alpha1.AccessApplication
+	_ = h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "app"}, &app)
+	app.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "pol-grp"}}}
+	if err := h.kube.Update(ctx, &app); err != nil {
+		t.Fatal(err)
+	}
+	h.convergeHealthy(t)
+
+	// Trigger account outage and set policy Pending while revoking grp-ns grant.
+	h.acctCF.mu.Lock()
+	h.acctCF.verifyErr = &cloudflaresdk.Error{StatusCode: http.StatusUnauthorized}
+	h.acctCF.mu.Unlock()
+	if _, err := h.acctR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "acct"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "pol-grp"}, polWithGroup); err != nil {
+		t.Fatal(err)
+	}
+	polWithGroup.Status.Conditions = []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}}
+	if err := h.kube.Status().Update(ctx, polWithGroup); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "grp-ns", Name: "grp-1"}, grp); err != nil {
+		t.Fatal(err)
+	}
+	grp.Status.Conditions = []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}}
+	if err := h.kube.Update(ctx, grp); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.kube.Get(ctx, types.NamespacedName{Name: "acct"}, &appAcct); err != nil {
+		t.Fatal(err)
+	}
+	appAcct.Spec.Grants = appAcct.Spec.Grants[:1] // revoke grp-ns PlatformObjects grant
+	if err := h.kube.Update(ctx, &appAcct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(listAppAUDSecrets(t, h.kube)) != 0 {
+		t.Fatal("revoking AccessGroup namespace grant during outage must fail closed and delete AUD Secret")
+	}
+}
+
+func TestReviewFinding3LegacyAccountStaleGenerationRejected(t *testing.T) {
+	ctx := context.Background()
+	h := newAccountOutageHarness(t)
+	h.convergeHealthy(t)
+
+	var acct v1alpha1.CloudflareAccount
+	if err := h.kube.Get(ctx, types.NamespacedName{Name: "acct"}, &acct); err != nil {
+		t.Fatal(err)
+	}
+	acct.Generation = 2
+	if err := h.kube.Update(ctx, &acct); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate legacy v0.6.0 account status (empty Verified.AccountID) with stale Accepted.ObservedGeneration=1.
+	acct.Status.Verified.AccountID = ""
+	acct.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+	}
+	if err := h.kube.Status().Update(ctx, &acct); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(listAppAUDSecrets(t, h.kube)) != 0 {
+		t.Fatal("legacy status with empty Verified.AccountID and stale Accepted.ObservedGeneration must not freeze LKG")
+	}
+}
+
+func TestReviewFinding4AUDSecretAccountIDBindingAndCrossAccountFreeze(t *testing.T) {
+	ctx := context.Background()
+	const acctID = "0123456789abcdef0123456789abcdef"
+
+	// Part A: AUD handoff Secret records AccountID and rejects mismatched handoff AccountID on outage.
+	h := newAccountOutageHarness(t)
+	h.convergeHealthy(t)
+
+	secrets := listAppAUDSecrets(t, h.kube)
+	if len(secrets) != 1 {
+		t.Fatalf("expected 1 AUD secret, got %d", len(secrets))
+	}
+	if got := string(secrets[0].Data[v1alpha1.AccessApplicationAccountIDSecretKey]); got != acctID {
+		t.Fatalf("AUD secret accountId = %q, want %q", got, acctID)
+	}
+
+	h.acctCF.mu.Lock()
+	h.acctCF.verifyErr = &cloudflaresdk.Error{StatusCode: http.StatusUnauthorized}
+	h.acctCF.mu.Unlock()
+	if _, err := h.acctR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "acct"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	secrets[0].Data[v1alpha1.AccessApplicationAccountIDSecretKey] = []byte("ffffffffffffffffffffffffffffffff")
+	if err := h.kube.Update(ctx, &secrets[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(listAppAUDSecrets(t, h.kube)) != 0 {
+		t.Fatal("AUD handoff Secret bound to a different accountId must not freeze during outage")
+	}
+
+	// Part B: Mismatched CloudflareTunnel.Status.AccountID prevents LKG freeze during outage.
+	h2 := newAccountOutageHarness(t)
+	h2.convergeHealthy(t)
+	h2.acctCF.mu.Lock()
+	h2.acctCF.verifyErr = &cloudflaresdk.Error{StatusCode: http.StatusUnauthorized}
+	h2.acctCF.mu.Unlock()
+	if _, err := h2.acctR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "acct"}}); err != nil {
+		t.Fatal(err)
+	}
+	var tun v1alpha1.CloudflareTunnel
+	if err := h2.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &tun); err != nil {
+		t.Fatal(err)
+	}
+	tun.Status.AccountID = "ffffffffffffffffffffffffffffffff"
+	if err := h2.kube.Status().Update(ctx, &tun); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h2.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(listAppAUDSecrets(t, h2.kube)) != 0 {
+		t.Fatal("tunnel bound to a different AccountID must not allow AccessApplication LKG freeze")
+	}
+}
+
+func TestReviewFinding5TeardownTunnelLocal403DuringOutage(t *testing.T) {
+	ctx := context.Background()
+	h := newAccountOutageHarness(t)
+	h.convergeHealthy(t)
+
+	// Mark account unavailable.
+	h.acctCF.mu.Lock()
+	h.acctCF.verifyErr = &cloudflaresdk.Error{StatusCode: http.StatusUnauthorized}
+	h.acctCF.mu.Unlock()
+	if _, err := h.acctR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "acct"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put tunnel into Teardown (teardown annotation + DeletionTimestamp with finalizer kept).
+	var tun v1alpha1.CloudflareTunnel
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &tun); err != nil {
+		t.Fatal(err)
+	}
+	if tun.Annotations == nil {
+		tun.Annotations = make(map[string]string)
+	}
+	tun.Annotations[v1alpha1.CloudflareTunnelTeardownAnnotation] = "true"
+	if len(tun.Finalizers) == 0 {
+		tun.Finalizers = []string{v1alpha1.CloudflareTunnelFinalizer}
+	}
+	if err := h.kube.Update(ctx, &tun); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.kube.Delete(ctx, &tun); err != nil {
+		t.Fatal(err)
+	}
+
+	cfFactoryBefore := *h.gwCalls
+	cfAPIBefore := len(h.gwAPI.calls)
+	res1, err := h.gwR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "edge"}})
+	if err != nil {
+		t.Fatalf("teardown gateway reconcile during outage returned error: %v", err)
+	}
+	if *h.gwCalls != cfFactoryBefore || len(h.gwAPI.calls) != cfAPIBefore {
+		t.Fatalf("expected 0 Cloudflare API calls on teardown during outage, got factory=%d api=%d", *h.gwCalls-cfFactoryBefore, len(h.gwAPI.calls)-cfAPIBefore)
+	}
+	if !xdsHasDirect403ForHost(t, h.snapshots, "apps/edge", "app.example.com") {
+		t.Fatal("teardown tunnel during outage must publish Envoy 403 deny snapshot")
+	}
+	if res1.RequeueAfter == 0 {
+		t.Fatal("expected RequeueAfter > 0 while local Envoy teardown deny ACK is pending")
+	}
+
+	// Simulate Envoy ACK of the teardown deny snapshot -> next reconcile settles status.hostnames=Blocked and stops requeuing.
+	if err := h.snapshots.ACK("apps/edge"); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := h.gwR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "edge"}})
+	if err != nil {
+		t.Fatalf("post-ACK teardown gateway reconcile returned error: %v", err)
+	}
+	if res2.RequeueAfter != 0 {
+		t.Fatalf("expected watch-driven RequeueAfter=0 after local Envoy teardown ACK, got %v", res2.RequeueAfter)
+	}
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &tun); err != nil {
+		t.Fatal(err)
+	}
+	if cfg := meta.FindStatusCondition(tun.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied); cfg == nil || cfg.Status != metav1.ConditionFalse || cfg.Reason != "AccountUnavailable" {
+		t.Fatalf("expected ConfigApplied=False(AccountUnavailable), got %+v", cfg)
+	}
+	if len(tun.Status.Hostnames) == 0 || tun.Status.Hostnames[0].Guard != v1alpha1.HostnameGuardBlocked {
+		t.Fatalf("expected Blocked hostnames after local Envoy teardown ACK, got %+v", tun.Status.Hostnames)
+	}
+}
+
+func TestReviewFinding6DeviceSettingsFallbackCacheAndPerListenerProof(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	account := privatePrerequisiteAccount("tenant", true)
+	account.Generation = 1
+	account.Status.Verified.AccountID = account.Spec.AccountID
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "tunnel", Namespace: "tenant"},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef: corev1.LocalObjectReference{Name: account.Name}, ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			Listeners: []v1alpha1.CloudflareTunnelListener{
+				{Name: "private", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "prod"}},
+				{Name: "private-new", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "prod"}},
+			},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "tunnel-id", AccountID: account.Spec.AccountID, OwnershipVerified: true,
+			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Desired: 2, Applied: 2},
+			Listeners:     []v1alpha1.CloudflareTunnelListenerStatus{{Name: "private", Exposure: v1alpha1.ExposurePrivate}},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{{
+				Hostname: "private.internal.example", ProtectionDomain: "private", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 2,
+			}},
+		},
+	}
+	vnets := []v1alpha1.VirtualNetwork{{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
+		Status: v1alpha1.VirtualNetworkStatus{
+			VirtualNetworkID: "vnet-prod", ObservedGeneration: 1,
+			AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID,
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}}
+	routes := []v1alpha1.HostnameRoute{{
+		ObjectMeta: metav1.ObjectMeta{Name: "priv-hr", Namespace: "tenant", Generation: 1},
+		Spec: v1alpha1.HostnameRouteSpec{
+			AccountRef: corev1.LocalObjectReference{Name: account.Name}, Hostname: "private.internal.example",
+			TunnelRef: v1alpha1.TunnelReference{Name: "tunnel"},
+		},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID: "hr-1", ObservedGeneration: 1,
+			Applied:    v1alpha1.HostnameRouteAppliedStatus{ObservedGeneration: 1, AccountID: account.Spec.AccountID, Hostname: "private.internal.example", TunnelID: "tunnel-id"},
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}}
+	apps := []v1alpha1.AccessApplication{{
+		ObjectMeta: metav1.ObjectMeta{Name: "priv-app", Namespace: "tenant"},
+		Spec:       v1alpha1.AccessApplicationSpec{OriginJWT: v1alpha1.AccessOriginJWTSpec{AssumeGatewayTLSDecryption: true}},
+	}}
+	namespaces := []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&namespaces[0],
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "token", Namespace: "tenant"}, Data: map[string][]byte{"token": []byte("tok")}},
+	).Build()
+	factoryCalls := 0
+	r := &GatewayReconciler{
+		Client: kube, Scheme: scheme,
+		CloudflareFactory: gatewayCloudflareFactory{api: &privatePrerequisiteAPI{}, calls: &factoryCalls},
+	}
+
+	// Healthy pass caches GetDeviceSettings output.
+	if _, msg, fallback, fromCache, err := r.privateDeviceSettingsForTunnel(ctx, account, tunnel); err != nil || msg != "" || !fallback || fromCache {
+		t.Fatalf("healthy GetDeviceSettings fallback failed: msg=%q fallback=%t fromCache=%t err=%v", msg, fallback, fromCache, err)
+	}
+	if factoryCalls != 1 {
+		t.Fatalf("expected 1 CF factory call during healthy DeviceSettings read, got %d", factoryCalls)
+	}
+
+	// Outage pass uses cached DeviceSettings with 0 CF calls, preserves converged "private", blocks unprovisioned "private-new".
+	account.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid"},
+		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid"},
+	}
+	gw := &ir.Gateway{
+		Key: types.NamespacedName{Namespace: "tenant", Name: "gateway"},
+		Listeners: []ir.Listener{
+			{Name: "private", Hostname: "private.internal.example", Port: 443, EnvoyPort: 443, Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback},
+			{Name: "private-new", Hostname: "new.internal.example", Port: 443, EnvoyPort: 8443, Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback},
+		},
+		Domains: []ir.ProtectionDomain{
+			{Name: "private", ListenerName: "private", EnvoyPort: 443, Protected: true, Guard: ir.GuardForwarding, Access: &ir.AccessGuard{AUDs: []string{"aud"}, AuthDomain: "team.cloudflareaccess.com", TeamName: "team"}},
+			{Name: "private-new", ListenerName: "private-new", EnvoyPort: 8443, Protected: true, Guard: ir.GuardForwarding, Access: &ir.AccessGuard{AUDs: []string{"aud"}, AuthDomain: "team.cloudflareaccess.com", TeamName: "team"}},
+		},
+	}
+	state, err := r.reconcilePrivatePrerequisites(ctx, gw, tunnel, account, privateInputsView(namespaces, vnets, nil, routes, apps))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if factoryCalls != 1 {
+		t.Fatalf("expected 0 extra CF calls during outage cache hit, got factoryCalls=%d", factoryCalls)
+	}
+	if gw.Domains[0].Guard != ir.GuardForwarding {
+		t.Fatalf("converged private listener must stay Forwarding via DeviceSettings cache, got guard=%v state=%#v", gw.Domains[0].Guard, state)
+	}
+	if gw.Domains[1].Guard != ir.GuardBlocked || state.Listeners["private-new"] == "" {
+		t.Fatalf("unprovisioned private-new listener must fail closed, got guard=%v listeners=%+v", gw.Domains[1].Guard, state.Listeners)
+	}
+}
+
+func TestReviewFinding7DependencyAppliedGenerationAndDefaultSwitch(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	account := privatePrerequisiteAccount("tenant", true)
+	account.Generation = 1
+	account.Status.Verified.AccountID = account.Spec.AccountID
+	account.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+	}
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "tunnel", Namespace: "tenant"},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef: corev1.LocalObjectReference{Name: account.Name}, ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			Listeners: []v1alpha1.CloudflareTunnelListener{{Name: "private", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "prod"}}},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tunnel-id", AccountID: account.Spec.AccountID, OwnershipVerified: true},
+	}
+	enabled := true
+	ds := &v1alpha1.DeviceSettings{
+		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "tenant", Generation: 2},
+		Spec:       v1alpha1.DeviceSettingsSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
+		Status: v1alpha1.DeviceSettingsStatus{
+			ObservedGeneration: 2, AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID,
+			Observed:   v1alpha1.DeviceSettingsValues{GatewayProxyEnabled: &enabled, GatewayUDPProxyEnabled: &enabled},
+			Conditions: []metav1.Condition{{Type: v1alpha1.DeviceSettingsConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 2}},
+		},
+	}
+	namespaces := []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&namespaces[0], ds).Build()
+	factoryCalls := 0
+	r := &GatewayReconciler{
+		Client: kube, Scheme: scheme,
+		CloudflareFactory: gatewayCloudflareFactory{api: &privatePrerequisiteAPI{}, calls: &factoryCalls},
+	}
+
+	// Unapplied DeviceSettings spec edit (AppliedGeneration=1 < Generation=2) must reject Pending LKG.
+	if _, msg, _, _, err := r.privateDeviceSettingsForTunnel(ctx, account, tunnel); err != nil || msg == "" {
+		t.Fatalf("expected DeviceSettings with AppliedGeneration < Generation to fail closed, got msg=%q err=%v", msg, err)
+	}
+
+	// Unapplied IsDefault change on VirtualNetwork must reject Pending LKG.
+	vnets := []v1alpha1.VirtualNetwork{{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, IsDefault: true},
+		Status: v1alpha1.VirtualNetworkStatus{
+			VirtualNetworkID: "vnet-prod", IsDefault: false,
+			ObservedGeneration: 1, AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID,
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}}
+	if r.privateListenerHasReadyVNetForInputs("private", tunnel, account, privateInputsView(namespaces, vnets, nil, nil, nil)) {
+		t.Fatal("VirtualNetwork with Status.IsDefault != Spec.IsDefault must not be reused as Pending LKG")
+	}
+
+	// Mismatched Applied.AccountID on HostnameRoute must reject Pending LKG.
+	hr := &v1alpha1.HostnameRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "priv-hr", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.HostnameRouteSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, Hostname: "private.internal.example"},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID: "hr-1", ObservedGeneration: 1,
+			Applied:    v1alpha1.HostnameRouteAppliedStatus{ObservedGeneration: 1, AccountID: "ffffffffffffffffffffffffffffffff", Hostname: "private.internal.example", TunnelID: "tunnel-id"},
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}
+	if currentHostnameRouteAppliedForAccount(hr, account, namespaces, "", true) {
+		t.Fatal("HostnameRoute with mismatched Applied.AccountID must fail closed during outage")
+	}
+}
+
+func TestReviewFinding9PreservesDriftDetectedDuringAccountOutage(t *testing.T) {
+	ctx := context.Background()
+	h := newAccountOutageHarness(t)
+	h.convergeHealthy(t)
+
+	// Record DriftDetected=True prior to outage.
+	var tun v1alpha1.CloudflareTunnel
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &tun); err != nil {
+		t.Fatal(err)
+	}
+	meta.SetStatusCondition(&tun.Status.Conditions, gatewayTunnelCondition(&tun, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionTrue, "OutOfBandChangeDetected", "prior drift detected before outage", metav1.Now()))
+	if err := h.kube.Status().Update(ctx, &tun); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger outage and reconcile Gateway.
+	h.acctCF.mu.Lock()
+	h.acctCF.verifyErr = &cloudflaresdk.Error{StatusCode: http.StatusUnauthorized}
+	h.acctCF.mu.Unlock()
+	if _, err := h.acctR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "acct"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.gwR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "edge"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &tun); err != nil {
+		t.Fatal(err)
+	}
+	drift := meta.FindStatusCondition(tun.Status.Conditions, v1alpha1.CloudflareTunnelConditionDriftDetected)
+	if drift == nil || drift.Status != metav1.ConditionTrue || drift.Reason != "OutOfBandChangeDetected" {
+		t.Fatalf("expected DriftDetected=True preserved verbatim during AccountUnavailable, got %+v", drift)
+	}
+	cfg := meta.FindStatusCondition(tun.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+	if cfg == nil || cfg.Status != metav1.ConditionFalse || cfg.Reason != "AccountUnavailable" {
+		t.Fatalf("expected ConfigApplied=False(AccountUnavailable), got %+v", cfg)
+	}
+}

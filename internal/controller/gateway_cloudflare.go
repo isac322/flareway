@@ -1058,6 +1058,15 @@ func blockDomainsForUnreadyDNS(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareT
 	}
 }
 
+func blockDomainsForTeardown(gateway *ir.Gateway) {
+	if gateway == nil || gateway.Cloudflare == nil || !gateway.Cloudflare.Teardown {
+		return
+	}
+	for index := range gateway.Domains {
+		blockDomain(&gateway.Domains[index], ir.BlockReasonTeardown)
+	}
+}
+
 func cloudflareListenerReadiness(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel, converged bool) map[string]bool {
 	ready := make(map[string]bool, len(gateway.Listeners))
 	for _, listener := range gateway.Listeners {

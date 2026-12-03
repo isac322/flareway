@@ -108,7 +108,7 @@ func (r *AccessCustomPageReconciler) Reconcile(ctx context.Context, request ctrl
 		if len(drift) > 0 {
 			message += "; drift detected in " + strings.Join(drift, ", ")
 		}
-		return ctrl.Result{}, r.patchStatus(ctx, object, remote, false, metav1.ConditionTrue, "Observed", message, drift, nil, false, object.Status.AppliedHash, object.Status.AppliedAt)
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, false, metav1.ConditionTrue, "Observed", message, drift, nil, false, object.Status.AppliedHash, object.Status.AppliedAt)
 	}
 
 	// T1 gate: the managed path below reads the remote custom page before
@@ -142,7 +142,7 @@ func (r *AccessCustomPageReconciler) Reconcile(ctx context.Context, request ctrl
 		warnings = remote.Warnings
 		r.recordWarnings(object, warnings)
 	}
-	if err := r.patchStatus(ctx, object, remote, true, metav1.ConditionTrue, "Ready", "Access custom page is synchronized", nil, warnings, warningsObserved, object.Status.AppliedHash, object.Status.AppliedAt); err != nil {
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, true, metav1.ConditionTrue, "Ready", "Access custom page is synchronized", nil, warnings, warningsObserved, object.Status.AppliedHash, object.Status.AppliedAt); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := persistGateStamp(ctx, r.Client, r.Invalidator, object, newGateStamp(decision.DesiredHash, r.now())); err != nil {
@@ -320,13 +320,19 @@ func customPageDeletionPolicy(policy v1alpha1.DeletionPolicy) v1alpha1.DeletionP
 	return policy
 }
 
-func (r *AccessCustomPageReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessCustomPage, remote flarecloudflare.AccessCustomPage, owned bool, status metav1.ConditionStatus, reason, message string, drift []string, warnings []flarecloudflare.AccessCustomPageWarning, warningsObserved bool, appliedHash string, appliedAt *metav1.Time) error {
+func (r *AccessCustomPageReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessCustomPage, accountID string, remote flarecloudflare.AccessCustomPage, owned bool, status metav1.ConditionStatus, reason, message string, drift []string, warnings []flarecloudflare.AccessCustomPageWarning, warningsObserved bool, appliedHash string, appliedAt *metav1.Time) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "AccessCustomPage", client.ObjectKeyFromObject(object))
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	object.Status.AppliedHash = appliedHash
 	object.Status.AppliedAt = appliedAt
+	if status == metav1.ConditionTrue {
+		object.Status.AppliedGeneration = object.Generation
+		if accountID != "" {
+			object.Status.AppliedAccountID = accountID
+		}
+	}
 	if remote.ID != "" {
 		object.Status.CustomPageID = remote.ID
 		object.Status.OwnershipVerified = owned
@@ -373,7 +379,7 @@ func (r *AccessCustomPageReconciler) patchCleanupBlocked(ctx context.Context, ob
 }
 
 func (r *AccessCustomPageReconciler) finishError(ctx context.Context, object *v1alpha1.AccessCustomPage, reason string, err error) error {
-	if patchErr := r.patchStatus(ctx, object, flarecloudflare.AccessCustomPage{}, object.Status.OwnershipVerified, metav1.ConditionFalse, reason, err.Error(), nil, nil, false, object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.AccessCustomPage{}, object.Status.OwnershipVerified, metav1.ConditionFalse, reason, err.Error(), nil, nil, false, object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
 		return errors.Join(err, patchErr)
 	}
 	return err
