@@ -57,48 +57,52 @@ CLUSTER_READY=false
 
 list_descendants() {
   local parent="$1"
-  local ps_table child
-  ps_table="$(ps -eo pid=,ppid= 2>/dev/null || true)"
+  local ps_table="${2:-$(ps -eo pid=,ppid= 2>/dev/null || true)}"
+  local pid ppid
   while read -r pid ppid; do
     [[ -n "${pid}" && -n "${ppid}" ]] || continue
     if [[ "${ppid}" == "${parent}" ]]; then
-      list_descendants "${pid}"
+      list_descendants "${pid}" "${ps_table}"
       printf '%s\n' "${pid}"
     fi
   done <<< "${ps_table}"
 }
 
-signal_pid_tree() {
-  local root="$1"
-  local sig="$2"
-  local desc
-  for desc in $(list_descendants "${root}"); do
-    kill -"${sig}" "${desc}" 2>/dev/null || true
-  done
-  if kill -0 "${root}" 2>/dev/null; then
-    kill -"${sig}" "${root}" 2>/dev/null || true
-  fi
-}
-
 stop_background() {
-  local pid deadline desc
-  for pid in "${BG_PIDS[@]:-}"; do
-    if [[ -n "${pid}" ]]; then
-      signal_pid_tree "${pid}" TERM
-    fi
-  done
-  deadline=$((SECONDS + 10))
+  local pid desc tpid deadline ps_table still_alive
+  local tracked=()
+  ps_table="$(ps -eo pid=,ppid= 2>/dev/null || true)"
   for pid in "${BG_PIDS[@]:-}"; do
     [[ -n "${pid}" ]] || continue
-    while (( SECONDS < deadline )); do
-      desc="$(list_descendants "${pid}")"
-      if ! kill -0 "${pid}" 2>/dev/null && [[ -z "${desc}" ]]; then
+    for desc in $(list_descendants "${pid}" "${ps_table}"); do
+      tracked+=("${desc}")
+    done
+    tracked+=("${pid}")
+  done
+  for tpid in "${tracked[@]:-}"; do
+    [[ -n "${tpid}" ]] && kill -TERM "${tpid}" 2>/dev/null || true
+  done
+  deadline=$((SECONDS + 10))
+  while (( SECONDS < deadline )); do
+    still_alive=0
+    for tpid in "${tracked[@]:-}"; do
+      if [[ -n "${tpid}" ]] && kill -0 "${tpid}" 2>/dev/null; then
+        still_alive=1
         break
       fi
-      sleep 0.1
     done
-    signal_pid_tree "${pid}" KILL
-    wait "${pid}" 2>/dev/null || true
+    (( still_alive == 0 )) && break
+    sleep 0.1
+  done
+  for tpid in "${tracked[@]:-}"; do
+    if [[ -n "${tpid}" ]] && kill -0 "${tpid}" 2>/dev/null; then
+      kill -KILL "${tpid}" 2>/dev/null || true
+    fi
+  done
+  for pid in "${BG_PIDS[@]:-}"; do
+    if [[ -n "${pid}" ]]; then
+      wait "${pid}" 2>/dev/null || true
+    fi
   done
 }
 

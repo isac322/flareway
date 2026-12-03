@@ -19,12 +19,12 @@ SHARD_PIDS=()
 
 list_descendants() {
   local parent="$1"
-  local ps_table
-  ps_table="$(ps -eo pid=,ppid= 2>/dev/null || true)"
+  local ps_table="${2:-$(ps -eo pid=,ppid= 2>/dev/null || true)}"
+  local pid ppid
   while read -r pid ppid; do
     [[ -n "${pid}" && -n "${ppid}" ]] || continue
     if [[ "${ppid}" == "${parent}" ]]; then
-      list_descendants "${pid}"
+      list_descendants "${pid}" "${ps_table}"
       printf '%s\n' "${pid}"
     fi
   done <<< "${ps_table}"
@@ -33,8 +33,9 @@ list_descendants() {
 signal_pid_tree() {
   local root="$1"
   local sig="$2"
-  local desc
-  for desc in $(list_descendants "${root}"); do
+  local ps_table desc
+  ps_table="$(ps -eo pid=,ppid= 2>/dev/null || true)"
+  for desc in $(list_descendants "${root}" "${ps_table}"); do
     kill -"${sig}" "${desc}" 2>/dev/null || true
   done
   if kill -0 "${root}" 2>/dev/null; then
@@ -43,24 +44,42 @@ signal_pid_tree() {
 }
 
 stop_shards() {
-  local pid deadline desc
+  local pid desc tpid deadline ps_table still_alive
+  local tracked=()
+  ps_table="$(ps -eo pid=,ppid= 2>/dev/null || true)"
+  for pid in "${SHARD_PIDS[@]:-}"; do
+    [[ -n "${pid}" ]] || continue
+    for desc in $(list_descendants "${pid}" "${ps_table}"); do
+      tracked+=("${desc}")
+    done
+    tracked+=("${pid}")
+  done
   for pid in "${SHARD_PIDS[@]:-}"; do
     if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
       kill -TERM "${pid}" 2>/dev/null || true
     fi
   done
-  deadline=$((SECONDS + 15))
-  for pid in "${SHARD_PIDS[@]:-}"; do
-    [[ -n "${pid}" ]] || continue
-    while (( SECONDS < deadline )); do
-      desc="$(list_descendants "${pid}")"
-      if ! kill -0 "${pid}" 2>/dev/null && [[ -z "${desc}" ]]; then
+  deadline=$((SECONDS + 5))
+  while (( SECONDS < deadline )); do
+    still_alive=0
+    for tpid in "${tracked[@]:-}"; do
+      if [[ -n "${tpid}" ]] && kill -0 "${tpid}" 2>/dev/null; then
+        still_alive=1
         break
       fi
-      sleep 0.1
     done
-    signal_pid_tree "${pid}" KILL
-    wait "${pid}" 2>/dev/null || true
+    (( still_alive == 0 )) && break
+    sleep 0.1
+  done
+  for tpid in "${tracked[@]:-}"; do
+    if [[ -n "${tpid}" ]] && kill -0 "${tpid}" 2>/dev/null; then
+      kill -KILL "${tpid}" 2>/dev/null || true
+    fi
+  done
+  for pid in "${SHARD_PIDS[@]:-}"; do
+    if [[ -n "${pid}" ]]; then
+      wait "${pid}" 2>/dev/null || true
+    fi
   done
 }
 
@@ -90,7 +109,7 @@ BINARY="${TMP_DIR}/controller.test"
 go test -c -o "${BINARY}" ./internal/controller
 
 TIMEOUT="${CONTROLLER_TEST_TIMEOUT:-20m}"
-if [[ "${USE_EXISTING_CLUSTER:-}" =~ ^([Tt][Rr][Uu][Ee]|[Tt]|1)$ ]]; then
+if [[ "${USE_EXISTING_CLUSTER:-}" =~ ^[Tt][Rr][Uu][Ee]$ ]]; then
   echo "USE_EXISTING_CLUSTER=${USE_EXISTING_CLUSTER}: running controller suite serially against existing cluster."
   (
     cd "${ROOT_DIR}/internal/controller" &&
