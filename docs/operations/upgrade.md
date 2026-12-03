@@ -19,7 +19,7 @@ Upgrade CRDs before the controller. Helm installs files in a chart's `crds/` dir
 
 | Flareway version | Gateway API Standard CRDs | Kubernetes API / client-go | Envoy data plane | cloudflared connector |
 |---|---|---|---|---|
-| `v0.4.0` - `v0.6.0` | v1.7.0 (backward-compatible with v1.6.x) | v1.37 (client-go v0.37.1) | `distroless-v1.40.0` | `2026.10.2` |
+| `v0.4.0` - `v0.6.1` | v1.7.0 (backward-compatible with v1.6.x) | v1.37 (client-go v0.37.1) | `distroless-v1.40.0` | `2026.10.2` |
 | `v0.3.3` | v1.6.3 | v1.37 (client-go v0.37.1) | `distroless-v1.39.3` | `2026.10.0` |
 | `v0.1.0` - `v0.3.1` | v1.6.2 | v1.37 (client-go v0.37.0) | `distroless-v1.39.0` | `2026.9.0` |
 
@@ -89,7 +89,9 @@ helm rollback flareway <revision> --namespace flareway-system
 
 If the older controller cannot reconcile the current objects, upgrade to the newer controller again instead of removing fields by hand. Flareway keeps traffic blocked when it cannot prove that Access, xDS, tunnel configuration, DNS, or private-network prerequisites are applied.
 
-When downgrading from `v0.6.0` to an earlier release:
+Releases before `v0.6.1` verify every Cloudflare API token through the user-token endpoint and mark account-owned API tokens (`cfat_...`) as `CredentialsInvalid`, which makes dependent `AccessApplication` hostnames return `403`. Before rolling back to `v0.6.0` or earlier, switch each `CloudflareAccount` that uses an account-owned token to an active, appropriately scoped user API token.
 
-- `v0.6.0` attaches the `flareway.bhyoo.com/gateway` finalizer to managed `Gateway` objects; an earlier controller does not manage or clear that finalizer if a `Gateway` is later deleted (or already deleting while waiting on owned platform `HostnameRoute` objects) during the downgrade. Let any in-progress `Gateway` deletions finish before rolling back, and restore `v0.6.0` (with its Gateway RBAC) if teardown stalls.
-- Dataplane Deployments first created or recreated on `v0.6.0` set the `flareway.bhyoo.com/gateway` selector with `NamespacedLabelValue`, which hashes any `<namespace>`/`<name>` pair that exceeds 63 characters in `<namespace>--<name>`, contains `--`, or contains non-DNS-label characters such as dots (for example `team--blue/edge` or `tenant/api.blue`), whereas `v0.5.0` renders `<namespace>--<name>` (or its legacy 8-hex truncation). Before rolling back, compare each dataplane Deployment's live `flareway.bhyoo.com/gateway` selector with the value the target rollback version renders; Kubernetes rejects immutable Deployment selector changes, stalling `Gateway` reconciliation on downgrade, so keep `v0.6.0` or plan recreating affected Deployments with a traffic interruption.
+When downgrading from `v0.6.0` or later to a release before `v0.6.0`:
+
+- `v0.6.0` attaches the `flareway.bhyoo.com/gateway` finalizer to managed `Gateway` objects; an earlier controller does not manage or clear that finalizer if a `Gateway` is later deleted (or already deleting while waiting on owned platform `HostnameRoute` objects) during the downgrade. Let any in-progress `Gateway` deletions finish before rolling back, and restore the previously running release (with its Gateway RBAC) if teardown stalls.
+- Dataplane Deployments first created or recreated on `v0.6.0` set the `flareway.bhyoo.com/gateway` selector with `NamespacedLabelValue`, which hashes any `<namespace>`/`<name>` pair that exceeds 63 characters in `<namespace>--<name>`, contains `--`, or contains non-DNS-label characters such as dots (for example `team--blue/edge` or `tenant/api.blue`), whereas `v0.5.0` renders `<namespace>--<name>` (or its legacy 8-hex truncation). Before rolling back, compare each dataplane Deployment's live `flareway.bhyoo.com/gateway` selector with the value the target rollback version renders; Kubernetes rejects immutable Deployment selector changes, stalling `Gateway` reconciliation on downgrade, so keep the previously running release or plan recreating affected Deployments with a traffic interruption.
