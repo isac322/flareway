@@ -64,18 +64,7 @@ func (p *SecretKeyProvider) GetOrCreateKey(ctx context.Context) ([]byte, error) 
 		if len(current.Data[SecretKey]) == KeyLengthBytes {
 			return current.Data[SecretKey], nil
 		}
-		material, err := newKeyMaterial()
-		if err != nil {
-			return nil, err
-		}
-		if current.Data == nil {
-			current.Data = map[string][]byte{}
-		}
-		current.Data[SecretKey] = material
-		if err := p.Client.Update(ctx, current); err != nil {
-			return nil, fmt.Errorf("repair ownership key Secret %s: %w", key, err)
-		}
-		return material, nil
+		return p.repairKey(ctx, key, current)
 	} else if !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("get ownership key Secret %s: %w", key, err)
 	}
@@ -102,6 +91,37 @@ func (p *SecretKeyProvider) GetOrCreateKey(ctx context.Context) ([]byte, error) 
 		return current.Data[SecretKey], nil
 	}
 	return material, nil
+}
+
+// repairKey replaces invalid key material in an existing Secret. A conflicting
+// writer that already stored a valid key wins: its key is returned so every
+// caller signs with the persisted key. A conflict leaving the key invalid is
+// retried once against the freshly read Secret.
+func (p *SecretKeyProvider) repairKey(ctx context.Context, key types.NamespacedName, current *corev1.Secret) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		material, err := newKeyMaterial()
+		if err != nil {
+			return nil, err
+		}
+		if current.Data == nil {
+			current.Data = map[string][]byte{}
+		}
+		current.Data[SecretKey] = material
+		err = p.Client.Update(ctx, current)
+		if err == nil {
+			return material, nil
+		}
+		if !apierrors.IsConflict(err) || attempt > 0 {
+			return nil, fmt.Errorf("repair ownership key Secret %s: %w", key, err)
+		}
+		current = &corev1.Secret{}
+		if err := p.Client.Get(ctx, key, current); err != nil {
+			return nil, fmt.Errorf("re-read ownership key Secret %s after repair conflict: %w", key, err)
+		}
+		if len(current.Data[SecretKey]) == KeyLengthBytes {
+			return current.Data[SecretKey], nil
+		}
+	}
 }
 
 func newKeyMaterial() ([]byte, error) {
