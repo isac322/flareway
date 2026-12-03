@@ -137,13 +137,13 @@ install_warp() {
     log "cloudflare-warp already installed"
     return 0
   fi
-  local codename pkg_status
+  local codename pkg_status dpkg_dirty
   local apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15)
   local install_opts=(-y -qq --no-install-recommends)
   local cache_dir="${E2E_WARP_APT_CACHE_DIR:-}"
   if [[ -n "${cache_dir}" ]]; then
     mkdir -p "${cache_dir}"
-    cache_dir="$(cd "${cache_dir}" && pwd)"
+    cache_dir="$(CDPATH='' cd -P -- "${cache_dir}" && pwd)"
     mkdir -p "${cache_dir}/partial"
     install_opts+=(
       -o "Dir::Cache::Archives=${cache_dir}"
@@ -151,8 +151,9 @@ install_warp() {
     )
   fi
   pkg_status="$(dpkg-query -W -f='${Status}' cloudflare-warp 2>/dev/null || true)"
-  if [[ -n "${pkg_status}" && "${pkg_status}" != "install ok installed" ]]; then
-    log "repairing incomplete cloudflare-warp package (${pkg_status})"
+  dpkg_dirty="$(sudo dpkg --audit 2>/dev/null || true)"
+  if [[ ( -n "${pkg_status}" && "${pkg_status}" != "install ok installed" ) || -n "${dpkg_dirty}" ]] || compgen -G '/var/lib/dpkg/updates/[0-9]*' >/dev/null; then
+    log "repairing incomplete dpkg state (${pkg_status:-global journal})"
     sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true
     install_opts+=(--fix-broken)
   fi
@@ -163,9 +164,13 @@ install_warp() {
     sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
   printf 'deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ %s main\n' \
     "${codename}" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
-  sudo apt-get "${apt_opts[@]}" update -qq
+  timeout 90 sudo apt-get "${apt_opts[@]}" update -qq
   local rc=0
-  sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install "${install_opts[@]}" cloudflare-warp || rc=$?
+  # Bound only the network download phase so a slow mirror never interrupts an active dpkg transaction.
+  timeout 180 sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install --download-only "${install_opts[@]}" cloudflare-warp || rc=$?
+  if ((rc == 0)); then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install --no-download "${install_opts[@]}" cloudflare-warp || rc=$?
+  fi
   if [[ -n "${cache_dir}" ]]; then
     sudo rm -rf "${cache_dir}/partial" "${cache_dir}/lock"
     sudo chown -R "$(id -u):$(id -g)" "${cache_dir}"

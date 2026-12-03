@@ -57,7 +57,7 @@ jobs:
           codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-linux}")"
           {
             printf 'codename=%s\n' "${codename}"
-            printf 'epoch=%s\n' "$(date -u +%Y-W%V)"
+            printf 'epoch=%s\n' "$(date -u +%G-W%V)"
           } >> "${GITHUB_OUTPUT}"
       - name: Restore WARP apt cache
         if: contains(env.E2E_LABELS, 'warp')
@@ -100,7 +100,7 @@ jobs:
           }
           trap cleanup_warp_install EXIT
           if [[ "${E2E_LABELS}" == *warp* ]]; then
-            timeout 180 bash hack/e2e-warp-runner.sh install &
+            bash hack/e2e-warp-runner.sh install &
             pid_warp=$!
           fi
 

@@ -333,10 +333,7 @@ jobs:
             VERSION=${{ needs.metadata.outputs.tag }}
             REVISION=${{ github.sha }}
             CREATED=${{ needs.metadata.outputs.created }}
-          cache-from: |
-            type=gha,scope=ci-container
-            type=gha,scope=release-${{ steps.meta.outputs.platform_id }}
-          cache-to: type=gha,mode=max,scope=release-${{ steps.meta.outputs.platform_id }},ignore-error=true
+          cache-from: type=gha,scope=ci-container
       - name: Record platform digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
