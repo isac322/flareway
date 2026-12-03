@@ -39,6 +39,45 @@ import (
 
 const accessAccountIndex = ".spec.accountRef.name"
 
+// cloudflareAccountNotReadyError reports a referenced CloudflareAccount that is
+// not Accepted with valid credentials. Callers that can only wait for the
+// account treat it as a dependency wait rather than a reconcile failure: the
+// CloudflareAccount watches requeue dependents when the account recovers.
+type cloudflareAccountNotReadyError struct {
+	account string
+}
+
+func (e *cloudflareAccountNotReadyError) Error() string {
+	return fmt.Sprintf("the CloudflareAccount %q is not ready", e.account)
+}
+
+func (e *cloudflareAccountNotReadyError) Unwrap() error {
+	return errCloudflareAccountUnavailable
+}
+
+// cloudflareAccountNotReady returns the account name when err reports an
+// unready CloudflareAccount.
+func cloudflareAccountNotReady(err error) (string, bool) {
+	var notReady *cloudflareAccountNotReadyError
+	if !errors.As(err, &notReady) {
+		return "", false
+	}
+	return notReady.account, true
+}
+
+// requireCloudflareAccountReady returns a cloudflareAccountNotReadyError unless
+// the account is Accepted with valid credentials.
+func requireCloudflareAccountReady(account *v1alpha1.CloudflareAccount) error {
+	if !cloudflareAccountReady(account) {
+		name := ""
+		if account != nil {
+			name = account.Name
+		}
+		return &cloudflareAccountNotReadyError{account: name}
+	}
+	return nil
+}
+
 // NewAccessCloudflareClient constructs an account-scoped M3 Access client.
 type NewAccessCloudflareClient func(token, accountID string) (flarecloudflare.AccessAPI, error)
 
@@ -111,8 +150,8 @@ func accessAccountAndClient(
 			return nil, nil, err
 		}
 	}
-	if !cloudflareAccountReady(account) {
-		return nil, nil, fmt.Errorf("%w: CloudflareAccount %q is not ready", errCloudflareAccountUnavailable, accountName)
+	if err := requireCloudflareAccountReady(account); err != nil {
+		return nil, nil, err
 	}
 
 	ref := account.Spec.Credentials.APITokenSecretRef

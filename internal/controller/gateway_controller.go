@@ -588,7 +588,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				}
 				conditions = append(conditions, driftCondition)
 			}
-			if err := r.patchTunnelGatewayStatus(
+			if cloudflareResult.accountUnready && (compiled.Cloudflare == nil || !compiled.Cloudflare.Teardown || teardownWaitingLocalACK) {
+				if err := r.patchTunnelGatewayConditions(ctx, compiled, tunnel, now, conditions...); err != nil {
+					return ctrl.Result{}, err
+				}
+			} else if err := r.patchTunnelGatewayStatus(
 				ctx,
 				compiled,
 				tunnel,

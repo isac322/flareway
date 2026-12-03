@@ -195,7 +195,8 @@ func TestSecurityFailClosedExtendedAndDeletionDuringOutage(t *testing.T) {
 	if err := h.kube.Delete(ctx, &app); err != nil {
 		t.Fatal(err)
 	}
-	// First pass latches revocation and removes AUD Secret; Gateway reconciles and ACKs; second pass blocks on CleanupBlocked(AccountUnavailable).
+	// First pass latches revocation and removes AUD Secret; Gateway reconciles and ACKs Envoy 403 while tunnel stays ConfigApplied=False(AccountUnavailable);
+	// before Blocked acknowledgment can complete on cloudflared, delete wait reports CleanupBlocked(AccountUnavailable) with RequeueAfter=0.
 	for i := 0; i < 3; i++ {
 		res, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}})
 		if err != nil {

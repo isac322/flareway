@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Preserve last-known-good `AccessApplication` AUD handoffs, Envoy xDS enforcement, and converged private listeners during transient `CloudflareAccount` verification or API outages (`AccountUnavailable`) and dependency recovery races, evaluate local grants and rule dependencies before `CloudflareAccount` readiness checks, enforce local Envoy `403` blocking on teardown tunnels and fail closed on unprovisioned/unapplied specs while preserving `DriftDetected`, gate `Gateway`/`CloudflareTunnel` deletion and remote writes with watch-driven readiness instead of error backoff, and stop per-account drift sweepers immediately on unverified Secret rotations or account changes (#219).
+- Preserve last-known-good `AccessApplication` AUD handoffs, Envoy xDS enforcement, and converged private listeners during transient `CloudflareAccount` verification or API outages (`AccountUnavailable`) and dependency recovery races, evaluate local grants and rule dependencies before `CloudflareAccount` readiness checks, enforce local Envoy `403` blocking on teardown tunnels and fail closed on unprovisioned/unapplied specs while preserving `DriftDetected`, gate `CloudflareTunnel` deletion and `Gateway` remote writes with watch-driven readiness (`CredentialsUnavailable`/`AccountUnavailable`) without error backoff, and stop per-account drift sweepers immediately on unverified Secret rotations or account changes (#219).
 
 ## v0.6.1 - 2026-12-03
 
