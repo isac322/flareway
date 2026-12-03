@@ -14,14 +14,18 @@ gate must pass before anything is published; there is no partial release.
 
 Read the workflow for the current job graph; it is the source of truth.
 
-1. `metadata` — validates the pushed tag and derives the release version.
+1. `metadata` — validates the pushed tag, derives the release version and
+   timestamp, and discovers the target platform list from `Dockerfile`.
 2. `e2e-gate` — requires recent, complete Cloudflare e2e evidence. See
    [references/release-gates.md](references/release-gates.md).
 3. `quality` — generated-file diff, lint, unit/envtest, and Envoy tests.
 4. `conformance` — runs `hack/run-conformance.sh` and uploads the report.
-5. `publish` — multi-arch image, Cosign signature, Helm OCI chart, checksums,
-   GitHub Release. See
-   [references/versioning-infrastructure.md](references/versioning-infrastructure.md).
+5. `build-image` — per-platform matrix building and pushing image digests with
+   `--provenance=mode=max` and `--sbom=true` using BuildKit GHA caches.
+6. `publish` — assembles the multi-arch image index (`docker buildx imagetools
+   create`), verifies platforms/SBOMs, Cosign-signs recursively, packages and
+   pushes the Helm OCI chart, builds checksums, and creates the GitHub Release.
+   See [references/versioning-infrastructure.md](references/versioning-infrastructure.md).
 
 ## Cutting a release
 

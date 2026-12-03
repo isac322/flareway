@@ -36,11 +36,14 @@ contracts; do not pin those values elsewhere.
   builder image in `Dockerfile` (`ARG GO_IMAGE`), keeping Linux entries and
   normalizing arm64 variants. `PLATFORMS` overrides it for `make
   docker-buildx`; the release workflow always uses discovery.
-- The release builds one buildx invocation for all platforms with
-  `--provenance=mode=max` and `--sbom=true`, tags `ghcr.io/<owner>/flareway:<tag>`,
-  and reads the image-index digest from the build metadata. It then re-inspects
-  the pushed reference and fails if the published platform set differs from
-  the discovered set, and fails if the per-platform SBOM count does not match.
+- The `build-image` matrix job builds each discovered platform in parallel with
+  `--provenance=mode=max`, `--sbom=true`, and BuildKit GHA caches, pushing each
+  single-platform manifest by digest (`push-by-digest=true`). `publish` then
+  assembles `ghcr.io/<owner>/flareway:<tag>` with `docker buildx imagetools
+  create` and reads the image-index digest from `dist/build-metadata.json`. It
+  then re-inspects the pushed reference and fails if the published platform set
+  differs from the discovered set, and fails if the per-platform SBOM count does
+  not match.
 - Cosign signs the digest reference recursively (keyless, GitHub OIDC) and the
   workflow immediately verifies it, storing the verification JSON as a release
   asset. Consumers verify with the workflow certificate identity and the

@@ -132,6 +132,16 @@ install_warp() {
     return 0
   fi
   local codename
+  local apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15)
+  local install_opts=(-y -qq --no-install-recommends)
+  local cache_dir="${E2E_WARP_APT_CACHE_DIR:-}"
+  if [[ -n "${cache_dir}" ]]; then
+    mkdir -p "${cache_dir}/partial"
+    install_opts+=(
+      -o "Dir::Cache::Archives=${cache_dir}"
+      -o "APT::Keep-Downloaded-Packages=true"
+    )
+  fi
   codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}")"
   [[ -n "${codename}" ]] || fail "cannot determine the distro codename for the Cloudflare apt repository"
   log "installing cloudflare-warp (${codename})"
@@ -139,8 +149,14 @@ install_warp() {
     sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
   printf 'deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ %s main\n' \
     "${codename}" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
-  sudo apt-get update -qq
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cloudflare-warp
+  sudo apt-get "${apt_opts[@]}" update -qq
+  local rc=0
+  sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install "${install_opts[@]}" cloudflare-warp || rc=$?
+  if [[ -n "${cache_dir}" ]]; then
+    sudo rm -rf "${cache_dir}/partial" "${cache_dir}/lock"
+    sudo chown -R "$(id -u):$(id -g)" "${cache_dir}"
+  fi
+  ((rc == 0)) || return "${rc}"
   command -v warp-cli >/dev/null 2>&1 || fail "warp-cli missing after cloudflare-warp install"
 }
 
@@ -433,6 +449,9 @@ bind_vnet() {
 
 action="${1:-}"
 case "${action}" in
+  install)
+    install_warp
+    ;;
   bootstrap)
     trap 'rc=$?; if ((rc != 0)) && [[ -f "${STATE_FILE}" ]]; then log "bootstrap failed; cleaning up partial state"; cleanup || true; fi' EXIT
     bootstrap
@@ -444,6 +463,6 @@ case "${action}" in
     cleanup
     ;;
   *)
-    fail "usage: $0 {bootstrap|bind-vnet VNET_ID|cleanup}"
+    fail "usage: $0 {install|bootstrap|bind-vnet VNET_ID|cleanup}"
     ;;
 esac

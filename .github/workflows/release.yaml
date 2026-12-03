@@ -22,20 +22,37 @@ jobs:
   metadata:
     name: Validate release metadata
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
+      created: ${{ steps.release.outputs.created }}
+      platforms: ${{ steps.release.outputs.platforms }}
+      platforms_json: ${{ steps.release.outputs.platforms_json }}
     steps:
-      - name: Validate release tag
+      - name: Check out release platform metadata
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate release tag and resolve build platforms
         id: release
         run: |
           if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
             echo "::error::Release tags must be SemVer without build metadata (for example, v1.2.3 or v1.2.3-rc.1)."
             exit 1
           fi
-          echo "tag=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
-          echo "version=${GITHUB_REF_NAME#v}" >> "${GITHUB_OUTPUT}"
+          platforms="$(python3 hack/release-platforms.py)"
+          platforms_json="$(PLATFORMS="${platforms}" python3 -c 'import json, os; print(json.dumps(os.environ["PLATFORMS"].split(",")))')"
+          created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            printf 'tag=%s\n' "${GITHUB_REF_NAME}"
+            printf 'version=%s\n' "${GITHUB_REF_NAME#v}"
+            printf 'created=%s\n' "${created}"
+            printf 'platforms=%s\n' "${platforms}"
+            printf 'platforms_json=%s\n' "${platforms_json}"
+          } >> "${GITHUB_OUTPUT}"
 
   e2e-gate:
     name: Recent Cloudflare e2e evidence
@@ -215,12 +232,23 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Go and restore the shared build cache
+        id: go
         uses: ./.github/actions/go-cache
+      - name: Restore golangci-lint analysis cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/golangci-lint-cache
+          key: golangci-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.tools-hash }}-${{ hashFiles('.golangci.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            golangci-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.tools-hash }}-${{ hashFiles('.golangci.yml') }}-
+            golangci-lint-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Verify generated files
         run: |
           make manifests generate
           git diff --exit-code
       - name: Run lint and tests
+        env:
+          GOLANGCI_LINT_CACHE: ${{ runner.temp }}/golangci-lint-cache
         run: make lint test test-envoy
 
   conformance:
@@ -255,6 +283,79 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-image:
+    name: Build platform image (${{ matrix.platform }})
+    needs:
+      - metadata
+      - e2e-gate
+      - quality
+      - conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJson(needs.metadata.outputs.platforms_json) }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Derive platform cache scope
+        id: meta
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          platform_id="${TARGET_PLATFORM//\//-}"
+          echo "platform_id=${platform_id}" >> "${GITHUB_OUTPUT}"
+      - name: Authenticate to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GHCR_TOKEN}" | docker login ghcr.io \
+            --username "${GITHUB_ACTOR}" --password-stdin
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build and push platform digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=image,name=ghcr.io/isac322/flareway,push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            VERSION=${{ needs.metadata.outputs.tag }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ needs.metadata.outputs.created }}
+          cache-from: |
+            type=gha,scope=ci-container
+            type=gha,scope=release-${{ steps.meta.outputs.platform_id }}
+          cache-to: type=gha,mode=max,scope=release-${{ steps.meta.outputs.platform_id }}
+      - name: Record platform digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM_ID: ${{ steps.meta.outputs.platform_id }}
+        run: |
+          if [[ ! "${DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Buildx did not return a digest for ${PLATFORM_ID}: ${DIGEST}"
+            exit 1
+          fi
+          mkdir -p dist
+          printf 'ghcr.io/isac322/flareway@%s\n' "${DIGEST}" > "dist/digest-${PLATFORM_ID}.txt"
+      - name: Upload platform digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-image-digest-${{ steps.meta.outputs.platform_id }}
+          path: dist/digest-${{ steps.meta.outputs.platform_id }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
     name: Publish signed image and Helm chart
     needs:
@@ -262,12 +363,14 @@ jobs:
       - e2e-gate
       - quality
       - conformance
+      - build-image
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     environment: release
     env:
       RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
       RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+      RELEASE_PLATFORMS: ${{ needs.metadata.outputs.platforms }}
     permissions:
       contents: write
       packages: write
@@ -277,8 +380,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Go and restore the shared build cache
+      - name: Set up Go and restore pinned release tools
         uses: ./.github/actions/go-cache
+        with:
+          restore-gocache: "false"
+          restore-gomodcache: "false"
+          restore-tools: "true"
       - name: Install pinned release tools
         run: make cosign helm
       - name: Authenticate to GitHub Container Registry
@@ -289,44 +396,38 @@ jobs:
             --username "${GITHUB_ACTOR}" --password-stdin
           echo "${GHCR_TOKEN}" | bin/helm registry login ghcr.io \
             --username "${GITHUB_ACTOR}" --password-stdin
-      - name: Set up Docker Buildx
-        run: |
-          docker buildx create \
-            --driver docker-container \
-            --name flareway-release \
-            --use
-          docker buildx inspect --bootstrap
-      - name: Resolve release platforms
-        id: platforms
+      - name: Download per-platform image digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-image-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-digests
+      - name: Assemble and verify multi-architecture image index with SBOM
+        id: image
         run: |
           mkdir -p dist
-          platforms="$(python3 hack/release-platforms.py)"
-          printf '%s\n' "${platforms}" | tee dist/platforms.txt
-          echo "platforms=${platforms}" >> "${GITHUB_OUTPUT}"
-      - name: Build and push multi-architecture image with SBOM
-        id: image
-        env:
-          RELEASE_PLATFORMS: ${{ steps.platforms.outputs.platforms }}
-        run: |
+          printf '%s\n' "${RELEASE_PLATFORMS}" > dist/platforms.txt
+          mapfile -t digest_refs < <(cat "${RUNNER_TEMP}"/release-digests/digest-*.txt | LC_ALL=C sort -u)
+          expected_count="$(printf '%s\n' "${RELEASE_PLATFORMS}" | tr ',' '\n' | wc -l | tr -d '[:space:]')"
+          if (( ${#digest_refs[@]} != expected_count )); then
+            echo "::error::Expected ${expected_count} platform digests, found ${#digest_refs[@]}"
+            exit 1
+          fi
           image_name="ghcr.io/isac322/flareway"
-          created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          docker buildx build \
-            --platform="${RELEASE_PLATFORMS}" \
+          docker buildx imagetools create \
             --tag="${image_name}:${RELEASE_TAG}" \
-            --build-arg="VERSION=${RELEASE_TAG}" \
-            --build-arg="REVISION=${GITHUB_SHA}" \
-            --build-arg="CREATED=${created}" \
-            --provenance=mode=max \
-            --sbom=true \
             --metadata-file=dist/build-metadata.json \
-            --push \
-            .
+            "${digest_refs[@]}"
           digest="$(
             python3 - <<'PY'
           import json
 
           with open("dist/build-metadata.json", encoding="utf-8") as metadata_file:
-              print(json.load(metadata_file)["containerimage.digest"])
+              metadata = json.load(metadata_file)
+          digest = metadata.get("containerimage.digest") or (
+              metadata.get("containerimage.descriptor") or {}
+          ).get("digest", "")
+          print(digest)
           PY
           )"
           if [[ ! "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
@@ -343,7 +444,7 @@ jobs:
           fi
           docker buildx imagetools inspect "${image_ref}" \
             --format '{{ json .SBOM }}' > dist/image.spdx.json
-          RELEASE_PLATFORMS="${RELEASE_PLATFORMS}" python3 - <<'PY'
+          python3 - <<'PY'
           import json
           import os
 
