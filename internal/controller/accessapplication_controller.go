@@ -27,6 +27,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -57,6 +58,9 @@ const (
 	accessApplicationFieldManager = "flareway-accessapplication"
 	accessApplicationRequeue      = 2 * time.Second
 	accessApplicationCleanupLimit = 2 * time.Minute
+	// accessApplicationAccountWaitRequeue backs up the CloudflareAccount watch,
+	// which already requeues dependents the moment the account recovers.
+	accessApplicationAccountWaitRequeue = time.Minute
 
 	accessApplicationTargetIndex          = "flareway.accessApplication.target"
 	accessApplicationPolicyIndex          = "flareway.accessApplication.policy"
@@ -70,6 +74,7 @@ const (
 	// it; without either, deletion has nothing remote to clean up.
 	accessApplicationRemoteAttemptAnnotation = "flareway.bhyoo.com/access-remote-attempt"
 	accessRevocationPublisherUnavailable  = "RevocationPublisherUnavailable"
+	accessApplicationAccountNotReady      = "AccountNotReady"
 	accessApplicationPrivateTunnelsLabel  = "flareway.bhyoo.com/private-tunnels-for"
 	accessApplicationPrivateTunnelsKey    = "tunnels"
 	accessApplicationAUDReadyKey          = "ready"
@@ -237,7 +242,14 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 			}
 			if err := r.revokeApplicationTokensWithClient(ctx, remote, resolved.scope, application); err != nil {
-				return ctrl.Result{}, err
+				// Report the failure instead of a stale wait reason such as
+				// AccountNotReady; the latch stays until revocation succeeds.
+				status := r.desiredStatus(application, resolved.compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
+				preserveLatchedDataPlaneStatus(&status, application)
+				now := r.now()
+				setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "RevocationPending", "Access token revocation failed; the revocation latch stays in place", now)
+				setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), now)
+				return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
 			}
 			if err := r.clearRevocationLatch(ctx, application); err != nil {
 				return ctrl.Result{}, err
@@ -475,7 +487,12 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 	}
 	if err := r.revokeApplicationTokensAfterHandoff(ctx, application); err != nil {
-		return ctrl.Result{}, err
+		if account, waiting := cloudflareAccountNotReady(err); waiting {
+			return r.waitForCloudflareAccount(ctx, application, status, account)
+		}
+		// Replace a stale wait reason such as AccountNotReady with the failure.
+		setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), r.now())
+		return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
 	}
 	if application.Generation != evaluatedGeneration || application.UID != evaluatedUID {
 		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
@@ -588,8 +605,15 @@ func applicationProgrammed(application *v1alpha1.AccessApplication) bool {
 	return gatewaystatus.ConditionTrue(application.Status.Conditions, accessApplicationConditionProgrammed)
 }
 
+// setApplicationStatusCondition sets a condition whose lastTransitionTime is
+// merged against the persisted condition, so an in-memory intermediate value
+// (desiredStatus defaults CleanupBlocked=False) cannot restamp a condition
+// whose persisted status is unchanged.
 func setApplicationStatusCondition(status *v1alpha1.AccessApplicationStatus, application *v1alpha1.AccessApplication, conditionType string, conditionStatus metav1.ConditionStatus, reason, message string, now time.Time) {
 	transition := metav1.NewTime(now)
+	if persisted := gatewaystatus.FindCondition(application.Status.Conditions, conditionType); persisted != nil && persisted.Status == conditionStatus {
+		transition = persisted.LastTransitionTime
+	}
 	status.Conditions = gatewaystatus.SetCondition(status.Conditions, transition, gatewaystatus.NewCondition(
 		conditionType, conditionStatus, reason, message, application.Generation, transition,
 	))
@@ -2447,9 +2471,30 @@ func (r *AccessApplicationReconciler) reconcileDelete(ctx context.Context, appli
 func (r *AccessApplicationReconciler) finishDeleteError(ctx context.Context, application *v1alpha1.AccessApplication, cause error) (ctrl.Result, error) {
 	status := *application.Status.DeepCopy()
 	now := r.now()
+	if account, waiting := cloudflareAccountNotReady(cause); waiting {
+		setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "CleanupBlocked", "Access application deletion is blocked", now)
+		return r.waitForCloudflareAccount(ctx, application, status, account)
+	}
 	setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", cause.Error(), now)
 	setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "CleanupBlocked", "Access application deletion is blocked", now)
 	return ctrl.Result{}, errors.Join(cause, r.patchStatus(ctx, application, status))
+}
+
+// waitForCloudflareAccount records that Access token revocation or remote
+// cleanup is waiting for an unready CloudflareAccount and requeues without a
+// reconcile error, so the wait does not grow the object's failure backoff.
+// The revocation latch, tombstones, and unrevoked tokens stay recorded and the
+// hold stays unreleased (fail closed); the CloudflareAccount watch requeues the
+// application as soon as the account recovers.
+func (r *AccessApplicationReconciler) waitForCloudflareAccount(ctx context.Context, application *v1alpha1.AccessApplication, status v1alpha1.AccessApplicationStatus, account string) (ctrl.Result, error) {
+	if status.Revocation != nil {
+		revocation := *status.Revocation
+		revocation.Released = false
+		status.Revocation = &revocation
+	}
+	message := fmt.Sprintf("Access token revocation and cleanup are waiting for CloudflareAccount %q to be Accepted with valid credentials", account)
+	setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, accessApplicationAccountNotReady, message, r.now())
+	return ctrl.Result{RequeueAfter: accessApplicationAccountWaitRequeue}, r.patchStatus(ctx, application, status)
 }
 
 // accessApplicationHasRemoteEvidence reports whether a Cloudflare object may
@@ -2642,10 +2687,17 @@ func (r *AccessApplicationReconciler) forwardingApplied(ctx context.Context, app
 	return true, nil
 }
 
+// accountForDeletion returns the referenced CloudflareAccount for token
+// revocation and remote cleanup. An unready account is reported as a
+// cloudflareAccountNotReadyError before any caller resolves a scope from its
+// verified zones, which a failed account verification clears.
 func (r *AccessApplicationReconciler) accountForDeletion(ctx context.Context, application *v1alpha1.AccessApplication) (*v1alpha1.CloudflareAccount, error) {
 	var account v1alpha1.CloudflareAccount
 	if err := r.Get(ctx, types.NamespacedName{Name: application.Spec.AccountRef.Name}, &account); err != nil {
 		return nil, fmt.Errorf("get CloudflareAccount %q for Access deletion: %w", application.Spec.AccountRef.Name, err)
+	}
+	if err := cloudflareAccountReady(&account); err != nil {
+		return nil, err
 	}
 	return &account, nil
 }
@@ -2768,6 +2820,9 @@ func (r *AccessApplicationReconciler) patchStatus(ctx context.Context, applicati
 	key := client.ObjectKeyFromObject(application)
 	if err := r.Get(ctx, key, current); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if equality.Semantic.DeepEqual(current.Status, status) {
+		return nil
 	}
 	before := current.DeepCopy()
 	current.Status = status

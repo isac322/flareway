@@ -103,6 +103,20 @@ Procedure:
 6. Deletion ordering: remove the AUD handoff, wait for `Blocked` acknowledgment,
    then delete bypass children, then the parent. Never delete the remote
    application while a data plane may still serve its AUD.
+7. Token revocation and deletion cleanup never bypass `CloudflareAccount`
+   readiness, including the ownership-verified cleanup client. Any required
+   data-plane acknowledgment is checked first; then, when token
+   revocation (invalidation or deletion) or a remote deletion step gets
+   `cloudflareAccountNotReadyError` (from `accessAccountAndClient` or
+   `accountForDeletion`), treat it as a dependency wait, not a reconcile
+   error: keep the latch, tombstones, unrevoked tokens, and finalizer, report
+   `CleanupBlocked=True`/`AccountNotReady`, and let the `CloudflareAccount`
+   watch requeue the application on recovery. Earlier waits (acknowledgment,
+   `RevocationPublisherUnavailable`) keep their own reasons, and recovery only
+   triggers a reconcile; acknowledgment, grant, and ownership checks still
+   apply. A reconcile error here would grow the per-object failure backoff for
+   the whole outage and delay the first retry after it. A Cloudflare failure
+   after recovery is reported as `RemoteError`.
 
 Verification:
 
