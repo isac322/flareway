@@ -52,10 +52,17 @@ const (
 	envoyAdminPort    = 19000
 )
 
-var (
-	ensureEnvoyImageOnce sync.Once
-	ensureEnvoyImageErr  error
-)
+type envoyImageFlight struct {
+	platform string
+	done     chan struct{}
+	err      error
+}
+
+var envoyImageState struct {
+	mu       sync.Mutex
+	ready    map[string]bool
+	inFlight *envoyImageFlight
+}
 
 func requireDocker(t *testing.T) {
 	t.Helper()
@@ -64,24 +71,104 @@ func requireDocker(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if output, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil {
+	infoCmd := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}")
+	infoCmd.WaitDelay = 5 * time.Second
+	if output, err := infoCmd.CombinedOutput(); err != nil {
 		t.Fatalf("Docker daemon is required for -tags envoy: %v\n%s", err, output)
 	}
-	ensureEnvoyImageOnce.Do(func() {
-		inspectCtx, inspectCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer inspectCancel()
-		if err := exec.CommandContext(inspectCtx, "docker", "image", "inspect", envoyImage).Run(); err == nil {
+	ensureEnvoyImage(t)
+}
+
+func ensureEnvoyImage(t *testing.T) {
+	t.Helper()
+	platform := strings.TrimSpace(os.Getenv("DOCKER_DEFAULT_PLATFORM"))
+	for {
+		envoyImageState.mu.Lock()
+		if envoyImageState.ready[platform] {
+			envoyImageState.mu.Unlock()
 			return
 		}
-		pullCtx, pullCancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer pullCancel()
-		if output, err := exec.CommandContext(pullCtx, "docker", "pull", envoyImage).CombinedOutput(); err != nil {
-			ensureEnvoyImageErr = fmt.Errorf("%w\n%s", err, output)
+		if flight := envoyImageState.inFlight; flight != nil {
+			envoyImageState.mu.Unlock()
+			<-flight.done
+			if flight.platform == platform {
+				if flight.err != nil {
+					t.Fatalf("pull Envoy image %s: %v", envoyImage, flight.err)
+				}
+				return
+			}
+			continue
 		}
-	})
-	if ensureEnvoyImageErr != nil {
-		t.Fatalf("pull Envoy image %s: %v", envoyImage, ensureEnvoyImageErr)
+		flight := &envoyImageFlight{platform: platform, done: make(chan struct{})}
+		envoyImageState.inFlight = flight
+		envoyImageState.mu.Unlock()
+
+		err := pullEnvoyImageIfMissing(platform)
+		flight.err = err
+
+		envoyImageState.mu.Lock()
+		if err == nil {
+			if envoyImageState.ready == nil {
+				envoyImageState.ready = make(map[string]bool)
+			}
+			envoyImageState.ready[platform] = true
+		}
+		envoyImageState.inFlight = nil
+		envoyImageState.mu.Unlock()
+		close(flight.done)
+
+		if err != nil {
+			t.Fatalf("pull Envoy image %s: %v", envoyImage, err)
+		}
+		return
 	}
+}
+
+func envoyImageCachedForPlatform(platform string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	probeName := "flareway-envoy-probe-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	createCmd := exec.CommandContext(ctx, "docker", "create", "--pull=never", "--name", probeName, envoyImage)
+	createCmd.WaitDelay = 5 * time.Second
+	out, err := createCmd.CombinedOutput()
+	if err == nil {
+		rmCtx, rmCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer rmCancel()
+		rmCmd := exec.CommandContext(rmCtx, "docker", "rm", "-f", probeName)
+		rmCmd.WaitDelay = 5 * time.Second
+		_ = rmCmd.Run()
+		return true
+	}
+	// Fallback for older Docker APIs lacking `docker create --pull`.
+	if !strings.Contains(string(out), "unknown flag") {
+		return false
+	}
+	inspectCmd := exec.CommandContext(ctx, "docker", "image", "inspect",
+		"--format", "{{.Os}}/{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}}", envoyImage)
+	inspectCmd.WaitDelay = 5 * time.Second
+	inspectOut, inspectErr := inspectCmd.Output()
+	if inspectErr != nil {
+		return false
+	}
+	if platform == "" {
+		return true
+	}
+	return strings.TrimSpace(string(inspectOut)) == platform
+}
+
+func pullEnvoyImageIfMissing(platform string) error {
+	if envoyImageCachedForPlatform(platform) {
+		return nil
+	}
+	pullCtx, pullCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer pullCancel()
+	pullCmd := exec.CommandContext(pullCtx, "docker", "pull", envoyImage)
+	// Bound pipe EOF waits if a configured Docker credential helper stalls on stderr after timeout.
+	pullCmd.WaitDelay = 5 * time.Second
+	if output, err := pullCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w\n%s", err, output)
+	}
+	return nil
 }
 
 func staticBootstrap(snapshot *cachev3.Snapshot) (*bootstrapv3.Bootstrap, error) {

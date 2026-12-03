@@ -129,7 +129,8 @@ func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 			return false, nil
 		}
 		index := managerConditionIndex(cached.Status.Conditions)
-		return index[v1alpha1.CloudflareTunnelConditionConfigApplied].Status == metav1.ConditionTrue, nil
+		return index[v1alpha1.CloudflareTunnelConditionConfigApplied].Status == metav1.ConditionTrue &&
+			index[v1alpha1.CloudflareTunnelConditionReady].Status == metav1.ConditionTrue, nil
 	})
 
 	// Hold new Gateway reconciles across the demotion and stale-write interval
