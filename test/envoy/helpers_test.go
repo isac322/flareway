@@ -191,7 +191,7 @@ func envoyImageCachedForPlatform(platform string) bool {
 	if platform != "" {
 		var stderr string
 		inspectOut, stderr, inspectErr = runInspect("image", "inspect", "--platform", platform, envoyImage)
-		if inspectErr != nil && strings.Contains(stderr, "unknown flag") {
+		if inspectErr != nil && (strings.Contains(stderr, "unknown flag") || strings.Contains(stderr, "requires API version")) {
 			inspectOut, _, inspectErr = runInspect("image", "inspect", envoyImage)
 		}
 	} else {
