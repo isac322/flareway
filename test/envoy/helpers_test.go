@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,6 +52,11 @@ const (
 	envoyAdminPort    = 19000
 )
 
+var (
+	ensureEnvoyImageOnce sync.Once
+	ensureEnvoyImageErr  error
+)
+
 func requireDocker(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
@@ -60,6 +66,21 @@ func requireDocker(t *testing.T) {
 	defer cancel()
 	if output, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil {
 		t.Fatalf("Docker daemon is required for -tags envoy: %v\n%s", err, output)
+	}
+	ensureEnvoyImageOnce.Do(func() {
+		inspectCtx, inspectCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer inspectCancel()
+		if err := exec.CommandContext(inspectCtx, "docker", "image", "inspect", envoyImage).Run(); err == nil {
+			return
+		}
+		pullCtx, pullCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer pullCancel()
+		if output, err := exec.CommandContext(pullCtx, "docker", "pull", envoyImage).CombinedOutput(); err != nil {
+			ensureEnvoyImageErr = fmt.Errorf("%w\n%s", err, output)
+		}
+	})
+	if ensureEnvoyImageErr != nil {
+		t.Fatalf("pull Envoy image %s: %v", envoyImage, ensureEnvoyImageErr)
 	}
 }
 
