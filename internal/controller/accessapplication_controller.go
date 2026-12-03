@@ -27,6 +27,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -604,8 +605,15 @@ func applicationProgrammed(application *v1alpha1.AccessApplication) bool {
 	return gatewaystatus.ConditionTrue(application.Status.Conditions, accessApplicationConditionProgrammed)
 }
 
+// setApplicationStatusCondition sets a condition whose lastTransitionTime is
+// merged against the persisted condition, so an in-memory intermediate value
+// (desiredStatus defaults CleanupBlocked=False) cannot restamp a condition
+// whose persisted status is unchanged.
 func setApplicationStatusCondition(status *v1alpha1.AccessApplicationStatus, application *v1alpha1.AccessApplication, conditionType string, conditionStatus metav1.ConditionStatus, reason, message string, now time.Time) {
 	transition := metav1.NewTime(now)
+	if persisted := gatewaystatus.FindCondition(application.Status.Conditions, conditionType); persisted != nil && persisted.Status == conditionStatus {
+		transition = persisted.LastTransitionTime
+	}
 	status.Conditions = gatewaystatus.SetCondition(status.Conditions, transition, gatewaystatus.NewCondition(
 		conditionType, conditionStatus, reason, message, application.Generation, transition,
 	))
@@ -2812,6 +2820,9 @@ func (r *AccessApplicationReconciler) patchStatus(ctx context.Context, applicati
 	key := client.ObjectKeyFromObject(application)
 	if err := r.Get(ctx, key, current); err != nil {
 		return client.IgnoreNotFound(err)
+	}
+	if equality.Semantic.DeepEqual(current.Status, status) {
+		return nil
 	}
 	before := current.DeepCopy()
 	current.Status = status

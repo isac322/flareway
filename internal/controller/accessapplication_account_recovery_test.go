@@ -521,3 +521,60 @@ func TestAccessApplicationDeletionWaitsForUnreadyAccountBeforeResolvingZoneScope
 		t.Fatalf("AccessApplication after recovered cleanup: err=%v finalizers=%v, want it finalized and gone", err, gone.Finalizers)
 	}
 }
+
+// A repeated, unchanged wait or failure must not rewrite CleanupBlocked with a
+// fresh lastTransitionTime: every status write re-enqueues the mapped Gateways.
+func TestAccessApplicationAccountWaitKeepsCleanupBlockedTransitionTime(t *testing.T) {
+	ctx := context.Background()
+	invalid := gatewayapi.AccessApplicationCompilation{
+		Accepted: false, Reason: "RefNotPermitted", Message: `CloudflareAccount "account" is not accepted with valid credentials`,
+	}
+	repeat := func(t *testing.T, w accountWaitWorld, pass func(*v1alpha1.AccessApplication)) {
+		t.Helper()
+		clock := time.Unix(100, 0).UTC()
+		w.reconciler.Now = func() time.Time { return clock }
+		pass(w.application)
+		first := w.stored(t)
+		firstCleanup := meta.FindStatusCondition(first.Status.Conditions, accessApplicationConditionCleanupBlocked)
+		if firstCleanup == nil || firstCleanup.Status != metav1.ConditionTrue {
+			t.Fatalf("CleanupBlocked after the first pass = %+v, want True", firstCleanup)
+		}
+		clock = clock.Add(time.Minute)
+		pass(first)
+		second := w.stored(t)
+		secondCleanup := meta.FindStatusCondition(second.Status.Conditions, accessApplicationConditionCleanupBlocked)
+		if secondCleanup == nil || !secondCleanup.LastTransitionTime.Equal(&firstCleanup.LastTransitionTime) {
+			t.Fatalf("CleanupBlocked after an unchanged second pass = %+v, want lastTransitionTime %s kept", secondCleanup, firstCleanup.LastTransitionTime)
+		}
+		if second.ResourceVersion != first.ResourceVersion {
+			t.Fatalf("resourceVersion %s -> %s, want no status write for an unchanged wait", first.ResourceVersion, second.ResourceVersion)
+		}
+	}
+
+	t.Run("invalidation waiting for the account", func(t *testing.T) {
+		w := newAccountWaitWorld(t, false, nil)
+		repeat(t, w, func(application *v1alpha1.AccessApplication) {
+			result, err := w.reconciler.reconcileInvalidation(ctx, application, invalid)
+			w.assertWaitingForAccount(t, result, err)
+		})
+	})
+
+	t.Run("invalidation revocation failing after the account recovers", func(t *testing.T) {
+		w := newAccountWaitWorld(t, false, nil)
+		w.setAccountReady(t)
+		w.remote.Fail("Revoke:remote-id", errors.New("cloudflare unavailable"))
+		repeat(t, w, func(application *v1alpha1.AccessApplication) {
+			if _, err := w.reconciler.reconcileInvalidation(ctx, application, invalid); err == nil {
+				t.Fatal("reconcileInvalidation swallowed a Cloudflare revocation failure")
+			}
+		})
+	})
+
+	t.Run("deletion waiting for the account", func(t *testing.T) {
+		w := newAccountWaitWorld(t, true, nil)
+		repeat(t, w, func(application *v1alpha1.AccessApplication) {
+			result, err := w.reconciler.reconcileDelete(ctx, application)
+			w.assertWaitingForAccount(t, result, err)
+		})
+	})
+}
