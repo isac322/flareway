@@ -457,3 +457,67 @@ func TestAccessApplicationAccountWaitBoundaries(t *testing.T) {
 		}
 	})
 }
+
+// setVerifiedZones replaces the fixture account's verified zones, standing in
+// for the CloudflareAccount controller clearing them on a failed verification
+// and restoring them on recovery.
+func (w accountWaitWorld) setVerifiedZones(t *testing.T, zones []v1alpha1.CloudflareVerifiedZone) {
+	t.Helper()
+	ctx := context.Background()
+	var account v1alpha1.CloudflareAccount
+	if err := w.kube.Get(ctx, types.NamespacedName{Name: "account"}, &account); err != nil {
+		t.Fatal(err)
+	}
+	account.Status.Verified.Zones = zones
+	if err := w.kube.Status().Update(ctx, &account); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A zone-scoped application whose create was attempted but never recorded a
+// zone ID resolves its deletion scope from the account's verified zones, which
+// a failed account verification clears. The unready account must be reported
+// as a wait before that scope lookup turns it into a remote error.
+func TestAccessApplicationDeletionWaitsForUnreadyAccountBeforeResolvingZoneScope(t *testing.T) {
+	ctx := context.Background()
+	w := newAccountWaitWorld(t, true, func(application *v1alpha1.AccessApplication, account *v1alpha1.CloudflareAccount) {
+		application.Spec.Zone = "example"
+		application.Annotations[accessApplicationRemoteAttemptAnnotation] = "true"
+		application.Status.ApplicationID = ""
+		application.Status.OwnershipVerified = false
+		application.Status.Type = ""
+		application.Status.ZoneID = ""
+		account.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{}
+	})
+	result, err := w.reconciler.reconcileDelete(ctx, w.application)
+	stored := w.assertWaitingForAccount(t, result, err)
+	if len(stored.Finalizers) == 0 {
+		t.Fatal("deletion released the finalizer while waiting for the CloudflareAccount")
+	}
+
+	// A ready account that still does not verify the zone is a real scope
+	// failure, not a wait.
+	w.setAccountReady(t)
+	if _, err := w.reconciler.reconcileDelete(ctx, stored); err == nil {
+		t.Fatal("reconcileDelete resolved a deletion scope for a zone the ready CloudflareAccount does not verify")
+	}
+	stored = w.stored(t)
+	if cleanup := meta.FindStatusCondition(stored.Status.Conditions, accessApplicationConditionCleanupBlocked); cleanup == nil || cleanup.Status != metav1.ConditionTrue || cleanup.Reason != "RemoteError" {
+		t.Fatalf("CleanupBlocked = %+v, want True/RemoteError for an unverified zone on a ready account", cleanup)
+	}
+	if calls := w.remote.Calls(); len(calls) != 0 {
+		t.Fatalf("Cloudflare calls without a verified zone scope = %v, want none", calls)
+	}
+
+	w.setVerifiedZones(t, []v1alpha1.CloudflareVerifiedZone{{ID: "zone", Name: "example"}})
+	if _, err := w.reconciler.reconcileDelete(ctx, stored); err != nil {
+		t.Fatalf("reconcileDelete after the zone was verified again: %v", err)
+	}
+	if calls := w.remote.Calls(); len(accessCallsWithPrefix(calls, "List")) == 0 {
+		t.Fatalf("calls after recovery = %v, want the remote cleanup listing", calls)
+	}
+	var gone v1alpha1.AccessApplication
+	if err := w.kube.Get(ctx, client.ObjectKeyFromObject(w.application), &gone); !apierrors.IsNotFound(err) {
+		t.Fatalf("AccessApplication after recovered cleanup: err=%v finalizers=%v, want it finalized and gone", err, gone.Finalizers)
+	}
+}

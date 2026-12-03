@@ -61,6 +61,16 @@ func cloudflareAccountNotReady(err error) (string, bool) {
 	return notReady.account, true
 }
 
+// cloudflareAccountReady returns a cloudflareAccountNotReadyError unless the
+// account is Accepted with valid credentials.
+func cloudflareAccountReady(account *v1alpha1.CloudflareAccount) error {
+	if !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
+		!metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
+		return &cloudflareAccountNotReadyError{account: account.Name}
+	}
+	return nil
+}
+
 // NewAccessCloudflareClient constructs an account-scoped M3 Access client.
 type NewAccessCloudflareClient func(token, accountID string) (flarecloudflare.AccessAPI, error)
 
@@ -128,9 +138,8 @@ func accessAccountAndClient(
 	if err := kube.Get(ctx, types.NamespacedName{Name: accountName}, account); err != nil {
 		return nil, nil, fmt.Errorf("get CloudflareAccount %q: %w", accountName, err)
 	}
-	if !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
-		!metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
-		return nil, nil, &cloudflareAccountNotReadyError{account: accountName}
+	if err := cloudflareAccountReady(account); err != nil {
+		return nil, nil, err
 	}
 	if authorize != nil {
 		if err := authorize(account); err != nil {

@@ -2679,10 +2679,17 @@ func (r *AccessApplicationReconciler) forwardingApplied(ctx context.Context, app
 	return true, nil
 }
 
+// accountForDeletion returns the referenced CloudflareAccount for token
+// revocation and remote cleanup. An unready account is reported as a
+// cloudflareAccountNotReadyError before any caller resolves a scope from its
+// verified zones, which a failed account verification clears.
 func (r *AccessApplicationReconciler) accountForDeletion(ctx context.Context, application *v1alpha1.AccessApplication) (*v1alpha1.CloudflareAccount, error) {
 	var account v1alpha1.CloudflareAccount
 	if err := r.Get(ctx, types.NamespacedName{Name: application.Spec.AccountRef.Name}, &account); err != nil {
 		return nil, fmt.Errorf("get CloudflareAccount %q for Access deletion: %w", application.Spec.AccountRef.Name, err)
+	}
+	if err := cloudflareAccountReady(&account); err != nil {
+		return nil, err
 	}
 	return &account, nil
 }
