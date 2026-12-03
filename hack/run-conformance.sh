@@ -21,11 +21,21 @@ VERSION="${VERSION:-}"
 RUN_TEST="${CONFORMANCE_RUN_TEST:-}"
 CONFORMANCE_RUN_MODE="${CONFORMANCE_RUN_MODE:-auto}"
 
+case "${CONFORMANCE_RUN_MODE}" in
+  auto|host|in-cluster) ;;
+  *)
+    echo "invalid CONFORMANCE_RUN_MODE=${CONFORMANCE_RUN_MODE} (expected auto, host, or in-cluster)" >&2
+    exit 1
+    ;;
+esac
+
 if [[ -z "${VERSION}" ]]; then
   VERSION="$(git rev-parse --short=12 HEAD 2>/dev/null || true)"
   VERSION="${VERSION:-dev}"
 fi
 SAFE_VERSION="${VERSION//[^a-zA-Z0-9_.-]/-}"
+JOB_VERSION="$(printf '%s' "${VERSION}" | tr '[:upper:]_' '[:lower:]-' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
+JOB_VERSION="${JOB_VERSION:-dev}"
 
 REPORT_OUTPUT="${REPORT_OUTPUT:-docs/conformance/${GATEWAY_API_VERSION}/flareway/standard-${VERSION}-default-report.yaml}"
 if [[ "${REPORT_OUTPUT}" != /* ]]; then
@@ -37,10 +47,26 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/flareway-conformance.XXXXXX")"
 KUBECONFIG_FILE="${CONFORMANCE_KUBECONFIG:-${TMP_DIR}/kubeconfig}"
 export KUBECONFIG="${KUBECONFIG_FILE}"
 PROVIDER_PID=""
+BG_PIDS=()
 CLUSTER_READY=false
+
+stop_background() {
+  local pid
+  for pid in "${BG_PIDS[@]:-}"; do
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+      kill "${pid}" 2>/dev/null || true
+    fi
+  done
+  for pid in "${BG_PIDS[@]:-}"; do
+    if [[ -n "${pid}" ]]; then
+      wait "${pid}" 2>/dev/null || true
+    fi
+  done
+}
 
 cleanup() {
   local status=$?
+  stop_background
   if [[ -n "${PROVIDER_PID}" ]] && kill -0 "${PROVIDER_PID}" 2>/dev/null; then
     kill "${PROVIDER_PID}" 2>/dev/null || true
     wait "${PROVIDER_PID}" 2>/dev/null || true
@@ -70,6 +96,14 @@ require_command() {
   fi
 }
 
+file_hash12() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print substr($1, 1, 12)}'
+  else
+    shasum -a 256 "$1" | awk '{print substr($1, 1, 12)}'
+  fi
+}
+
 install_tool() {
   local output=$1
   local module=$2
@@ -89,12 +123,56 @@ require_command git
 install_tool "${KIND_BIN}" sigs.k8s.io/kind "${KIND_VERSION}"
 install_tool "${KUSTOMIZE_BIN}" sigs.k8s.io/kustomize/kustomize/v5 "${KUSTOMIZE_VERSION}"
 
-controller_tag="flareway-controller:${SAFE_VERSION}"
-runner_tag="flareway-conformance-runner:${SAFE_VERSION}"
+# Build controller (and runner when in-cluster is selected up front) sequentially
+# in one background worker so they reuse Go compile cache without fighting over
+# CPU/disk while Kind creates the cluster in parallel. Image tags include the
+# compiled binary hash so local VERSION=dev runs always roll out fresh code.
+(
+  CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
+    go build -o "${TMP_DIR}/manager" ./cmd
+  ctrl_hash="$(file_hash12 "${TMP_DIR}/manager")"
+  printf 'flareway-controller:%s-%s\n' "${SAFE_VERSION}" "${ctrl_hash}" > "${TMP_DIR}/controller.tag"
+  cat > "${TMP_DIR}/ControllerDockerfile" <<'EOF'
+FROM cgr.dev/chainguard/static:latest@sha256:17367e4d3ae2b46c3290858e483fac09be085c92b372360fe3bf6a6150848fde
+COPY manager /manager
+USER 65532:65532
+ENTRYPOINT ["/manager"]
+EOF
+  docker build --platform="linux/${TARGET_ARCH}" \
+    -f "${TMP_DIR}/ControllerDockerfile" -t "$(cat "${TMP_DIR}/controller.tag")" "${TMP_DIR}"
 
-# Create/export the Kind cluster concurrently with static Go builds + Docker
-# image packaging; if in-cluster mode is requested up front, build the runner
-# image in the same parallel wave too.
+  if [[ "${CONFORMANCE_RUN_MODE}" == in-cluster ]]; then
+    CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
+      go test -c -tags conformance \
+      -ldflags "-X github.com/isac322/flareway/test/conformance.version=${VERSION}" \
+      -o "${TMP_DIR}/conformance.test" ./test/conformance
+    runner_hash="$(file_hash12 "${TMP_DIR}/conformance.test")"
+    printf 'flareway-conformance-runner:%s-%s\n' "${SAFE_VERSION}" "${runner_hash}" > "${TMP_DIR}/runner.tag"
+    cat > "${TMP_DIR}/runner-entrypoint.sh" <<'EOF'
+#!/bin/sh
+set +e
+/usr/local/bin/conformance.test "$@"
+status=$?
+if [ -f /reports/report.yaml ]; then
+  echo "__FLAREWAY_CONFORMANCE_REPORT_BEGIN__"
+  base64 /reports/report.yaml
+  echo "__FLAREWAY_CONFORMANCE_REPORT_END__"
+fi
+exit "${status}"
+EOF
+    cat > "${TMP_DIR}/RunnerDockerfile" <<'EOF'
+FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+COPY conformance.test /usr/local/bin/conformance.test
+COPY runner-entrypoint.sh /usr/local/bin/runner-entrypoint.sh
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/runner-entrypoint.sh"]
+EOF
+    docker build --platform="linux/${TARGET_ARCH}" \
+      -f "${TMP_DIR}/RunnerDockerfile" -t "$(cat "${TMP_DIR}/runner.tag")" "${TMP_DIR}"
+  fi
+) &
+pid_builds=$!
+BG_PIDS+=("${pid_builds}")
+
 (
   if ! "${KIND_BIN}" get clusters | grep -Fxq "${KIND_CLUSTER_NAME}"; then
     node_args=()
@@ -118,69 +196,26 @@ runner_tag="flareway-conformance-runner:${SAFE_VERSION}"
   fi
 ) &
 pid_kind=$!
-
-(
-  CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
-    go build -o "${TMP_DIR}/manager" ./cmd
-  cat > "${TMP_DIR}/ControllerDockerfile" <<'EOF'
-FROM cgr.dev/chainguard/static:latest@sha256:17367e4d3ae2b46c3290858e483fac09be085c92b372360fe3bf6a6150848fde
-COPY manager /manager
-USER 65532:65532
-ENTRYPOINT ["/manager"]
-EOF
-  docker build --platform="linux/${TARGET_ARCH}" \
-    -f "${TMP_DIR}/ControllerDockerfile" -t "${controller_tag}" "${TMP_DIR}"
-) &
-pid_ctrl=$!
-
-pid_runner=""
-if [[ "${CONFORMANCE_RUN_MODE}" == in-cluster ]]; then
-  (
-    CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
-      go test -c -tags conformance \
-      -ldflags "-X github.com/isac322/flareway/test/conformance.version=${VERSION}" \
-      -o "${TMP_DIR}/conformance.test" ./test/conformance
-    cat > "${TMP_DIR}/runner-entrypoint.sh" <<'EOF'
-#!/bin/sh
-set +e
-/usr/local/bin/conformance.test "$@"
-status=$?
-if [ -f /reports/report.yaml ]; then
-  echo "__FLAREWAY_CONFORMANCE_REPORT_BEGIN__"
-  base64 /reports/report.yaml
-  echo "__FLAREWAY_CONFORMANCE_REPORT_END__"
-fi
-exit "${status}"
-EOF
-    cat > "${TMP_DIR}/RunnerDockerfile" <<'EOF'
-FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
-COPY conformance.test /usr/local/bin/conformance.test
-COPY runner-entrypoint.sh /usr/local/bin/runner-entrypoint.sh
-ENTRYPOINT ["/bin/sh", "/usr/local/bin/runner-entrypoint.sh"]
-EOF
-    docker build --platform="linux/${TARGET_ARCH}" \
-      -f "${TMP_DIR}/RunnerDockerfile" -t "${runner_tag}" "${TMP_DIR}"
-  ) &
-  pid_runner=$!
-fi
+BG_PIDS+=("${pid_kind}")
 
 wait "${pid_kind}"
-wait "${pid_ctrl}"
-if [[ -n "${pid_runner}" ]]; then
-  wait "${pid_runner}"
-fi
+wait "${pid_builds}"
+BG_PIDS=()
+
+controller_tag="$(cat "${TMP_DIR}/controller.tag")"
 
 kubectl config use-context "kind-${KIND_CLUSTER_NAME}" >/dev/null
 CLUSTER_READY=true
 kubectl get nodes -o wide
 
-# Load built images into Kind in parallel with applying CRDs.
+# Load built images before applying CRDs so containerd unpacking never competes
+# with etcd fsync during server-side CRD apply or conformance setup.
 load_images=("${controller_tag}")
 if [[ "${CONFORMANCE_RUN_MODE}" == in-cluster ]]; then
+  runner_tag="$(cat "${TMP_DIR}/runner.tag")"
   load_images+=("${runner_tag}")
 fi
-"${KIND_BIN}" load docker-image --name "${KIND_CLUSTER_NAME}" "${load_images[@]}" &
-pid_load=$!
+"${KIND_BIN}" load docker-image --name "${KIND_CLUSTER_NAME}" "${load_images[@]}"
 
 kubectl apply --server-side -f \
   "https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/standard-install.yaml"
@@ -191,8 +226,6 @@ kubectl wait --for=condition=Established --timeout=2m \
   customresourcedefinition/httproutes.gateway.networking.k8s.io \
   customresourcedefinition/referencegrants.gateway.networking.k8s.io \
   customresourcedefinition/backendtlspolicies.gateway.networking.k8s.io
-
-wait "${pid_load}"
 
 "${KUSTOMIZE_BIN}" build config/default | \
   sed "s|image: controller:latest|image: ${controller_tag}|" | \
@@ -281,11 +314,13 @@ if [[ "${run_mode}" == host ]]; then
   exit 0
 fi
 
-if [[ -z "${pid_runner}" ]]; then
+if [[ "${CONFORMANCE_RUN_MODE}" != in-cluster ]]; then
   CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
     go test -c -tags conformance \
     -ldflags "-X github.com/isac322/flareway/test/conformance.version=${VERSION}" \
     -o "${TMP_DIR}/conformance.test" ./test/conformance
+  runner_hash="$(file_hash12 "${TMP_DIR}/conformance.test")"
+  runner_tag="flareway-conformance-runner:${SAFE_VERSION}-${runner_hash}"
   cat > "${TMP_DIR}/runner-entrypoint.sh" <<'EOF'
 #!/bin/sh
 set +e
@@ -310,8 +345,9 @@ EOF
 fi
 
 kubectl apply -f test/conformance/manifests/runner-rbac.yaml
-job_name="flareway-conformance-${SAFE_VERSION}"
+job_name="flareway-conformance-${JOB_VERSION}"
 job_name="${job_name:0:63}"
+job_name="${job_name%-}"
 kubectl -n flareway-conformance-runner delete job "${job_name}" --ignore-not-found >/dev/null
 run_test_yaml=""
 if [[ -n "${RUN_TEST}" ]]; then
@@ -368,7 +404,7 @@ if [[ -z "${pod_name}" ]]; then
 fi
 
 phase=""
-for _ in $(seq 1 3600); do
+for _ in $(seq 1 3960); do
   phase="$(kubectl -n flareway-conformance-runner get pod "${pod_name}" \
     -o jsonpath='{.status.phase}' 2>/dev/null || true)"
   case "${phase}" in

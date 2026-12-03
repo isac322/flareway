@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,9 +27,12 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -69,19 +73,21 @@ func (p *sharedEnvPool) config() (*rest.Config, error) {
 	if p.started {
 		return rest.CopyConfig(p.cfg), nil
 	}
+	useExisting := false
 	env := &envtest.Environment{
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "config", "crd", "bases"),
 			filepath.Join(managerGatewayAPIDir(), "config", "crd", "standard"),
 		},
 		ErrorIfCRDPathMissing: true,
+		UseExistingCluster:    &useExisting,
 	}
 	if dir := managerEnvtestAssets(); dir != "" {
 		env.BinaryAssetsDirectory = dir
 	}
 	cfg, err := env.Start()
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, env.Stop())
 	}
 	cfg.QPS = -1
 	p.env = env
@@ -120,6 +126,7 @@ func wipeSharedManagerState(t *testing.T, cfg *rest.Config) {
 	scheme := runtime.NewScheme()
 	_ = appsv1.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
+	_ = rbacv1.AddToScheme(scheme)
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = apiextensionsv1.AddToScheme(scheme)
 	_ = gatewayv1.Install(scheme)
@@ -128,6 +135,11 @@ func wipeSharedManagerState(t *testing.T, cfg *rest.Config) {
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Logf("wipeSharedManagerState client: %v", err)
+		return
+	}
+	kubeClient, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		t.Logf("wipeSharedManagerState clientset: %v", err)
 		return
 	}
 	ctx := context.Background()
@@ -157,19 +169,26 @@ func wipeSharedManagerState(t *testing.T, cfg *rest.Config) {
 		}
 	}
 
-	// Delete non-system namespaces and any objects inside them.
+	// Delete non-system namespaces, remove their finalizers (envtest has no
+	// namespace controller), and clear objects in kept namespaces.
 	var nsList corev1.NamespaceList
 	if err := c.List(ctx, &nsList); err == nil {
 		for i := range nsList.Items {
-			ns := nsList.Items[i].Name
-			switch ns {
+			ns := &nsList.Items[i]
+			switch ns.Name {
 			case "default", "kube-system", "kube-public", "kube-node-lease", dataplane.DefaultOperatorNamespace:
 				continue
 			}
-			deleteNamespacedObjects(ctx, c, ns)
-			_ = c.Delete(ctx, &nsList.Items[i], client.GracePeriodSeconds(0))
+			deleteNamespacedObjects(ctx, c, ns.Name)
+			_ = c.Delete(ctx, ns, client.GracePeriodSeconds(0))
+			var latest corev1.Namespace
+			if getErr := c.Get(ctx, client.ObjectKey{Name: ns.Name}, &latest); getErr == nil {
+				latest.Spec.Finalizers = nil
+				_, _ = kubeClient.CoreV1().Namespaces().Finalize(ctx, &latest, metav1.UpdateOptions{})
+			}
 		}
 	}
+	deleteNamespacedObjects(ctx, c, "default")
 	deleteNamespacedObjects(ctx, c, dataplane.DefaultOperatorNamespace)
 }
 
@@ -231,6 +250,42 @@ func deleteNamespacedObjects(ctx context.Context, c client.Client, ns string) {
 	if c.List(ctx, &secList, client.InNamespace(ns)) == nil {
 		for i := range secList.Items {
 			clearAndDelete(ctx, c, &secList.Items[i])
+		}
+	}
+	var cmList corev1.ConfigMapList
+	if c.List(ctx, &cmList, client.InNamespace(ns)) == nil {
+		for i := range cmList.Items {
+			clearAndDelete(ctx, c, &cmList.Items[i])
+		}
+	}
+	var saList corev1.ServiceAccountList
+	if c.List(ctx, &saList, client.InNamespace(ns)) == nil {
+		for i := range saList.Items {
+			clearAndDelete(ctx, c, &saList.Items[i])
+		}
+	}
+	var roleList rbacv1.RoleList
+	if c.List(ctx, &roleList, client.InNamespace(ns)) == nil {
+		for i := range roleList.Items {
+			clearAndDelete(ctx, c, &roleList.Items[i])
+		}
+	}
+	var rbList rbacv1.RoleBindingList
+	if c.List(ctx, &rbList, client.InNamespace(ns)) == nil {
+		for i := range rbList.Items {
+			clearAndDelete(ctx, c, &rbList.Items[i])
+		}
+	}
+	var appList v1alpha1.AccessApplicationList
+	if c.List(ctx, &appList, client.InNamespace(ns)) == nil {
+		for i := range appList.Items {
+			clearAndDelete(ctx, c, &appList.Items[i])
+		}
+	}
+	var grantList gatewayv1beta1.ReferenceGrantList
+	if c.List(ctx, &grantList, client.InNamespace(ns)) == nil {
+		for i := range grantList.Items {
+			clearAndDelete(ctx, c, &grantList.Items[i])
 		}
 	}
 }

@@ -9,11 +9,47 @@ if ! command -v go >/dev/null 2>&1; then
   exit 1
 fi
 
+if [[ -n "${KUBEBUILDER_ASSETS:-}" && "${KUBEBUILDER_ASSETS}" != /* ]]; then
+  KUBEBUILDER_ASSETS="$(cd "${KUBEBUILDER_ASSETS}" && pwd)"
+  export KUBEBUILDER_ASSETS
+fi
+
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/flareway-controller-shards.XXXXXX")"
-cleanup() {
-  rm -rf "${TMP_DIR}"
+SHARD_PIDS=()
+
+stop_shards() {
+  local pid
+  for pid in "${SHARD_PIDS[@]:-}"; do
+    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+      kill -TERM "${pid}" 2>/dev/null || true
+    fi
+  done
+  for pid in "${SHARD_PIDS[@]:-}"; do
+    if [[ -n "${pid}" ]]; then
+      wait "${pid}" 2>/dev/null || true
+    fi
+  done
 }
-trap cleanup EXIT INT TERM
+
+cleanup() {
+  local status=$?
+  stop_shards
+  rm -rf "${TMP_DIR}"
+  exit "${status}"
+}
+on_signal() {
+  local sig="$1"
+  stop_shards
+  rm -rf "${TMP_DIR}"
+  case "${sig}" in
+    INT) exit 130 ;;
+    TERM) exit 143 ;;
+    *) exit 1 ;;
+  esac
+}
+trap cleanup EXIT
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
 
 BINARY="${TMP_DIR}/controller.test"
 go test -c -o "${BINARY}" ./internal/controller
@@ -44,21 +80,19 @@ run_shard() {
 }
 
 run_shard 1 "ginkgo-access" -test.run '^TestControllers$' -ginkgo.focus-file="${SHARD1_RE}" &
-pid1=$!
+SHARD_PIDS+=("$!")
 run_shard 2 "ginkgo-tunnel-network" -test.run '^TestControllers$' -ginkgo.focus-file="${SHARD2_RE}" &
-pid2=$!
+SHARD_PIDS+=("$!")
 run_shard 3 "ginkgo-gateway" -test.run '^TestControllers$' -ginkgo.focus-file="${SHARD3_RE}" &
-pid3=$!
+SHARD_PIDS+=("$!")
 run_shard 4 "ginkgo-rest" -test.run '^TestControllers$' -ginkgo.skip-file="${GINKGO_SKIP_RE}" &
-pid4=$!
+SHARD_PIDS+=("$!")
 run_shard 5 "non-ginkgo" -test.skip '^TestControllers$' &
-pid5=$!
+SHARD_PIDS+=("$!")
 
-wait "${pid1}" || true
-wait "${pid2}" || true
-wait "${pid3}" || true
-wait "${pid4}" || true
-wait "${pid5}" || true
+for pid in "${SHARD_PIDS[@]}"; do
+  wait "${pid}" || true
+done
 
 failed=0
 total_ran=0

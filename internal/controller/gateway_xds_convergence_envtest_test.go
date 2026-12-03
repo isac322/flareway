@@ -23,6 +23,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -98,13 +100,28 @@ func (c *stepClock) advance(d time.Duration) {
 
 func newXDSEnvHarness(t *testing.T) *xdsEnvHarness {
 	t.Helper()
-	cfg, err := sharedMgrPool.config()
+	useExisting := false
+	env := &envtest.Environment{
+		CRDDirectoryPaths: []string{
+			filepath.Join("..", "..", "config", "crd", "bases"),
+			filepath.Join(managerGatewayAPIDir(), "config", "crd", "standard"),
+		},
+		ErrorIfCRDPathMissing: true,
+		UseExistingCluster:    &useExisting,
+	}
+	if dir := managerEnvtestAssets(); dir != "" {
+		env.BinaryAssetsDirectory = dir
+	}
+	cfg, err := env.Start()
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Logf("stop envtest: %v", err)
+		}
+	})
 	if err != nil {
 		t.Fatalf("start envtest: %v", err)
 	}
-	t.Cleanup(func() {
-		wipeSharedManagerState(t, cfg)
-	})
+	cfg.QPS = -1
 
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {

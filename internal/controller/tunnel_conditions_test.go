@@ -962,10 +962,12 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 
 		// G4: a Gateway referencing this Direct tunnel is rejected and performs
 		// zero tunnel status writes.
-		gomega.Expect(direct.Create(testContext, &gatewayv1.GatewayClass{
+		gwClass := &gatewayv1.GatewayClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "flareway"},
 			Spec:       gatewayv1.GatewayClassSpec{ControllerName: gatewayapi.ControllerName},
-		})).To(gomega.Succeed())
+		}
+		gomega.Expect(direct.Create(testContext, gwClass)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() { _ = direct.Delete(context.Background(), gwClass) })
 		hostname := gatewayv1.Hostname("edge.example.com")
 		gateway := &gatewayv1.Gateway{
 			ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: fixture.namespace},
