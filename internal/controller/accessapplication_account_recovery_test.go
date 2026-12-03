@@ -370,8 +370,15 @@ func TestAccessApplicationAccountWaitBoundaries(t *testing.T) {
 		if _, err := w.reconciler.reconcileInvalidation(ctx, stored, invalid); err != nil && strings.Contains(err.Error(), "is not ready") {
 			t.Fatalf("reconcileInvalidation after the CloudflareAccount recovered still waits: %v", err)
 		}
-		if calls := w.remote.Calls(); len(accessCallsWithPrefix(calls, "List")) == 0 {
+		calls := w.remote.Calls()
+		if len(accessCallsWithPrefix(calls, "List")) == 0 {
 			t.Fatalf("calls after recovery = %v, want the ownership-verified cleanup listing", calls)
+		}
+		if revokes := accessCallsWithPrefix(calls, "Revoke:"); len(revokes) != 0 {
+			t.Fatalf("Revoke calls after recovery = %v, want none for a remote application without owner markers", revokes)
+		}
+		if revocation := w.stored(t).Status.Revocation; revocation != nil && revocation.TokensRevoked {
+			t.Fatalf("status.revocation after recovery = %+v, want no token revocation proof without verified ownership", revocation)
 		}
 	})
 
