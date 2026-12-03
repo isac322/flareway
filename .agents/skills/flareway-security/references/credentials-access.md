@@ -104,8 +104,8 @@ Procedure:
    then delete bypass children, then the parent. Never delete the remote
    application while a data plane may still serve its AUD.
 7. Token revocation and deletion cleanup never bypass `CloudflareAccount`
-   readiness, including the ownership-verified cleanup client. The account
-   wait applies only after the Gateway acknowledged the block: when token
+   readiness, including the ownership-verified cleanup client. Any required
+   data-plane acknowledgment is checked first; then, when token
    revocation (invalidation or deletion) or a remote deletion step gets
    `cloudflareAccountNotReadyError` (from `accessAccountAndClient` or
    `accountForDeletion`), treat it as a dependency wait, not a reconcile
