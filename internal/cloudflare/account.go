@@ -18,10 +18,17 @@ package cloudflare
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"strings"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
-	"github.com/cloudflare/cloudflare-go/v7/user"
+	"github.com/cloudflare/cloudflare-go/v7/accounts"
+	"github.com/cloudflare/cloudflare-go/v7/option"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 	"github.com/cloudflare/cloudflare-go/v7/zones"
 )
@@ -33,7 +40,7 @@ type AccountAPI interface {
 	GetOrganization(ctx context.Context) (Organization, error)
 }
 
-// TokenVerification is the non-secret result of user/tokens/verify.
+// TokenVerification is the non-secret result of Cloudflare API token verification.
 type TokenVerification struct {
 	ID     string
 	Status string
@@ -41,7 +48,7 @@ type TokenVerification struct {
 
 // Active reports whether Cloudflare considers the token usable.
 func (verification TokenVerification) Active() bool {
-	return verification.Status == string(user.TokenVerifyResponseStatusActive)
+	return verification.Status == "active"
 }
 
 // Zone is the account and DNS-zone metadata needed by reconcilers.
@@ -75,12 +82,96 @@ type Organization struct {
 
 // VerifyToken verifies the configured API token without returning its value.
 func (client *Client) VerifyToken(ctx context.Context) (TokenVerification, error) {
-	result, err := client.sdk.User.Tokens.Verify(ctx)
-	if err != nil {
-		return TokenVerification{}, fmt.Errorf("verify Cloudflare API token: %w", err)
+	result, err := client.verifyTokenAt(ctx, client.tokenKind == accountToken)
+	if err != nil && client.tokenKind == unprefixedToken && client.accountID != "" {
+		if code, _ := StatusCode(err); code == http.StatusUnauthorized {
+			// Legacy user and account tokens have the same format. The user
+			// endpoint responds with 401 when given an account-owned token.
+			result, err = client.verifyTokenAt(ctx, true)
+		}
 	}
-	return TokenVerification{ID: result.ID, Status: string(result.Status)}, nil
+	if err != nil {
+		return TokenVerification{}, tokenVerificationError{cause: err}
+	}
+	return result, nil
 }
+
+type tokenKind uint8
+
+const (
+	unprefixedToken tokenKind = iota
+	userToken
+	accountToken
+)
+
+func tokenKindFor(token string) tokenKind {
+	switch {
+	case strings.HasPrefix(token, "cfat_"):
+		return accountToken
+	case strings.HasPrefix(token, "cfut_"):
+		return userToken
+	default:
+		return unprefixedToken
+	}
+}
+
+func (client *Client) verifyTokenAt(ctx context.Context, accountOwned bool) (TokenVerification, error) {
+	// The SDK methods return only result; verify the success flag as well.
+	var response struct {
+		Success bool `json:"success"`
+		Result  struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"result"`
+	}
+	dest := option.WithResponseBodyInto(&response)
+	var err error
+	if accountOwned {
+		_, err = client.sdk.Accounts.Tokens.Verify(ctx, accounts.TokenVerifyParams{AccountID: cloudflaresdk.F(client.accountID)}, dest)
+	} else {
+		_, err = client.sdk.User.Tokens.Verify(ctx, dest)
+	}
+	if err != nil {
+		return TokenVerification{}, err
+	}
+	if response.Success {
+		switch response.Result.Status {
+		case "active", "disabled", "expired":
+			return TokenVerification{ID: response.Result.ID, Status: response.Result.Status}, nil
+		}
+	}
+	return TokenVerification{Status: "unknown"}, nil
+}
+
+// Preserve error classification without printing the raw SDK response body.
+type tokenVerificationError struct{ cause error }
+
+func (err tokenVerificationError) Error() string {
+	if code, ok := StatusCode(err.cause); ok {
+		return fmt.Sprintf("verify Cloudflare API token: HTTP %d", code)
+	}
+	var (
+		tlsErr      *tls.CertificateVerificationError
+		authority   x509.UnknownAuthorityError
+		hostname    x509.HostnameError
+		certificate x509.CertificateInvalidError
+	)
+	if errors.As(err.cause, &tlsErr) || errors.As(err.cause, &authority) ||
+		errors.As(err.cause, &hostname) || errors.As(err.cause, &certificate) {
+		return "verify Cloudflare API token: TLS certificate verification failed"
+	}
+	var networkErr *net.OpError
+	if errors.As(err.cause, &networkErr) {
+		return fmt.Sprintf("verify Cloudflare API token: %v", networkErr)
+	}
+	if errors.Is(err.cause, context.Canceled) || errors.Is(err.cause, context.DeadlineExceeded) || errors.Is(err.cause, ErrRateLimitWait) {
+		return fmt.Sprintf("verify Cloudflare API token: %v", err.cause)
+	}
+	// Other SDK errors can describe untrusted response headers or bodies.
+	return "verify Cloudflare API token failed"
+}
+
+func (err tokenVerificationError) Unwrap() error { return err.cause }
 
 // ListZones returns every zone belonging to the configured account.
 func (client *Client) ListZones(ctx context.Context) ([]Zone, error) {

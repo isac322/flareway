@@ -4,7 +4,7 @@ Create a scoped Cloudflare API token, store it in a Secret, declare a `Cloudflar
 
 ## Create a scoped API token
 
-Create a scoped API token for the account; do not use the Global API Key. Grant only the capabilities that the enabled controllers and your resources need:
+Use a scoped user API token or an [account-owned API token](https://developers.cloudflare.com/fundamentals/api/get-started/account-owned-tokens/) owned by the account in `spec.accountId`. Check Cloudflare's compatibility matrix for the features you use with an account-owned token. Do not use the Global API Key. Grant only the capabilities that the enabled controllers and your resources need:
 
 | Feature | Required Cloudflare capability |
 |---|---|

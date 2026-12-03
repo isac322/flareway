@@ -17,19 +17,30 @@ limitations under the License.
 package controller
 
 import (
-	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"context"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
+	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/go-logr/logr"
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	statusutil "github.com/isac322/flareway/internal/gatewayapi/status"
+	"github.com/isac322/flareway/test/cfstub"
 )
 
 var _ = ginkgo.Describe("CloudflareAccount controller", func() {
@@ -153,6 +164,80 @@ var _ = ginkgo.Describe("CloudflareAccount controller", func() {
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
 	})
 })
+
+func TestCloudflareAccountReconcileRotatesAccountOwnedToken(t *testing.T) {
+	const accountID = "0123456789abcdef0123456789abcdef"
+	const rotatedToken = "cfat_test-account"
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "operator", Name: "api-token"},
+		Data:       map[string][]byte{"token": []byte("cfut_test-user")},
+	}
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: accountID,
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
+				Namespace: secret.Namespace, Name: secret.Name,
+			}},
+		},
+	}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(account).WithObjects(secret, account).Build()
+	server := cfstub.New(t)
+	server.State.SetOrganization(accountID, cfstub.Organization{AuthDomain: "test.cloudflareaccess.com"})
+	factory := flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(server.URL), flarecloudflare.WithRequestOptions(option.WithMaxRetries(0)))
+	reconciler := &CloudflareAccountReconciler{Client: kube, Cloudflare: factory}
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(account)}
+	reconcile := func(wantStatus metav1.ConditionStatus, credentialReason, acceptedReason string, wantHTTP int) {
+		t.Helper()
+		_, err := reconciler.Reconcile(ctx, request)
+		if code, ok := flarecloudflare.StatusCode(err); (err != nil) != (wantHTTP != 0) || code != wantHTTP || ok != (wantHTTP != 0) {
+			t.Fatalf("reconcile error = %v, want HTTP status %d", err, wantHTTP)
+		}
+		var current v1alpha1.CloudflareAccount
+		if err := kube.Get(ctx, request.NamespacedName, &current); err != nil {
+			t.Fatal(err)
+		}
+		for conditionType, reason := range map[string]string{
+			v1alpha1.CloudflareAccountConditionCredentialsValid: credentialReason,
+			v1alpha1.CloudflareAccountConditionAccepted:         acceptedReason,
+		} {
+			condition := meta.FindStatusCondition(current.Status.Conditions, conditionType)
+			if condition != nil && strings.Contains(condition.Message, rotatedToken) {
+				t.Fatal("status exposed the bearer token")
+			}
+			if condition == nil || condition.Status != wantStatus || condition.Reason != reason {
+				t.Fatalf("%s = %#v, want %s/%s", conditionType, condition, wantStatus, reason)
+			}
+		}
+	}
+
+	reconcile(metav1.ConditionTrue, "Verified", "Accepted", 0)
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(secret), secret); err != nil {
+		t.Fatal(err)
+	}
+	secret.Data["token"] = []byte(rotatedToken)
+	if err := kube.Update(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	// An account token owned by a different account is rejected permanently.
+	active := cfstub.TokenVerification{Status: "active", ID: "account-token-id"}
+	server.State.SetAccountTokenVerification("abcdef0123456789abcdef0123456789", active)
+	reconcile(metav1.ConditionFalse, "CredentialsInvalid", "CredentialsInvalid", 0)
+
+	server.State.SetAccountTokenVerification(accountID, active)
+	server.Fault(http.MethodGet, `^/accounts/[^/]+/tokens/verify$`, cfstub.Fault{Status: http.StatusServiceUnavailable})
+	// A transient response returns a retryable error and cannot make invalid credentials valid.
+	reconcile(metav1.ConditionFalse, "CredentialsInvalid", "CredentialsInvalid", http.StatusServiceUnavailable)
+	reconcile(metav1.ConditionTrue, "Verified", "Accepted", 0)
+}
 
 func TestTeamNameFromAuthDomain(t *testing.T) {
 	for _, test := range []struct {
