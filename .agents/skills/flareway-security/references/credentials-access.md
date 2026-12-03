@@ -155,27 +155,39 @@ Procedure:
    through `reconcileInvalidation`; a withheld parent or bypass child create
    returns before the owned-application fallback lookup, so that lookup cannot
    clear the veto. A ProxyEndpoint decides before it writes its create intent.
-   The intent is first staged as `prepared` with the baseline listing; the
-   claim is decided again, and only then is the intent rewritten as
-   `dispatched`, immediately before the POST. A failed `dispatched` write
-   sends no POST. A `prepared` intent belongs to no dispatched POST: ownership
-   recovery and deletion-time ownership proofs ignore it, and it is deleted on
-   sight. A create that stops before dispatch removes its staged intent on a
-   fresh bounded context (`accessIntentCleanupTimeout`), so an expired hold
-   cannot keep it. Only a `dispatched` intent is recovered against the
+   The intent is first staged as `prepared` with the baseline listing and
+   then promoted to `dispatched`; only after the promotion is the claim
+   decided a final time, so no Kubernetes or Cloudflare I/O separates that
+   decision from the POST. A failed promotion, or a final check that
+   withholds or fails, sends no POST and withdraws the intent this call
+   staged, whether it still reads `prepared` or already `dispatched`. A
+   `prepared` intent belongs to no dispatched POST: ownership recovery and
+   deletion-time ownership proofs ignore it, and it is deleted on sight. Every
+   such deletion (`withdrawUndispatchedIntent`) reads the checkpoint Secret
+   uncached, deletes only while it still holds the eligible pending intent,
+   and conditions the delete on that exact Secret's UID and resourceVersion,
+   so a stale cached `prepared` read can never delete a `dispatched` or bound
+   checkpoint; a precondition conflict leaves the Secret. The deletion runs on
+   a fresh bounded context (`accessIntentCleanupTimeout`), so an expired hold
+   cannot keep the intent. Only a `dispatched` intent is recovered against the
    listing; intents written before the state field existed carry no state and
    are treated as `dispatched`, since their POST may have been sent. An
    adoption by ID (parent, ProxyEndpoint, or bypass child) also refuses,
    inside the hold and before any remote write, a remote application that
-   another `AccessApplication` that still exists owns: its status binds the ID
-   as parent or bypass child, or the remote carries one of its verified owner
-   markers (legacy plaintext or HMAC tag). The same namespace and name with a
-   different UID is a different owner. That owner verifies and updates its
-   application outside the lock, so the refusal (an adoption conflict, like a
-   failed expectation) keeps one writer per ID; adoption from an owner that no
-   longer exists stays allowed. A remote that already carries this resource's
-   own name and owner marker is its own completed adoption (managed recovery)
-   and is not re-checked. A claim change requeues the applications
+   another `AccessApplication` that still exists and writes owns: its status
+   binds the ID as parent or bypass child, the remote carries one of its
+   verified owner markers (legacy plaintext or HMAC tag), or, for a tagless
+   ProxyEndpoint, its live checkpoint in the same Cloudflare account and scope
+   binds the ID (before status may record it) or holds a `dispatched` or
+   stateless intent the remote would complete. The same namespace and name
+   with a different UID is a different owner. An `ObserveOnly` application
+   never writes, so the ID it records in status does not block adoption. The
+   owner verifies and updates its application outside the lock, so the
+   refusal (an adoption conflict, like a failed expectation) keeps one writer
+   per ID; adoption from an owner that no longer exists stays allowed. A
+   remote that already carries this resource's own name and owner marker is
+   its own completed adoption (managed recovery) and is not re-checked. A
+   claim change requeues the applications
    sharing its Gateways (`mapApplicationToClaimPeers`). A 409 on any create
    (parent, ProxyEndpoint, or bypass child) fails closed through
    `reconcileInvalidation` once ownership recovery finds no owned application:

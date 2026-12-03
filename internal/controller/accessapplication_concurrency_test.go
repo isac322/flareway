@@ -1550,3 +1550,265 @@ func TestAccessApplicationAdoptByIDRejectsLiveOwner(t *testing.T) {
 		})
 	}
 }
+
+// checkpointState decodes the state of the live ProxyEndpoint checkpoint of
+// application, or reports it absent.
+func checkpointState(t *testing.T, kube client.Reader, application *v1alpha1.AccessApplication) (accessApplicationProxyCheckpoint, bool) {
+	t.Helper()
+	var secret corev1.Secret
+	key := types.NamespacedName{Namespace: application.Namespace, Name: proxyEndpointCheckpointName(application.UID)}
+	if err := kube.Get(context.Background(), key, &secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return accessApplicationProxyCheckpoint{}, false
+		}
+		t.Fatal(err)
+	}
+	var checkpoint accessApplicationProxyCheckpoint
+	if err := json.Unmarshal(secret.Data[accessApplicationProxyIdentityKey], &checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	return checkpoint, true
+}
+
+// A prepared intent proves nothing and is deleted on sight, but only the
+// live Secret decides: a cached read can show a prepared intent the pass
+// that staged it has since promoted to dispatched, and a dispatched intent
+// is the only recovery evidence for a POST that may have reached Cloudflare.
+// The delete is conditioned on the exact Secret read live, so a rewrite
+// after that read keeps it too.
+func TestAccessApplicationPreparedIntentDeleteChecksLiveSecret(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// rewriteAfterLiveRead promotes the live intent right after the
+		// uncached read that still saw it prepared.
+		rewriteAfterLiveRead bool
+	}{
+		{name: "cache stale"},
+		{name: "rewritten after live read", rewriteAfterLiveRead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := claimRaceScheme(t)
+			application := claimRaceApplication("app", "app-uid", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), v1alpha1.AccessApplicationTypeProxyEndpoint)
+			live := accessApplicationTestClientBuilder(scheme).WithObjects(application).Build()
+			writer := &AccessApplicationReconciler{Client: live, Scheme: scheme}
+			intent := accessApplicationProxyCheckpoint{
+				Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "app.example.test",
+				ExistingIDs: []string{"existing"}, State: proxyEndpointIntentPrepared,
+			}
+			prepared, err := json.Marshal(intent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dispatched := intent
+			dispatched.State = proxyEndpointIntentDispatched
+			if !tc.rewriteAfterLiveRead {
+				intent = dispatched
+			}
+			if err := writer.persistProxyEndpointCheckpoint(ctx, application, intent); err != nil {
+				t.Fatal(err)
+			}
+			checkpointName := proxyEndpointCheckpointName(application.UID)
+			cached := interceptor.NewClient(live, interceptor.Funcs{
+				Get: func(ctx context.Context, kube client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+					if err := kube.Get(ctx, key, object, options...); err != nil {
+						return err
+					}
+					if secret, ok := object.(*corev1.Secret); ok && key.Name == checkpointName {
+						secret.Data = map[string][]byte{accessApplicationProxyIdentityKey: prepared}
+					}
+					return nil
+				},
+			})
+			rewritten := false
+			apiReader := interceptor.NewClient(live, interceptor.Funcs{
+				Get: func(ctx context.Context, kube client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+					if err := kube.Get(ctx, key, object, options...); err != nil {
+						return err
+					}
+					if tc.rewriteAfterLiveRead && !rewritten && key.Name == checkpointName {
+						rewritten = true
+						return writer.persistProxyEndpointCheckpoint(ctx, application, dispatched)
+					}
+					return nil
+				},
+			})
+			reconciler := &AccessApplicationReconciler{Client: cached, APIReader: apiReader, Scheme: scheme}
+			_, _ = reconciler.activeProxyEndpointCheckpoint(ctx, application)
+
+			stored, found := checkpointState(t, live, application)
+			if !found {
+				t.Fatal("a dispatched create intent was deleted as prepared")
+			}
+			if stored.State != proxyEndpointIntentDispatched {
+				t.Fatalf("live intent state = %q, want %q", stored.State, proxyEndpointIntentDispatched)
+			}
+		})
+	}
+}
+
+// The final claim check runs after the intent is promoted to dispatched, so
+// an application edit that lands during the promotion write withholds the
+// POST. The withheld intent is withdrawn rather than left dispatched, where
+// a later pass would recover a peer's endpoint against it.
+func TestAccessApplicationProxyEndpointCreateRecheckedAfterPromotion(t *testing.T) {
+	ctx := context.Background()
+	scheme := claimRaceScheme(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	application := claimRaceApplication("app", "app-uid", start, v1alpha1.AccessApplicationTypeProxyEndpoint)
+	application.Finalizers = []string{v1alpha1.AccessApplicationFinalizer}
+	live := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(append(claimRaceObjects(), application)...).
+		Build()
+	var mu sync.Mutex
+	promoted := false
+	kube := interceptor.NewClient(live, interceptor.Funcs{
+		Patch: func(ctx context.Context, kube client.WithWatch, object client.Object, patch client.Patch, options ...client.PatchOption) error {
+			if err := kube.Patch(ctx, object, patch, options...); err != nil {
+				return err
+			}
+			if secret, ok := object.(*corev1.Secret); ok && secret.Name == proxyEndpointCheckpointName(application.UID) {
+				var intent accessApplicationProxyCheckpoint
+				if err := json.Unmarshal(secret.Data[accessApplicationProxyIdentityKey], &intent); err == nil && intent.State == proxyEndpointIntentDispatched {
+					mu.Lock()
+					promoted = true
+					mu.Unlock()
+				}
+			}
+			return nil
+		},
+	})
+	// From the promotion on, the live listing shows the application one
+	// generation past the one the pass compiled.
+	apiReader := interceptor.NewClient(live, interceptor.Funcs{
+		List: func(ctx context.Context, kube client.WithWatch, list client.ObjectList, options ...client.ListOption) error {
+			if err := kube.List(ctx, list, options...); err != nil {
+				return err
+			}
+			mu.Lock()
+			changed := promoted
+			mu.Unlock()
+			if applications, ok := list.(*v1alpha1.AccessApplicationList); ok && changed {
+				for index := range applications.Items {
+					applications.Items[index].Generation++
+				}
+			}
+			return nil
+		},
+	})
+	remote := newFakeAccessApplicationCloudflare()
+	remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+	reconciler := &AccessApplicationReconciler{
+		Client: kube, APIReader: apiReader, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+		Now:                 func() time.Time { return start },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         freshness.NewLatch(),
+	}
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(application)}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !promoted {
+		t.Fatal("the pass never promoted its create intent")
+	}
+	if creates := accessCallsWithPrefix(remote.Calls(), "Create:"); len(creates) != 0 {
+		t.Fatalf("a ProxyEndpoint create was dispatched for a superseded generation: %v", creates)
+	}
+	if stored, found := checkpointState(t, live, application); found && stored.State != proxyEndpointIntentPrepared {
+		t.Fatalf("the withheld create intent was left in state %q", stored.State)
+	}
+}
+
+// An ObserveOnly AccessApplication records the remote ID it observes in
+// status but never writes it, so it competes with no adopter: a managed
+// adoption of that ID is allowed.
+func TestAccessApplicationAdoptByIDIgnoresObserveOnlyOwner(t *testing.T) {
+	ctx := context.Background()
+	scheme := claimRaceScheme(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const id = "legacy-app"
+	observer := onListener(claimRaceApplication("app-a", "a-uid", start, v1alpha1.AccessApplicationTypeSelfHosted), "public")
+	observer.Spec.ManagementPolicy = v1alpha1.ManagementPolicyObserveOnly
+	observer.Spec.ExternalRef = &v1alpha1.AccessApplicationExternalReference{ApplicationID: id}
+	observer.Status.ApplicationID = id
+	adopter := onListener(claimRaceApplication("app-b", "b-uid", start.Add(time.Minute), v1alpha1.AccessApplicationTypeSelfHosted), "other")
+	adopter.Spec.ExternalRef = &v1alpha1.AccessApplicationExternalReference{ApplicationID: id}
+	adopter.Spec.Adoption = v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID, Expect: v1alpha1.AdoptionExpect{Name: "legacy"}}
+	kube := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(append(twoListenerClaimObjects(), observer, adopter)...).
+		Build()
+	remote := newFakeAccessApplicationCloudflare()
+	remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+	remote.Put(flarecloudflare.AccessApplication{ID: id, AUD: "aud-legacy", Name: "legacy", Type: flarecloudflare.AccessApplicationTypeSelfHosted, Domain: "legacy.example.test"})
+	reconciler := &AccessApplicationReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+		Now:                 func() time.Time { return start },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         freshness.NewLatch(),
+	}
+	var stored v1alpha1.AccessApplication
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(observer), &stored); err != nil || stored.Status.ApplicationID != id {
+		t.Fatalf("fixture observer status = %q, err=%v", stored.Status.ApplicationID, err)
+	}
+	adopterKey := client.ObjectKeyFromObject(adopter)
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: adopterKey}); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, adopterKey, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.ApplicationID != id {
+		t.Fatalf("status.applicationId = %q, want %q: an ObserveOnly observer blocked the adoption", stored.Status.ApplicationID, id)
+	}
+}
+
+// A ProxyEndpoint carries no owner tag, and its checkpoint can bind the
+// remote ID before its status does. An adoption must treat that checkpoint
+// of a live peer in the same account and scope as ownership.
+func TestAccessApplicationAdoptByIDRejectsCheckpointedProxyEndpointOwner(t *testing.T) {
+	ctx := context.Background()
+	scheme := claimRaceScheme(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	const id = "endpoint-app"
+	owner := onListener(claimRaceApplication("app-a", "a-uid", start, v1alpha1.AccessApplicationTypeProxyEndpoint), "public")
+	adopter := onListener(claimRaceApplication("app-b", "b-uid", start.Add(time.Minute), v1alpha1.AccessApplicationTypeProxyEndpoint), "other")
+	adopter.Spec.ExternalRef = &v1alpha1.AccessApplicationExternalReference{ApplicationID: id}
+	adopter.Spec.Adoption = v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID, Expect: v1alpha1.AdoptionExpect{Name: "endpoint"}}
+	kube := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(append(twoListenerClaimObjects(), owner, adopter)...).
+		Build()
+	remote := newFakeAccessApplicationCloudflare()
+	remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+	remote.Put(flarecloudflare.AccessApplication{ID: id, AUD: "aud-endpoint", Name: "endpoint", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "endpoint.example.test"})
+	reconciler := &AccessApplicationReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+		Now:                 func() time.Time { return start },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         freshness.NewLatch(),
+	}
+	// The owner's checkpoint binds the endpoint; its status write has not
+	// happened yet.
+	if err := reconciler.persistProxyEndpointCheckpoint(ctx, owner, accessApplicationProxyCheckpoint{
+		ApplicationID: id, Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "endpoint.example.test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	adopterKey := client.ObjectKeyFromObject(adopter)
+	_, _ = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: adopterKey})
+	var stored v1alpha1.AccessApplication
+	if err := kube.Get(ctx, adopterKey, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.ApplicationID != "" {
+		t.Fatalf("the adopter bound %q although a live ProxyEndpoint checkpoint owns it", stored.Status.ApplicationID)
+	}
+	if updates := accessCallsWithPrefix(remote.Calls(), "Update:"+id); len(updates) != 0 {
+		t.Fatalf("the owned endpoint was written: %v", updates)
+	}
+}

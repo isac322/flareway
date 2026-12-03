@@ -97,7 +97,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 				// marker is its own completed adoption; any other unbound
 				// adoption must not take a live owner's application.
 				if !bound {
-					if err := r.verifyAdoptionUnowned(ctx, application, observed, ownerTags); err != nil {
+					if err := r.verifyAdoptionUnowned(ctx, application, scope, observed, ownerTags); err != nil {
 						return flarecloudflare.AccessApplication{}, err
 					}
 				}
@@ -221,24 +221,30 @@ func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), accessIntentCleanupTimeout)
 }
 
-// verifyAdoptionUnowned refuses an adoption by ID of observed when another
-// AccessApplication that still exists owns it: its status binds observed as
-// its parent or a bypass child, or observed carries one of its verified owner
-// markers (the legacy plaintext tag or the HMAC tag). That owner verifies and
-// updates its application outside the identity lock, so adopting it would
-// leave two writers. An application with the same namespace and name but
-// another UID is another owner. Adoption from an owner that no longer exists
-// stays allowed. The refusal is an adoption conflict like a failed
-// expectation: nothing is written.
-func (r *AccessApplicationReconciler) verifyAdoptionUnowned(ctx context.Context, application *v1alpha1.AccessApplication, observed flarecloudflare.AccessApplication, ownerTags []string) error {
+// verifyAdoptionUnowned refuses an adoption by ID of observed in scope when
+// another AccessApplication that still exists and writes (any management
+// policy but ObserveOnly) owns it: its status binds observed as its parent or
+// a bypass child, observed carries one of its verified owner markers (the
+// legacy plaintext tag or the HMAC tag), or, for a tagless ProxyEndpoint, its
+// live checkpoint in the same Cloudflare account and scope binds observed or
+// holds a dispatched create intent that observed would complete. That owner
+// verifies and updates its application outside the identity lock, so
+// adopting it would leave two writers. An ObserveOnly application only
+// records what it observes and never writes, so it competes with no adopter.
+// An application with the same namespace and name but another UID is another
+// owner. Adoption from an owner that no longer exists stays allowed. The
+// refusal is an adoption conflict like a failed expectation: nothing is
+// written.
+func (r *AccessApplicationReconciler) verifyAdoptionUnowned(ctx context.Context, application *v1alpha1.AccessApplication, scope flarecloudflare.AccessScope, observed flarecloudflare.AccessApplication, ownerTags []string) error {
 	var live v1alpha1.AccessApplicationList
 	if err := r.liveReader().List(ctx, &live); err != nil {
 		return fmt.Errorf("list AccessApplications before adopting Access application %q: %w", observed.ID, err)
 	}
 	foreign := foreignAccessOwnerTags(observed.Tags, ownerTags)
+	accounts := make(map[string]*v1alpha1.CloudflareAccount)
 	for index := range live.Items {
 		other := &live.Items[index]
-		if other.UID == application.UID {
+		if other.UID == application.UID || effectiveManagementPolicy(other.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 			continue
 		}
 		owned := other.Status.ApplicationID == observed.ID || slices.ContainsFunc(other.Status.BypassApplications, func(child v1alpha1.AccessBypassApplicationStatus) bool {
@@ -252,11 +258,66 @@ func (r *AccessApplicationReconciler) verifyAdoptionUnowned(ctx context.Context,
 			_, otherTags, _ := r.accessOwnerTags(ctx, other, ownerTag)
 			owned = slices.ContainsFunc(foreign, func(tag string) bool { return slices.Contains(otherTags, tag) })
 		}
+		if !owned && other.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+			var err error
+			if owned, err = r.proxyEndpointCheckpointOwns(ctx, application, other, scope, observed, accounts); err != nil {
+				return err
+			}
+		}
 		if owned {
 			return fmt.Errorf("adoption conflict: Access application %q is owned by AccessApplication %s/%s", observed.ID, other.Namespace, other.Name)
 		}
 	}
 	return nil
+}
+
+// proxyEndpointCheckpointOwns reports whether other's live ProxyEndpoint
+// checkpoint binds observed, or holds a dispatched (or legacy stateless)
+// create intent that observed would complete, in the Cloudflare account and
+// scope application adopts in. accounts caches CloudflareAccount reads by
+// name.
+func (r *AccessApplicationReconciler) proxyEndpointCheckpointOwns(
+	ctx context.Context,
+	application, other *v1alpha1.AccessApplication,
+	scope flarecloudflare.AccessScope,
+	observed flarecloudflare.AccessApplication,
+	accounts map[string]*v1alpha1.CloudflareAccount,
+) (bool, error) {
+	checkpoint, _, err := r.readProxyEndpointCheckpoint(ctx, r.liveReader(), other)
+	if err != nil || checkpoint == nil || checkpoint.undispatched() {
+		return false, err
+	}
+	switch {
+	case checkpoint.ApplicationID == observed.ID:
+	case checkpoint.ApplicationID == "" && proxyEndpointCheckpointMatchesApplication(*checkpoint, observed) && !slices.Contains(checkpoint.ExistingIDs, observed.ID):
+	default:
+		return false, nil
+	}
+	account := func(name string) (*v1alpha1.CloudflareAccount, error) {
+		if cached, found := accounts[name]; found {
+			return cached, nil
+		}
+		var read v1alpha1.CloudflareAccount
+		if err := r.liveReader().Get(ctx, types.NamespacedName{Name: name}, &read); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return nil, fmt.Errorf("get CloudflareAccount %q before adoption: %w", name, err)
+			}
+			accounts[name] = nil
+			return nil, nil
+		}
+		accounts[name] = &read
+		return &read, nil
+	}
+	mine, err := account(application.Spec.AccountRef.Name)
+	if err != nil {
+		return false, err
+	}
+	theirs, err := account(other.Spec.AccountRef.Name)
+	if err != nil || mine == nil || theirs == nil || mine.Spec.AccountID != theirs.Spec.AccountID {
+		return false, err
+	}
+	otherScope, err := accessApplicationScope(other, theirs)
+	return err == nil && otherScope == scope, nil
 }
 
 // accountIdentityLocks gives the identity-establishing remote writes of
@@ -703,28 +764,58 @@ func (r *AccessApplicationReconciler) prepareProxyEndpointCreateIntent(
 	return intent, r.persistProxyEndpointCheckpoint(ctx, application, intent)
 }
 
-// discardUndispatchedIntent removes a create intent whose POST was never sent,
-// on a fresh bounded context so an expired hold cannot keep it.
-func (r *AccessApplicationReconciler) discardUndispatchedIntent(ctx context.Context, application *v1alpha1.AccessApplication) error {
+// withdrawUndispatchedIntent deletes the live checkpoint Secret of
+// application only while it still holds a pending create intent that
+// eligible accepts. The phase is read uncached, and the delete is conditioned
+// on the UID and resourceVersion of exactly that Secret, so a checkpoint
+// promoted or bound after the read is left alone. It runs on a fresh bounded
+// context, so an expired hold cannot keep an intent that belongs to no
+// dispatched POST. It reports whether no such intent remains.
+func (r *AccessApplicationReconciler) withdrawUndispatchedIntent(ctx context.Context, application *v1alpha1.AccessApplication, eligible func(accessApplicationProxyCheckpoint) bool) (bool, error) {
 	cleanupCtx, cancel := cleanupContext(ctx)
 	defer cancel()
-	if err := r.deleteProxyEndpointCheckpoint(cleanupCtx, application); err != nil {
-		return fmt.Errorf("remove the undispatched ProxyEndpoint create intent: %w", err)
+	live, secret, err := r.readProxyEndpointCheckpoint(cleanupCtx, r.liveReader(), application)
+	if err != nil {
+		return false, fmt.Errorf("read the undispatched ProxyEndpoint create intent: %w", err)
 	}
-	return nil
+	if live == nil {
+		return true, nil
+	}
+	if live.ApplicationID != "" || !eligible(*live) {
+		return false, nil
+	}
+	err = r.Delete(cleanupCtx, secret, client.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion})
+	switch {
+	case err == nil, apierrors.IsNotFound(err):
+		return true, nil
+	case apierrors.IsConflict(err):
+		return false, nil
+	default:
+		return false, fmt.Errorf("remove the undispatched ProxyEndpoint create intent: %w", err)
+	}
 }
 
 // activeProxyEndpointCheckpoint loads the identity checkpoint and drops an
-// undispatched create intent: it proves nothing, so callers see none.
+// undispatched create intent: it proves nothing, so callers see none. The
+// cache only nominates a prepared intent; the live Secret decides, and a
+// checkpoint that moved past prepared is returned as read live.
 func (r *AccessApplicationReconciler) activeProxyEndpointCheckpoint(ctx context.Context, application *v1alpha1.AccessApplication) (*accessApplicationProxyCheckpoint, error) {
 	checkpoint, err := r.proxyEndpointCheckpoint(ctx, application)
 	if err != nil || checkpoint == nil || !checkpoint.undispatched() {
 		return checkpoint, err
 	}
-	if err := r.discardUndispatchedIntent(ctx, application); err != nil {
+	withdrawn, err := r.withdrawUndispatchedIntent(ctx, application, accessApplicationProxyCheckpoint.undispatched)
+	if err != nil || withdrawn {
 		return nil, err
 	}
-	return nil, nil
+	live, _, err := r.readProxyEndpointCheckpoint(ctx, r.liveReader(), application)
+	if err != nil {
+		return nil, err
+	}
+	if live != nil && live.undispatched() {
+		return nil, errors.New("ProxyEndpoint create intent changed while its prepared state was withdrawn")
+	}
+	return live, nil
 }
 
 func findProxyEndpointIntentCandidate(
@@ -809,7 +900,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 				return flarecloudflare.AccessApplication{}, err
 			}
 			if !bound {
-				if err := r.verifyAdoptionUnowned(ctx, application, observed, nil); err != nil {
+				if err := r.verifyAdoptionUnowned(ctx, application, scope, observed, nil); err != nil {
 					return flarecloudflare.AccessApplication{}, err
 				}
 			}
@@ -900,12 +991,13 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 //
 // A guarded pass runs inside the account identity lock. It decides its live
 // hostname claim before the intent is written, so a withheld create writes no
-// intent. The intent is staged as prepared with the baseline listing, the
-// claim is decided again, and only then is the intent marked dispatched,
-// immediately before the POST; a failed dispatched write sends no POST. A
-// prepared intent is never recovered, and one this call staged whose create
-// stops before dispatch is removed on a fresh bounded context, so an expired
-// hold cannot leave it behind.
+// intent. The intent is staged as prepared with the baseline listing and
+// promoted to dispatched; only then is the claim decided a final time, so no
+// I/O separates that decision from the POST. A create that stops after
+// staging (a failed promotion, or a final check that withholds or fails)
+// sends no POST and withdraws its intent through
+// withdrawUndispatchedIntent, whether it still reads prepared or already
+// dispatched: no POST belongs to it.
 func (r *AccessApplicationReconciler) createCheckpointedProxyEndpoint(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
@@ -929,16 +1021,18 @@ func (r *AccessApplicationReconciler) createCheckpointedProxyEndpoint(
 			// write leaves at most a prepared intent, which proves nothing.
 			return flarecloudflare.AccessApplication{}, err
 		}
-		if isGuarded {
+		intent.State = proxyEndpointIntentDispatched
+		err = r.persistProxyEndpointCheckpoint(ctx, application, intent)
+		if err == nil && isGuarded {
 			err = guarded.confirmCreate(ctx, scope)
 		}
-		if err == nil {
-			intent.State = proxyEndpointIntentDispatched
-			err = r.persistProxyEndpointCheckpoint(ctx, application, intent)
-		}
 		if err != nil {
-			if discardErr := r.discardUndispatchedIntent(ctx, application); discardErr != nil {
-				return flarecloudflare.AccessApplication{}, errors.Join(err, discardErr)
+			staged := func(live accessApplicationProxyCheckpoint) bool {
+				return (live.State == proxyEndpointIntentPrepared || live.State == proxyEndpointIntentDispatched) &&
+					proxyEndpointCheckpointsSameIdentity(live, intent) && slices.Equal(live.ExistingIDs, intent.ExistingIDs)
+			}
+			if _, withdrawErr := r.withdrawUndispatchedIntent(ctx, application, staged); withdrawErr != nil {
+				return flarecloudflare.AccessApplication{}, errors.Join(err, withdrawErr)
 			}
 			return flarecloudflare.AccessApplication{}, err
 		}
@@ -1001,31 +1095,38 @@ func verifyProxyEndpointType(observed flarecloudflare.AccessApplication, id stri
 }
 
 func (r *AccessApplicationReconciler) proxyEndpointCheckpoint(ctx context.Context, application *v1alpha1.AccessApplication) (*accessApplicationProxyCheckpoint, error) {
+	checkpoint, _, err := r.readProxyEndpointCheckpoint(ctx, r.Client, application)
+	return checkpoint, err
+}
+
+// readProxyEndpointCheckpoint reads application's checkpoint through reader
+// and returns it with the Secret it was decoded from, or nil when absent.
+func (r *AccessApplicationReconciler) readProxyEndpointCheckpoint(ctx context.Context, reader client.Reader, application *v1alpha1.AccessApplication) (*accessApplicationProxyCheckpoint, *corev1.Secret, error) {
 	if application.UID == "" {
-		return nil, errors.New("ProxyEndpoint identity checkpoint requires a non-empty AccessApplication UID")
+		return nil, nil, errors.New("ProxyEndpoint identity checkpoint requires a non-empty AccessApplication UID")
 	}
 	key := types.NamespacedName{Namespace: application.Namespace, Name: proxyEndpointCheckpointName(application.UID)}
 	var secret corev1.Secret
-	if err := r.Get(ctx, key, &secret); err != nil {
+	if err := reader.Get(ctx, key, &secret); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, fmt.Errorf("get ProxyEndpoint identity checkpoint Secret: %w", err)
+		return nil, nil, fmt.Errorf("get ProxyEndpoint identity checkpoint Secret: %w", err)
 	}
 	if !metav1.IsControlledBy(&secret, application) {
-		return nil, fmt.Errorf("ProxyEndpoint identity checkpoint Secret %s/%s is not controlled by this AccessApplication", key.Namespace, key.Name)
+		return nil, nil, fmt.Errorf("ProxyEndpoint identity checkpoint Secret %s/%s is not controlled by this AccessApplication", key.Namespace, key.Name)
 	}
 	if secret.Type != corev1.SecretTypeOpaque {
-		return nil, fmt.Errorf("ProxyEndpoint identity checkpoint Secret %s/%s has type %q", key.Namespace, key.Name, secret.Type)
+		return nil, nil, fmt.Errorf("ProxyEndpoint identity checkpoint Secret %s/%s has type %q", key.Namespace, key.Name, secret.Type)
 	}
 	var checkpoint accessApplicationProxyCheckpoint
 	if err := json.Unmarshal(secret.Data[accessApplicationProxyIdentityKey], &checkpoint); err != nil {
-		return nil, fmt.Errorf("decode ProxyEndpoint identity checkpoint Secret: %w", err)
+		return nil, nil, fmt.Errorf("decode ProxyEndpoint identity checkpoint Secret: %w", err)
 	}
 	if checkpoint.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
-		return nil, errors.New("ProxyEndpoint identity checkpoint Secret contains an invalid identity")
+		return nil, nil, errors.New("ProxyEndpoint identity checkpoint Secret contains an invalid identity")
 	}
-	return &checkpoint, nil
+	return &checkpoint, &secret, nil
 }
 
 func (r *AccessApplicationReconciler) persistProxyEndpointCheckpoint(ctx context.Context, application *v1alpha1.AccessApplication, checkpoint accessApplicationProxyCheckpoint) error {
