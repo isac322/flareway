@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -242,65 +243,67 @@ func envoyImageCachedForPlatform(platform string) bool {
 	return normalizeDockerPlatform(raw) == platform
 }
 
-func resolveDockerHost(ctx context.Context) string {
-	if envHost := strings.TrimSpace(os.Getenv("DOCKER_HOST")); envHost != "" {
-		return envHost
-	}
-	var stdout bytes.Buffer
-	cmd := exec.CommandContext(ctx, "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
-	cmd.WaitDelay = 5 * time.Second
-	cmd.Stdout = &stdout
-	if err := cmd.Run(); err == nil {
-		if resolved := strings.TrimSpace(stdout.String()); resolved != "" {
-			return resolved
-		}
-	}
-	return "unix:///var/run/docker.sock"
+func queryDockerManifestsAvailable(ctx context.Context, platform string) (available, decided bool) {
+	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return queryDockerManifestsWithCommand(queryCtx, platform, "docker", "system", "dial-stdio")
 }
 
-func queryDockerManifestsAvailable(ctx context.Context, platform string) (available, decided bool) {
-	if platform == "" || strings.TrimSpace(os.Getenv("DOCKER_TLS_VERIFY")) != "" || strings.TrimSpace(os.Getenv("DOCKER_CERT_PATH")) != "" {
+func queryDockerManifestsWithCommand(ctx context.Context, platform, cmdName string, cmdArgs ...string) (available, decided bool) {
+	if platform == "" {
 		return false, false
 	}
-	host := resolveDockerHost(ctx)
-	u, err := url.Parse(host)
+	reqPath, err := dockerManifestRequestPath(os.Getenv("DOCKER_HOST"), os.Getenv("DOCKER_API_VERSION"), envoyImage)
 	if err != nil {
 		return false, false
 	}
-	var transport *http.Transport
-	var baseURL string
-	switch u.Scheme {
-	case "unix":
-		sockPath := u.Path
-		if sockPath == "" {
-			return false, false
+
+	var (
+		connMu     sync.Mutex
+		activeConn *dockerDialStdioConn
+		aborted    bool
+	)
+	defer func() {
+		connMu.Lock()
+		aborted = true
+		conn := activeConn
+		connMu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
 		}
-		transport = &http.Transport{
-			DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(dialCtx, "unix", sockPath)
-			},
-		}
-		baseURL = "http://localhost"
-	case "tcp", "http":
-		if u.Host == "" {
-			return false, false
-		}
-		transport = &http.Transport{}
-		baseURL = "http://" + u.Host
-	default:
-		return false, false
+	}()
+
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			connMu.Lock()
+			isAborted := aborted
+			connMu.Unlock()
+			if isAborted {
+				return nil, net.ErrClosed
+			}
+			conn, err := dialDockerStdioCommand(dialCtx, cmdName, cmdArgs...)
+			if err != nil {
+				return nil, err
+			}
+			connMu.Lock()
+			if aborted {
+				connMu.Unlock()
+				_ = conn.Close()
+				return nil, net.ErrClosed
+			}
+			activeConn = conn
+			connMu.Unlock()
+			return conn, nil
+		},
 	}
 	defer transport.CloseIdleConnections()
 
-	filtersJSON, err := json.Marshal(map[string][]string{"reference": {envoyImage}})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker"+reqPath, nil)
 	if err != nil {
 		return false, false
 	}
-	reqURL := baseURL + "/images/json?manifests=1&filters=" + url.QueryEscape(string(filtersJSON))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return false, false
-	}
+	req.Close = true
 	resp, err := (&http.Client{Transport: transport}).Do(req)
 	if err != nil {
 		return false, false
@@ -315,6 +318,129 @@ func queryDockerManifestsAvailable(ctx context.Context, platform string) (availa
 	}
 	return parseDockerManifestsAvailable(body, platform)
 }
+
+func dockerManifestRequestPath(rawHost, apiVersion, imageRef string) (string, error) {
+	filtersJSON, err := json.Marshal(map[string][]string{"reference": {imageRef}})
+	if err != nil {
+		return "", err
+	}
+	basePath := ""
+	host := strings.TrimSpace(rawHost)
+	if host != "" {
+		if proto, _, hasProto := strings.Cut(host, "://"); hasProto {
+			if proto == "tcp" || proto == "http" || proto == "https" {
+				if u, parseErr := url.Parse(host); parseErr == nil {
+					basePath = strings.TrimRight(u.Path, "/")
+				}
+			}
+		} else if u, parseErr := url.Parse("tcp://" + host); parseErr == nil {
+			basePath = strings.TrimRight(u.Path, "/")
+		}
+		if basePath != "" && !strings.HasPrefix(basePath, "/") {
+			basePath = "/" + basePath
+		}
+	}
+	if ver := strings.TrimPrefix(strings.TrimSpace(apiVersion), "v"); ver != "" {
+		basePath += "/v" + ver
+	}
+	return basePath + "/images/json?manifests=1&filters=" + url.QueryEscape(string(filtersJSON)), nil
+}
+
+type dockerDialStdioAddr string
+
+func (a dockerDialStdioAddr) Network() string { return "stdio" }
+func (a dockerDialStdioAddr) String() string  { return string(a) }
+
+type dockerDialStdioConn struct {
+	stdin     io.WriteCloser
+	stdout    *io.PipeReader
+	cancel    context.CancelFunc
+	cmdDone   chan struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	closed    bool
+}
+
+func dialDockerStdioCommand(ctx context.Context, name string, args ...string) (*dockerDialStdioConn, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	dialCtx, cancel := context.WithCancel(ctx)
+	cmd := exec.CommandContext(dialCtx, name, args...)
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Stderr = io.Discard
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	stdoutR, stdoutW := io.Pipe()
+	cmd.Stdout = stdoutW
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdoutW.Close()
+		_ = stdoutR.Close()
+		cancel()
+		return nil, err
+	}
+
+	cmdDone := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		_ = stdoutW.Close()
+		close(cmdDone)
+	}()
+
+	return &dockerDialStdioConn{
+		stdin:   stdin,
+		stdout:  stdoutR,
+		cancel:  cancel,
+		cmdDone: cmdDone,
+	}, nil
+}
+
+func (c *dockerDialStdioConn) Read(b []byte) (int, error) {
+	return c.stdout.Read(b)
+}
+
+func (c *dockerDialStdioConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return 0, net.ErrClosed
+	}
+	return c.stdin.Write(b)
+}
+
+func (c *dockerDialStdioConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		_ = c.stdin.Close()
+		_ = c.stdout.Close()
+		c.cancel()
+		<-c.cmdDone
+	})
+	return nil
+}
+
+func (c *dockerDialStdioConn) LocalAddr() net.Addr  { return dockerDialStdioAddr("docker-stdio-local") }
+func (c *dockerDialStdioConn) RemoteAddr() net.Addr { return dockerDialStdioAddr("docker-stdio-remote") }
+
+func (c *dockerDialStdioConn) SetDeadline(t time.Time) error {
+	if !t.IsZero() && time.Now().After(t) {
+		_ = c.Close()
+		return errors.New("deadline exceeded")
+	}
+	return nil
+}
+
+func (c *dockerDialStdioConn) SetReadDeadline(t time.Time) error  { return c.SetDeadline(t) }
+func (c *dockerDialStdioConn) SetWriteDeadline(t time.Time) error { return c.SetDeadline(t) }
 
 type dockerManifestPlatform struct {
 	OS           string `json:"os"`
@@ -786,4 +912,125 @@ func TestParseDockerManifestsAvailable(t *testing.T) {
 			t.Errorf("%s: got (%v, %v), want (%v, %v)", tc.name, gotAvail, gotDecided, tc.wantAvail, tc.wantDecided)
 		}
 	}
+}
+
+func TestDockerManifestRequestPath(t *testing.T) {
+	t.Parallel()
+	const wantSuffix = "/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22envoyproxy%2Fenvoy%3Av1.40.0%22%5D%7D"
+	cases := []struct {
+		name       string
+		rawHost    string
+		apiVersion string
+		want       string
+	}{
+		{
+			name: "default empty host and version",
+			want: wantSuffix,
+		},
+		{
+			name:       "bare tcp host with version",
+			rawHost:    "tcp://builder.example",
+			apiVersion: "1.48",
+			want:       "/v1.48" + wantSuffix,
+		},
+		{
+			name:       "v-prefixed api version and unix socket do not leak socket path",
+			rawHost:    "unix:///var/run/docker.sock",
+			apiVersion: "v1.47",
+			want:       "/v1.47" + wantSuffix,
+		},
+		{
+			name:       "tcp proxy base path preserved with version",
+			rawHost:    "tcp://proxy.example:2375/docker/",
+			apiVersion: "1.48",
+			want:       "/docker/v1.48" + wantSuffix,
+		},
+		{
+			name:       "schemeless tcp host with path",
+			rawHost:    "builder.example:2376/engine",
+			apiVersion: "",
+			want:       "/engine" + wantSuffix,
+		},
+	}
+	for _, tc := range cases {
+		got, err := dockerManifestRequestPath(tc.rawHost, tc.apiVersion, envoyImage)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestQueryDockerManifestsViaStdio(t *testing.T) {
+	t.Run("chunked 200 JSON decodes available and unavailable platforms", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		script := `
+req_line=""
+seen_host=0
+seen_close=0
+cr=$(printf '\r')
+while IFS= read -r line; do
+  line=${line%$cr}
+  [ -z "$line" ] && break
+  if [ -z "$req_line" ]; then
+    req_line=$line
+  elif [ "$line" = "Host: docker" ]; then
+    seen_host=1
+  elif [ "$line" = "Connection: close" ]; then
+    seen_close=1
+  fi
+done
+case "$req_line" in
+  "GET /images/json?manifests=1&filters="*) ;;
+  *) printf 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'; exit 0 ;;
+esac
+if [ "$seen_host" -ne 1 ] || [ "$seen_close" -ne 1 ]; then
+  printf 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+  exit 0
+fi
+body='[{"Manifests":[{"Kind":"image","Available":true,"Descriptor":{"platform":{"os":"linux","architecture":"arm64"}}},{"Kind":"image","Available":false,"Descriptor":{"platform":{"os":"linux","architecture":"amd64"}}}]}]'
+hex=$(printf '%x' ${#body})
+printf 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%s\r\n%s\r\n0\r\n\r\n' "$hex" "$body"
+`
+		avail, decided := queryDockerManifestsWithCommand(ctx, "linux/arm64", "sh", "-c", script)
+		if !avail || !decided {
+			t.Fatalf("linux/arm64: got (%v, %v), want (true, true)", avail, decided)
+		}
+		avail, decided = queryDockerManifestsWithCommand(ctx, "linux/amd64", "sh", "-c", script)
+		if avail || !decided {
+			t.Fatalf("linux/amd64: got (%v, %v), want (false, true)", avail, decided)
+		}
+	})
+
+	t.Run("non-200 status falls back as undecided", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		script := `
+while IFS= read -r line; do
+  line=${line%$(printf '\r')}
+  [ -z "$line" ] && break
+done
+printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+`
+		avail, decided := queryDockerManifestsWithCommand(ctx, "linux/amd64", "sh", "-c", script)
+		if avail || decided {
+			t.Fatalf("404 response: got (%v, %v), want (false, false)", avail, decided)
+		}
+	})
+
+	t.Run("immediate process exit falls back promptly without blocking", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		avail, decided := queryDockerManifestsWithCommand(ctx, "linux/amd64", "sh", "-c", "exit 1")
+		if avail || decided {
+			t.Fatalf("exit 1: got (%v, %v), want (false, false)", avail, decided)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("exit 1 took %v, expected prompt fallback", elapsed)
+		}
+	})
 }
