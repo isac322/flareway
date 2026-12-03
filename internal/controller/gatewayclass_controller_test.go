@@ -64,7 +64,7 @@ var _ = ginkgo.Describe("GatewayClass reconciler", func() {
 				expected[index] = string(feature)
 			}
 			g.Expect(actual).To(gomega.Equal(expected))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("rejects a missing GatewayClassConfig and ignores foreign classes", func() {
@@ -84,7 +84,7 @@ var _ = ginkgo.Describe("GatewayClass reconciler", func() {
 			g.Expect(accepted).NotTo(gomega.BeNil())
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(accepted.Reason).To(gomega.Equal(string(gatewayv1.GatewayClassReasonInvalidParameters)))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		foreignName := fmt.Sprintf("class-foreign-%d", fixtureID)
 		foreign := &gatewayv1.GatewayClass{
@@ -102,6 +102,6 @@ var _ = ginkgo.Describe("GatewayClass reconciler", func() {
 			g.Expect(current.Status.Conditions[0].Status).To(gomega.Equal(metav1.ConditionUnknown))
 			g.Expect(current.Status.Conditions[0].Reason).To(gomega.Equal(string(gatewayv1.GatewayClassReasonPending)))
 			g.Expect(current.Status.SupportedFeatures).To(gomega.BeEmpty())
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 })

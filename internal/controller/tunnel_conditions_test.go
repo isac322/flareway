@@ -44,7 +44,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -63,7 +62,6 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -77,17 +75,9 @@ import (
 // writes except the spec itself. Returns an uncached client and registers
 // env teardown.
 func startIsolatedConditionsPlane() client.Client {
-	env := &envtest.Environment{
-		CRDDirectoryPaths: []string{
-			filepath.Join("..", "..", "config", "crd", "bases"),
-			filepath.Join(gatewayAPIModuleDirectory(), "config", "crd", "standard"),
-		},
-		ErrorIfCRDPathMissing: true,
-	}
-	config, err := env.Start()
+	config, err := sharedNoMgrPool.config()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	gomega.Expect(config).NotTo(gomega.BeNil())
-	ginkgo.DeferCleanup(func() { gomega.Expect(env.Stop()).To(gomega.Succeed()) })
 
 	scheme := runtime.NewScheme()
 	gomega.Expect(clientgoscheme.AddToScheme(scheme)).To(gomega.Succeed())
@@ -972,10 +962,12 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 
 		// G4: a Gateway referencing this Direct tunnel is rejected and performs
 		// zero tunnel status writes.
-		gomega.Expect(direct.Create(testContext, &gatewayv1.GatewayClass{
+		gwClass := &gatewayv1.GatewayClass{
 			ObjectMeta: metav1.ObjectMeta{Name: "flareway"},
 			Spec:       gatewayv1.GatewayClassSpec{ControllerName: gatewayapi.ControllerName},
-		})).To(gomega.Succeed())
+		}
+		gomega.Expect(direct.Create(testContext, gwClass)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() { _ = direct.Delete(context.Background(), gwClass) })
 		hostname := gatewayv1.Hostname("edge.example.com")
 		gateway := &gatewayv1.Gateway{
 			ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: fixture.namespace},

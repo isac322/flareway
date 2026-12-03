@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"testing"
 	"math/big"
-	"path/filepath"
 	"sync"
 	"time"
 
@@ -46,7 +45,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -928,20 +926,9 @@ func newQA92Fixture(t ginkgo.GinkgoTInterface, opts qa92FixtureOptions) *qa92Fix
 		dnsMode = v1alpha1.DNSModeExternal
 	}
 
-	// Each fixture owns its control plane end to end: no suite manager,
-	// informer cache, or shared fake can interleave writes with a fault
-	// scenario or overwrite a staged condition observation.
-	env := &envtest.Environment{
-		CRDDirectoryPaths: []string{
-			filepath.Join("..", "..", "config", "crd", "bases"),
-			filepath.Join(gatewayAPIModuleDirectory(), "config", "crd", "standard"),
-		},
-		ErrorIfCRDPathMissing: true,
-	}
-	restConfig, err := env.Start()
+	restConfig, err := sharedNoMgrPool.config()
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	gomega.Expect(restConfig).NotTo(gomega.BeNil())
-	ginkgo.DeferCleanup(func() { gomega.Expect(env.Stop()).To(gomega.Succeed()) })
 
 	scheme := runtime.NewScheme()
 	gomega.Expect(clientgoscheme.AddToScheme(scheme)).To(gomega.Succeed())

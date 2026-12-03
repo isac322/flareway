@@ -189,7 +189,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			}
 			current.Status.ConfigVersion = v1alpha1.CloudflareTunnelConfigVersion{Applied: 4}
 			return directClient.Status().Update(testContext, &current)
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(directClient.Get(testContext, key, &observed)).To(gomega.Succeed())
 		compiled := &ir.Gateway{
 			Key:        types.NamespacedName{Namespace: namespaceName, Name: gatewayName},
@@ -226,7 +226,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			}
 			current.Status.ConfigVersion = v1alpha1.CloudflareTunnelConfigVersion{Desired: 6, DesiredHash: result.hash, Applied: 6}
 			return directClient.Status().Update(testContext, &current)
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(directClient.Get(testContext, key, &observed)).To(gomega.Succeed())
 		remote.remoteVersion = 7
 		result, err = statusWriter.reconcileCloudflaredConfiguration(testContext, compiled, &observed, account)
@@ -704,7 +704,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 				Hostname: "first.example.com", ProtectionDomain: "http", Guard: v1alpha1.HostnameGuardUnprotected,
 			}}
 			g.Expect(testClient.Status().Update(testContext, &current)).To(gomega.Succeed())
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		config := &v1alpha1.GatewayClassConfig{
 			ObjectMeta: metav1.ObjectMeta{Name: configName},
@@ -781,7 +781,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			current.Status.OwnershipVerified = true
 			current.Status.ConnectorTokenSecretRef = &corev1.LocalObjectReference{Name: "first-owner-token"}
 			g.Expect(testClient.Status().Update(testContext, &current)).To(gomega.Succeed())
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		staleFirst := first.DeepCopy()
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current v1alpha1.CloudflareTunnel
@@ -789,7 +789,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			selected, _, _, err := selectLiveTunnelGateway(testContext, testClient, &current)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			g.Expect(sameGatewayIdentity(first, selected)).To(gomega.BeTrue())
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		factoryCalls := 0
 		remote := &recordingGatewayCloudflareAPI{
@@ -837,13 +837,13 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(programmed.Reason).To(gomega.Equal(string(gatewayv1.GatewayReasonPending)))
 			g.Expect(programmed.Message).To(gomega.ContainSubstring(first.Name))
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, first)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			var current gatewayv1.Gateway
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(first), &current))
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current v1alpha1.CloudflareTunnel
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(tunnel), &current)).To(gomega.Succeed())
@@ -851,12 +851,12 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			g.Expect(waitingForDrain).To(gomega.BeFalse())
 			g.Expect(sameGatewayIdentity(second, selected)).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testClient.Delete(testContext, second)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			var current gatewayv1.Gateway
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(second), &current))
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		replacement := first.DeepCopy()
 		replacement.ResourceVersion = ""
 		replacement.UID = ""
@@ -875,7 +875,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			selected, _, _, err := selectLiveTunnelGateway(testContext, testClient, &current)
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			g.Expect(sameGatewayIdentity(replacement, selected)).To(gomega.BeTrue())
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(replacement.UID).NotTo(gomega.Equal(staleFirst.UID))
 
 	})

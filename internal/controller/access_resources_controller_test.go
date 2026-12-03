@@ -81,7 +81,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: accountName}, &current)).To(gomega.Succeed())
 			g.Expect(statusutil.ConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)).To(gomega.BeTrue())
 			g.Expect(statusutil.ConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var readyAccount v1alpha1.CloudflareAccount
 		gomega.Expect(testClient.Get(testContext, types.NamespacedName{Name: accountName}, &readyAccount)).To(gomega.Succeed())
@@ -140,7 +140,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(accepted.Reason).To(gomega.Equal("Conflict"))
 			g.Expect(accepted.Message).To(gomega.ContainSubstring("not controlled by this ServiceToken"))
 			g.Expect(current.Status.TokenID).To(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Consistently(func() int {
 			testResourceAccessCloudflare.mu.Lock()
 			defer testResourceAccessCloudflare.mu.Unlock()
@@ -225,7 +225,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(statusutil.ConditionTrue(token.Status.Conditions, "Accepted")).To(gomega.BeTrue())
 			g.Expect(statusutil.ConditionTrue(token.Status.Conditions, "Ready")).To(gomega.BeTrue())
 			g.Expect(token.Status.ObservedEnabled).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		policy := &v1alpha1.AccessPolicy{ObjectMeta: metav1.ObjectMeta{Name: "allow", Namespace: namespace}, Spec: v1alpha1.AccessPolicySpec{AccountRef: accountRef, Name: "allow", Decision: v1alpha1.AccessPolicyDecisionAllow, Include: []v1alpha1.AccessRule{{Group: &v1alpha1.AccessGroupRule{GroupRef: v1alpha1.AccessObjectReference{Name: group.Name}}}}, Require: []v1alpha1.AccessRule{{DevicePosture: &v1alpha1.AccessDevicePostureRuleReference{RuleRef: v1alpha1.AccessObjectReference{Name: posture.Name}}}}, ManagementPolicy: v1alpha1.ManagementPolicyManaged, DeletionPolicy: v1alpha1.DeletionPolicyDelete}}
 		gomega.Expect(testClient.Create(testContext, policy)).To(gomega.Succeed())
@@ -234,7 +234,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(policy.Status.PolicyID).NotTo(gomega.BeEmpty())
 			g.Expect(statusutil.ConditionTrue(policy.Status.Conditions, "Accepted")).To(gomega.BeTrue())
 			g.Expect(statusutil.ConditionTrue(policy.Status.Conditions, "Ready")).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		observedRemote, err := testResourceAccessCloudflare.CreateAccessGroup(testContext, flarecloudflare.AccessScope{}, flarecloudflare.AccessGroupInput{Name: "terraform/developers", Include: []flarecloudflare.ResolvedAccessRule{{Kind: "everyone"}}})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -265,12 +265,12 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			condition := statusutil.FindCondition(failedAdoption.Status.Conditions, "Accepted")
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Reason).To(gomega.Equal("Conflict"))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testClient.Create(testContext, observed)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(observed), observed)).To(gomega.Succeed())
 			g.Expect(observed.Status.GroupID).To(gomega.Equal(observedRemote.ID))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		bypass := &v1alpha1.AccessPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "user-bypass", Namespace: namespace},
@@ -288,14 +288,14 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(bypass.Status.Observed).NotTo(gomega.BeNil())
 			g.Expect(bypass.Status.Observed.Decision).To(gomega.Equal(v1alpha1.AccessPolicyDecisionBypass))
 			g.Expect(statusutil.ConditionTrue(bypass.Status.Conditions, "Ready")).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		secretKey := types.NamespacedName{Namespace: namespace, Name: token.Spec.SecretRef.Name}
 		gomega.Eventually(func(g gomega.Gomega) {
 			var secret corev1.Secret
 			g.Expect(testClient.Get(testContext, secretKey, &secret)).To(gomega.Succeed())
 			g.Expect(secret.Data[v1alpha1.ServiceTokenClientSecretKey]).NotTo(gomega.BeEmpty())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		var secret corev1.Secret
 		gomega.Expect(testClient.Get(testContext, secretKey, &secret)).To(gomega.Succeed())
 		serializedStatus, err := json.Marshal(token.Status)
@@ -312,7 +312,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			condition := statusutil.FindCondition(token.Status.Conditions, "Ready")
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Reason).To(gomega.Equal("SecretMissing"))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		base := client.MergeFrom(token.DeepCopy())
 		requested := metav1.NewTime(time.Now().UTC())
@@ -322,12 +322,12 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			var recreated corev1.Secret
 			g.Expect(testClient.Get(testContext, secretKey, &recreated)).To(gomega.Succeed())
 			g.Expect(string(recreated.Data[v1alpha1.ServiceTokenClientSecretKey])).To(gomega.HavePrefix("rotated-"))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(token), token)).To(gomega.Succeed())
 			g.Expect(token.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		tokenID, clientID := token.Status.TokenID, token.Status.ClientID
 		testResourceAccessCloudflare.mu.Lock()
 		tokenCount := len(testResourceAccessCloudflare.tokens)
@@ -344,7 +344,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			condition := statusutil.FindCondition(token.Status.Conditions, "Ready")
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Reason).To(gomega.Equal("Pending"))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		testResourceAccessCloudflare.mu.Lock()
 		gomega.Expect(testResourceAccessCloudflare.tokens).To(gomega.HaveLen(tokenCount))
 		gomega.Expect(testResourceAccessCloudflare.clientCalls).To(gomega.BeNumerically(">", clientCallsBeforeFailure))
@@ -363,7 +363,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 		} {
 			gomega.Eventually(func() bool {
 				return apierrors.IsNotFound(testAPIReader.Get(testContext, client.ObjectKeyFromObject(object), object))
-			}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+			}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		}
 		testResourceAccessCloudflare.mu.Lock()
 		policyCount := len(testResourceAccessCloudflare.policies)
@@ -407,7 +407,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: accountName}, &current)).To(gomega.Succeed())
 			g.Expect(statusutil.ConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)).To(gomega.BeTrue())
 			g.Expect(statusutil.ConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		accountRef := corev1.LocalObjectReference{Name: accountName}
 		group := &v1alpha1.AccessGroup{
@@ -439,7 +439,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(policy.Status.PolicyID).NotTo(gomega.BeEmpty())
 			g.Expect(statusutil.ConditionTrue(policy.Status.Conditions, "Accepted")).To(gomega.BeTrue())
 			g.Expect(statusutil.ConditionTrue(policy.Status.Conditions, "Ready")).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		groupID, policyID = group.Status.GroupID, policy.Status.PolicyID
 
 		gomega.Expect(testClient.Delete(testContext, group)).To(gomega.Succeed())
@@ -458,12 +458,12 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			testResourceAccessCloudflare.mu.Unlock()
 			g.Expect(retained).To(gomega.BeTrue())
 			g.Expect(groupRetained).To(gomega.BeFalse())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, policy)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testAPIReader.Get(testContext, client.ObjectKeyFromObject(policy), &v1alpha1.AccessPolicy{}))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		testResourceAccessCloudflare.mu.Lock()
 		_, retained := testResourceAccessCloudflare.policies[policyID]
 		testResourceAccessCloudflare.mu.Unlock()
@@ -500,7 +500,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: accountName}, &current)).To(gomega.Succeed())
 			g.Expect(statusutil.ConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)).To(gomega.BeTrue())
 			g.Expect(statusutil.ConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		token := &v1alpha1.ServiceToken{
 			ObjectMeta: metav1.ObjectMeta{Name: "watched", Namespace: namespace},
@@ -519,7 +519,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(token.Status.TokenID).NotTo(gomega.BeEmpty())
 			g.Expect(statusutil.ConditionTrue(token.Status.Conditions, "Accepted")).To(gomega.BeTrue())
 			g.Expect(statusutil.ConditionTrue(token.Status.Conditions, "Ready")).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var clientCallsBeforeRevoke int
 		gomega.Eventually(func() bool {
@@ -551,7 +551,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(ready).NotTo(gomega.BeNil())
 			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(ready.Reason).To(gomega.Equal(authz.ReasonRefNotPermitted))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Consistently(func() int {
 			testResourceAccessCloudflare.mu.Lock()
 			defer testResourceAccessCloudflare.mu.Unlock()
@@ -567,7 +567,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(token), token)).To(gomega.Succeed())
 			g.Expect(statusutil.ConditionTrue(token.Status.Conditions, "Accepted")).To(gomega.BeTrue())
 			g.Expect(statusutil.ConditionTrue(token.Status.Conditions, "Ready")).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 })
 

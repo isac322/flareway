@@ -100,25 +100,28 @@ func (c *stepClock) advance(d time.Duration) {
 
 func newXDSEnvHarness(t *testing.T) *xdsEnvHarness {
 	t.Helper()
+	useExisting := false
 	env := &envtest.Environment{
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "config", "crd", "bases"),
 			filepath.Join(managerGatewayAPIDir(), "config", "crd", "standard"),
 		},
 		ErrorIfCRDPathMissing: true,
+		UseExistingCluster:    &useExisting,
 	}
 	if dir := managerEnvtestAssets(); dir != "" {
 		env.BinaryAssetsDirectory = dir
 	}
-	cfg, err := env.Start()
+	cfg, err := startManagedEnv(env)
 	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
+		if err := stopManagedEnv(env); err != nil {
 			t.Logf("stop envtest: %v", err)
 		}
 	})
 	if err != nil {
 		t.Fatalf("start envtest: %v", err)
 	}
+	cfg.QPS = -1
 
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {

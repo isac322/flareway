@@ -743,7 +743,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(current.Status.WouldApply).NotTo(gomega.BeNil())
 			g.Expect(current.Status.WouldApply.GatewayProxyEnabled).NotTo(gomega.BeNil())
 			g.Expect(*current.Status.WouldApply.GatewayProxyEnabled).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testGlobalDeviceCloudflare.count("UpdateDeviceSettings")).To(gomega.BeZero())
 
 		session, warp := "24h", "720h"
@@ -763,7 +763,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(current.Status.AuthDomain).To(gomega.Equal("team.cloudflareaccess.com"))
 			g.Expect(current.Status.WouldApply).NotTo(gomega.BeNil())
 			g.Expect(current.Status.WouldApply.WARPAuthSessionDuration).NotTo(gomega.BeNil())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testGlobalOrganizationCloudflare.count("UpdateAccessOrganization")).To(gomega.BeZero())
 	})
 
@@ -790,7 +790,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(current.Status.Observed.DisableForTime).NotTo(gomega.BeNil())
 			g.Expect(*current.Status.Observed.DisableForTime).To(gomega.Equal(disableFor))
 			g.Expect(current.Status.WouldApply).To(gomega.BeNil())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testGlobalDeviceCloudflare.count("UpdateDeviceSettings")).To(gomega.BeNumerically(">=", 1))
 
 		session, warp := "36h", "720h"
@@ -812,7 +812,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(current.Status.Observed.SessionDuration).NotTo(gomega.BeNil())
 			g.Expect(*current.Status.Observed.SessionDuration).To(gomega.Equal(session))
 			g.Expect(current.Status.WouldApply).To(gomega.BeNil())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testGlobalOrganizationCloudflare.count("UpdateAccessOrganization")).To(gomega.BeNumerically(">=", 1))
 	})
 
@@ -839,7 +839,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(current.Status.AuthDomain).To(gomega.Equal(authDomain))
 			g.Expect(current.Status.Observed.Name).NotTo(gomega.BeNil())
 			g.Expect(*current.Status.Observed.Name).To(gomega.Equal(name))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testGlobalOrganizationCloudflare.count("CreateAccessOrganization")).To(gomega.Equal(1))
 	})
 
@@ -858,7 +858,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			before := account.DeepCopy()
 			account.Status.Verified.Zones = []v1alpha1.CloudflareVerifiedZone{{ID: "zone-example", Name: "example.test"}}
 			return testClient.Status().Patch(testContext, &account, client.MergeFrom(before))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		testGlobalOrganizationCloudflare.putZone("zone-example", flarecloudflare.Organization{AuthDomain: "zone-team.cloudflareaccess.com", Name: "zone-team", SessionDuration: "12h"})
 		session := "36h"
 		organization := &v1alpha1.ZeroTrustOrganization{
@@ -876,7 +876,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(current.Status.AuthDomain).To(gomega.Equal("zone-team.cloudflareaccess.com"))
 			g.Expect(current.Status.Observed.SessionDuration).NotTo(gomega.BeNil())
 			g.Expect(*current.Status.Observed.SessionDuration).To(gomega.Equal(session))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("applies account DoH and a user revocation once without exposing secrets", func() {
@@ -891,7 +891,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			}
 			account.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionAllowed
 			return testClient.Update(testContext, &account)
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		tokenNamespace := fixture.namespace + "-tokens"
 		gomega.Expect(testClient.Create(testContext, &corev1.Namespace{
@@ -933,7 +933,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(serviceToken), &current)).To(gomega.Succeed())
 			g.Expect(metaConditionTrue(current.Status.Conditions, "Accepted")).To(gomega.BeTrue())
 			g.Expect(current.Status.TokenID).To(gomega.Equal("doh-service-token"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		requestedAt := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 		jwtDuration := "12h"
@@ -964,7 +964,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(current.Status.Observed.DOH.JWTDuration).NotTo(gomega.BeNil())
 			g.Expect(*current.Status.Observed.DOH.JWTDuration).To(gomega.Equal(jwtDuration))
 			g.Expect(current.Status.WouldApply).To(gomega.BeNil())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		scope, revocation, exists := testGlobalOrganizationCloudflare.revocation()
 		gomega.Expect(exists).To(gomega.BeTrue())
@@ -983,7 +983,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(reconciled.Status.ObservedGeneration).To(gomega.Equal(reconciled.Generation))
 			g.Expect(reconciled.Status.ObservedUserRevocationRequest).NotTo(gomega.BeNil())
 			g.Expect(reconciled.Status.ObservedUserRevocationRequest.Equal(&requestedAt)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Consistently(func() []int {
 			return []int{
@@ -1016,7 +1016,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			var current v1alpha1.DeviceSettings
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(unauthorized), &current)).To(gomega.Succeed())
 			g.Expect(globalConditionFalse(current.Status.Conditions, v1alpha1.DeviceSettingsConditionAccepted)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		contender := &v1alpha1.DeviceSettings{
 			ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: authorizedNamespace},
@@ -1027,7 +1027,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			var current v1alpha1.DeviceSettings
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(contender), &current)).To(gomega.Succeed())
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.DeviceSettingsConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		var contenderCurrent v1alpha1.DeviceSettings
 		gomega.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(contender), &contenderCurrent)).To(gomega.Succeed())
 		resolvedAccountID, eligible := globalContenderAccountID(testContext, testClient, contenderCurrent.Namespace, contenderCurrent.Spec.AccountRef.Name, contenderCurrent.Status.Conditions, false)
@@ -1042,7 +1042,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 		var createdCurrent v1alpha1.DeviceSettings
 		gomega.Eventually(func() error {
 			return testClient.Get(testContext, client.ObjectKeyFromObject(currentWriter), &createdCurrent)
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(globalObjectPrecedes(contenderCurrent.CreationTimestamp, client.ObjectKeyFromObject(&contenderCurrent), createdCurrent.CreationTimestamp, client.ObjectKeyFromObject(&createdCurrent))).To(gomega.BeTrue(),
 			"contender=%s/%s at %s current=%s/%s at %s", contenderCurrent.Namespace, contenderCurrent.Name, contenderCurrent.CreationTimestamp, createdCurrent.Namespace, createdCurrent.Name, createdCurrent.CreationTimestamp)
 		gomega.Eventually(func() string {
@@ -1055,7 +1055,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 				return "none"
 			}
 			return privateErrorReason(err)
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Equal("Conflict"))
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Equal("Conflict"))
 		var observedContender v1alpha1.DeviceSettings
 		gomega.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(contender), &observedContender)).To(gomega.Succeed())
 		before := observedContender.DeepCopy()
@@ -1071,7 +1071,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 				return privateErrorReason(err)
 			}
 			return "none"
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Equal("none"))
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Equal("none"))
 	})
 
 	ginkgo.It("maps a Managed list reference to the remote list ID in a typed policy", func() {
@@ -1094,7 +1094,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
 			g.Expect(current.Status.Observed.Items).To(gomega.Equal([]string{"198.51.100.0/24", "203.0.113.0/24"}))
 			listID = current.Status.ListID
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		enabled := true
 		reason := "approved egress"
@@ -1115,7 +1115,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustGatewayPolicyConditionAccepted)).To(gomega.BeTrue())
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
 			ruleID = current.Status.RuleID
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		remote, found := testGlobalGatewayCloudflare.rule(ruleID)
 		gomega.Expect(found).To(gomega.BeTrue())
 		gomega.Expect(remote.Filters).To(gomega.Equal([]flarecloudflare.GatewayRuleFilter{flarecloudflare.GatewayRuleFilterL4}))
@@ -1148,7 +1148,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustListConditionAccepted)).To(gomega.BeTrue())
 			g.Expect(current.Status.ListID).To(gomega.Equal("adopt-list-id"))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(updateZeroTrustList(list, func(current *v1alpha1.ZeroTrustList) {
 			current.Spec.ManagementPolicy = v1alpha1.ManagementPolicyManaged
 		})).To(gomega.Succeed())
@@ -1157,7 +1157,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(list), &current)).To(gomega.Succeed())
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustListConditionReady)).To(gomega.BeTrue())
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(updateZeroTrustList(list, func(current *v1alpha1.ZeroTrustList) {
 			current.Spec.Name = "renamed-list"
 		})).To(gomega.Succeed())
@@ -1167,7 +1167,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustListConditionReady)).To(gomega.BeTrue())
 			g.Expect(current.Status.Observed).NotTo(gomega.BeNil())
 			g.Expect(current.Status.Observed.Name).To(gomega.Equal("renamed-list"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		renamedList, found := testGlobalGatewayCloudflare.list("adopt-list-id")
 		gomega.Expect(found).To(gomega.BeTrue())
 		gomega.Expect(renamedList.Name).To(gomega.Equal("renamed-list"))
@@ -1181,7 +1181,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(list), &current)).To(gomega.Succeed())
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
 			g.Expect(statusReason(current.Status.Conditions, v1alpha1.ZeroTrustListConditionReady)).To(gomega.Equal("Observed"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(updateZeroTrustList(list, func(current *v1alpha1.ZeroTrustList) {
 			current.Spec.ManagementPolicy = v1alpha1.ManagementPolicyManaged
 		})).To(gomega.Succeed())
@@ -1190,7 +1190,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(list), &current)).To(gomega.Succeed())
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustListConditionReady)).To(gomega.BeTrue())
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		adoptedList, found := testGlobalGatewayCloudflare.list("adopt-list-id")
 		gomega.Expect(found).To(gomega.BeTrue())
 		gomega.Expect(adoptedList.Items).To(gomega.Equal([]flarecloudflare.GatewayListItem{{Value: "198.51.100.0/24"}}))
@@ -1218,7 +1218,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustGatewayPolicyConditionAccepted)).To(gomega.BeTrue())
 			g.Expect(current.Status.RuleID).To(gomega.Equal("adopt-rule-id"))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(updateZeroTrustGatewayPolicy(policy, func(current *v1alpha1.ZeroTrustGatewayPolicy) {
 			current.Spec.ManagementPolicy = v1alpha1.ManagementPolicyManaged
 		})).To(gomega.Succeed())
@@ -1227,7 +1227,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(policy), &current)).To(gomega.Succeed())
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustGatewayPolicyConditionReady)).To(gomega.BeTrue())
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(updateZeroTrustGatewayPolicy(policy, func(current *v1alpha1.ZeroTrustGatewayPolicy) {
 			current.Spec.Name = "renamed-rule"
 		})).To(gomega.Succeed())
@@ -1237,7 +1237,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustGatewayPolicyConditionReady)).To(gomega.BeTrue())
 			g.Expect(current.Status.Observed).NotTo(gomega.BeNil())
 			g.Expect(current.Status.Observed.Name).To(gomega.Equal("renamed-rule"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		renamedRule, found := testGlobalGatewayCloudflare.rule("adopt-rule-id")
 		gomega.Expect(found).To(gomega.BeTrue())
 		gomega.Expect(renamedRule.Name).To(gomega.Equal("renamed-rule"))
@@ -1251,7 +1251,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(policy), &current)).To(gomega.Succeed())
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
 			g.Expect(statusReason(current.Status.Conditions, v1alpha1.ZeroTrustGatewayPolicyConditionReady)).To(gomega.Equal("Observed"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(updateZeroTrustGatewayPolicy(policy, func(current *v1alpha1.ZeroTrustGatewayPolicy) {
 			current.Spec.ManagementPolicy = v1alpha1.ManagementPolicyManaged
 		})).To(gomega.Succeed())
@@ -1260,7 +1260,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(policy), &current)).To(gomega.Succeed())
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustGatewayPolicyConditionReady)).To(gomega.BeTrue())
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		adoptedRule, found := testGlobalGatewayCloudflare.rule("adopt-rule-id")
 		gomega.Expect(found).To(gomega.BeTrue())
 		gomega.Expect(adoptedRule.Traffic).To(gomega.Equal("dns.fqdn == \"new.example\""))
@@ -1295,7 +1295,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustGatewayPolicyConditionReady)).To(gomega.BeTrue())
 			ruleID = current.Status.RuleID
 			g.Expect(ruleID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		remote, found := testGlobalGatewayCloudflare.rule(ruleID)
 		gomega.Expect(found).To(gomega.BeTrue())
 		remote.Description = "foreign owner"
@@ -1308,7 +1308,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(current.Finalizers).To(gomega.ContainElement(v1alpha1.ZeroTrustGatewayPolicyFinalizer))
 			g.Expect(metaConditionTrue(current.Status.Conditions, "CleanupBlocked")).To(gomega.BeTrue())
 			g.Expect(statusReason(current.Status.Conditions, "CleanupBlocked")).To(gomega.Equal("OwnershipLost"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testGlobalGatewayCloudflare.count("DeleteGatewayRule")).To(gomega.BeZero())
 	})
 
@@ -1326,7 +1326,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(current.Status.ListID).To(gomega.Equal("external-list"))
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeFalse())
 			g.Expect(current.Status.WouldApply).NotTo(gomega.BeNil())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testGlobalGatewayCloudflare.count("CreateGatewayList")).To(gomega.BeZero())
 		gomega.Expect(testGlobalGatewayCloudflare.count("ReplaceGatewayListItems")).To(gomega.BeZero())
 	})
@@ -1384,7 +1384,7 @@ func createGlobalAliasAccount(namespace, accountName string, namespaceLabels, al
 		g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(account), &current)).To(gomega.Succeed())
 		g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)).To(gomega.BeTrue())
 		g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)).To(gomega.BeTrue())
-	}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	return accountName
 }
 

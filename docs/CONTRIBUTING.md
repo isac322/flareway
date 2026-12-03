@@ -45,12 +45,14 @@ The script creates or reuses the `flareway-conf` kind cluster, installs
 Gateway API v1.7.0 and Flareway, builds the controller image, and applies
 the conformance `GatewayClass`.
 
-On Linux, it starts cloud-provider-kind and verifies that it can assign a
-LoadBalancer address before running the suite from the host. On macOS, or
-when the provider probe fails, it switches the conformance Service to
-`ClusterIP` and runs the compiled test binary in a Kubernetes Job. The Job
-writes the report to a shared volume, and the script copies it to
-`docs/conformance/v1.7.0/flareway/`.
+On Linux, `CONFORMANCE_RUN_MODE=auto` (the default for local runs) starts
+cloud-provider-kind and verifies that it can assign a LoadBalancer address
+before running the suite from the host. On macOS, when `CONFORMANCE_RUN_MODE=in-cluster`
+(used in CI), or when the provider probe fails, it switches the conformance
+Service to `ClusterIP` and runs the compiled test binary in a Kubernetes Job.
+The Job writes the report to a shared volume, and the script copies it to
+`docs/conformance/v1.7.0/flareway/`. Set `CONFORMANCE_CLEANUP_BASE_RESOURCES=false`
+on ephemeral clusters (as CI does) to skip post-run base resource teardown.
 
 The runner disables test parallelism because Flareway deliberately uses one
 controller replica and one Gateway reconciliation worker. This serializes
@@ -65,9 +67,10 @@ REPORT_OUTPUT="$PWD/docs/conformance/v1.7.0/flareway/standard-dev-default-report
 make conformance
 ```
 
-The workflow does not invoke `sudo`. It pins kind, cloud-provider-kind, ko,
+The workflow does not invoke `sudo`. It pins kind, cloud-provider-kind,
 kustomize, the kind node image, and Gateway API to the versions declared in
-the repository.
+the repository, and compiles static Go controller and runner binaries directly
+with `go build` / `go test -c`.
 
 ## End-to-end test prerequisites
 
@@ -97,21 +100,30 @@ silently skipped.
 
 ## CI caches
 
-Every workflow job that runs Go restores one shared Go build cache entry
-through the local `./.github/actions/go-cache` action, which also installs
-the toolchain pinned by `go.mod`. Do not use `actions/setup-go` directly:
-its built-in cache mixes the module cache into a single `go.sum`-keyed
-entry that is written only on a miss, so every job races for one write and
-the build cache then stays frozen until `go.sum` changes.
+Every workflow job that runs Go restores the split caches through the local
+`./.github/actions/go-cache` action, which also installs the toolchain pinned
+by `go.mod`. Do not use `actions/setup-go`'s built-in cache directly: it mixes
+`GOMODCACHE` and `GOCACHE` into a single `go.sum`-keyed entry written only on a
+miss, so concurrent jobs race for one write and leave the build cache frozen
+until `go.sum` changes.
 
-Only the `Go build cache` workflow writes the shared entry, and only on
-`main`. GitHub scopes a cache to the branch that wrote it, so a pull
-request can read `main`'s entry but never another pull request's. That job
-runs `make warm-build-cache`, which compiles everything CI builds — every
-package, the race and tagged test binaries, the conformance and end-to-end
-binaries, and the `go install` tools — so the single entry covers every
-consumer. When you add a job that runs Go, use the composite action, and
-add whatever it compiles to `make warm-build-cache`.
+`./.github/actions/go-cache` restores three independent entries:
+
+1. **`GOMODCACHE`** (`gomod-v1-...`), keyed by `go.sum`.
+2. **Pinned tools and envtest assets** (`bin/`, `tools-v1-...`), keyed by
+   `Makefile`, `.custom-gcl.yml`, and the `controller-runtime` version.
+3. **Clean-slate `GOCACHE`** (`go-build-v2-...`), holding compiled core packages
+   and test binaries without `bin/` tool builds.
+
+Only the `Go build cache` workflow writes those shared entries (and
+`GOLANGCI_LINT_CACHE` for the lint job), and only on `main`. GitHub scopes a
+cache to the branch that wrote it, so a pull request can read `main`'s entry
+but never another pull request's. That workflow installs pinned tools into `bin/`
+with an isolated temporary `GOCACHE` (`make warm-tools`), then populates a
+clean-slate `GOCACHE` (`restore-gocache: "false"`) via `make warm-build-cache`.
+When you add a job that runs Go, use the composite action, and add whatever it
+compiles to `make warm-build-cache` (or `make warm-tools` if it installs a
+binary under `bin/`).
 
 ## Commit style
 

@@ -239,7 +239,8 @@ jobs:
         uses: ./.github/actions/go-cache
       - name: Run Gateway API conformance
         env:
-          LOCALBIN: ${{ runner.temp }}/bin
+          CONFORMANCE_RUN_MODE: in-cluster
+          CONFORMANCE_CLEANUP_BASE_RESOURCES: "false"
           REPORT_OUTPUT: ${{ github.workspace }}/docs/conformance/v1.7.0/flareway/standard-${{ needs.metadata.outputs.tag }}-default-report.yaml
           VERSION: ${{ needs.metadata.outputs.tag }}
         run: hack/run-conformance.sh

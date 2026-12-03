@@ -55,6 +55,7 @@ import (
 )
 
 func TestBootstrapRenderValidatesWithRealEnvoy(t *testing.T) {
+	t.Parallel()
 	requireDocker(t)
 
 	gwKey := types.NamespacedName{Namespace: "apps", Name: "edge"}
@@ -99,6 +100,7 @@ func TestBootstrapRenderValidatesWithRealEnvoy(t *testing.T) {
 }
 
 func TestEnvoyXDSKeepaliveIdleStabilityAndBlackholeReconnect(t *testing.T) {
+	t.Parallel()
 	requireDocker(t)
 
 	gwKey := types.NamespacedName{Namespace: "apps", Name: "edge"}
