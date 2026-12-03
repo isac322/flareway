@@ -120,17 +120,25 @@ Procedure:
 8. `AccessApplication` passes run on several workers, so creates race across
    applications. Every Access application or bypass child create first
    re-decides the hostname claim against a live (uncached) listing
-   (`createGuardedAccessClient`); a lost claim sends no create and takes the
-   live rejection through `reconcileInvalidation`. A Cloudflare 409 on a bypass
-   child create whose owner-tag recovery finds nothing of its own means another
-   writer holds the child's name while the parent's own remote application is
-   bound: `reportBypassCreateConflict` reports
-   `Programmed=False`/`RemoteConflict` and retries, keeping the remote binding,
-   AUD handoffs, ledger, and latch state. It never adopts across owner tags. A
-   409 on the application's own create (parent or ProxyEndpoint) fails closed
-   through `reconcileInvalidation`: a programmed application only creates after
-   its bound remote application vanished, possibly deleted to cut access. Update
-   conflicts and every other remote failure fail closed the same way.
+   (`createGuardedAccessClient.confirmCreate`). The check is bound to the
+   object the pass compiled: the listing must hold it with the same UID and
+   `metadata.generation`, not terminating, and the accepted live compilation
+   must carry the scope, destinations, and bypass carve-outs being written.
+   Otherwise the create is withheld and the pass requeues without a status
+   write. A lost claim sends no create and takes the live rejection through
+   `reconcileInvalidation`. A ProxyEndpoint decides before it persists its
+   create intent, so a withheld create leaves no intent that a later pass could
+   match against a peer's endpoint on the same domain. A claim change requeues
+   the applications sharing its Gateways (`mapApplicationToClaimPeers`). The
+   shared bypass policy ensure is serialized per account and name within the
+   process (`lockBypassPolicy`), because Cloudflare does not document policy
+   names as unique; its 409 adoption stays as defense. A 409 on any create
+   (parent, ProxyEndpoint, or bypass child) fails closed through
+   `reconcileInvalidation`: child names derive from the parent name, hostname,
+   and path, so distinct applications do not collide, and a programmed
+   application only creates after its bound remote application vanished,
+   possibly deleted to cut access. Update conflicts and every other remote
+   failure fail closed the same way.
 
 Verification:
 

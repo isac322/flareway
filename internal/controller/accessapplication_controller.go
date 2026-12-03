@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -79,23 +80,19 @@ const (
 	accessApplicationPrivateTunnelsLabel     = "flareway.bhyoo.com/private-tunnels-for"
 	accessApplicationPrivateTunnelsKey       = "tunnels"
 	accessApplicationAUDReadyKey             = "ready"
-	// accessApplicationRemoteConflict reports a Cloudflare 409 on a bypass
-	// child create: another writer holds the child's name, and the pass
-	// retries. A conflict on the application's own create fails closed.
-	accessApplicationRemoteConflict = "RemoteConflict"
 
 	// accessApplicationMaxConcurrentReconciles lets bulk recovery after a
 	// CloudflareAccount outage reconcile applications in parallel instead of
 	// queueing every Cloudflare round trip behind one worker. The workqueue
 	// still serializes each application. Cross-application writes are guarded
 	// where they happen: a create re-decides its hostname claim against a live
-	// listing (createGuardedAccessClient), a bypass child create conflict
-	// retries without revoking (reportBypassCreateConflict) while a conflict on
-	// the application's own create still fails closed, the shared bypass policy
-	// create accepts a concurrent winner (EnsureBypassPolicy), the
-	// ownership-key repair re-reads on conflict
-	// (SecretKeyProvider.GetOrCreateKey), and a claim change requeues the
-	// applications sharing its Gateways (mapApplicationToClaimPeers).
+	// listing (createGuardedAccessClient), the shared bypass policy ensure is
+	// serialized per account and still accepts a concurrent winner
+	// (lockBypassPolicy, EnsureBypassPolicy), the ownership-key repair
+	// re-reads on conflict (SecretKeyProvider.GetOrCreateKey), and a claim
+	// change requeues the applications sharing its Gateways
+	// (mapApplicationToClaimPeers). Every remote create failure, a 409
+	// included, still fails closed.
 	accessApplicationMaxConcurrentReconciles = 4
 
 	accessApplicationConditionAccepted       = "Accepted"
@@ -132,6 +129,11 @@ type AccessApplicationReconciler struct {
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
+
+	// bypassPolicyLocks serializes EnsureBypassPolicy per account and policy
+	// name across workers; see lockBypassPolicy.
+	bypassPolicyLocksMu sync.Mutex
+	bypassPolicyLocks   map[bypassPolicyLockKey]*sync.Mutex
 }
 
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=accessapplications,verbs=get;list;watch;create;update;patch;delete
@@ -184,6 +186,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// This pass's patches refresh application in place from the API server,
+	// so its Generation can move past the spec compiled here.
+	compiledGeneration := application.Generation
 	if !resolved.compilation.Accepted {
 		return r.reconcileInvalidation(ctx, application, resolved.compilation)
 	}
@@ -361,13 +366,16 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 	// Every remote create in this pass first re-decides the hostname claim
 	// against a live listing; see createGuardedAccessClient.
-	writer := createGuardedAccessClient{AccessApplicationCloudflareClient: remote, reconciler: r, application: application}
+	writer := createGuardedAccessClient{
+		AccessApplicationCloudflareClient: remote, reconciler: r, accountID: resolved.account.Spec.AccountID,
+		application: application, generation: compiledGeneration, compilation: resolved.compilation,
+	}
 	observed, err := r.reconcileRemoteApplication(ctx, writer, resolved.scope, application, input, ownerTag)
 	if err != nil {
-		// A conflict on the application's own create fails closed like any
-		// other failure here: a programmed application creates only after its
-		// bound remote application vanished, perhaps deleted to cut access, so
-		// tokens issued for it must stop passing.
+		// A create conflict fails closed like any other failure here: a
+		// programmed application creates only after its bound remote
+		// application vanished, perhaps deleted to cut access, so tokens
+		// issued for it must stop passing.
 		return r.reconcileRemoteFailure(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote Access application reconciliation failed: "+err.Error()), err)
 	}
 	if application.Status.ApplicationID != observed.ID {
@@ -379,12 +387,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 	children, bypassState, err := r.reconcileBypassApplications(ctx, writer, resolved.scope, application, resolved.compilation.Bypass, ownerTag, clusterID)
 	if err != nil {
-		message := "Remote bypass application reconciliation failed: " + err.Error()
-		var conflict *accessCreateConflictError
-		if errors.As(err, &conflict) {
-			return r.reportBypassCreateConflict(ctx, application, resolved.compilation, message)
-		}
-		return r.reconcileRemoteFailure(ctx, application, rejectedFrom(resolved.compilation, "Pending", message), err)
+		return r.reconcileRemoteFailure(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote bypass application reconciliation failed: "+err.Error()), err)
 	}
 	if err := r.commitPrivateTunnelLedger(ctx, application, desiredPrivateTunnels); err != nil {
 		return ctrl.Result{}, err
@@ -449,30 +452,19 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 // reconcileRemoteFailure fails a remote Access write closed through
 // reconcileInvalidation with failed. A create the live claim check withheld
 // takes the rejection that listing produced instead, the same outcome the
-// next cached pass reaches.
+// next cached pass reaches. A create withheld because this pass's object or
+// compilation was superseded sent nothing and decides nothing: the pass that
+// compiles the current object does.
 func (r *AccessApplicationReconciler) reconcileRemoteFailure(ctx context.Context, application *v1alpha1.AccessApplication, failed gatewayapi.AccessApplicationCompilation, err error) (ctrl.Result, error) {
 	var withheld *accessCreateWithheldError
 	if errors.As(err, &withheld) {
-		return r.reconcileInvalidation(ctx, application, withheld.compilation)
+		if withheld.rejection == nil {
+			forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+		}
+		return r.reconcileInvalidation(ctx, application, *withheld.rejection)
 	}
 	return r.reconcileInvalidation(ctx, application, failed)
-}
-
-// reportBypassCreateConflict records a Cloudflare 409 on a bypass child
-// create and retries. Another remote application holds the child's name, and
-// the owner-tag recovery after the create found none of this application's
-// own. The parent's own remote application is bound and was just reconciled,
-// and a missing child only keeps its path protected, so the current
-// protection stays exactly as enforced: the remote binding, AUD handoffs,
-// private-tunnel ledger, data-plane status, and revocation state are kept.
-// Revoking here would cut every token of a working application because a
-// concurrent writer won a child name.
-func (r *AccessApplicationReconciler) reportBypassCreateConflict(ctx context.Context, application *v1alpha1.AccessApplication, compilation gatewayapi.AccessApplicationCompilation, message string) (ctrl.Result, error) {
-	forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
-	status := r.desiredStatus(application, compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
-	preserveLatchedDataPlaneStatus(&status, application)
-	setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, accessApplicationRemoteConflict, message, r.now())
-	return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 }
 
 func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context, application *v1alpha1.AccessApplication, invalid gatewayapi.AccessApplicationCompilation) (ctrl.Result, error) {

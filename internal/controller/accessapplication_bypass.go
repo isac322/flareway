@@ -26,6 +26,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -40,6 +41,35 @@ import (
 	"github.com/isac322/flareway/internal/gatewayapi"
 	gatewaystatus "github.com/isac322/flareway/internal/gatewayapi/status"
 )
+
+// bypassPolicyLockKey names one shared bypass policy: its policy name within
+// one Cloudflare account.
+type bypassPolicyLockKey struct {
+	accountID string
+	name      string
+}
+
+// lockBypassPolicy serializes ensuring the shared bypass policy name in the
+// Cloudflare account accountID across this process's workers and returns the
+// unlock. Cloudflare does not document Access policy names as unique, so two
+// overlapping list-then-create ensures could each create the policy; the 409
+// adoption in EnsureBypassPolicy stays as defense. Locks are never dropped:
+// the policy name is fixed per cluster, so there is one per account.
+func (r *AccessApplicationReconciler) lockBypassPolicy(accountID, name string) func() {
+	key := bypassPolicyLockKey{accountID: accountID, name: name}
+	r.bypassPolicyLocksMu.Lock()
+	if r.bypassPolicyLocks == nil {
+		r.bypassPolicyLocks = make(map[bypassPolicyLockKey]*sync.Mutex)
+	}
+	lock, found := r.bypassPolicyLocks[key]
+	if !found {
+		lock = &sync.Mutex{}
+		r.bypassPolicyLocks[key] = lock
+	}
+	r.bypassPolicyLocksMu.Unlock()
+	lock.Lock()
+	return lock.Unlock
+}
 
 func (r *AccessApplicationReconciler) reconcileBypassApplications(
 	ctx context.Context,
@@ -104,6 +134,8 @@ func (r *AccessApplicationReconciler) reconcileBypassApplications(
 	}
 	var defaultPolicyID string
 	if needsDefaultPolicy {
+		// remote is the pass's guarded writer, which serializes this ensure
+		// per account and name across workers (lockBypassPolicy).
 		bypassPolicy, err := remote.EnsureBypassPolicy(ctx, "flareway/"+clusterID+"/bypass-everyone")
 		if err != nil {
 			return nil, nil, fmt.Errorf("ensure account bypass policy: %w", err)

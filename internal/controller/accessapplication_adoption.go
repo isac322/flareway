@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
@@ -159,68 +160,92 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 // which can lag behind an older application claiming the same hostname. One
 // worker would finish its create before that peer was reconciled; concurrent
 // workers create both. So every create first re-decides the claim against a
-// live listing and is withheld when the application no longer wins. A 409
-// comes back as an accessCreateConflictError, which a bypass child create
-// retries without revoking; the application's own create still fails closed.
+// live listing (confirmCreate) and is withheld when the application no longer
+// wins; a ProxyEndpoint decides before it persists its create intent (see
+// createCheckpointedProxyEndpoint). The shared bypass policy ensure is
+// serialized per account and name (lockBypassPolicy).
 type createGuardedAccessClient struct {
 	AccessApplicationCloudflareClient
-	reconciler  *AccessApplicationReconciler
+	reconciler *AccessApplicationReconciler
+	accountID  string
+	// application is the object this pass reconciles. Its patches refresh it
+	// in place, so generation and compilation record what the pass compiled
+	// and writes from.
 	application *v1alpha1.AccessApplication
+	generation  int64
+	compilation gatewayapi.AccessApplicationCompilation
 }
 
 func (c createGuardedAccessClient) CreateAccessApplication(ctx context.Context, scope flarecloudflare.AccessScope, input flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error) {
-	if err := c.reconciler.confirmCreateClaim(ctx, c.application); err != nil {
+	if err := c.confirmCreate(ctx, scope); err != nil {
 		return flarecloudflare.AccessApplicationCreateResult{}, err
 	}
-	created, err := c.AccessApplicationCloudflareClient.CreateAccessApplication(ctx, scope, input)
-	if flarecloudflare.IsConflict(err) {
-		return created, &accessCreateConflictError{name: input.Name, err: err}
-	}
-	return created, err
+	return c.AccessApplicationCloudflareClient.CreateAccessApplication(ctx, scope, input)
 }
 
-// confirmCreateClaim resolves application again against a live listing of
-// its namespace's AccessApplications and returns an accessCreateWithheldError
-// when it is no longer accepted, most often because an older peer claims the
-// same hostname.
-func (r *AccessApplicationReconciler) confirmCreateClaim(ctx context.Context, application *v1alpha1.AccessApplication) error {
+func (c createGuardedAccessClient) EnsureBypassPolicy(ctx context.Context, name string) (flarecloudflare.AccessPolicy, error) {
+	unlock := c.reconciler.lockBypassPolicy(c.accountID, name)
+	defer unlock()
+	return c.AccessApplicationCloudflareClient.EnsureBypassPolicy(ctx, name)
+}
+
+// confirmCreate re-decides the pass's hostname claim against a live listing
+// of the namespace's AccessApplications before a create in scope, and returns
+// an accessCreateWithheldError when the create must not be sent.
+//
+// The decision is bound to the object this pass compiled: the live listing
+// must still hold it under the same UID and metadata.generation, not
+// terminating, and that live object is what gets compiled. Otherwise the
+// payload belongs to a superseded object and waits for the pass that
+// compiles the current one. The API server increments metadata.generation on
+// every spec change, so the same UID and generation mean the same spec; the
+// live compilation then differs from the pass's only through what the cache
+// had not observed yet, chiefly peers claiming the same hostnames. An
+// accepted live compilation must still carry the scope, destinations, and
+// bypass carve-outs the pass is writing.
+func (c createGuardedAccessClient) confirmCreate(ctx context.Context, scope flarecloudflare.AccessScope) error {
 	var live v1alpha1.AccessApplicationList
-	if err := r.liveReader().List(ctx, &live, client.InNamespace(application.Namespace)); err != nil {
+	if err := c.reconciler.liveReader().List(ctx, &live, client.InNamespace(c.application.Namespace)); err != nil {
 		return fmt.Errorf("list AccessApplications before remote create: %w", err)
 	}
-	resolved, err := r.resolveApplicationAgainst(ctx, application, live.Items)
+	index := slices.IndexFunc(live.Items, func(candidate v1alpha1.AccessApplication) bool {
+		return candidate.Name == c.application.Name
+	})
+	if index < 0 {
+		return &accessCreateWithheldError{}
+	}
+	current := &live.Items[index]
+	if current.UID != c.application.UID || current.Generation != c.generation || !current.DeletionTimestamp.IsZero() {
+		return &accessCreateWithheldError{}
+	}
+	resolved, err := c.reconciler.resolveApplicationAgainst(ctx, current, live.Items)
 	if err != nil {
 		return err
 	}
 	if !resolved.compilation.Accepted {
-		return &accessCreateWithheldError{compilation: resolved.compilation}
+		return &accessCreateWithheldError{rejection: &resolved.compilation}
+	}
+	if resolved.scope != scope ||
+		!reflect.DeepEqual(resolved.compilation.Destinations, c.compilation.Destinations) ||
+		!reflect.DeepEqual(resolved.compilation.Bypass, c.compilation.Bypass) {
+		return &accessCreateWithheldError{}
 	}
 	return nil
 }
 
-// accessCreateWithheldError reports a remote create that was never sent
-// because the live claim check rejected the application. compilation is
-// that rejection.
+// accessCreateWithheldError reports a remote create that was never sent.
+// rejection is the live claim rejection. It is nil when the pass's object or
+// compilation was superseded; the next pass decides from the current one.
 type accessCreateWithheldError struct {
-	compilation gatewayapi.AccessApplicationCompilation
+	rejection *gatewayapi.AccessApplicationCompilation
 }
 
 func (e *accessCreateWithheldError) Error() string {
-	return fmt.Sprintf("remote create withheld: %s: %s", e.compilation.Reason, e.compilation.Message)
+	if e.rejection == nil {
+		return "remote create withheld: the AccessApplication or its hostname claims changed during this pass"
+	}
+	return fmt.Sprintf("remote create withheld: %s: %s", e.rejection.Reason, e.rejection.Message)
 }
-
-// accessCreateConflictError reports a Cloudflare 409 on a remote create:
-// another remote application already holds the name.
-type accessCreateConflictError struct {
-	name string
-	err  error
-}
-
-func (e *accessCreateConflictError) Error() string {
-	return fmt.Sprintf("create Access application %q conflicts with an existing remote application: %v", e.name, e.err)
-}
-
-func (e *accessCreateConflictError) Unwrap() error { return e.err }
 
 // writtenApplicationInput is the input reconcileRemoteApplication compares
 // and writes for a Managed application.
@@ -372,10 +397,10 @@ func (r *AccessApplicationReconciler) prepareProxyEndpointCreateIntent(
 	scope flarecloudflare.AccessScope,
 	application *v1alpha1.AccessApplication,
 	input flarecloudflare.AccessApplicationInput,
-) (accessApplicationProxyCheckpoint, error) {
+) error {
 	applications, err := remote.ListAccessApplications(ctx, scope)
 	if err != nil {
-		return accessApplicationProxyCheckpoint{}, fmt.Errorf("list Access applications before ProxyEndpoint create: %w", err)
+		return fmt.Errorf("list Access applications before ProxyEndpoint create: %w", err)
 	}
 	existingIDs := make([]string, 0, len(applications))
 	for _, existing := range applications {
@@ -387,10 +412,7 @@ func (r *AccessApplicationReconciler) prepareProxyEndpointCreateIntent(
 	existingIDs = slices.Compact(existingIDs)
 	intent := proxyEndpointCheckpointFromInput("", input)
 	intent.ExistingIDs = existingIDs
-	if err := r.persistProxyEndpointCheckpoint(ctx, application, intent); err != nil {
-		return accessApplicationProxyCheckpoint{}, err
-	}
-	return intent, nil
+	return r.persistProxyEndpointCheckpoint(ctx, application, intent)
 }
 
 func findProxyEndpointIntentCandidate(
@@ -432,7 +454,9 @@ func (r *AccessApplicationReconciler) recoverProxyEndpointCreateIntent(
 		return flarecloudflare.AccessApplication{}, err
 	}
 	if !found {
-		return r.createCheckpointedProxyEndpoint(ctx, remote, scope, application, input)
+		// The intent matched nothing but stays: its POST may have been
+		// dispatched. Only the new POST is decided again.
+		return r.createCheckpointedProxyEndpoint(ctx, remote, scope, application, input, false)
 	}
 	completed := proxyEndpointCheckpointFromInput(recovered.ID, input)
 	if err := r.persistProxyEndpointCheckpoint(ctx, application, completed); err != nil {
@@ -503,10 +527,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 			if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
 				return flarecloudflare.AccessApplication{}, err
 			}
-			if _, err := r.prepareProxyEndpointCreateIntent(ctx, remote, scope, application, input); err != nil {
-				return flarecloudflare.AccessApplication{}, err
-			}
-			return r.createCheckpointedProxyEndpoint(ctx, remote, scope, application, input)
+			return r.createCheckpointedProxyEndpoint(ctx, remote, scope, application, input, true)
 		}
 		if err != nil {
 			return flarecloudflare.AccessApplication{}, err
@@ -536,31 +557,41 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 	if application.Spec.ExternalRef != nil {
 		return flarecloudflare.AccessApplication{}, errors.New("managed AccessApplication externalRef requires adoption.mode AdoptById")
 	}
-	if _, err := r.prepareProxyEndpointCreateIntent(ctx, remote, scope, application, input); err != nil {
-		return flarecloudflare.AccessApplication{}, err
-	}
-	return r.createCheckpointedProxyEndpoint(ctx, remote, scope, application, input)
+	return r.createCheckpointedProxyEndpoint(ctx, remote, scope, application, input, true)
 }
 
+// createCheckpointedProxyEndpoint sends a ProxyEndpoint create and records the
+// created ID in the identity checkpoint. writeIntent persists a fresh create
+// intent before the POST; recovering an existing intent that matched nothing
+// passes false.
+//
+// A guarded pass decides its live hostname claim before the intent is
+// written and sends the POST that follows unguarded, so a withheld create
+// writes no intent and every persisted intent belongs to a dispatched POST.
+// Deciding after the intent could withhold the POST and leave an intent that
+// a later pass matches against a winning peer's endpoint on the same domain.
 func (r *AccessApplicationReconciler) createCheckpointedProxyEndpoint(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
 	scope flarecloudflare.AccessScope,
 	application *v1alpha1.AccessApplication,
 	input flarecloudflare.AccessApplicationInput,
+	writeIntent bool,
 ) (flarecloudflare.AccessApplication, error) {
-	created, err := remote.CreateAccessApplication(ctx, scope, input)
-	if err != nil {
-		var withheld *accessCreateWithheldError
-		if errors.As(err, &withheld) {
-			// No create was sent, and the caller has just listed no
-			// candidate for the pending intent. Dropping the intent keeps the
-			// winning peer's application, which shares this domain, from
-			// matching it on a later pass.
-			if deleteErr := r.deleteProxyEndpointCheckpoint(ctx, application); deleteErr != nil {
-				return flarecloudflare.AccessApplication{}, errors.Join(err, deleteErr)
-			}
+	sender := remote
+	if guarded, ok := remote.(createGuardedAccessClient); ok {
+		if err := guarded.confirmCreate(ctx, scope); err != nil {
+			return flarecloudflare.AccessApplication{}, err
 		}
+		sender = guarded.AccessApplicationCloudflareClient
+	}
+	if writeIntent {
+		if err := r.prepareProxyEndpointCreateIntent(ctx, remote, scope, application, input); err != nil {
+			return flarecloudflare.AccessApplication{}, err
+		}
+	}
+	created, err := sender.CreateAccessApplication(ctx, scope, input)
+	if err != nil {
 		return flarecloudflare.AccessApplication{}, err
 	}
 	if created.Application.ID == "" {

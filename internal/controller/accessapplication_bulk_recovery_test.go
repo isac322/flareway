@@ -59,6 +59,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
@@ -838,6 +839,9 @@ func TestAccessApplicationBulkRecoveryMeasurement(t *testing.T) {
 			filepath.Join(managerGatewayAPIDir(), "config", "crd", "standard"),
 		},
 		ErrorIfCRDPathMissing: true,
+		// Never inherit USE_EXISTING_CLUSTER=true: Start would install CRDs
+		// into the current kubeconfig's cluster before the fake reconcilers run.
+		UseExistingCluster: ptr.To(false),
 	}
 	if dir := managerEnvtestAssets(); dir != "" {
 		env.BinaryAssetsDirectory = dir

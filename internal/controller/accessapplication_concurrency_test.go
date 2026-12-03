@@ -18,8 +18,10 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -171,6 +173,7 @@ func TestAccessApplicationCreateWithheldWhenLiveListingShowsOlderClaim(t *testin
 				Build()
 			// The cache the pass starts from has not observed the older
 			// application yet.
+			checkpointWrites := 0
 			stale := interceptor.NewClient(live, interceptor.Funcs{
 				List: func(ctx context.Context, kube client.WithWatch, list client.ObjectList, options ...client.ListOption) error {
 					if err := kube.List(ctx, list, options...); err != nil {
@@ -182,6 +185,12 @@ func TestAccessApplicationCreateWithheldWhenLiveListingShowsOlderClaim(t *testin
 						})
 					}
 					return nil
+				},
+				Create: func(ctx context.Context, kube client.WithWatch, object client.Object, options ...client.CreateOption) error {
+					if _, ok := object.(*corev1.Secret); ok && object.GetName() == proxyEndpointCheckpointName(newer.UID) {
+						checkpointWrites++
+					}
+					return kube.Create(ctx, object, options...)
 				},
 			})
 			remote := newFakeAccessApplicationCloudflare()
@@ -214,15 +223,174 @@ func TestAccessApplicationCreateWithheldWhenLiveListingShowsOlderClaim(t *testin
 			if stored.Status.ApplicationID != "" {
 				t.Fatalf("status.applicationId = %q, want empty", stored.Status.ApplicationID)
 			}
-			if applicationType == v1alpha1.AccessApplicationTypeProxyEndpoint {
-				// A pending create intent would let a later pass adopt the
-				// winner's application on the same domain as its own.
-				err := live.Get(ctx, types.NamespacedName{Namespace: newer.Namespace, Name: proxyEndpointCheckpointName(newer.UID)}, &corev1.Secret{})
-				if !apierrors.IsNotFound(err) {
-					t.Fatalf("withheld ProxyEndpoint create left its create intent: err=%v", err)
-				}
+			if checkpointWrites != 0 {
+				// A create intent written for a POST that was never sent
+				// would let a later pass adopt the winner's application on
+				// the same domain as its own.
+				t.Fatalf("withheld create wrote a ProxyEndpoint create intent %d time(s)", checkpointWrites)
 			}
 		})
+	}
+}
+
+// The live claim check re-decides the object the pass compiled. When the
+// application changed while the pass ran, the payload the pass is about to
+// send belongs to a superseded generation, so the create waits for the pass
+// that compiles the new one instead of being accepted on the newer object's
+// claim.
+func TestAccessApplicationCreateWithheldWhenLiveObjectChanged(t *testing.T) {
+	for _, applicationType := range []v1alpha1.AccessApplicationType{
+		v1alpha1.AccessApplicationTypeSelfHosted,
+		v1alpha1.AccessApplicationTypeProxyEndpoint,
+	} {
+		t.Run(string(applicationType), func(t *testing.T) {
+			ctx := context.Background()
+			scheme := claimRaceScheme(t)
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			application := claimRaceApplication("app", "app-uid", start, applicationType)
+			application.Generation = 2
+			application.Finalizers = []string{v1alpha1.AccessApplicationFinalizer}
+			live := accessApplicationTestClientBuilder(scheme).
+				WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+				WithObjects(append(claimRaceObjects(), application)...).
+				Build()
+			// The cache the pass starts from still holds generation 1.
+			superseded := func(object runtime.Object) {
+				switch stored := object.(type) {
+				case *v1alpha1.AccessApplication:
+					stored.Generation = 1
+				case *v1alpha1.AccessApplicationList:
+					for index := range stored.Items {
+						stored.Items[index].Generation = 1
+					}
+				}
+			}
+			checkpointWrites := 0
+			stale := interceptor.NewClient(live, interceptor.Funcs{
+				Get: func(ctx context.Context, kube client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+					if err := kube.Get(ctx, key, object, options...); err != nil {
+						return err
+					}
+					superseded(object)
+					return nil
+				},
+				List: func(ctx context.Context, kube client.WithWatch, list client.ObjectList, options ...client.ListOption) error {
+					if err := kube.List(ctx, list, options...); err != nil {
+						return err
+					}
+					superseded(list)
+					return nil
+				},
+				Create: func(ctx context.Context, kube client.WithWatch, object client.Object, options ...client.CreateOption) error {
+					if _, ok := object.(*corev1.Secret); ok && object.GetName() == proxyEndpointCheckpointName(application.UID) {
+						checkpointWrites++
+					}
+					return kube.Create(ctx, object, options...)
+				},
+			})
+			remote := newFakeAccessApplicationCloudflare()
+			remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+			reconciler := &AccessApplicationReconciler{
+				Client: stale, APIReader: live, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+				Now:                 func() time.Time { return start },
+				Freshness:           freshness.DefaultPolicy(),
+				Invalidator:         freshness.NewLatch(),
+			}
+			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(application)}
+			for pass := range 3 {
+				result, err := reconciler.Reconcile(ctx, request)
+				if err != nil {
+					t.Fatalf("pass %d: %v", pass, err)
+				}
+				if result.RequeueAfter <= 0 {
+					t.Fatalf("pass %d: a withheld create does not retry: %+v", pass, result)
+				}
+			}
+
+			var stored v1alpha1.AccessApplication
+			if err := live.Get(ctx, request.NamespacedName, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored.Generation != 2 {
+				t.Fatalf("fixture lost its live generation: %d", stored.Generation)
+			}
+			if creates := accessCallsWithPrefix(remote.Calls(), "Create:"); len(creates) != 0 {
+				t.Fatalf("a pass compiled from generation 1 created %v while generation 2 is live", creates)
+			}
+			if checkpointWrites != 0 {
+				t.Fatalf("withheld create wrote a ProxyEndpoint create intent %d time(s)", checkpointWrites)
+			}
+			if stored.Status.ApplicationID != "" {
+				t.Fatalf("status.applicationId = %q, want empty", stored.Status.ApplicationID)
+			}
+		})
+	}
+}
+
+// racyBypassPolicyRemote serves EnsureBypassPolicy the way Cloudflare does:
+// a policy listing followed by a create, with no documented name uniqueness.
+// An ensure that finds nothing waits briefly for an overlapping ensure to
+// list as well, so two unserialized ensures both create.
+type racyBypassPolicyRemote struct {
+	*fakeAccessApplicationCloudflare
+	mu       sync.Mutex
+	policies map[string]flarecloudflare.AccessPolicy
+	listings int
+	creates  int
+}
+
+func (r *racyBypassPolicyRemote) EnsureBypassPolicy(_ context.Context, name string) (flarecloudflare.AccessPolicy, error) {
+	r.mu.Lock()
+	policy, found := r.policies[name]
+	r.listings++
+	r.mu.Unlock()
+	if found {
+		return policy, nil
+	}
+	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		r.mu.Lock()
+		listings := r.listings
+		r.mu.Unlock()
+		if listings > 1 {
+			break
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.creates++
+	policy = flarecloudflare.AccessPolicy{ID: fmt.Sprintf("bypass-%d", r.creates), Name: name, Decision: "Bypass"}
+	r.policies[name] = policy
+	return policy, nil
+}
+
+// Two workers reconciling applications of the same account ensure the shared
+// bypass policy at the same time. Cloudflare does not reject a second policy
+// with the same name, so the ensure is serialized per account and name: one
+// create, and both passes attach the same policy.
+func TestAccessApplicationBypassPolicyEnsureSerializedPerAccount(t *testing.T) {
+	remote := &racyBypassPolicyRemote{fakeAccessApplicationCloudflare: newFakeAccessApplicationCloudflare(), policies: map[string]flarecloudflare.AccessPolicy{}}
+	reconciler := &AccessApplicationReconciler{}
+	const name = "flareway/cluster-uid/bypass-everyone"
+	ids := make([]string, 2)
+	var workers sync.WaitGroup
+	for worker := range ids {
+		workers.Go(func() {
+			writer := createGuardedAccessClient{AccessApplicationCloudflareClient: remote, reconciler: reconciler, accountID: "0123456789abcdef0123456789abcdef"}
+			policy, err := writer.EnsureBypassPolicy(context.Background(), name)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			ids[worker] = policy.ID
+		})
+	}
+	workers.Wait()
+	if remote.creates != 1 {
+		t.Fatalf("concurrent ensures created %d bypass policies, want 1", remote.creates)
+	}
+	if ids[0] != ids[1] {
+		t.Fatalf("concurrent ensures returned different bypass policies: %v", ids)
 	}
 }
 
@@ -345,12 +513,11 @@ func newBypassAccessWorld(t *testing.T) (*accessFreshnessWorld, types.Namespaced
 }
 
 // A bypass child is created for a programmed parent whose own remote
-// application is bound and live. A 409 on that create means another writer
-// holds the child's name; the parent's protection is intact and the missing
-// child only keeps its path protected. Revoking would cut every token of a
-// working application, so the pass keeps the latch state and AUD handoff,
-// reports the conflict, and retries.
-func TestAccessApplicationBypassChildCreateConflictKeepsProtection(t *testing.T) {
+// application is bound and live. Child names derive from the parent name,
+// hostname, and path, so a 409 on that create is not a race between two
+// applications of this cluster: it fails closed like every other remote
+// failure, latching revocation and withdrawing the AUD handoff.
+func TestAccessApplicationBypassChildCreateConflictFailsClosed(t *testing.T) {
 	world, tunnelKey := newBypassAccessWorld(t)
 	converged := convergeGatewayAccessWorld(t, world, tunnelKey)
 	gatewayKey := types.NamespacedName{Namespace: "tenant", Name: "gateway"}
@@ -380,7 +547,7 @@ func TestAccessApplicationBypassChildCreateConflictKeepsProtection(t *testing.T)
 	world.remote.Fail("Create:"+childName, cloudflareAPIError(http.StatusConflict))
 	world.now = world.now.Add(time.Second)
 
-	calls, result := world.pass(t, "bypass child create conflict")
+	calls, _ := world.pass(t, "bypass child create conflict")
 	if !slices.Contains(calls, "Create:"+childName) {
 		t.Fatalf("the pass did not reach the bypass child create: %v", calls)
 	}
@@ -388,21 +555,11 @@ func TestAccessApplicationBypassChildCreateConflictKeepsProtection(t *testing.T)
 		t.Fatalf("the parent was recreated although its remote application is bound: %v", calls)
 	}
 	stored := world.stored(t)
-	if _, latched := stored.Annotations[accessApplicationRevocationAnnotation]; latched {
-		t.Fatalf("a bypass child create conflict latched revocation: %s", stored.Annotations[accessApplicationRevocationAnnotation])
+	if _, latched := stored.Annotations[accessApplicationRevocationAnnotation]; !latched {
+		t.Fatal("a bypass child create conflict did not latch revocation")
 	}
-	if err := world.kube.Get(context.Background(), handoffKey, &corev1.Secret{}); err != nil {
-		t.Fatalf("a bypass child create conflict removed the AUD handoff: %v", err)
-	}
-	if stored.Status.ApplicationID != converged.Status.ApplicationID {
-		t.Fatalf("status.applicationId = %q, want the bound %q kept", stored.Status.ApplicationID, converged.Status.ApplicationID)
-	}
-	programmed := meta.FindStatusCondition(stored.Status.Conditions, accessApplicationConditionProgrammed)
-	if programmed == nil || programmed.Status != metav1.ConditionFalse || programmed.Reason != accessApplicationRemoteConflict {
-		t.Fatalf("Programmed = %+v, want False/%s", programmed, accessApplicationRemoteConflict)
-	}
-	if result.RequeueAfter <= 0 {
-		t.Fatalf("a bypass child create conflict does not retry: %+v", result)
+	if err := world.kube.Get(context.Background(), handoffKey, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("a bypass child create conflict kept the AUD handoff: err=%v", err)
 	}
 }
 
