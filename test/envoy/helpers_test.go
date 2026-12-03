@@ -20,6 +20,7 @@ package envoy_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -124,40 +125,83 @@ func ensureEnvoyImage(t *testing.T) {
 	}
 }
 
-func envoyImageCachedForPlatform(platform string) bool {
+func envoyImageCachedForPlatform(platform string) (cached bool, err error) {
+	probeName := "flareway-envoy-probe-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	var cleanupProbe bool
+	defer func() {
+		if !cleanupProbe {
+			return
+		}
+		if rmErr := removeDockerContainer(probeName); rmErr != nil && err == nil {
+			err = rmErr
+		}
+	}()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	probeName := "flareway-envoy-probe-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	cleanupProbe = true
 	createCmd := exec.CommandContext(ctx, "docker", "create", "--pull=never", "--name", probeName, envoyImage)
 	createCmd.WaitDelay = 5 * time.Second
-	out, err := createCmd.CombinedOutput()
-	if err == nil {
-		rmCtx, rmCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer rmCancel()
-		rmCmd := exec.CommandContext(rmCtx, "docker", "rm", "-f", probeName)
-		rmCmd.WaitDelay = 5 * time.Second
-		_ = rmCmd.Run()
-		return true
+	out, createErr := createCmd.CombinedOutput()
+	if createErr == nil {
+		return true, nil
 	}
 	// Fallback for older Docker APIs lacking `docker create --pull`.
 	if !strings.Contains(string(out), "unknown flag") {
+		return false, nil
+	}
+	cleanupProbe = false
+	return envoyImageInspectMatchesPlatform(platform), nil
+}
+
+func envoyImageInspectMatchesPlatform(platform string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	inspectCmd := exec.CommandContext(ctx, "docker", "image", "inspect", envoyImage)
+	inspectCmd.WaitDelay = 5 * time.Second
+	inspectOut, err := inspectCmd.Output()
+	if err != nil {
 		return false
 	}
-	inspectCmd := exec.CommandContext(ctx, "docker", "image", "inspect",
-		"--format", "{{.Os}}/{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}}", envoyImage)
-	inspectCmd.WaitDelay = 5 * time.Second
-	inspectOut, inspectErr := inspectCmd.Output()
-	if inspectErr != nil {
+	var inspected []struct {
+		Os           string `json:"Os"`
+		Architecture string `json:"Architecture"`
+		Variant      string `json:"Variant"`
+	}
+	if err := json.Unmarshal(inspectOut, &inspected); err != nil || len(inspected) == 0 {
 		return false
 	}
 	if platform == "" {
 		return true
 	}
-	return strings.TrimSpace(string(inspectOut)) == platform
+	target := inspected[0].Os + "/" + inspected[0].Architecture
+	if inspected[0].Variant != "" && strings.Count(platform, "/") >= 2 {
+		target += "/" + inspected[0].Variant
+	}
+	return target == platform
+}
+
+func removeDockerContainer(name string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rmCmd := exec.CommandContext(ctx, "docker", "rm", "-f", name)
+	rmCmd.WaitDelay = 5 * time.Second
+	out, err := rmCmd.CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(string(out)), "no such container") {
+		return nil
+	}
+	return fmt.Errorf("remove probe container %s: %w\n%s", name, err, out)
 }
 
 func pullEnvoyImageIfMissing(platform string) error {
-	if envoyImageCachedForPlatform(platform) {
+	cached, err := envoyImageCachedForPlatform(platform)
+	if err != nil {
+		return err
+	}
+	if cached {
 		return nil
 	}
 	pullCtx, pullCancel := context.WithTimeout(context.Background(), 3*time.Minute)
