@@ -33,6 +33,7 @@ import (
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/gatewayapi"
 )
 
 func (r *AccessApplicationReconciler) reconcileRemoteApplication(
@@ -136,6 +137,12 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	if createErr == nil {
 		return created.Application, nil
 	}
+	// A withheld create sent nothing, and the lookup just above found no
+	// owned application to recover.
+	var withheld *accessCreateWithheldError
+	if errors.As(createErr, &withheld) {
+		return flarecloudflare.AccessApplication{}, createErr
+	}
 	recovered, found, recoveryErr := findOwnedParentApplication(ctx, remote, scope, ownerTags, input.Name)
 	if recoveryErr != nil {
 		return flarecloudflare.AccessApplication{}, errors.Join(createErr, recoveryErr)
@@ -145,6 +152,75 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	}
 	return flarecloudflare.AccessApplication{}, createErr
 }
+
+// createGuardedAccessClient is the Cloudflare client one reconcile pass hands
+// to its remote write paths: the parent application, a ProxyEndpoint, and
+// bypass children. The pass resolved its hostname claims against the cache,
+// which can lag behind an older application claiming the same hostname. One
+// worker would finish its create before that peer was reconciled; concurrent
+// workers create both. So every create first re-decides the claim against a
+// live listing and is withheld when the application no longer wins. A 409
+// comes back as an accessCreateConflictError, which a bypass child create
+// retries without revoking; the application's own create still fails closed.
+type createGuardedAccessClient struct {
+	AccessApplicationCloudflareClient
+	reconciler  *AccessApplicationReconciler
+	application *v1alpha1.AccessApplication
+}
+
+func (c createGuardedAccessClient) CreateAccessApplication(ctx context.Context, scope flarecloudflare.AccessScope, input flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error) {
+	if err := c.reconciler.confirmCreateClaim(ctx, c.application); err != nil {
+		return flarecloudflare.AccessApplicationCreateResult{}, err
+	}
+	created, err := c.AccessApplicationCloudflareClient.CreateAccessApplication(ctx, scope, input)
+	if flarecloudflare.IsConflict(err) {
+		return created, &accessCreateConflictError{name: input.Name, err: err}
+	}
+	return created, err
+}
+
+// confirmCreateClaim resolves application again against a live listing of
+// its namespace's AccessApplications and returns an accessCreateWithheldError
+// when it is no longer accepted, most often because an older peer claims the
+// same hostname.
+func (r *AccessApplicationReconciler) confirmCreateClaim(ctx context.Context, application *v1alpha1.AccessApplication) error {
+	var live v1alpha1.AccessApplicationList
+	if err := r.liveReader().List(ctx, &live, client.InNamespace(application.Namespace)); err != nil {
+		return fmt.Errorf("list AccessApplications before remote create: %w", err)
+	}
+	resolved, err := r.resolveApplicationAgainst(ctx, application, live.Items)
+	if err != nil {
+		return err
+	}
+	if !resolved.compilation.Accepted {
+		return &accessCreateWithheldError{compilation: resolved.compilation}
+	}
+	return nil
+}
+
+// accessCreateWithheldError reports a remote create that was never sent
+// because the live claim check rejected the application. compilation is
+// that rejection.
+type accessCreateWithheldError struct {
+	compilation gatewayapi.AccessApplicationCompilation
+}
+
+func (e *accessCreateWithheldError) Error() string {
+	return fmt.Sprintf("remote create withheld: %s: %s", e.compilation.Reason, e.compilation.Message)
+}
+
+// accessCreateConflictError reports a Cloudflare 409 on a remote create:
+// another remote application already holds the name.
+type accessCreateConflictError struct {
+	name string
+	err  error
+}
+
+func (e *accessCreateConflictError) Error() string {
+	return fmt.Sprintf("create Access application %q conflicts with an existing remote application: %v", e.name, e.err)
+}
+
+func (e *accessCreateConflictError) Unwrap() error { return e.err }
 
 // writtenApplicationInput is the input reconcileRemoteApplication compares
 // and writes for a Managed application.
@@ -475,6 +551,16 @@ func (r *AccessApplicationReconciler) createCheckpointedProxyEndpoint(
 ) (flarecloudflare.AccessApplication, error) {
 	created, err := remote.CreateAccessApplication(ctx, scope, input)
 	if err != nil {
+		var withheld *accessCreateWithheldError
+		if errors.As(err, &withheld) {
+			// No create was sent, and the caller has just listed no
+			// candidate for the pending intent. Dropping the intent keeps the
+			// winning peer's application, which shares this domain, from
+			// matching it on a later pass.
+			if deleteErr := r.deleteProxyEndpointCheckpoint(ctx, application); deleteErr != nil {
+				return flarecloudflare.AccessApplication{}, errors.Join(err, deleteErr)
+			}
+		}
 		return flarecloudflare.AccessApplication{}, err
 	}
 	if created.Application.ID == "" {

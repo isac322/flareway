@@ -1,0 +1,536 @@
+/*
+Copyright 2026 Byeonghoon Yoo.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"net/http"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/freshness"
+	"github.com/isac322/flareway/internal/gatewayapi"
+)
+
+func claimRaceScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, gatewayv1.Install, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return scheme
+}
+
+// claimRaceApplication builds an application that claims the whole public
+// listener of the fixture Gateway, so any two of them conflict.
+func claimRaceApplication(name string, uid types.UID, created time.Time, applicationType v1alpha1.AccessApplicationType) *v1alpha1.AccessApplication {
+	section := gatewayv1.SectionName("public")
+	application := &v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "tenant", UID: uid, Generation: 1,
+			CreationTimestamp: metav1.NewTime(created),
+		},
+		Spec: v1alpha1.AccessApplicationSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "account"},
+			Type:       applicationType,
+			TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+				LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "Gateway", Name: "gateway"},
+				SectionName:                &section,
+			}},
+			Application:      v1alpha1.AccessApplicationSettings{Name: "tenant/" + name, SessionDuration: "1h"},
+			Policies:         []v1alpha1.AccessApplicationPolicyReference{{ExternalRef: &v1alpha1.AccessApplicationPolicyExternalReference{PolicyID: accessFreshnessPolicyA}}},
+			OriginJWT:        v1alpha1.AccessOriginJWTSpec{Mode: v1alpha1.AccessOriginJWTModeRequired},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+		},
+	}
+	if applicationType == v1alpha1.AccessApplicationTypeProxyEndpoint {
+		application.Spec.ProxyEndpoint = &v1alpha1.AccessProxyEndpointApplicationSpec{}
+	} else {
+		application.Spec.SelfHosted = &v1alpha1.AccessSelfHostedApplicationSpec{}
+	}
+	return application
+}
+
+// claimRaceObjects is the Gateway world of newGatewayAccessWorld without its
+// application.
+func claimRaceObjects() []client.Object {
+	epoch := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	hostname := gatewayv1.Hostname("app.example.test")
+	group := gatewayv1.Group(v1alpha1.Group)
+	return []client.Object{
+		&v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "account"},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID:   "0123456789abcdef0123456789abcdef",
+				Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Name: "token", Namespace: "tenant", Key: "token"}},
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{}, Hostnames: []string{"*.example.test"}, Zones: []string{"example.test"},
+					Exposures:        []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+					AccessPolicyRefs: v1alpha1.GrantPermissionAllowed,
+				}},
+			},
+			Status: v1alpha1.CloudflareAccountStatus{
+				Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+					AuthDomain: "team.cloudflareaccess.com", TeamName: "team",
+					Zones: []v1alpha1.CloudflareVerifiedZone{{ID: "zone-example", Name: "example.test"}},
+				},
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", LastTransitionTime: epoch},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Verified", LastTransitionTime: epoch},
+				},
+			},
+		},
+		&v1alpha1.GatewayClassConfig{ObjectMeta: metav1.ObjectMeta{Name: "config"}, Spec: v1alpha1.GatewayClassConfigSpec{AccountRef: &corev1.LocalObjectReference{Name: "account"}}},
+		&gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "flareway"},
+			Spec: gatewayv1.GatewayClassSpec{
+				ControllerName: gatewayapi.ControllerName,
+				ParametersRef:  &gatewayv1.ParametersReference{Group: group, Kind: "GatewayClassConfig", Name: "config"},
+			},
+		},
+		&gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "tenant", UID: "gateway-uid"},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: "flareway",
+				Listeners:        []gatewayv1.Listener{{Name: "public", Protocol: gatewayv1.HTTPProtocolType, Port: 80, Hostname: &hostname}},
+				Infrastructure: &gatewayv1.GatewayInfrastructure{ParametersRef: &gatewayv1.LocalParametersReference{
+					Group: group, Kind: "CloudflareTunnel", Name: "tunnel",
+				}},
+			},
+		},
+		&v1alpha1.CloudflareTunnel{
+			ObjectMeta: metav1.ObjectMeta{Name: "tunnel", Namespace: "tenant", UID: "tunnel-uid"},
+			Spec: v1alpha1.CloudflareTunnelSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: "account"},
+				Tunnel:           v1alpha1.CloudflareTunnelRemoteSpec{Name: "remote-tunnel"},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged, DeletionPolicy: v1alpha1.DeletionPolicyDelete,
+				DNS: v1alpha1.CloudflareTunnelDNSConfig{Mode: v1alpha1.DNSModeExternal},
+			},
+		},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: accessApplicationAUDNamespace}},
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "token", Namespace: "tenant"}, Data: map[string][]byte{"token": []byte("test-token")}},
+	}
+}
+
+// A worker whose cached listing has not caught up with an older application
+// claiming the same hostname resolves its own application as the winner.
+// With concurrent workers the true winner creates at the same time, so the
+// create must be re-decided against a live listing: the newer application
+// creates nothing and reports the conflict the next cached pass would.
+func TestAccessApplicationCreateWithheldWhenLiveListingShowsOlderClaim(t *testing.T) {
+	for _, applicationType := range []v1alpha1.AccessApplicationType{
+		v1alpha1.AccessApplicationTypeSelfHosted,
+		v1alpha1.AccessApplicationTypeProxyEndpoint,
+	} {
+		t.Run(string(applicationType), func(t *testing.T) {
+			ctx := context.Background()
+			scheme := claimRaceScheme(t)
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			older := claimRaceApplication("app-a", "a-uid", start, applicationType)
+			newer := claimRaceApplication("app-b", "b-uid", start.Add(time.Minute), applicationType)
+			live := accessApplicationTestClientBuilder(scheme).
+				WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+				WithObjects(append(claimRaceObjects(), older, newer)...).
+				Build()
+			// The cache the pass starts from has not observed the older
+			// application yet.
+			stale := interceptor.NewClient(live, interceptor.Funcs{
+				List: func(ctx context.Context, kube client.WithWatch, list client.ObjectList, options ...client.ListOption) error {
+					if err := kube.List(ctx, list, options...); err != nil {
+						return err
+					}
+					if applications, ok := list.(*v1alpha1.AccessApplicationList); ok {
+						applications.Items = slices.DeleteFunc(applications.Items, func(application v1alpha1.AccessApplication) bool {
+							return application.Name == older.Name
+						})
+					}
+					return nil
+				},
+			})
+			remote := newFakeAccessApplicationCloudflare()
+			remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+			reconciler := &AccessApplicationReconciler{
+				Client: stale, APIReader: live, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+				Now:                 func() time.Time { return start },
+				Freshness:           freshness.DefaultPolicy(),
+				Invalidator:         freshness.NewLatch(),
+			}
+			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(newer)}
+			for pass := range 3 {
+				if _, err := reconciler.Reconcile(ctx, request); err != nil {
+					t.Fatalf("pass %d: %v", pass, err)
+				}
+			}
+
+			if creates := accessCallsWithPrefix(remote.Calls(), "Create:"); len(creates) != 0 {
+				t.Fatalf("the newer application created %v although an older application holds its hostname", creates)
+			}
+			var stored v1alpha1.AccessApplication
+			if err := live.Get(ctx, request.NamespacedName, &stored); err != nil {
+				t.Fatal(err)
+			}
+			accepted := meta.FindStatusCondition(stored.Status.Conditions, accessApplicationConditionAccepted)
+			if accepted == nil || accepted.Status != metav1.ConditionFalse || accepted.Reason != "Conflicted" {
+				t.Fatalf("Accepted = %+v, want False/Conflicted", accepted)
+			}
+			if stored.Status.ApplicationID != "" {
+				t.Fatalf("status.applicationId = %q, want empty", stored.Status.ApplicationID)
+			}
+			if applicationType == v1alpha1.AccessApplicationTypeProxyEndpoint {
+				// A pending create intent would let a later pass adopt the
+				// winner's application on the same domain as its own.
+				err := live.Get(ctx, types.NamespacedName{Namespace: newer.Namespace, Name: proxyEndpointCheckpointName(newer.UID)}, &corev1.Secret{})
+				if !apierrors.IsNotFound(err) {
+					t.Fatalf("withheld ProxyEndpoint create left its create intent: err=%v", err)
+				}
+			}
+		})
+	}
+}
+
+// convergeGatewayAccessWorld drives newGatewayAccessWorld to Programmed=True
+// with a published AUD handoff and returns the converged application.
+func convergeGatewayAccessWorld(t *testing.T, world *accessFreshnessWorld, tunnelKey types.NamespacedName) v1alpha1.AccessApplication {
+	t.Helper()
+	var protectionDomain string
+	for attempt := 0; attempt < 5 && protectionDomain == ""; attempt++ {
+		world.pass(t, "bootstrap")
+		if dataPlanes := world.stored(t).Status.DataPlanes; len(dataPlanes) > 0 {
+			protectionDomain = dataPlanes[0].ProtectionDomain
+		}
+	}
+	if protectionDomain == "" {
+		t.Fatalf("the application never compiled a data plane: %+v", world.stored(t).Status)
+	}
+	setForwarding(t, world, tunnelKey, protectionDomain, true)
+	for attempt := 0; attempt < 5 && programmedStatus(t, world) != metav1.ConditionTrue; attempt++ {
+		world.now = world.now.Add(time.Second)
+		world.pass(t, "converge")
+	}
+	if programmedStatus(t, world) != metav1.ConditionTrue {
+		t.Fatalf("fixture never reached Programmed=True: %+v", world.stored(t).Status.Conditions)
+	}
+	return world.stored(t)
+}
+
+// A programmed application creates its own remote application only after the
+// bound one vanished, perhaps deleted out of band to cut access. A 409 on that
+// create must fail closed like every other parent failure: the revocation
+// latch is set and the AUD handoff withdrawn, so tokens issued for the
+// vanished application stop passing.
+func TestAccessApplicationParentCreateConflictFailsClosed(t *testing.T) {
+	world, tunnelKey := newGatewayAccessWorld(t)
+	converged := convergeGatewayAccessWorld(t, world, tunnelKey)
+	gatewayKey := types.NamespacedName{Namespace: "tenant", Name: "gateway"}
+	handoffKey := types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&converged, gatewayKey)}
+	if err := world.kube.Get(context.Background(), handoffKey, &corev1.Secret{}); err != nil {
+		t.Fatalf("converged application did not publish its AUD handoff: %v", err)
+	}
+
+	world.remote.mu.Lock()
+	delete(world.remote.applications, converged.Status.ApplicationID)
+	world.remote.mu.Unlock()
+	world.remote.Fail("Create:"+converged.Spec.Application.Name, cloudflareAPIError(http.StatusConflict))
+	world.now = world.now.Add(world.reconciler.Freshness.TTL(freshness.GradeAuthz) + time.Second)
+
+	calls, _ := world.pass(t, "parent create conflict")
+	if !slices.Contains(calls, "Create:"+converged.Spec.Application.Name) {
+		t.Fatalf("the pass did not reach the remote create: %v", calls)
+	}
+	stored := world.stored(t)
+	if _, latched := stored.Annotations[accessApplicationRevocationAnnotation]; !latched {
+		t.Fatal("a parent create conflict on a programmed application did not latch revocation")
+	}
+	if err := world.kube.Get(context.Background(), handoffKey, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("a parent create conflict kept the AUD handoff: err=%v", err)
+	}
+}
+
+// newBypassAccessWorld is newGatewayAccessWorld with the application guarding
+// one HTTPRoute rule that covers the whole host, and a grant that allows a
+// public carve-out on that host.
+func newBypassAccessWorld(t *testing.T) (*accessFreshnessWorld, types.NamespacedName) {
+	t.Helper()
+	scheme := claimRaceScheme(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	objects := claimRaceObjects()
+	for _, object := range objects {
+		if account, ok := object.(*v1alpha1.CloudflareAccount); ok {
+			account.Spec.Grants[0].UnprotectedHostnames = []string{"app.example.test"}
+		}
+	}
+	port := gatewayv1.PortNumber(8080)
+	section := gatewayv1.SectionName("public")
+	dashboard := gatewayv1.SectionName("dashboard")
+	root := gatewayv1.HTTPPathMatch{Type: new(gatewayv1.PathMatchPathPrefix), Value: new("/")}
+	application := claimRaceApplication("app", "app-uid", start, v1alpha1.AccessApplicationTypeSelfHosted)
+	application.Spec.TargetRefs = []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+		LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "routes"},
+		SectionName:                &dashboard,
+	}}
+	objects = append(objects, application,
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: "tenant"},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}, Selector: map[string]string{"app": "backend"}},
+		},
+		&gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "routes", Namespace: "tenant"},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: &section}}},
+				Hostnames:       []gatewayv1.Hostname{"app.example.test"},
+				Rules: []gatewayv1.HTTPRouteRule{{
+					Name:        &dashboard,
+					Matches:     []gatewayv1.HTTPRouteMatch{{Path: &root}},
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port}}}},
+				}},
+			},
+		},
+	)
+	kube := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(objects...).
+		Build()
+	remote := newFakeAccessApplicationCloudflare()
+	remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+	world := &accessFreshnessWorld{
+		kube: kube, remote: remote, counter: &statusWriteCounter{}, now: start,
+		request: ctrl.Request{NamespacedName: client.ObjectKeyFromObject(application)},
+	}
+	world.reconciler = &AccessApplicationReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+		Now:                 func() time.Time { return world.now },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         freshness.NewLatch(),
+	}
+	return world, types.NamespacedName{Namespace: "tenant", Name: "tunnel"}
+}
+
+// A bypass child is created for a programmed parent whose own remote
+// application is bound and live. A 409 on that create means another writer
+// holds the child's name; the parent's protection is intact and the missing
+// child only keeps its path protected. Revoking would cut every token of a
+// working application, so the pass keeps the latch state and AUD handoff,
+// reports the conflict, and retries.
+func TestAccessApplicationBypassChildCreateConflictKeepsProtection(t *testing.T) {
+	world, tunnelKey := newBypassAccessWorld(t)
+	converged := convergeGatewayAccessWorld(t, world, tunnelKey)
+	gatewayKey := types.NamespacedName{Namespace: "tenant", Name: "gateway"}
+	handoffKey := types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&converged, gatewayKey)}
+	if err := world.kube.Get(context.Background(), handoffKey, &corev1.Secret{}); err != nil {
+		t.Fatalf("converged application did not publish its AUD handoff: %v", err)
+	}
+	if len(converged.Status.BypassApplications) != 0 {
+		t.Fatalf("fixture started with bypass children: %+v", converged.Status.BypassApplications)
+	}
+
+	// The route gains a public path under the protected host, so the parent
+	// needs a bypass child, and a concurrent writer already holds its name.
+	var route gatewayv1.HTTPRoute
+	if err := world.kube.Get(context.Background(), types.NamespacedName{Namespace: "tenant", Name: "routes"}, &route); err != nil {
+		t.Fatal(err)
+	}
+	public := gatewayv1.SectionName("public")
+	v1 := gatewayv1.HTTPPathMatch{Type: new(gatewayv1.PathMatchPathPrefix), Value: new("/v1")}
+	route.Spec.Rules = append(route.Spec.Rules, gatewayv1.HTTPRouteRule{
+		Name: &public, Matches: []gatewayv1.HTTPRouteMatch{{Path: &v1}}, BackendRefs: route.Spec.Rules[0].BackendRefs,
+	})
+	if err := world.kube.Update(context.Background(), &route); err != nil {
+		t.Fatal(err)
+	}
+	childName := bypassChildApplicationName(converged.Spec.Application.Name, "app.example.test", "/v1")
+	world.remote.Fail("Create:"+childName, cloudflareAPIError(http.StatusConflict))
+	world.now = world.now.Add(time.Second)
+
+	calls, result := world.pass(t, "bypass child create conflict")
+	if !slices.Contains(calls, "Create:"+childName) {
+		t.Fatalf("the pass did not reach the bypass child create: %v", calls)
+	}
+	if slices.Contains(calls, "Create:"+converged.Spec.Application.Name) {
+		t.Fatalf("the parent was recreated although its remote application is bound: %v", calls)
+	}
+	stored := world.stored(t)
+	if _, latched := stored.Annotations[accessApplicationRevocationAnnotation]; latched {
+		t.Fatalf("a bypass child create conflict latched revocation: %s", stored.Annotations[accessApplicationRevocationAnnotation])
+	}
+	if err := world.kube.Get(context.Background(), handoffKey, &corev1.Secret{}); err != nil {
+		t.Fatalf("a bypass child create conflict removed the AUD handoff: %v", err)
+	}
+	if stored.Status.ApplicationID != converged.Status.ApplicationID {
+		t.Fatalf("status.applicationId = %q, want the bound %q kept", stored.Status.ApplicationID, converged.Status.ApplicationID)
+	}
+	programmed := meta.FindStatusCondition(stored.Status.Conditions, accessApplicationConditionProgrammed)
+	if programmed == nil || programmed.Status != metav1.ConditionFalse || programmed.Reason != accessApplicationRemoteConflict {
+		t.Fatalf("Programmed = %+v, want False/%s", programmed, accessApplicationRemoteConflict)
+	}
+	if result.RequeueAfter <= 0 {
+		t.Fatalf("a bypass child create conflict does not retry: %+v", result)
+	}
+}
+
+func TestMapApplicationToClaimPeers(t *testing.T) {
+	scheme := claimRaceScheme(t)
+	gatewayTarget := func(name string) []gatewayv1.LocalPolicyTargetReferenceWithSectionName {
+		return []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{
+			Group: gatewayv1.GroupName, Kind: "Gateway", Name: gatewayv1.ObjectName(name),
+		}}}
+	}
+	routeTarget := func(name string) []gatewayv1.LocalPolicyTargetReferenceWithSectionName {
+		return []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{
+			Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: gatewayv1.ObjectName(name),
+		}}}
+	}
+	application := func(namespace, name string, targets []gatewayv1.LocalPolicyTargetReferenceWithSectionName) *v1alpha1.AccessApplication {
+		return &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+			Spec:       v1alpha1.AccessApplicationSpec{TargetRefs: targets},
+		}
+	}
+	route := func(name, gateway string) *gatewayv1.HTTPRoute {
+		return &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: name},
+			Spec: gatewayv1.HTTPRouteSpec{CommonRouteSpec: gatewayv1.CommonRouteSpec{
+				ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(gateway)}},
+			}},
+		}
+	}
+	onGateway := application("tenant", "on-gateway", gatewayTarget("gateway"))
+	onRoute := application("tenant", "on-route", routeTarget("routes"))
+	alsoOnGateway := application("tenant", "also-on-gateway", gatewayTarget("gateway"))
+	kube := fakeclientBuilderWithTargetIndex(scheme).WithObjects(
+		route("routes", "gateway"),
+		route("elsewhere", "other"),
+		onGateway, onRoute, alsoOnGateway,
+		application("tenant", "other-gateway", gatewayTarget("other")),
+		application("tenant", "other-route", routeTarget("elsewhere")),
+		application("neighbor", "same-gateway-name", gatewayTarget("gateway")),
+	).Build()
+	reconciler := &AccessApplicationReconciler{Client: kube}
+
+	for _, tc := range []struct {
+		changed *v1alpha1.AccessApplication
+		want    []string
+	}{
+		{changed: onGateway, want: []string{"tenant/also-on-gateway", "tenant/on-route"}},
+		{changed: onRoute, want: []string{"tenant/also-on-gateway", "tenant/on-gateway"}},
+	} {
+		t.Run(tc.changed.Name, func(t *testing.T) {
+			var got []string
+			for _, request := range reconciler.mapApplicationToClaimPeers(context.Background(), tc.changed) {
+				got = append(got, request.String())
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("peers of %s = %v, want %v", tc.changed.Name, got, tc.want)
+			}
+		})
+	}
+}
+
+func fakeclientBuilderWithTargetIndex(scheme *runtime.Scheme) *fakeclient.ClientBuilder {
+	return accessApplicationTestClientBuilder(scheme).WithIndex(&v1alpha1.AccessApplication{}, accessApplicationTargetIndex, func(object client.Object) []string {
+		return accessApplicationIndexTargetKeys(object.(*v1alpha1.AccessApplication))
+	})
+}
+
+var _ = ginkgo.Describe("AccessApplication concurrent hostname claims", func() {
+	ginkgo.It("creates one remote application when two applications claim one hostname at once", func() {
+		fixture := newAccessFixture("claim-race", false, false)
+		// Both applications wait on a route that does not exist yet, then
+		// claim its hostname in the same instant when it appears.
+		fixture.application.Spec.TargetRefs = []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+			LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "claim-route"},
+		}}
+		fixture.create()
+		second := fixture.application.DeepCopy()
+		second.ResourceVersion = ""
+		second.UID = ""
+		second.Name = "access-second"
+		second.Spec.Application.Name = fixture.remoteName() + "-second"
+		gomega.Expect(testClient.Create(testContext, second)).To(gomega.Succeed())
+		secondKey := client.ObjectKeyFromObject(second)
+
+		waitingForRoute := func(key types.NamespacedName) func(gomega.Gomega) {
+			return func(g gomega.Gomega) {
+				var application v1alpha1.AccessApplication
+				g.Expect(testClient.Get(testContext, key, &application)).To(gomega.Succeed())
+				accepted := findCondition(application.Status.Conditions, accessApplicationConditionAccepted)
+				g.Expect(accepted).NotTo(gomega.BeNil())
+				g.Expect(accepted.Reason).To(gomega.Equal("TargetNotFound"))
+			}
+		}
+		gomega.Eventually(waitingForRoute(fixture.applicationKey)).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		gomega.Eventually(waitingForRoute(secondKey)).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+
+		port := gatewayv1.PortNumber(8080)
+		section := gatewayv1.SectionName("public")
+		gomega.Expect(testClient.Create(testContext, &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: fixture.namespace},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}, Selector: map[string]string{"app": "backend"}},
+		})).To(gomega.Succeed())
+		gomega.Expect(testClient.Create(testContext, &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "claim-route", Namespace: fixture.namespace},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(fixture.gatewayKey.Name), SectionName: &section}}},
+				Hostnames:       []gatewayv1.Hostname{gatewayv1.Hostname(fixture.hostname)},
+				Rules: []gatewayv1.HTTPRouteRule{{BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+					BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &port},
+				}}}}},
+			},
+		})).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			var winner, loser v1alpha1.AccessApplication
+			g.Expect(testClient.Get(testContext, fixture.applicationKey, &winner)).To(gomega.Succeed())
+			g.Expect(winner.Status.ApplicationID).NotTo(gomega.BeEmpty())
+			g.Expect(testClient.Get(testContext, secondKey, &loser)).To(gomega.Succeed())
+			accepted := findCondition(loser.Status.Conditions, accessApplicationConditionAccepted)
+			g.Expect(accepted).NotTo(gomega.BeNil())
+			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
+			g.Expect(accepted.Reason).To(gomega.Equal("Conflicted"))
+			g.Expect(loser.Status.ApplicationID).To(gomega.BeEmpty())
+		}).WithTimeout(20 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		gomega.Consistently(func(g gomega.Gomega) {
+			calls := testAccessCloudflare.Calls()
+			g.Expect(accessCallsWithPrefix(calls, "Create:"+fixture.remoteName())).To(gomega.HaveLen(1))
+			g.Expect(accessCallsWithPrefix(calls, "Create:"+second.Spec.Application.Name)).To(gomega.BeEmpty())
+		}).WithTimeout(3 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+	})
+})

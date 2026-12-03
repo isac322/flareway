@@ -6,7 +6,7 @@ Most boundaries appear as a condition on the object you applied, with a reason a
 
 ## Controller
 
-The controller runs as one replica with leader election enabled, and Gateways are reconciled by one worker, one at a time. The chart's controller Deployment uses the `Recreate` strategy. The `cloudflared` connector is separate: each tunnel runs two connector replicas by default (`connector.replicas` in the Gateway class configuration).
+The controller runs as one replica with leader election enabled, and Gateways are reconciled by one worker, one at a time. `AccessApplication`s are reconciled by up to four workers in parallel, which shortens recovery after a `CloudflareAccount` outage; each application is still reconciled by one worker at a time. The chart's controller Deployment uses the `Recreate` strategy. The `cloudflared` connector is separate: each tunnel runs two connector replicas by default (`connector.replicas` in the Gateway class configuration).
 
 ## Gateway API scope
 

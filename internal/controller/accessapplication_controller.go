@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -73,11 +74,29 @@ const (
 	// deletion whether a remote object may exist even if status never recorded
 	// it; without either, deletion has nothing remote to clean up.
 	accessApplicationRemoteAttemptAnnotation = "flareway.bhyoo.com/access-remote-attempt"
-	accessRevocationPublisherUnavailable  = "RevocationPublisherUnavailable"
-	accessApplicationAccountNotReady      = "AccountNotReady"
-	accessApplicationPrivateTunnelsLabel  = "flareway.bhyoo.com/private-tunnels-for"
-	accessApplicationPrivateTunnelsKey    = "tunnels"
-	accessApplicationAUDReadyKey          = "ready"
+	accessRevocationPublisherUnavailable     = "RevocationPublisherUnavailable"
+	accessApplicationAccountNotReady         = "AccountNotReady"
+	accessApplicationPrivateTunnelsLabel     = "flareway.bhyoo.com/private-tunnels-for"
+	accessApplicationPrivateTunnelsKey       = "tunnels"
+	accessApplicationAUDReadyKey             = "ready"
+	// accessApplicationRemoteConflict reports a Cloudflare 409 on a bypass
+	// child create: another writer holds the child's name, and the pass
+	// retries. A conflict on the application's own create fails closed.
+	accessApplicationRemoteConflict = "RemoteConflict"
+
+	// accessApplicationMaxConcurrentReconciles lets bulk recovery after a
+	// CloudflareAccount outage reconcile applications in parallel instead of
+	// queueing every Cloudflare round trip behind one worker. The workqueue
+	// still serializes each application. Cross-application writes are guarded
+	// where they happen: a create re-decides its hostname claim against a live
+	// listing (createGuardedAccessClient), a bypass child create conflict
+	// retries without revoking (reportBypassCreateConflict) while a conflict on
+	// the application's own create still fails closed, the shared bypass policy
+	// create accepts a concurrent winner (EnsureBypassPolicy), the
+	// ownership-key repair re-reads on conflict
+	// (SecretKeyProvider.GetOrCreateKey), and a claim change requeues the
+	// applications sharing its Gateways (mapApplicationToClaimPeers).
+	accessApplicationMaxConcurrentReconciles = 4
 
 	accessApplicationConditionAccepted       = "Accepted"
 	accessApplicationConditionProgrammed     = "Programmed"
@@ -340,9 +359,16 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err := referenceChecks.run(ctx); err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
 	}
-	observed, err := r.reconcileRemoteApplication(ctx, remote, resolved.scope, application, input, ownerTag)
+	// Every remote create in this pass first re-decides the hostname claim
+	// against a live listing; see createGuardedAccessClient.
+	writer := createGuardedAccessClient{AccessApplicationCloudflareClient: remote, reconciler: r, application: application}
+	observed, err := r.reconcileRemoteApplication(ctx, writer, resolved.scope, application, input, ownerTag)
 	if err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote Access application reconciliation failed: "+err.Error()))
+		// A conflict on the application's own create fails closed like any
+		// other failure here: a programmed application creates only after its
+		// bound remote application vanished, perhaps deleted to cut access, so
+		// tokens issued for it must stop passing.
+		return r.reconcileRemoteFailure(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote Access application reconciliation failed: "+err.Error()), err)
 	}
 	if application.Status.ApplicationID != observed.ID {
 		if err := r.persistParentID(ctx, application, observed.ID); err != nil {
@@ -351,9 +377,14 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		application.Status.Revocation = nil
 		application.Status.ApplicationID = observed.ID
 	}
-	children, bypassState, err := r.reconcileBypassApplications(ctx, remote, resolved.scope, application, resolved.compilation.Bypass, ownerTag, clusterID)
+	children, bypassState, err := r.reconcileBypassApplications(ctx, writer, resolved.scope, application, resolved.compilation.Bypass, ownerTag, clusterID)
 	if err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote bypass application reconciliation failed: "+err.Error()))
+		message := "Remote bypass application reconciliation failed: " + err.Error()
+		var conflict *accessCreateConflictError
+		if errors.As(err, &conflict) {
+			return r.reportBypassCreateConflict(ctx, application, resolved.compilation, message)
+		}
+		return r.reconcileRemoteFailure(ctx, application, rejectedFrom(resolved.compilation, "Pending", message), err)
 	}
 	if err := r.commitPrivateTunnelLedger(ctx, application, desiredPrivateTunnels); err != nil {
 		return ctrl.Result{}, err
@@ -413,6 +444,35 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 	recordGateVerification(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application), stamp)
 	return ctrl.Result{RequeueAfter: r.Freshness.TTL(freshness.GradeAuthz)}, nil
+}
+
+// reconcileRemoteFailure fails a remote Access write closed through
+// reconcileInvalidation with failed. A create the live claim check withheld
+// takes the rejection that listing produced instead, the same outcome the
+// next cached pass reaches.
+func (r *AccessApplicationReconciler) reconcileRemoteFailure(ctx context.Context, application *v1alpha1.AccessApplication, failed gatewayapi.AccessApplicationCompilation, err error) (ctrl.Result, error) {
+	var withheld *accessCreateWithheldError
+	if errors.As(err, &withheld) {
+		return r.reconcileInvalidation(ctx, application, withheld.compilation)
+	}
+	return r.reconcileInvalidation(ctx, application, failed)
+}
+
+// reportBypassCreateConflict records a Cloudflare 409 on a bypass child
+// create and retries. Another remote application holds the child's name, and
+// the owner-tag recovery after the create found none of this application's
+// own. The parent's own remote application is bound and was just reconciled,
+// and a missing child only keeps its path protected, so the current
+// protection stays exactly as enforced: the remote binding, AUD handoffs,
+// private-tunnel ledger, data-plane status, and revocation state are kept.
+// Revoking here would cut every token of a working application because a
+// concurrent writer won a child name.
+func (r *AccessApplicationReconciler) reportBypassCreateConflict(ctx context.Context, application *v1alpha1.AccessApplication, compilation gatewayapi.AccessApplicationCompilation, message string) (ctrl.Result, error) {
+	forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+	status := r.desiredStatus(application, compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
+	preserveLatchedDataPlaneStatus(&status, application)
+	setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, accessApplicationRemoteConflict, message, r.now())
+	return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 }
 
 func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context, application *v1alpha1.AccessApplication, invalid gatewayapi.AccessApplicationCompilation) (ctrl.Result, error) {
@@ -623,7 +683,13 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 	if err := r.List(ctx, &applications, client.InNamespace(application.Namespace)); err != nil {
 		return accessApplicationContext{}, fmt.Errorf("list AccessApplications: %w", err)
 	}
+	return r.resolveApplicationAgainst(ctx, application, applications.Items)
+}
 
+// resolveApplicationAgainst resolves application with peers as the
+// namespace's AccessApplications. Peers decide hostname claim precedence:
+// the oldest application claiming a hostname on a Gateway wins it.
+func (r *AccessApplicationReconciler) resolveApplicationAgainst(ctx context.Context, application *v1alpha1.AccessApplication, peers []v1alpha1.AccessApplication) (accessApplicationContext, error) {
 	var account v1alpha1.CloudflareAccount
 	if err := r.Get(ctx, types.NamespacedName{Name: application.Spec.AccountRef.Name}, &account); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -808,8 +874,8 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 		}
 		inputs.CloudflareTunnel = tunnel
 		inputs.CloudflareAccount = &account
-		inputs.AccessApplications = slices.Clone(applications.Items)
-		inputs.AUDSecrets, err = r.loadAUDSecrets(ctx, applications.Items, gatewayKey)
+		inputs.AccessApplications = slices.Clone(peers)
+		inputs.AUDSecrets, err = r.loadAUDSecrets(ctx, peers, gatewayKey)
 		if err != nil {
 			return accessApplicationContext{}, err
 		}
@@ -1159,7 +1225,7 @@ func (r *AccessApplicationReconciler) setPrivateTunnelLedger(ctx context.Context
 	}
 	labels := map[string]string{accessApplicationPrivateTunnelsLabel: namespacedLabelValue(application.Namespace, application.Name)}
 	data := map[string][]byte{
-		accessApplicationPrivateTunnelsKey:               payload,
+		accessApplicationPrivateTunnelsKey:                payload,
 		v1alpha1.AccessApplicationNamespacedNameSecretKey: []byte(application.Namespace + "/" + application.Name),
 	}
 	if apierrors.IsNotFound(getErr) {
@@ -1743,12 +1809,8 @@ func (r *AccessApplicationReconciler) authoritativeApplicationUID(ctx context.Co
 	if uid, found := known[key]; found {
 		return uid, nil
 	}
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
 	var application v1alpha1.AccessApplication
-	if err := reader.Get(ctx, key, &application); err != nil {
+	if err := r.liveReader().Get(ctx, key, &application); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return "", fmt.Errorf("confirm AccessApplication %s before handoff cleanup: %w", key, err)
 		}
@@ -1757,6 +1819,15 @@ func (r *AccessApplicationReconciler) authoritativeApplicationUID(ctx context.Co
 	}
 	known[key] = application.UID
 	return application.UID, nil
+}
+
+// liveReader returns the uncached reader. Fixtures that build the reconciler
+// without one read through the client.
+func (r *AccessApplicationReconciler) liveReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 type accessRevocationLatch = gatewayapi.AccessRevocationLatch
@@ -2874,6 +2945,9 @@ func (r *AccessApplicationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.AccessApplication{}, builder.WithPredicates(desiredStateChangedPredicate)).
+		// Status writes never change a claim, so only creation, deletion, and
+		// spec changes reach peers; a pass writing its own status cannot fan out.
+		Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.mapApplicationToClaimPeers), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.mapTargetToApplications)).
 		Watches(&gatewayv1.HTTPRoute{}, handler.EnqueueRequestsFromMapFunc(r.mapTargetToApplications)).
 		Watches(&gatewayv1.GatewayClass{}, handler.EnqueueRequestsFromMapFunc(r.mapGatewayClassToApplications)).
@@ -2888,7 +2962,7 @@ func (r *AccessApplicationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.mapAccountToApplications)).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToApplications)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapHandoffSecretToApplications)).
-		WithOptions(controller.Options{MaxConcurrentReconciles: 1})
+		WithOptions(controller.Options{MaxConcurrentReconciles: accessApplicationMaxConcurrentReconciles})
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
@@ -2969,6 +3043,35 @@ func (r *AccessApplicationReconciler) mapTargetToApplications(ctx context.Contex
 		for index := range routes.Items {
 			if slices.Contains(httpRouteParentGatewayKeys(&routes.Items[index]), gatewayKey) {
 				requests = append(requests, r.mapTargetToApplications(ctx, &routes.Items[index])...)
+			}
+		}
+	}
+	return compactReconcileRequests(requests)
+}
+
+// mapApplicationToClaimPeers enqueues the other AccessApplications whose
+// hostname claims the changed application can take or release. Claims are
+// decided per Gateway, oldest application first, so the peers are every
+// application resolving to a Gateway the changed one targets, directly or
+// through an HTTPRoute. Without it a peer that won against a cache missing
+// an older claim keeps that claim until its own requeue.
+func (r *AccessApplicationReconciler) mapApplicationToClaimPeers(ctx context.Context, object client.Object) []reconcile.Request {
+	application, ok := object.(*v1alpha1.AccessApplication)
+	if !ok {
+		return nil
+	}
+	targets, err := r.resolveTargetGateways(ctx, application)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "resolve AccessApplication Gateways for claim peers", "accessApplication", client.ObjectKeyFromObject(application))
+		return nil
+	}
+	self := client.ObjectKeyFromObject(application)
+	var requests []reconcile.Request
+	for _, gatewayKey := range targets.gatewayKeys {
+		gateway := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: gatewayKey.Namespace, Name: gatewayKey.Name}}
+		for _, request := range r.mapTargetToApplications(ctx, gateway) {
+			if request.NamespacedName != self {
+				requests = append(requests, request)
 			}
 		}
 	}

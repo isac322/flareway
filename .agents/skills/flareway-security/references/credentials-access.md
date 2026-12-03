@@ -117,6 +117,20 @@ Procedure:
    apply. A reconcile error here would grow the per-object failure backoff for
    the whole outage and delay the first retry after it. A Cloudflare failure
    after recovery is reported as `RemoteError`.
+8. `AccessApplication` passes run on several workers, so creates race across
+   applications. Every Access application or bypass child create first
+   re-decides the hostname claim against a live (uncached) listing
+   (`createGuardedAccessClient`); a lost claim sends no create and takes the
+   live rejection through `reconcileInvalidation`. A Cloudflare 409 on a bypass
+   child create whose owner-tag recovery finds nothing of its own means another
+   writer holds the child's name while the parent's own remote application is
+   bound: `reportBypassCreateConflict` reports
+   `Programmed=False`/`RemoteConflict` and retries, keeping the remote binding,
+   AUD handoffs, ledger, and latch state. It never adopts across owner tags. A
+   409 on the application's own create (parent or ProxyEndpoint) fails closed
+   through `reconcileInvalidation`: a programmed application only creates after
+   its bound remote application vanished, possibly deleted to cut access. Update
+   conflicts and every other remote failure fail closed the same way.
 
 Verification:
 

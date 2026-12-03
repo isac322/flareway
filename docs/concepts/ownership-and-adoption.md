@@ -83,7 +83,7 @@ Adoption never switches an application's immutable `type`, infers a tunnel mode,
 
 When a protected Access application contains a public path carve-out, Flareway creates a more specific child Access application for that path. An existing child is never adopted by hostname or name alone. Declare its normalized `hostname` and `path` under `spec.bypass.children[]`, set `externalRef.applicationId`, and use `adoption.mode: AdoptById` with expected attributes. An `ObserveOnly` parent needs an `externalRef` for every declared child.
 
-A child's ownership conflict appears on the parent: the parent `AccessApplication` reports `Programmed=False` with reason `Pending` and a message that begins `Remote bypass application reconciliation failed:`. Compare the remote application ID, the normalized path, the expected name or domain, and the Flareway ownership tags. Do not delete the protected parent to clear a child conflict: that widens the outage and can change the parent's AUD tag.
+A child's ownership conflict appears on the parent: the parent `AccessApplication` reports `Programmed=False` with reason `Pending` and a message that begins `Remote bypass application reconciliation failed:`. Compare the remote application ID, the normalized path, the expected name or domain, and the Flareway ownership tags. Do not delete the protected parent to clear a child conflict: that widens the outage and can change the parent's AUD tag. When Cloudflare rejects creating the child because another application already uses its name, the reason is `RemoteConflict` instead, and the parent keeps its current protection while Flareway retries. This applies only to children: a name conflict on the parent's own create fails closed.
 
 ## Coexisting with Terraform and GitOps
 
