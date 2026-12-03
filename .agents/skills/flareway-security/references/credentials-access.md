@@ -175,8 +175,12 @@ Procedure:
    withdrawn intent is excluded from recovery: one still `dispatched` live is
    indistinguishable from a POST that may have reached Cloudflare and keeps
    the ambiguous-create recovery semantics. A pending intent is trusted for
-   recovery only as read live (uncached); the cache can still show one already
-   withdrawn. Only a `dispatched` intent is recovered against the listing;
+   recovery only as read live (uncached), and a cached miss is confirmed live
+   before a fresh create is staged; the cache can still show an intent
+   already withdrawn or miss one just dispatched. A fresh `prepared` intent
+   never replaces a live `dispatched`, stateless, or bound checkpoint: that
+   checkpoint's baseline recovers a POST that may have succeeded. Only a
+   `dispatched` intent is recovered against the listing;
    intents written before the state field existed carry no state and are
    treated as `dispatched`, since their POST may have been sent. An
    adoption by ID (parent, ProxyEndpoint, or bypass child) also refuses,
@@ -185,15 +189,21 @@ Procedure:
    binds the ID as parent or bypass child, or the remote carries one of its
    verified owner markers (legacy plaintext or HMAC tag). When the adopted
    remote is a tagless ProxyEndpoint, the live checkpoint of a ProxyEndpoint
-   candidate is also evidence, but only for a candidate whose
-   `CloudflareAccount` names the same `spec.accountID` as the account the
-   adopter's client was built for; no other checkpoint is read, so an
-   unrelated one cannot block adoption. Such a checkpoint owns the remote in
-   the same scope when it binds the ID (before status may record it) or holds
-   a `dispatched` or stateless intent the remote would complete. Within that
-   set, an unreadable or invalid checkpoint, or a matching one whose scope
-   cannot be verified (for example after its account reference lost its
-   verified zones), withholds the adoption rather than reporting no owner.
+   candidate is also evidence. Every checkpoint write records the Cloudflare
+   account ID and scope (zone ID, or account level) it was written in as
+   annotations on the checkpoint Secret, and the scan judges a checkpoint in
+   that recorded account and scope, so an owner whose zone changed still
+   protects the binding it wrote in the old scope; a checkpoint written
+   before this falls back to the candidate's current account reference and
+   zone. A checkpoint whose account or scope is known and differs from the
+   adoption's (the adopter's client account and scope) is never decoded, so
+   malformed contents there cannot block an unrelated adoption. Within the
+   adoption's account and scope, the checkpoint owns the remote when it binds
+   the ID (before status may record it) or holds a `dispatched` or stateless
+   intent the remote would complete; an invalid checkpoint, or a matching one
+   whose scope cannot be verified (for example after its account reference
+   lost its verified zones), withholds the adoption rather than reporting no
+   owner.
    The same namespace and name
    with a different UID is a different owner. An `ObserveOnly` application
    never writes, so the ID it records in status does not block adoption. The

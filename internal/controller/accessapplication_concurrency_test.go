@@ -2081,3 +2081,180 @@ func TestAccessApplicationDispatchedIntentReadLiveBeforeRecovery(t *testing.T) {
 		t.Fatalf("recovery would trust a withdrawn intent read from the cache: %+v", *checkpoint)
 	}
 }
+
+// A cache miss for the ProxyEndpoint checkpoint is not proof of absence: the
+// previous pass may have dispatched a POST whose dispatched intent is live but
+// not yet cached. The pass confirms the miss through the API reader and
+// recovers that POST's endpoint instead of staging a fresh create, which
+// would replace the baseline the recovery needs and create a duplicate.
+func TestAccessApplicationProxyEndpointCacheMissConfirmedLive(t *testing.T) {
+	ctx := context.Background()
+	scheme := claimRaceScheme(t)
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	application := claimRaceApplication("app", "app-uid", start, v1alpha1.AccessApplicationTypeProxyEndpoint)
+	application.Finalizers = []string{v1alpha1.AccessApplicationFinalizer}
+	live := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(&v1alpha1.AccessApplication{}, &v1alpha1.CloudflareTunnel{}).
+		WithObjects(append(claimRaceObjects(), application)...).
+		Build()
+	checkpointName := proxyEndpointCheckpointName(application.UID)
+	var mu sync.Mutex
+	hidden := false
+	cached := interceptor.NewClient(live, interceptor.Funcs{
+		Get: func(ctx context.Context, kube client.WithWatch, key client.ObjectKey, object client.Object, options ...client.GetOption) error {
+			mu.Lock()
+			hide := hidden
+			mu.Unlock()
+			if hide && key.Name == checkpointName {
+				return apierrors.NewNotFound(corev1.Resource("secrets"), key.Name)
+			}
+			return kube.Get(ctx, key, object, options...)
+		},
+	})
+	remote := newFakeAccessApplicationCloudflare()
+	remote.SetPolicy(flarecloudflare.AccessPolicy{ID: accessFreshnessPolicyA, Name: "a", Decision: "Allow"})
+	// The first POST reaches Cloudflare but its response is lost.
+	remote.AmbiguousCreates(1)
+	reconciler := &AccessApplicationReconciler{
+		Client: cached, APIReader: live, Scheme: scheme, OperatorNamespace: accessApplicationAUDNamespace,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
+		Now:                 func() time.Time { return start },
+		Freshness:           freshness.DefaultPolicy(),
+		Invalidator:         freshness.NewLatch(),
+	}
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(application)}
+	_, _ = reconciler.Reconcile(ctx, request)
+	if creates := accessCallsWithPrefix(remote.Calls(), "Create:"); len(creates) != 1 {
+		t.Fatalf("first pass creates = %v, want one ambiguous create", creates)
+	}
+	if intent, found := checkpointState(t, live, application); !found || intent.State != proxyEndpointIntentDispatched {
+		t.Fatalf("fixture: the ambiguous create left intent %+v (found=%v), want dispatched", intent, found)
+	}
+
+	// The cache has not caught up with the dispatched intent.
+	mu.Lock()
+	hidden = true
+	mu.Unlock()
+	_, _ = reconciler.Reconcile(ctx, request)
+
+	if creates := accessCallsWithPrefix(remote.Calls(), "Create:"); len(creates) != 1 {
+		t.Fatalf("a cache miss staged a fresh create over a live dispatched intent: %v", creates)
+	}
+	var stored v1alpha1.AccessApplication
+	if err := live.Get(ctx, request.NamespacedName, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.ApplicationID != "access-app-1" {
+		t.Fatalf("status.applicationId = %q, want the recovered %q", stored.Status.ApplicationID, "access-app-1")
+	}
+	// The bound checkpoint records the account and scope it was bound in.
+	var secret corev1.Secret
+	if err := live.Get(ctx, types.NamespacedName{Namespace: application.Namespace, Name: proxyEndpointCheckpointName(application.UID)}, &secret); err != nil {
+		t.Fatal(err)
+	}
+	if account := secret.Annotations[accessProxyCheckpointAccountAnnotation]; account != "0123456789abcdef0123456789abcdef" {
+		t.Fatalf("checkpoint records account %q, want the client's account", account)
+	}
+	if zone, found := secret.Annotations[accessProxyCheckpointZoneAnnotation]; !found || zone != "" {
+		t.Fatalf("checkpoint records zone %q (found=%v), want the account-level scope", zone, found)
+	}
+}
+
+// A fresh prepared intent never replaces a live dispatched one: that intent's
+// baseline is the only way to recover a POST that may have succeeded.
+func TestAccessApplicationPreparedIntentNeverReplacesDispatched(t *testing.T) {
+	ctx := context.Background()
+	scheme := claimRaceScheme(t)
+	application := claimRaceApplication("app", "app-uid", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), v1alpha1.AccessApplicationTypeProxyEndpoint)
+	live := accessApplicationTestClientBuilder(scheme).WithObjects(application).Build()
+	reconciler := &AccessApplicationReconciler{Client: live, Scheme: scheme}
+	dispatched := accessApplicationProxyCheckpoint{
+		Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "app.example.test",
+		ExistingIDs: []string{"before"}, State: proxyEndpointIntentDispatched,
+	}
+	if err := reconciler.persistProxyEndpointCheckpoint(ctx, application, dispatched); err != nil {
+		t.Fatal(err)
+	}
+	fresh := dispatched
+	fresh.ExistingIDs = []string{"before", "maybe-mine"}
+	fresh.State = proxyEndpointIntentPrepared
+	if err := reconciler.persistProxyEndpointCheckpoint(ctx, application, fresh); err == nil {
+		t.Fatal("a fresh prepared intent replaced a live dispatched intent")
+	}
+	stored, found := checkpointState(t, live, application)
+	if !found || stored.State != proxyEndpointIntentDispatched || !slices.Equal(stored.ExistingIDs, []string{"before"}) {
+		t.Fatalf("live intent = %+v (found=%v), want the dispatched intent and its baseline", stored, found)
+	}
+}
+
+// proxyEndpointOwnerWorld is adoptionOwnershipWorld for a ProxyEndpoint
+// adopter at account level next to a same-account ProxyEndpoint candidate
+// whose current zone is example.test.
+func proxyEndpointOwnerWorld(t *testing.T) (*AccessApplicationReconciler, client.Client, *fakeAccessApplicationCloudflare, *v1alpha1.AccessApplication, *v1alpha1.AccessApplication) {
+	t.Helper()
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	candidate := onListener(claimRaceApplication("app-a", "a-uid", start, v1alpha1.AccessApplicationTypeProxyEndpoint), "public")
+	candidate.Spec.Zone = "example.test"
+	reconciler, kube, remote, adopter := adoptionOwnershipWorld(t, v1alpha1.AccessApplicationTypeProxyEndpoint, flarecloudflare.AccessApplicationTypeProxyEndpoint, candidate)
+	return reconciler, kube, remote, adopter, candidate
+}
+
+func adoptedStatus(t *testing.T, reconciler *AccessApplicationReconciler, kube client.Client, adopter *v1alpha1.AccessApplication) string {
+	t.Helper()
+	ctx := context.Background()
+	key := client.ObjectKeyFromObject(adopter)
+	_, _ = reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	var stored v1alpha1.AccessApplication
+	if err := kube.Get(ctx, key, &stored); err != nil {
+		t.Fatal(err)
+	}
+	return stored.Status.ApplicationID
+}
+
+// A candidate whose ownership scope is known and disjoint from the adoption
+// scope cannot own the adopted remote, so its checkpoint is never decoded and
+// malformed contents cannot block the adoption.
+func TestAccessApplicationAdoptionSkipsDisjointScopeCheckpoint(t *testing.T) {
+	reconciler, kube, _, adopter, candidate := proxyEndpointOwnerWorld(t)
+	writeRawCheckpoint(t, kube, reconciler.Scheme, candidate, []byte("not a checkpoint"))
+	if id := adoptedStatus(t, reconciler, kube, adopter); id != "adopted" {
+		t.Fatalf("status.applicationId = %q: a checkpoint in a disjoint zone blocked the adoption", id)
+	}
+}
+
+// The ownership scan judges a checkpoint by the account and scope recorded
+// with its binding, not the owner's current references: an owner whose zone
+// changed can still be writing the endpoint it bound in the old scope.
+func TestAccessApplicationAdoptionUsesRecordedCheckpointScope(t *testing.T) {
+	reconciler, kube, remote, adopter, candidate := proxyEndpointOwnerWorld(t)
+	payload, err := json.Marshal(accessApplicationProxyCheckpoint{
+		ApplicationID: "adopted", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "adopted.example.test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: proxyEndpointCheckpointName(candidate.UID), Namespace: candidate.Namespace,
+			// Bound at account level, before the owner moved to its zone.
+			Annotations: map[string]string{
+				accessProxyCheckpointAccountAnnotation: "0123456789abcdef0123456789abcdef",
+				accessProxyCheckpointZoneAnnotation:    "",
+			},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{accessApplicationProxyIdentityKey: payload},
+	}
+	if err := controllerutil.SetControllerReference(candidate, secret, reconciler.Scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Create(context.Background(), secret); err != nil {
+		t.Fatal(err)
+	}
+	if id := adoptedStatus(t, reconciler, kube, adopter); id != "" {
+		t.Fatalf("the adopter bound %q although a checkpoint binds it in the adoption scope", id)
+	}
+	if updates := accessCallsWithPrefix(remote.Calls(), "Update:adopted"); len(updates) != 0 {
+		t.Fatalf("the bound endpoint was written: %v", updates)
+	}
+}
