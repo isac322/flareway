@@ -281,7 +281,7 @@ jobs:
             docs/conformance/v1.7.0/flareway/
             artifacts/conformance/
           if-no-files-found: error
-          retention-days: 304
+          retention-days: 30
 
   build-image:
     name: Build platform image (${{ matrix.platform }})
