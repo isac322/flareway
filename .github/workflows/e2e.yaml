@@ -50,13 +50,60 @@ jobs:
           persist-credentials: false
       - name: Set up Go and restore the shared build cache
         uses: ./.github/actions/go-cache
+      - name: Compute WARP cache key
+        id: warp-cache
+        if: contains(env.E2E_LABELS, 'warp')
+        run: |
+          codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-linux}")"
+          {
+            printf 'codename=%s\n' "${codename}"
+            printf 'epoch=%s\n' "$(date -u +%G-W%V)"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Restore WARP apt cache
+        if: contains(env.E2E_LABELS, 'warp')
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/warp-apt-cache
+          key: warp-apt-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.warp-cache.outputs.codename }}-${{ hashFiles('hack/e2e-warp-runner.sh') }}-${{ steps.warp-cache.outputs.epoch }}
+          restore-keys: |
+            warp-apt-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.warp-cache.outputs.codename }}-${{ hashFiles('hack/e2e-warp-runner.sh') }}-
+            warp-apt-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.warp-cache.outputs.codename }}-
       - name: Install test tools
         run: make kind kustomize
-      - name: Create Kind cluster
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build Flareway container image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: flareway-e2e:${{ github.sha }}
+          cache-from: type=gha,scope=ci-container
+      - name: Create Kind cluster and install WARP client
         env:
           KIND_CLUSTER_NAME: flareway-e2e
+          E2E_WARP_APT_CACHE_DIR: ${{ runner.temp }}/warp-apt-cache
         run: |
           kubeconfig="${RUNNER_TEMP}/flareway-e2e.kubeconfig"
+          pid_warp=""
+          cleanup_warp_install() {
+            if [[ -n "${pid_warp}" ]] && kill -0 "${pid_warp}" 2>/dev/null; then
+              kill -TERM "${pid_warp}" 2>/dev/null || true
+              local deadline=$((SECONDS + 5))
+              while (( SECONDS < deadline )) && kill -0 "${pid_warp}" 2>/dev/null; do
+                sleep 0.2
+              done
+              kill -KILL "${pid_warp}" 2>/dev/null || true
+              wait "${pid_warp}" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_warp_install EXIT
+          if [[ "${E2E_LABELS}" == *warp* ]]; then
+            bash hack/e2e-warp-runner.sh install &
+            pid_warp=$!
+          fi
+
           node_args=()
           if docker manifest inspect kindest/node:v1.37.0 >/dev/null 2>&1; then
             node_args=(--image kindest/node:v1.37.0)
@@ -72,6 +119,13 @@ jobs:
           echo "FLAREWAY_E2E_KUBECONFIG=${kubeconfig}" >> "${GITHUB_ENV}"
           kubectl --kubeconfig "${kubeconfig}" \
             config use-context "kind-${KIND_CLUSTER_NAME}"
+
+          if [[ -n "${pid_warp}" ]]; then
+            if ! wait "${pid_warp}"; then
+              echo "::warning::WARP client install failed; bootstrap step will retry"
+            fi
+            pid_warp=""
+          fi
       - name: Install Gateway API
         run: |
           kubectl apply --server-side -f \
@@ -80,14 +134,11 @@ jobs:
             customresourcedefinition/gatewayclasses.gateway.networking.k8s.io \
             customresourcedefinition/gateways.gateway.networking.k8s.io \
             customresourcedefinition/httproutes.gateway.networking.k8s.io
-      - name: Build and install Flareway
+      - name: Install Flareway into Kind
         env:
           KIND_CLUSTER_NAME: flareway-e2e
         run: |
           controller_image="flareway-e2e:${GITHUB_SHA}"
-          docker build --platform=linux/amd64 \
-            --tag "${controller_image}" \
-            .
           bin/kind load docker-image \
             --name "${KIND_CLUSTER_NAME}" \
             "${controller_image}"
@@ -117,6 +168,7 @@ jobs:
         env:
           FLAREWAY_E2E_CF_API_TOKEN: ${{ secrets.FLAREWAY_E2E_CF_API_TOKEN }}
           FLAREWAY_E2E_CF_ACCOUNT_ID: ${{ secrets.FLAREWAY_E2E_CF_ACCOUNT_ID }}
+          E2E_WARP_APT_CACHE_DIR: ${{ runner.temp }}/warp-apt-cache
         run: |
           if bash hack/e2e-warp-runner.sh bootstrap; then
             echo "warp_device=1" >> "${GITHUB_OUTPUT}"

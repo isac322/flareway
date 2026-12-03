@@ -8,10 +8,6 @@ ARG CREATED
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 
-ARG TARGETOS
-ARG TARGETARCH
-ARG TARGETVARIANT
-
 WORKDIR /workspace
 
 COPY go.mod go.sum ./
@@ -20,6 +16,10 @@ RUN go mod download
 COPY cmd/ cmd/
 COPY api/ api/
 COPY internal/ internal/
+
+ARG TARGETOS
+ARG TARGETARCH
+ARG TARGETVARIANT
 
 RUN --mount=type=cache,id=flareway-gobuild-${TARGETOS}-${TARGETARCH}-${TARGETVARIANT},target=/root/.cache/go-build,sharing=locked \
     set -eu; \
