@@ -1286,11 +1286,64 @@ func appendUniqueAccessScope(scopes []flarecloudflare.AccessScope, seen map[stri
 	return append(scopes, scope)
 }
 
+func bypassChildNameForStatus(application *v1alpha1.AccessApplication, status v1alpha1.AccessBypassApplicationStatus) string {
+	if status.Name != "" {
+		return status.Name
+	}
+	return bypassChildApplicationName(accessApplicationRemoteName(application), status.Hostname, status.Path)
+}
+
+func bypassChildMarkersDetached(child flarecloudflare.AccessApplication, expectedName string, ownerTags, bypassTags []string) bool {
+	if expectedName == "" || child.Name != expectedName || child.Type != flarecloudflare.AccessApplicationTypeSelfHosted {
+		return false
+	}
+	if hasAccessTag(child.Tags, accessManagedTag) || hasAnyAccessTag(child.Tags, ownerTags) || hasAnyAccessTag(child.Tags, bypassTags) {
+		return false
+	}
+	for _, tag := range child.Tags {
+		if strings.HasPrefix(tag, accessOwnerTagPrefix) || strings.HasPrefix(tag, accessBypassTagPrefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *AccessApplicationReconciler) accessStrictOwnerTags(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	ownerTag string,
+	clusterID string,
+) ([]byte, []string, error) {
+	ownerTags := []string{ownerTag}
+	if r.Client == nil {
+		return nil, ownerTags, nil
+	}
+	key, err := r.accessOwnershipKey(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ownership key unavailable: %w", err)
+	}
+	if len(key) == 0 {
+		return nil, ownerTags, nil
+	}
+	if clusterID == "" {
+		clusterID, err = r.accessClusterID(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("cluster ID unavailable: %w", err)
+		}
+	}
+	signedTag := flarecloudflare.SignAccessOwnerTag(key, clusterID, application.Namespace, application.Name, application.UID)
+	if signedTag != "" && signedTag != ownerTag {
+		ownerTags = append(ownerTags, signedTag)
+	}
+	return key, ownerTags, nil
+}
+
 // reconcileBypassOrphansOnActiveRecovery trims already-detached Orphan bypass
 // children from Status.BypassApplications before active bypass reconciliation
 // checks ownership markers. Completed entries are trimmed immediately; pending
-// entries without a completion write are rechecked remotely so detached children
-// record completion while still-owned children keep their binding.
+// entries without a completion write are rechecked remotely so positively
+// detached children record completion while still-owned or ambiguous children
+// keep their binding.
 func (r *AccessApplicationReconciler) reconcileBypassOrphansOnActiveRecovery(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
@@ -1327,12 +1380,14 @@ func (r *AccessApplicationReconciler) reconcileBypassOrphansOnActiveRecovery(
 		}
 	}
 	if len(pendingRecheck) > 0 {
-		ownerTag, _, err := r.accessIdentity(ctx, application)
+		ownerTag, clusterID, err := r.accessIdentity(ctx, application)
 		if err != nil {
 			return err
 		}
-		signingKey, ownerTags, _ := r.accessOwnerTags(ctx, application, ownerTag)
-		parentName := accessApplicationRemoteName(application)
+		signingKey, ownerTags, err := r.accessStrictOwnerTags(ctx, application, ownerTag, clusterID)
+		if err != nil {
+			return fmt.Errorf("recheck pending orphan bypass Access applications: %w", err)
+		}
 
 		seenScopes := make(map[string]struct{})
 		scopes := appendUniqueAccessScope(nil, seenScopes, activeScope)
@@ -1353,10 +1408,7 @@ func (r *AccessApplicationReconciler) reconcileBypassOrphansOnActiveRecovery(
 		newlyCompleted := false
 		for _, id := range pendingRecheck {
 			status := statusByID[id]
-			childName := status.Name
-			if childName == "" {
-				childName = bypassChildApplicationName(parentName, status.Hostname, status.Path)
-			}
+			childName := bypassChildNameForStatus(application, status)
 			markers := accessBypassMarkersForOwners(signingKey, ownerTags, childName)
 			for _, checkScope := range scopes {
 				child, getErr := remote.GetAccessApplication(ctx, checkScope, id)
@@ -1366,11 +1418,10 @@ func (r *AccessApplicationReconciler) reconcileBypassOrphansOnActiveRecovery(
 				if getErr != nil {
 					return fmt.Errorf("recheck pending orphan bypass Access application %s: %w", id, getErr)
 				}
-				if ownedBypassApplication(child, ownerTags, markers, childName) {
-					break
+				if bypassChildMarkersDetached(child, childName, ownerTags, markers) {
+					completedSet[id] = struct{}{}
+					newlyCompleted = true
 				}
-				completedSet[id] = struct{}{}
-				newlyCompleted = true
 				break
 			}
 		}
@@ -3432,7 +3483,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplicationsWithCheckpo
 	if err != nil {
 		return nil, err
 	}
-	ownerTag, _, err := r.accessIdentity(ctx, application)
+	ownerTag, clusterID, err := r.accessIdentity(ctx, application)
 	if err != nil {
 		return nil, err
 	}
@@ -3510,12 +3561,18 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplicationsWithCheckpo
 	bypassTags := make(map[string]struct{})
 	var scopedParents []scopedAccessApplicationID
 	newOrphans := make(map[string]struct{})
+	remoteByID := make(map[string]flarecloudflare.AccessApplication)
 	// Preflight all scopes before mutating any remote child so a transient list
 	// or ownership error in a later scope cannot strand marker-stripped orphans.
 	for _, listScope := range scopes {
 		applications, err := remote.ListAccessApplications(ctx, listScope)
 		if err != nil {
 			return nil, fmt.Errorf("list Access applications for deletion recovery: %w", err)
+		}
+		for i := range applications {
+			if applications[i].ID != "" {
+				remoteByID[applications[i].ID] = applications[i]
+			}
 		}
 		parentIDs, childIDs, scopeBypassTags, err := accessApplicationDeletionTargets(application, ownerTags, key, applications)
 		if err != nil {
@@ -3558,9 +3615,45 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplicationsWithCheckpo
 	for id := range completedOrphans {
 		allCompletedOrphans[id] = struct{}{}
 	}
-	if len(newOrphans) > 0 {
-		// Record verified orphan targets before stripping tags so retries after
-		// any partial remote failure do not reject those children as unowned.
+	var pendingUnresolved []string
+	for id := range pendingOrphans {
+		if _, done := allCompletedOrphans[id]; done {
+			continue
+		}
+		if _, stillOwned := newOrphans[id]; stillOwned {
+			continue
+		}
+		if _, inStatus := statusByID[id]; inStatus {
+			pendingUnresolved = append(pendingUnresolved, id)
+		}
+	}
+	pendingPromoted := false
+	if len(pendingUnresolved) > 0 {
+		slices.Sort(pendingUnresolved)
+		strictKey, strictOwnerTags, err := r.accessStrictOwnerTags(ctx, application, ownerTag, clusterID)
+		if err != nil {
+			return nil, fmt.Errorf("reconcile pending orphan bypass Access applications: %w", err)
+		}
+		for _, id := range pendingUnresolved {
+			remoteChild, foundRemote := remoteByID[id]
+			if !foundRemote {
+				allCompletedOrphans[id] = struct{}{}
+				pendingPromoted = true
+				continue
+			}
+			childName := bypassChildNameForStatus(application, statusByID[id])
+			markers := accessBypassMarkersForOwners(strictKey, strictOwnerTags, childName)
+			if !bypassChildMarkersDetached(remoteChild, childName, strictOwnerTags, markers) {
+				return nil, fmt.Errorf("ownership conflict: pending orphan bypass Access application %q still carries unexpected ownership or type state", id)
+			}
+			allCompletedOrphans[id] = struct{}{}
+			pendingPromoted = true
+		}
+	}
+	if len(newOrphans) > 0 || pendingPromoted {
+		// Record verified orphan targets and any already-detached pending IDs
+		// before mutating remote objects so retries preserve progress through
+		// status trimming and finalizer removal.
 		if err := r.setBypassOrphanLedgerState(ctx, application, allOrphanedIDs, allCompletedOrphans); err != nil {
 			return nil, err
 		}

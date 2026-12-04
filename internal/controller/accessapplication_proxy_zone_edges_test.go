@@ -2980,4 +2980,149 @@ func TestAccessApplicationActiveRecoveryReconcilesCompletedBypassOrphansOnly(t *
 			t.Fatalf("expected bypass orphan ledger deleted after active recovery, got err=%v", err)
 		}
 	})
+
+	t.Run("pendingOrphanPreservesBindingWhenSigningKeyUnavailableOrMarkersAmbiguous", func(t *testing.T) {
+		w, childName := newBypassZoneRecoveryWorld(t, "child-signed-pending")
+		signingKey, signedOwnerTag := w.reconciler.accessSigningIdentity(ctx, w.application)
+		if len(signingKey) == 0 || signedOwnerTag == "" {
+			t.Fatal("expected signing key and signed owner tag available")
+		}
+		signedBypassTag := accessBypassMarkers(signingKey, signedOwnerTag, childName)[0]
+		obs, err := w.remote.in(proxyZoneB).GetAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, "child-signed-pending")
+		if err != nil {
+			t.Fatal(err)
+		}
+		obs.Tags = []string{accessManagedTag, signedOwnerTag, signedBypassTag, "user-tag"}
+		w.remote.in(proxyZoneB).PutTag(signedOwnerTag)
+		w.remote.in(proxyZoneB).PutTag(signedBypassTag)
+		w.remote.in(proxyZoneB).Put(obs)
+		if err := w.reconciler.setBypassOrphanLedger(ctx, w.stored(t), map[string]struct{}{"child-signed-pending": {}}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Clear revocation latch so reconcileActive evaluates recovery directly.
+		app := w.stored(t)
+		delete(app.Annotations, accessApplicationRevocationAnnotation)
+		if err := w.kube.Update(ctx, app); err != nil {
+			t.Fatal(err)
+		}
+
+		// Ownership key outage during active recovery must fail closed and keep binding intact.
+		w.keyUnavailable.Store(true)
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "ownership key unavailable") {
+			t.Fatalf("expected ownership key outage failure, got %v", err)
+		}
+		if len(w.stored(t).Status.BypassApplications) != 1 || w.stored(t).Status.BypassApplications[0].ApplicationID != "child-signed-pending" {
+			t.Fatalf("expected pending child binding preserved on key outage, got %+v", w.stored(t).Status.BypassApplications)
+		}
+		var ledger corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); err != nil {
+			t.Fatalf("expected ledger preserved on key outage: %v", err)
+		}
+		rec, err := parseBypassOrphanRecord(ledger.Data[accessApplicationBypassOrphansKey])
+		if err != nil || len(rec.CompletedIDs) != 0 {
+			t.Fatalf("expected no completed IDs recorded during key outage, got rec=%#v err=%v", rec, err)
+		}
+		w.keyUnavailable.Store(false)
+
+		// Ambiguous remaining markers (not cleanly detached) must NOT be treated as detached.
+		obs.Tags = []string{accessManagedTag, "flareway-owner-other", "user-tag"}
+		w.remote.in(proxyZoneB).PutTag("flareway-owner-other")
+		w.remote.in(proxyZoneB).Put(obs)
+		if err := w.reconciler.reconcileBypassOrphansOnActiveRecovery(ctx, w.remote, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, w.account, w.stored(t)); err != nil {
+			t.Fatalf("reconcileBypassOrphansOnActiveRecovery unexpected err: %v", err)
+		}
+		if len(w.stored(t).Status.BypassApplications) != 1 || w.stored(t).Status.BypassApplications[0].ApplicationID != "child-signed-pending" {
+			t.Fatalf("expected ambiguous child binding preserved, got %+v", w.stored(t).Status.BypassApplications)
+		}
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); err != nil {
+			t.Fatal(err)
+		}
+		rec, err = parseBypassOrphanRecord(ledger.Data[accessApplicationBypassOrphansKey])
+		if err != nil || len(rec.CompletedIDs) != 0 {
+			t.Fatalf("expected ambiguous child not marked completed, got rec=%#v err=%v", rec, err)
+		}
+	})
+
+	t.Run("grantExemptDeleteReconcilesPendingDetachedChildBeforeFinalizerRetry", func(t *testing.T) {
+		childName := bypassChildApplicationName("tenant/proxy", "proxy.zone-a.example", "/healthz")
+		w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, acc *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = proxyZoneA
+			a.Status.ApplicationID = "parent-b"
+			a.Status.OwnershipVerified = true
+			a.Status.BypassApplications = []v1alpha1.AccessBypassApplicationStatus{{
+				Hostname:       "proxy.zone-a.example",
+				Path:           "/healthz",
+				ApplicationID:  "child-orphan-a",
+				Name:           childName,
+				Origin:         v1alpha1.AccessBypassApplicationOriginCreated,
+				DeletionPolicy: v1alpha1.DeletionPolicyOrphan,
+			}}
+			acc.Spec.Grants = nil
+		})
+		if err := w.kube.Delete(ctx, w.stored(t)); err != nil {
+			t.Fatal(err)
+		}
+		w.putParent(proxyZoneB, "parent-b")
+		w.signCheckpoint(t, "parent-b", proxyZoneB)
+		w.putOwnedBypassChild(t, proxyZoneA, "child-orphan-a")
+		w.remote.in(proxyZoneA).PutTag("user-tag")
+		w.remote.PutTag("user-tag")
+		obs, err := w.remote.in(proxyZoneA).GetAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneA}, "child-orphan-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		obs.Tags = append(obs.Tags, "user-tag")
+		w.remote.in(proxyZoneA).Put(obs)
+
+		var failCompletionPatch, failFinalizerPatch atomic.Bool
+		failCompletionPatch.Store(true)
+		baseClient := w.kube
+		wrappedClient := clientWithInterceptor{
+			Client: baseClient,
+			patchObj: func(ctx context.Context, c client.Client, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == bypassOrphanLedgerSecretName(w.application.UID) && failCompletionPatch.Load() {
+					return http.ErrHandlerTimeout
+				}
+				if app, ok := obj.(*v1alpha1.AccessApplication); ok && app.Name == w.application.Name && failFinalizerPatch.Load() && !controllerutil.ContainsFinalizer(app, v1alpha1.AccessApplicationFinalizer) {
+					return http.ErrHandlerTimeout
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}
+		w.reconciler.Client = wrappedClient
+		w.reconciler.APIReader = wrappedClient
+
+		// Pass 1: strips child-orphan-a in proxyZoneA, then fails completion ledger write.
+		_, err = w.reconciler.reconcileDelete(ctx, w.stored(t))
+		if err == nil || !strings.Contains(err.Error(), http.ErrHandlerTimeout.Error()) {
+			t.Fatalf("expected completion ledger failure, got %v", err)
+		}
+		failCompletionPatch.Store(false)
+		failFinalizerPatch.Store(true)
+
+		// Pass 2: reconciles pending child-orphan-a as detached, trims status before deleting journal,
+		// then fails on finalizer removal.
+		_, err = w.reconciler.reconcileDelete(ctx, w.stored(t))
+		if err == nil || !strings.Contains(err.Error(), http.ErrHandlerTimeout.Error()) {
+			t.Fatalf("expected finalizer patch failure, got %v", err)
+		}
+		if len(w.stored(t).Status.BypassApplications) != 0 {
+			t.Fatalf("expected completed orphan status cleared before journal deletion, got %+v", w.stored(t).Status.BypassApplications)
+		}
+		var ledger corev1.Secret
+		if err := baseClient.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected ledger deleted after status cleared, got err=%v", err)
+		}
+
+		// Pass 3: retries finalization cleanly without rejecting markerless child-orphan-a.
+		failFinalizerPatch.Store(false)
+		if _, err := w.reconciler.reconcileDelete(ctx, w.stored(t)); err != nil {
+			t.Fatalf("final reconcileDelete retry failed: %v", err)
+		}
+		var finalApp v1alpha1.AccessApplication
+		if err := baseClient.Get(ctx, client.ObjectKeyFromObject(w.application), &finalApp); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected AccessApplication deleted after finalizer removal, got err=%v finalizers=%v", err, finalApp.Finalizers)
+		}
+	})
 }
