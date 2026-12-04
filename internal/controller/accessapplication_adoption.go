@@ -1013,13 +1013,11 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 		if !allowStatusFallback {
 			return "", scope, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lacks a controller-owned checkpoint Secret", status)
 		}
+		// Status alone names the application; locate it below before acting,
+		// and write no checkpoint for a zone that has not been verified.
 		recovered := proxyEndpointCheckpointFromStatus(application, accountID)
 		if recovered.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
 			return "", scope, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type)
-		}
-		recovered.ZoneID = scope.ZoneID
-		if err := r.persistProxyEndpointCheckpoint(ctx, application, recovered); err != nil {
-			return "", scope, err
 		}
 		checkpoint = &recovered
 	case status == "":

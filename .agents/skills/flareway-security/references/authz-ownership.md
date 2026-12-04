@@ -138,10 +138,12 @@ Procedure:
      UID and the exact `identity.json` bytes. A verified signature is
      ownership proof only while it agrees with the controller-written
      `status.applicationId` (empty, equal to the ID, or equal to
-     `previousId`), which refuses replay of an older signed copy; a signature
-     that does not verify is a conflict. Pending recovery claims only the
-     exact attempt name outside the baseline; grant-exempt cleanup never acts
-     on a pending intent. Absence is checked and deletes run in the recorded
+     `previousId`). That refuses replay of an older signed copy once status
+     records the current binding; in the gap before the status write the
+     previous copy still agrees. A signature that does not verify is a
+     conflict. Pending recovery claims only the exact attempt name outside
+     the baseline (a name check, not proof of origin); grant-exempt cleanup
+     never acts on a pending intent. Absence is checked and deletes run in the recorded
      zone; a zone change with the application still live there, or a
      different account, is an ownership conflict (no move from reconcile).
      An unsigned checkpoint is honored only where status names the same
