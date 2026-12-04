@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -290,7 +291,8 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Verify preserveNativeSidecarProbeConfigHashes excludes legacy sibling-container hashes
-	// while retaining an active native-sidecar revision during rolling replacement.
+	// (including spoofed private-dns-ready labels) and terminated Pods while retaining active
+	// native-sidecar Pods even after the Deployment template has already rolled to hash-h2.
 	privIR := &ir.Gateway{
 		Key: gwKey,
 		UID: gw.UID,
@@ -299,21 +301,103 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 			Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback,
 		}},
 	}
-	newProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(privIR, nil, "hash-new")
-	legacyPriv := dataplane.BuildDeployment(privIR, nil, "boot", "hash-legacy-priv")
-	legacyPriv.Spec.Template.Spec.Containers = append(legacyPriv.Spec.Template.Spec.Containers, legacyPriv.Spec.Template.Spec.InitContainers...)
-	legacyPriv.Spec.Template.Spec.InitContainers = nil
-	preserveNativeSidecarProbeConfigHashes(legacyPriv, privIR, []client.Object{newProbeNP})
-	if len(newProbeNP.Spec.PodSelector.MatchExpressions) != 1 ||
-		len(newProbeNP.Spec.PodSelector.MatchExpressions[0].Values) != 1 ||
-		newProbeNP.Spec.PodSelector.MatchExpressions[0].Values[0] != "hash-new" {
-		t.Fatalf("legacy sibling Deployment leaked hash into probe NetworkPolicy selector: %#v", newProbeNP.Spec.PodSelector.MatchExpressions)
+	selectorLabel := dataplane.GatewayLabelValueForKey(gwKey.Namespace, gwKey.Name)
+	reconciler := &GatewayReconciler{Client: h.direct}
+
+	legacyPriv := dataplane.BuildDeployment(privIR, nil, "boot", "hash-v061")
+	for _, ic := range legacyPriv.Spec.Template.Spec.InitContainers {
+		c := *ic.DeepCopy()
+		c.RestartPolicy = nil
+		legacyPriv.Spec.Template.Spec.Containers = append(legacyPriv.Spec.Template.Spec.Containers, c)
 	}
-	activeNativePriv := dataplane.BuildDeployment(privIR, nil, "boot", "hash-old-native")
-	preserveNativeSidecarProbeConfigHashes(activeNativePriv, privIR, []client.Object{newProbeNP})
-	gotExpr := newProbeNP.Spec.PodSelector.MatchExpressions[0].Values
-	if len(gotExpr) != 2 || gotExpr[0] != "hash-new" || gotExpr[1] != "hash-old-native" {
-		t.Fatalf("active native-sidecar rollout hashes = %v, want [hash-new, hash-old-native]", gotExpr)
+	legacyPriv.Spec.Template.Spec.InitContainers = nil
+	legacySpoofedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-legacy-spoofed",
+			Namespace: gwKey.Namespace,
+			Labels: map[string]string{
+				"app.kubernetes.io/name":               "flareway-gateway",
+				dataplane.GatewayLabelKey:              selectorLabel,
+				dataplane.PrivateDNSReadyProbeLabelKey: "true",
+				dataplane.ConfigHashKey:                "hash-v061-pod",
+			},
+		},
+		Spec: *legacyPriv.Spec.Template.Spec.DeepCopy(),
+	}
+	if err := h.direct.Create(h.ctx, legacySpoofedPod); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.IgnoreNotFound(h.direct.Delete(h.ctx, legacySpoofedPod)) })
+
+	terminatedNativeDep := dataplane.BuildDeployment(privIR, nil, "boot", "hash-terminated")
+	terminatedNativePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-terminated-native",
+			Namespace: gwKey.Namespace,
+			Labels: map[string]string{
+				"app.kubernetes.io/name":  "flareway-gateway",
+				dataplane.GatewayLabelKey: selectorLabel,
+				dataplane.ConfigHashKey:   "hash-terminated",
+			},
+		},
+		Spec: *terminatedNativeDep.Spec.Template.Spec.DeepCopy(),
+	}
+	if err := h.direct.Create(h.ctx, terminatedNativePod); err != nil {
+		t.Fatal(err)
+	}
+	terminatedNativePod.Status.Phase = corev1.PodSucceeded
+	if err := h.direct.Status().Update(h.ctx, terminatedNativePod); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.IgnoreNotFound(h.direct.Delete(h.ctx, terminatedNativePod)) })
+
+	oldNativeDep := dataplane.BuildDeployment(privIR, nil, "boot", "hash-h1")
+	runningNativePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-running-native-h1",
+			Namespace: gwKey.Namespace,
+			Labels: map[string]string{
+				"app.kubernetes.io/name":  "flareway-gateway",
+				dataplane.GatewayLabelKey: selectorLabel,
+				dataplane.ConfigHashKey:   "hash-h1",
+			},
+		},
+		Spec: *oldNativeDep.Spec.Template.Spec.DeepCopy(),
+	}
+	if err := h.direct.Create(h.ctx, runningNativePod); err != nil {
+		t.Fatal(err)
+	}
+	runningNativePod.Status.Phase = corev1.PodRunning
+	if err := h.direct.Status().Update(h.ctx, runningNativePod); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.IgnoreNotFound(h.direct.Delete(h.ctx, runningNativePod)) })
+
+	legacyProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(privIR, nil, "hash-h2")
+	// Even if only the running hash-h1 Pod exists alongside a legacy Deployment, hash-v061* and hash-terminated are excluded.
+	if err := reconciler.preserveNativeSidecarProbeConfigHashes(h.ctx, legacyPriv, privIR, selectorLabel, []client.Object{legacyProbeNP}); err != nil {
+		t.Fatal(err)
+	}
+	gotLegacyRollout := legacyProbeNP.Spec.PodSelector.MatchExpressions[0].Values
+	if !slices.Equal(gotLegacyRollout, []string{"hash-h1", "hash-h2"}) {
+		t.Fatalf("rollout over legacy Deployment + running native Pod = %v, want [hash-h1 hash-h2]", gotLegacyRollout)
+	}
+
+	// Simulate Deployment already updated to hash-h2 while runningNativePod (hash-h1) is still serving.
+	depAlreadyH2 := dataplane.BuildDeployment(privIR, nil, "boot", "hash-h2")
+	rolloutProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(privIR, nil, "hash-h2")
+	if err := reconciler.preserveNativeSidecarProbeConfigHashes(h.ctx, depAlreadyH2, privIR, selectorLabel, []client.Object{rolloutProbeNP}); err != nil {
+		t.Fatal(err)
+	}
+	gotExpr := rolloutProbeNP.Spec.PodSelector.MatchExpressions[0].Values
+	if !slices.Equal(gotExpr, []string{"hash-h1", "hash-h2"}) {
+		t.Fatalf("mid-rollout (dep=h2, pod=h1) hashes = %v, want [hash-h1 hash-h2]", gotExpr)
+	}
+
+	for _, pod := range []*corev1.Pod{legacySpoofedPod, terminatedNativePod, runningNativePod} {
+		if err := h.direct.Delete(h.ctx, pod); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Pre-seed an obsolete private-dns-probe NetworkPolicy owned by this public Gateway so

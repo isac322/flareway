@@ -1499,9 +1499,15 @@ func (r *GatewayReconciler) preserveExistingDeploymentSelector(
 	if !sameControllerIdentity(metav1.GetControllerOf(&existing), expectedOwner) || existing.Spec.Selector == nil {
 		return nil
 	}
-	preserveNativeSidecarProbeConfigHashes(&existing, compiled, resources)
 	preserved := existing.Spec.Selector.MatchLabels[dataplane.GatewayLabelKey]
 	defaultLabel := dataplane.GatewayLabelValueForKey(compiled.Key.Namespace, compiled.Key.Name)
+	selectorLabel := preserved
+	if selectorLabel == "" {
+		selectorLabel = defaultLabel
+	}
+	if err := r.preserveNativeSidecarProbeConfigHashes(ctx, &existing, compiled, selectorLabel, resources); err != nil {
+		return err
+	}
 	if preserved == "" || preserved == defaultLabel {
 		return nil
 	}
@@ -1509,33 +1515,65 @@ func (r *GatewayReconciler) preserveExistingDeploymentSelector(
 	return nil
 }
 
-func preserveNativeSidecarProbeConfigHashes(
+func (r *GatewayReconciler) preserveNativeSidecarProbeConfigHashes(
+	ctx context.Context,
 	existing *appsv1.Deployment,
 	compiled *ir.Gateway,
+	selectorLabel string,
 	resources []client.Object,
-) {
-	if existing == nil || compiled == nil {
-		return
-	}
-	existingHash := existing.Spec.Template.Labels[dataplane.ConfigHashKey]
-	if existingHash == "" || !existingDeploymentHasNativePrivateDNSSidecar(existing) {
-		return
+) error {
+	if compiled == nil {
+		return nil
 	}
 	probeName := dataplane.PrivateDNSProbeNetworkPolicyName(compiled)
+	var probePolicy *networkingv1.NetworkPolicy
 	for _, object := range resources {
-		probePolicy, ok := object.(*networkingv1.NetworkPolicy)
-		if !ok || probePolicy.Name != probeName {
-			continue
+		candidate, ok := object.(*networkingv1.NetworkPolicy)
+		if ok && candidate.Name == probeName {
+			probePolicy = candidate
+			break
 		}
-		dataplane.AddPrivateDNSProbeConfigHashes(probePolicy, existingHash)
 	}
+	if probePolicy == nil {
+		return nil
+	}
+
+	var extraHashes []string
+	if existing != nil && hasNativePrivateDNSSidecar(existing.Spec.Template.Spec.InitContainers) {
+		if existingHash := existing.Spec.Template.Labels[dataplane.ConfigHashKey]; existingHash != "" {
+			extraHashes = append(extraHashes, existingHash)
+		}
+	}
+	if r != nil && r.Client != nil && selectorLabel != "" {
+		var pods corev1.PodList
+		if err := r.List(ctx, &pods,
+			client.InNamespace(compiled.Key.Namespace),
+			client.MatchingLabels{
+				"app.kubernetes.io/name": "flareway-gateway",
+				dataplane.GatewayLabelKey: selectorLabel,
+			},
+		); err != nil {
+			return fmt.Errorf("list dataplane Pods for private-dns probe selector: %w", err)
+		}
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+				continue
+			}
+			if !hasNativePrivateDNSSidecar(pod.Spec.InitContainers) {
+				continue
+			}
+			if podHash := pod.Labels[dataplane.ConfigHashKey]; podHash != "" {
+				extraHashes = append(extraHashes, podHash)
+			}
+		}
+	}
+	dataplane.AddPrivateDNSProbeConfigHashes(probePolicy, extraHashes...)
+	return nil
 }
 
-func existingDeploymentHasNativePrivateDNSSidecar(deployment *appsv1.Deployment) bool {
-	if deployment == nil {
-		return false
-	}
-	for _, container := range deployment.Spec.Template.Spec.InitContainers {
+func hasNativePrivateDNSSidecar(initContainers []corev1.Container) bool {
+	for _, container := range initContainers {
 		if container.Name == "dns" &&
 			container.RestartPolicy != nil &&
 			*container.RestartPolicy == corev1.ContainerRestartPolicyAlways {
