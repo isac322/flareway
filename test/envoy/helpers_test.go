@@ -877,21 +877,24 @@ func removeDockerContainerConfirmed(target string) error {
 func tryStartEnvoyContainerWithPublishedPorts(
 	registerCleanup func(func()),
 	ports []int,
+	publishArgsFn func([]int) ([]string, func(), error),
 	allowRetry bool,
 	startFn func(portArgs []string) (cleanupTarget string, output string, err error),
 	removeFn func(target string) error,
 ) (string, error) {
 	const maxAttempts = 5
 	for attempt := range maxAttempts {
-		portArgs, releasePorts, err := dockerPublishPortArgs(ports)
+		portArgs, releasePorts, err := publishArgsFn(ports)
 		if err != nil {
 			return "", fmt.Errorf("reserve Docker publish ports: %w", err)
 		}
 		cleanupTarget, output, startErr := startFn(portArgs)
 		if startErr == nil {
-			registerCleanup(releasePorts)
+			target := cleanupTarget
 			registerCleanup(func() {
-				_ = removeFn(cleanupTarget)
+				if removeFn(target) == nil {
+					releasePorts()
+				}
 			})
 			return cleanupTarget, nil
 		}
@@ -899,10 +902,13 @@ func tryStartEnvoyContainerWithPublishedPorts(
 			if cleanupTarget != "" {
 				target := cleanupTarget
 				registerCleanup(func() {
-					_ = removeFn(target)
+					if removeFn(target) == nil {
+						releasePorts()
+					}
 				})
+			} else {
+				releasePorts()
 			}
-			releasePorts()
 			return "", fmt.Errorf("start Envoy container: %w\n%s\nfailed container cleanup (%s): %v", startErr, output, cleanupTarget, rmErr)
 		}
 		releasePorts()
@@ -920,7 +926,7 @@ func startEnvoyContainerWithPublishedPorts(
 	startFn func(portArgs []string) (cleanupTarget string, output string, err error),
 ) string {
 	t.Helper()
-	target, err := tryStartEnvoyContainerWithPublishedPorts(t.Cleanup, ports, runtime.GOOS != "linux", startFn, removeDockerContainerConfirmed)
+	target, err := tryStartEnvoyContainerWithPublishedPorts(t.Cleanup, ports, dockerPublishPortArgs, runtime.GOOS != "linux", startFn, removeDockerContainerConfirmed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1279,12 +1285,19 @@ printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n
 }
 
 func TestIsHostLoopbackPortAvailable(t *testing.T) {
-	t.Parallel()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	// Deliberately not t.Parallel() so concurrent test listeners cannot claim the
+	// port in the window between ln.Close() and the availability re-check.
+	ports, release, err := reserveDockerPublishPorts(1)
 	if err != nil {
-		t.Fatalf("listen: %v", err)
+		t.Fatalf("reserve port: %v", err)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
+	defer release()
+	port := ports[0]
+
+	ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatalf("listen %d: %v", port, err)
+	}
 	if isHostLoopbackPortAvailable(port) {
 		_ = ln.Close()
 		t.Fatalf("expected busy port %d to be reported unavailable", port)
@@ -1394,16 +1407,24 @@ func TestRemoveDockerContainerConfirmedAndRetryGuards(t *testing.T) {
 
 	var cleanups []func()
 	attempts := 0
+	released := false
+	rmFail := true
 	_, startErr := tryStartEnvoyContainerWithPublishedPorts(
 		func(fn func()) { cleanups = append(cleanups, fn) },
 		[]int{envoyListenerPort},
+		func([]int) ([]string, func(), error) {
+			return []string{"-p", "127.0.0.1:34567:10080"}, func() { released = true }, nil
+		},
 		true,
 		func(_ []string) (string, string, error) {
 			attempts++
 			return fmt.Sprintf("stuck-%d", attempts), "Bind for 127.0.0.1:34567 failed: port is already allocated.", errors.New("exit 125")
 		},
 		func(target string) error {
-			return fmt.Errorf("rm failed for %s", target)
+			if rmFail {
+				return fmt.Errorf("rm failed for %s", target)
+			}
+			return nil
 		},
 	)
 	if startErr == nil || !strings.Contains(startErr.Error(), "failed container cleanup (stuck-1)") {
@@ -1412,8 +1433,22 @@ func TestRemoveDockerContainerConfirmedAndRetryGuards(t *testing.T) {
 	if attempts != 1 {
 		t.Fatalf("expected retries to stop when removal fails, got %d attempts", attempts)
 	}
+	if released {
+		t.Fatal("port reservation released before failed container removal was confirmed")
+	}
 	if len(cleanups) != 1 {
 		t.Fatalf("expected 1 retained final cleanup hook, got %d", len(cleanups))
+	}
+	// If final cleanup still fails, reservation must remain held.
+	cleanups[0]()
+	if released {
+		t.Fatal("port reservation released despite failing final cleanup")
+	}
+	// Once removal confirms absence, reservation is released.
+	rmFail = false
+	cleanups[0]()
+	if !released {
+		t.Fatal("port reservation was not released after confirmed container removal")
 	}
 }
 
