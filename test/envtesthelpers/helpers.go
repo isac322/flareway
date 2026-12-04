@@ -203,11 +203,10 @@ func CreateEndpointSlice(ctx context.Context, c client.Client, svc *corev1.Servi
 	return slice, nil
 }
 
-func readyPodStatus(pod *corev1.Pod, ip string) *corev1.Pod {
-	now := metav1.Now()
-	containerStatuses := make([]corev1.ContainerStatus, 0, len(pod.Spec.Containers))
-	for _, container := range pod.Spec.Containers {
-		containerStatuses = append(containerStatuses, corev1.ContainerStatus{
+func readyContainerStatuses(containers []corev1.Container, now metav1.Time, includeStarted bool) []corev1.ContainerStatus {
+	statuses := make([]corev1.ContainerStatus, 0, len(containers))
+	for _, container := range containers {
+		status := corev1.ContainerStatus{
 			Name:         container.Name,
 			Ready:        true,
 			RestartCount: 0,
@@ -217,8 +216,20 @@ func readyPodStatus(pod *corev1.Pod, ip string) *corev1.Pod {
 			State: corev1.ContainerState{
 				Running: &corev1.ContainerStateRunning{StartedAt: now},
 			},
-		})
+		}
+		if includeStarted {
+			started := true
+			status.Started = &started
+		}
+		statuses = append(statuses, status)
 	}
+	return statuses
+}
+
+func readyPodStatus(pod *corev1.Pod, ip string) *corev1.Pod {
+	now := metav1.Now()
+	initStatuses := readyContainerStatuses(pod.Spec.InitContainers, now, true)
+	containerStatuses := readyContainerStatuses(pod.Spec.Containers, now, false)
 
 	return &corev1.Pod{
 		TypeMeta: metav1.TypeMeta{
@@ -230,12 +241,13 @@ func readyPodStatus(pod *corev1.Pod, ip string) *corev1.Pod {
 			Namespace: pod.Namespace,
 		},
 		Status: corev1.PodStatus{
-			Phase:             corev1.PodRunning,
-			PodIP:             ip,
-			PodIPs:            []corev1.PodIP{{IP: ip}},
-			HostIP:            "192.0.2.1",
-			StartTime:         new(now),
-			ContainerStatuses: containerStatuses,
+			Phase:                 corev1.PodRunning,
+			PodIP:                 ip,
+			PodIPs:                []corev1.PodIP{{IP: ip}},
+			HostIP:                "192.0.2.1",
+			StartTime:             new(now),
+			InitContainerStatuses: initStatuses,
+			ContainerStatuses:     containerStatuses,
 			Conditions: []corev1.PodCondition{
 				{Type: corev1.PodInitialized, Status: corev1.ConditionTrue, LastTransitionTime: now},
 				{Type: corev1.ContainersReady, Status: corev1.ConditionTrue, LastTransitionTime: now},

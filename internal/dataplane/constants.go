@@ -35,6 +35,7 @@ const (
 	EnvoyHealthPort          = int32(19001)
 	CloudflaredMetricsPort   = int32(2000)
 	PrivateDNSPort           = int32(53)
+	PrivateDNSReadyPort      = int32(8181)
 	EnvoyRuntimeUID          = int64(65532)
 	CloudflaredRuntimeUID    = int64(65532)
 	PrivateDNSRuntimeUID     = int64(65532)
@@ -49,7 +50,7 @@ const (
 // service in the Gateway data-plane Pod.
 func IsReservedPodInternalPort(port int32) bool {
 	switch port {
-	case PrivateDNSPort, CloudflaredMetricsPort, XDSPort, EnvoyAdminPort, EnvoyHealthPort:
+	case PrivateDNSPort, CloudflaredMetricsPort, PrivateDNSReadyPort, XDSPort, EnvoyAdminPort, EnvoyHealthPort:
 		return true
 	default:
 		return false

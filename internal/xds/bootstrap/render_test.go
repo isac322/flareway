@@ -38,10 +38,17 @@ func TestRenderDeltaMTLSBootstrap(t *testing.T) {
 		"path: /etc/flareway/xds/ca-secret.yaml",
 		"tls_minimum_protocol_version: TLSv1_3",
 		"tls_maximum_protocol_version: TLSv1_3",
+		"cds_config: {ads: {}, resource_api_version: V3, initial_fetch_timeout: 0s}",
+		"lds_config: {ads: {}, resource_api_version: V3, initial_fetch_timeout: 0s}",
 	} {
 		if !strings.Contains(files.BootstrapYAML, want) {
 			t.Fatalf("bootstrap does not contain %q", want)
 		}
+	}
+	adsSection, _, hasCDS := strings.Cut(files.BootstrapYAML, "cds_config:")
+	_, adsBody, hasADS := strings.Cut(adsSection, "ads_config:")
+	if !hasCDS || !hasADS || strings.Contains(adsBody, "initial_fetch_timeout") {
+		t.Fatalf("ads_config must not contain initial_fetch_timeout:\n%s", files.BootstrapYAML)
 	}
 	if !strings.Contains(files.ClientSecretYAML, "watched_directory: {path: /etc/flareway/xds}") {
 		t.Fatal("client file-SDS resource does not watch the projected Secret directory")

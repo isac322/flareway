@@ -17,7 +17,7 @@ The output contains the controller Deployment and its ServiceAccount, the RBAC o
 
 ## Prerequisites
 
-- A Kubernetes cluster supported by Gateway API v1.7.0.
+- A Kubernetes `>= 1.29` cluster (native sidecars are required for Cloudflare-mode data-plane Pods) supported by Gateway API v1.7.0.
 - Helm 4.3 or a compatible Helm 3 client.
 - A Cloudflare account and a scoped API token. [Connect a Cloudflare account](connect-cloudflare.md) lists the token capabilities.
 - A DNS zone in that account for public listeners.
@@ -32,6 +32,8 @@ The output contains the controller Deployment and its ServiceAccount, the RBAC o
 | `v0.1.0` - `v0.3.1` | v1.6.2 | v1.37 (client-go v0.37.0) | `distroless-v1.39.0` | `2026.9.0` |
 
 A Flareway controller built for Gateway API v1.7.0 remains backward-compatible with clusters running Gateway API v1.6.x Standard CRDs for all v1.6.x resources and fields. Gateway API v1.7.0 Standard CRD features such as `HTTPRoute.spec.rules[].retry` require the v1.7.0 CRDs installed on the cluster.
+
+Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` (`initContainers[].restartPolicy: Always` native sidecars), enforced by `kubeVersion: ">= 1.29.0-0"` in the Helm chart.
 
 ## Install the Gateway API CRDs
 

@@ -192,7 +192,7 @@ func TestQA1C1_RemovedPrivateAccessTombstonePreservesExposurePortNetBindAndSkips
 
 	deployment := dataplane.BuildDeployment(gateway, nil, "boot", "hash")
 	var envoyCaps []corev1.Capability
-	for _, c := range deployment.Spec.Template.Spec.Containers {
+	for _, c := range deployment.Spec.Template.Spec.InitContainers {
 		if c.Name == "envoy" && c.SecurityContext != nil && c.SecurityContext.Capabilities != nil {
 			envoyCaps = c.SecurityContext.Capabilities.Add
 		}
@@ -923,7 +923,7 @@ func TestQA1C4_RemovedPrivateHTTPSTombstoneOmitsCleartextPort443AndPodIPOverlap(
 	}
 	deployment := dataplane.BuildDeployment(soloGateway, nil, "boot", "hash")
 	var soloCaps []corev1.Capability
-	for _, c := range deployment.Spec.Template.Spec.Containers {
+	for _, c := range deployment.Spec.Template.Spec.InitContainers {
 		if c.Name == "envoy" && c.SecurityContext != nil && c.SecurityContext.Capabilities != nil {
 			soloCaps = c.SecurityContext.Capabilities.Add
 		}

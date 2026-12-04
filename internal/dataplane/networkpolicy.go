@@ -45,9 +45,14 @@ func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operat
 		}
 	}
 	// Kubelet probes commonly originate from node addresses, which Kubernetes
-	// NetworkPolicy cannot select. Limit that unavoidable allowance to 19001.
+	// NetworkPolicy cannot select. Limit that unavoidable allowance to health
+	// probe ports (Envoy 19001, plus CoreDNS 8181 for private listeners).
+	probePorts := []int32{EnvoyHealthPort}
+	if !conformanceMode(gw, cfg) && hasPrivateListeners(gw) {
+		probePorts = append(probePorts, PrivateDNSReadyPort)
+	}
 	ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
-		Ports: networkPorts([]int32{EnvoyHealthPort}, corev1.ProtocolTCP),
+		Ports: networkPorts(probePorts, corev1.ProtocolTCP),
 	})
 	if !conformanceMode(gw, cfg) {
 		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{

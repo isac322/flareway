@@ -183,8 +183,8 @@ func Build(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) (*cachev3.Snapshot,
 // bindEndpointVersionsToClusters mixes each Cluster's version hash into its
 // matching ClusterLoadAssignment version so Cluster updates (such as
 // BackendTLSPolicy SAN/CA or AppProtocol changes) with unchanged Pod IPs emit
-// a fresh Delta EDS resource instead of stalling warming clusters for Envoy's
-// 15s initial_fetch_timeout.
+// a fresh Delta EDS resource instead of stalling warming clusters indefinitely
+// under initial_fetch_timeout: 0s.
 func bindEndpointVersionsToClusters(snapshot *cachev3.Snapshot) {
 	if snapshot == nil || snapshot.VersionMap == nil {
 		return

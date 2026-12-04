@@ -168,8 +168,8 @@ dynamic_resources:
     grpc_services:
     - envoy_grpc:
         cluster_name: flareway-xds
-  cds_config: {ads: {}, resource_api_version: V3}
-  lds_config: {ads: {}, resource_api_version: V3}
+  cds_config: {ads: {}, resource_api_version: V3, initial_fetch_timeout: 0s}
+  lds_config: {ads: {}, resource_api_version: V3, initial_fetch_timeout: 0s}
 `, opts.NodeCluster, host, port, formatEnvoyDuration(keepaliveInterval), formatEnvoyDuration(keepaliveTimeout), formatEnvoyDuration(keepaliveIdle), host)
 
 	return Files{

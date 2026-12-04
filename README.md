@@ -85,7 +85,7 @@ install cannot silently take ownership of an existing `GatewayClass`.
 
 ## Start here
 
-You need a Kubernetes cluster with the Gateway API v1.7.0 Standard CRDs, Helm,
+You need a Kubernetes `>= 1.29` cluster (native sidecars are required for Cloudflare-mode data-plane Pods) with the Gateway API v1.7.0 Standard CRDs, Helm,
 a Cloudflare account with a scoped API token, and a DNS zone in that account
 for public hostnames. Then follow the guides in order:
 
@@ -102,6 +102,8 @@ for public hostnames. Then follow the guides in order:
 | `v0.1.0` - `v0.3.1` | v1.6.2 | v1.37 (client-go v0.37.0) | `distroless-v1.39.0` | `2026.9.0` |
 
 A Flareway controller built for Gateway API v1.7.0 remains backward-compatible with clusters running Gateway API v1.6.x Standard CRDs for all v1.6.x resources and fields. Gateway API v1.7.0 Standard CRD features such as `HTTPRoute.spec.rules[].retry` require the v1.7.0 CRDs installed on the cluster.
+
+Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` (`initContainers[].restartPolicy: Always` native sidecars).
 
 ## When it fits, and when it doesn't
 

@@ -93,6 +93,13 @@ missing initial versions still require an acknowledged response. Closing a
 stream or clearing the Gateway snapshot discards its proof; a replacement
 stream cannot inherit another stream's ACK.
 
+New Cloudflare-mode Pods wait in `Init` until the `envoy` native sidecar passes
+its `/healthz` `startupProbe` on port `19001` (and `dns` passes `/ready` on port
+`8181` when private listeners exist). Because Envoy is configured with
+`initial_fetch_timeout: 0s`, `:19001/healthz` stays unavailable while xDS is
+unreachable or has not published an initial snapshot, preventing `cloudflared`
+from registering with the Cloudflare edge before Envoy has listeners.
+
 ## Events
 
 Flareway emits these warning reasons only when entering the corresponding condition state:

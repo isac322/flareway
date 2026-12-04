@@ -44,8 +44,12 @@ For a walkthrough of the resulting system, see
 
 In Cloudflare mode, each Flareway-managed `Gateway` owns one Cloudflare
 Tunnel and one data-plane Deployment. Its data-plane Pods run upstream
-`cloudflared` and Envoy; conformance mode omits `cloudflared`, and a
-Gateway with private listeners adds a CoreDNS sidecar. `cloudflared`
+`cloudflared` and Envoy; conformance mode omits `cloudflared` and keeps Envoy in
+`containers`, and a Cloudflare-mode Gateway places Envoy (plus CoreDNS when
+private listeners exist) into Kubernetes native sidecars (`initContainers` with
+`restartPolicy: Always`, requiring Kubernetes `>= 1.29`) gated by
+`startupProbe`s and `initial_fetch_timeout: 0s` so `cloudflared` cannot accept
+edge traffic before Envoy receives xDS listeners. `cloudflared`
 carries traffic from the Cloudflare edge into the Pod and enforces origin
 JWT checks per hostname. Envoy implements `HTTPRoute`
 semantics. The controller compiles every attached `HTTPRoute` into Envoy
@@ -61,7 +65,7 @@ Traffic follows one of two paths:
   private hostname and receives a synthetic IP. The edge resolves the hostname
   through the tunnel's virtual DNS service. `cloudflared` forwards that query
   to the Pod-local CoreDNS sidecar (`TUNNEL_DNS_RESOLVER_ADDRS=127.0.0.1:53`,
-  `internal/dataplane/deployment.go:240`), which answers `127.0.0.1` by default
+  `internal/dataplane/deployment.go:263`), which answers `127.0.0.1` by default
   (or `{$POD_IP}` for listeners recorded with Pod IP fallback).
   The edge then sends the L4 flow to that listener's resolved address and port,
   `cloudflared` dials it, and Envoy terminates TLS on the port the Gateway
@@ -241,8 +245,8 @@ need a fake edge, while dropping the suite would leave Gateway API behavior
 unverified.
 
 **D13. Private hostnames resolve through a Pod-local DNS sidecar.** A
-Gateway with at least one private listener runs a CoreDNS sidecar in its
-data-plane Pod, bound to `127.0.0.1:53`. It answers each private listener
+Gateway with at least one private listener runs a CoreDNS native sidecar in its
+data-plane Pod, bound to `127.0.0.1:53` (with `/ready` on port `8181`). It answers each private listener
 hostname (exact and single-label wildcard) per listener binding—with `127.0.0.1`
 for loopback listeners and `{$POD_IP}` for listeners recorded with Pod IP
 fallback—and forwards everything else to the Pod's resolver

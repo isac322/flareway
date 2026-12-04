@@ -276,7 +276,7 @@ export const landingCopy: LandingCopy = {
 				lines: 'g:1-2,7',
 				titleHtml: 'A data-plane Deployment',
 				bodyHtml:
-					'One per <code>Gateway</code>: pods running <code>cloudflared</code> and Envoy, plus a CoreDNS sidecar when the Gateway has private listeners.',
+					'One per <code>Gateway</code>: pods running <code>cloudflared</code> alongside Envoy and (for private listeners) CoreDNS native sidecars on Kubernetes &ge; 1.29.',
 			},
 			{
 				lines: 'g:14-17;r:10-11',
