@@ -2356,8 +2356,9 @@ func TestProxyEndpointAccountScopedInvalidationRetainsCheckpointUntilStatusCommi
 		if err := baseClient.Get(ctx, types.NamespacedName{Namespace: w.application.Namespace, Name: proxyEndpointCheckpointName(w.application.UID)}, &cpSecret); err != nil {
 			t.Fatalf("expected checkpoint Secret still present on failed delete: %v", err)
 		}
-		if w.stored(t).Annotations[accessApplicationCheckpointCleanupAnnotation] != "true" {
-			t.Fatalf("expected cleanup marker annotation set while checkpoint delete is pending")
+		var cleanupRec proxyEndpointCheckpointCleanupRecord
+		if raw := w.stored(t).Annotations[accessApplicationCheckpointCleanupAnnotation]; raw == "" || json.Unmarshal([]byte(raw), &cleanupRec) != nil || cleanupRec.ResourceVersion != cpSecret.ResourceVersion || cleanupRec.Signature == "" {
+			t.Fatalf("expected signed cleanup marker bound to RV %q, got %q", cpSecret.ResourceVersion, w.stored(t).Annotations[accessApplicationCheckpointCleanupAnnotation])
 		}
 
 		failCheckpointDelete.Store(false)
@@ -2582,4 +2583,297 @@ func TestProxyEndpointAdoptByIdUnsignedReplacementDetectsRestoredSignedCheckpoin
 	if err != nil || cp == nil || !cp.authenticated || cp.ApplicationID != "old-app" || cp.ZoneID != proxyZoneA {
 		t.Fatalf("restored signed checkpoint was overwritten: cp=%#v err=%v", cp, err)
 	}
+}
+
+func TestProxyEndpointActiveRecoveryAfterStatusPatchFailureAndCleanupProof(t *testing.T) {
+	ctx := context.Background()
+	targetLost := rejectedCompilationLoss("target gateway lost", gatewayapi.AccessTargetLossGateway)
+
+	t.Run("activeRecoveryAfterStatusPatchFailureKeepsCheckpointAndReplacesDeletedParent", func(t *testing.T) {
+		w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = ""
+			a.Status.ApplicationID = "acct-app"
+			a.Status.OwnershipVerified = true
+		})
+		w.putParent("", "acct-app")
+		w.signCheckpoint(t, "acct-app", "")
+
+		var failClearPatch atomic.Bool
+		failClearPatch.Store(true)
+		baseClient := w.kube
+		wrappedClient := clientWithInterceptor{
+			Client: baseClient,
+			statusPatch: func(ctx context.Context, sw client.SubResourceWriter, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if app, ok := obj.(*v1alpha1.AccessApplication); ok && app.Status.ApplicationID == "" && failClearPatch.Load() {
+					return http.ErrHandlerTimeout
+				}
+				return sw.Patch(ctx, obj, patch, opts...)
+			},
+		}
+		w.reconciler.Client = wrappedClient
+		w.reconciler.APIReader = wrappedClient
+
+		if _, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost); err == nil {
+			t.Fatal("expected status patch failure, got nil")
+		}
+		if w.remote.in("").Has("acct-app") {
+			t.Fatalf("expected acct-app deleted remotely before status clear attempt")
+		}
+		if w.stored(t).Status.ApplicationID != "acct-app" {
+			t.Fatalf("expected status.applicationId retained after patchStatus failure, got %q", w.stored(t).Status.ApplicationID)
+		}
+
+		// Target returns before cleared status committed: reconcileActive must keep
+		// the signed checkpoint Secret so zone-b convergence replaces the deleted
+		// account-scoped parent cleanly instead of hitting 404-in-both-scopes conflict.
+		failClearPatch.Store(false)
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+			t.Fatalf("first reconcileActive pass (clear latch): %v", err)
+		}
+		var cpSecret corev1.Secret
+		if err := baseClient.Get(ctx, types.NamespacedName{Namespace: w.application.Namespace, Name: proxyEndpointCheckpointName(w.application.UID)}, &cpSecret); err != nil {
+			t.Fatalf("checkpoint Secret was deleted while status.applicationId was still set: %v", err)
+		}
+		if w.stored(t).Annotations[accessApplicationCheckpointCleanupAnnotation] != "" {
+			t.Fatalf("expected stale cleanup annotation cleared on active recovery")
+		}
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+			t.Fatalf("second reconcileActive pass (replace in zone-b): %v", err)
+		}
+		stored := w.stored(t)
+		if stored.Status.ApplicationID == "" || stored.Status.ApplicationID == "acct-app" || stored.Status.ZoneID != proxyZoneB {
+			t.Fatalf("expected new parent created in zone-b, got status=%+v", stored.Status)
+		}
+		if !w.remote.in(proxyZoneB).Has(stored.Status.ApplicationID) {
+			t.Fatalf("new parent %q not found in zone-b: %v", stored.Status.ApplicationID, w.remote.in(proxyZoneB).Calls())
+		}
+	})
+
+	t.Run("rejectsForgedMarkerAndChangedCheckpointVersionAndPassesPreconditions", func(t *testing.T) {
+		w := newProxyFullWorld(t, "", func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = ""
+			a.Status.ApplicationID = ""
+			a.Status.OwnershipVerified = false
+			delete(a.Annotations, accessApplicationRevocationAnnotation)
+		})
+		w.signCheckpoint(t, "acct-app", "")
+		var cpSecret corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: w.application.Namespace, Name: proxyEndpointCheckpointName(w.application.UID)}, &cpSecret); err != nil {
+			t.Fatal(err)
+		}
+		if cpSecret.UID == "" {
+			cpSecret.UID = types.UID("cp-uid-1")
+			if err := w.kube.Update(ctx, &cpSecret); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Forged marker must be rejected without deleting Secret.
+		app := w.stored(t)
+		app.Annotations[accessApplicationCheckpointCleanupAnnotation] = `{"uid":"` + string(cpSecret.UID) + `","resourceVersion":"` + cpSecret.ResourceVersion + `","signature":"deadbeef"}`
+		if err := w.kube.Update(ctx, app); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.reconciler.completeProxyEndpointCheckpointCleanup(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+			t.Fatalf("expected ownership conflict on forged cleanup marker, got %v", err)
+		}
+		if err := w.kube.Get(ctx, client.ObjectKeyFromObject(&cpSecret), &cpSecret); err != nil {
+			t.Fatalf("forged cleanup marker deleted checkpoint Secret: %v", err)
+		}
+
+		// Valid controller marker bound to exact UID+RV must fail if Secret RV changed.
+		if err := w.reconciler.markProxyEndpointCheckpointCleanup(ctx, w.stored(t), &cpSecret); err != nil {
+			t.Fatal(err)
+		}
+		beforeRV := cpSecret.ResourceVersion
+		cpSecret.StringData = map[string]string{"bump": "1"}
+		if err := w.kube.Update(ctx, &cpSecret); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.reconciler.completeProxyEndpointCheckpointCleanup(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "changed after cleanup verification") {
+			t.Fatalf("expected version conflict after Secret mutation, got %v", err)
+		}
+		if err := w.kube.Get(ctx, client.ObjectKeyFromObject(&cpSecret), &cpSecret); err != nil {
+			t.Fatalf("mismatched Secret version was deleted: %v", err)
+		}
+
+		// Re-mark against current Secret and verify Preconditions{UID, ResourceVersion} passed on delete.
+		if err := w.reconciler.markProxyEndpointCheckpointCleanup(ctx, w.stored(t), &cpSecret); err != nil {
+			t.Fatal(err)
+		}
+		var sawPrecond bool
+		var gotUID types.UID
+		var gotRV string
+		baseClient := w.kube
+		w.reconciler.Client = clientWithInterceptor{
+			Client: baseClient,
+			deleteObj: func(ctx context.Context, c client.Client, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == cpSecret.Name {
+					var delOpts client.DeleteOptions
+					for _, opt := range opts {
+						opt.ApplyToDelete(&delOpts)
+					}
+					if delOpts.Preconditions != nil {
+						sawPrecond = true
+						if delOpts.Preconditions.UID != nil {
+							gotUID = *delOpts.Preconditions.UID
+						}
+						if delOpts.Preconditions.ResourceVersion != nil {
+							gotRV = *delOpts.Preconditions.ResourceVersion
+						}
+					}
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}
+		if err := w.reconciler.completeProxyEndpointCheckpointCleanup(ctx, w.stored(t)); err != nil {
+			t.Fatalf("completeProxyEndpointCheckpointCleanup: %v", err)
+		}
+		if !sawPrecond || gotUID != cpSecret.UID || gotRV != cpSecret.ResourceVersion || gotRV == beforeRV {
+			t.Fatalf("checkpoint delete preconditions = (saw=%t uid=%q rv=%q), want (%q %q)", sawPrecond, gotUID, gotRV, cpSecret.UID, cpSecret.ResourceVersion)
+		}
+		if err := baseClient.Get(ctx, client.ObjectKeyFromObject(&cpSecret), &cpSecret); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected checkpoint Secret deleted, got err=%v", err)
+		}
+	})
+}
+
+func newBypassZoneRecoveryWorld(t *testing.T, childID string) (*proxyFullWorld, string) {
+	t.Helper()
+	ctx := context.Background()
+	childName := bypassChildApplicationName("tenant/proxy", "proxy.zone-a.example", "/healthz")
+	protectedSec := gatewayv1.SectionName("protected")
+	w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, acc *v1alpha1.CloudflareAccount) {
+		a.Spec.TargetRefs = []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+			Group: "gateway.networking.k8s.io", Kind: "HTTPRoute", Name: "r", SectionName: &protectedSec,
+		}}
+		a.Spec.Bypass = v1alpha1.AccessBypassSpec{
+			Children: []v1alpha1.AccessBypassChildSpec{{
+				Hostname:       "proxy.zone-a.example",
+				Path:           "/healthz",
+				DeletionPolicy: v1alpha1.DeletionPolicyOrphan,
+			}},
+		}
+		a.Status.ZoneID = proxyZoneA
+		a.Status.ApplicationID = "parent-b"
+		a.Status.OwnershipVerified = true
+		a.Status.BypassApplications = []v1alpha1.AccessBypassApplicationStatus{{
+			Hostname:       "proxy.zone-a.example",
+			Path:           "/healthz",
+			ApplicationID:  childID,
+			Name:           childName,
+			Origin:         v1alpha1.AccessBypassApplicationOriginCreated,
+			DeletionPolicy: v1alpha1.DeletionPolicyOrphan,
+		}}
+		acc.Spec.Grants[0].UnprotectedHostnames = []string{"*"}
+	})
+	var route gatewayv1.HTTPRoute
+	if err := w.kube.Get(ctx, types.NamespacedName{Namespace: "tenant", Name: "r"}, &route); err != nil {
+		t.Fatal(err)
+	}
+	publicSec := gatewayv1.SectionName("public")
+	prefixMatch := gatewayv1.PathMatchPathPrefix
+	slash := "/"
+	healthz := "/healthz"
+	baseBackend := route.Spec.Rules[0].BackendRefs
+	route.Spec.Rules = []gatewayv1.HTTPRouteRule{
+		{
+			Name:        &protectedSec,
+			Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &prefixMatch, Value: &slash}}},
+			BackendRefs: baseBackend,
+		},
+		{
+			Name:        &publicSec,
+			Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &prefixMatch, Value: &healthz}}},
+			BackendRefs: baseBackend,
+		},
+	}
+	if err := w.kube.Update(ctx, &route); err != nil {
+		t.Fatal(err)
+	}
+	w.putParent(proxyZoneB, "parent-b")
+	w.signCheckpoint(t, "parent-b", proxyZoneB)
+	w.putOwnedBypassChild(t, proxyZoneB, childID)
+	w.remote.in(proxyZoneB).PutTag("user-tag")
+	w.remote.PutTag("user-tag")
+	obs, err := w.remote.in(proxyZoneB).GetAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, childID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs.Tags = append(obs.Tags, "user-tag")
+	w.remote.in(proxyZoneB).Put(obs)
+	return w, childName
+}
+
+func TestAccessApplicationActiveRecoveryReconcilesCompletedBypassOrphansOnly(t *testing.T) {
+	ctx := context.Background()
+	targetLost := rejectedCompilationLoss("target gateway lost", gatewayapi.AccessTargetLossGateway)
+
+	t.Run("completedOrphanTrimmedBeforeActiveOwnershipCheck", func(t *testing.T) {
+		w, _ := newBypassZoneRecoveryWorld(t, "child-orphan-b")
+
+		// Strip child-orphan-b tags in zone-b, then fail parent deletion.
+		w.remote.in(proxyZoneB).Fail("Delete:parent-b", http.ErrHandlerTimeout)
+		_, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost)
+		if err == nil || !strings.Contains(err.Error(), http.ErrHandlerTimeout.Error()) {
+			t.Fatalf("expected parent deletion failure after orphan strip, got %v", err)
+		}
+		w.remote.in(proxyZoneB).ClearFailure("Delete:parent-b")
+
+		// Child exists remotely with Flareway markers stripped (retaining user-tag), while Status.BypassApplications still names it.
+		orphanedRemote, err := w.remote.GetAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, "child-orphan-b")
+		if err != nil {
+			t.Fatalf("expected orphaned child retained remotely: %v", err)
+		}
+		if hasAccessTag(orphanedRemote.Tags, accessManagedTag) || !hasAccessTag(orphanedRemote.Tags, "user-tag") {
+			t.Fatalf("expected only user-tag kept on orphaned child, got tags=%v", orphanedRemote.Tags)
+		}
+
+		// Target recovers: Pass 1 clears revocation latch, Pass 2 reconciles bypass children without ownership conflict.
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+			t.Fatalf("reconcileActive pass 1: %v", err)
+		}
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+			t.Fatalf("reconcileActive pass 2: %v", err)
+		}
+		stored := w.stored(t)
+		if len(stored.Status.BypassApplications) != 1 || stored.Status.BypassApplications[0].ApplicationID == "" || stored.Status.BypassApplications[0].ApplicationID == "child-orphan-b" {
+			t.Fatalf("expected orphaned child status replaced by fresh active child, got %+v", stored.Status.BypassApplications)
+		}
+		var ledger corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected bypass orphan ledger deleted after active recovery, got err=%v", err)
+		}
+	})
+
+	t.Run("pendingOrphanIntentPreservesChildBindingOnActiveRecovery", func(t *testing.T) {
+		w, _ := newBypassZoneRecoveryWorld(t, "child-pending-b")
+
+		// Fail Get before UpdateAccessApplication strips markers -> pending intent only.
+		w.remote.in(proxyZoneB).Fail("Get:child-pending-b", http.ErrHandlerTimeout)
+		_, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost)
+		if err == nil || !strings.Contains(err.Error(), http.ErrHandlerTimeout.Error()) {
+			t.Fatalf("expected Get:child-pending-b failure, got %v", err)
+		}
+		w.remote.in(proxyZoneB).ClearFailure("Get:child-pending-b")
+
+		// Active recovery must keep child-pending-b bound in Status.BypassApplications and reuse it.
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+			t.Fatalf("reconcileActive pass 1: %v", err)
+		}
+		if len(w.stored(t).Status.BypassApplications) != 1 || w.stored(t).Status.BypassApplications[0].ApplicationID != "child-pending-b" {
+			t.Fatalf("expected pending orphan intent to preserve child binding, got %+v", w.stored(t).Status.BypassApplications)
+		}
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+			t.Fatalf("reconcileActive pass 2: %v", err)
+		}
+		stored := w.stored(t)
+		if len(stored.Status.BypassApplications) != 1 || stored.Status.BypassApplications[0].ApplicationID != "child-pending-b" {
+			t.Fatalf("expected existing bypass child reused after pending intent, got %+v", stored.Status.BypassApplications)
+		}
+		var ledger corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected bypass orphan ledger deleted after active recovery, got err=%v", err)
+		}
+	})
 }

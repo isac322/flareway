@@ -109,6 +109,19 @@ func (z *zonedAccessCloudflare) DeleteAccessApplication(ctx context.Context, sco
 	return z.in(scope.ZoneID).DeleteAccessApplication(ctx, scope, id)
 }
 
+func (z *zonedAccessCloudflare) CreateAccessTag(ctx context.Context, name string) (flarecloudflare.AccessTag, error) {
+	tag, err := z.fakeAccessApplicationCloudflare.CreateAccessTag(ctx, name)
+	if err != nil {
+		return tag, err
+	}
+	for zone, fake := range z.zones {
+		if zone != "" {
+			fake.PutTag(name)
+		}
+	}
+	return tag, nil
+}
+
 // proxyFixture is a managed ProxyEndpoint AccessApplication with a fake API
 // server and a zone-aware fake Cloudflare.
 type proxyFixture struct {
