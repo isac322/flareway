@@ -1984,3 +1984,231 @@ func TestAccessApplicationDeleteOrphanBypassPreflightAndRetrySafety(t *testing.T
 		}
 	})
 }
+
+func TestProxyEndpointUnknownLegacyZoneGrantExemptAndAdoptByIdFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("grantExemptRevocation", func(t *testing.T) {
+		w := newProxyFullWorld(t, "", func(a *v1alpha1.AccessApplication, acc *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = ""
+			a.Status.ApplicationID = "legacy-a"
+			a.Status.OwnershipVerified = true
+			acc.Spec.Grants = nil
+		})
+		w.putParent(proxyZoneA, "legacy-a")
+		w.writeUnsignedCheckpoint(t, accessApplicationProxyCheckpoint{
+			ApplicationID: "legacy-a", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "proxy.zone-a.example",
+		})
+
+		if err := w.reconciler.revokeApplicationTokensAfterHandoff(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+			t.Fatalf("grant-exempt revoke err = %v, want ownership conflict", err)
+		}
+		if w.latchTokensRevoked(t) {
+			t.Fatalf("grant-exempt revoke latched TokensRevoked=true despite unknown legacy zone")
+		}
+	})
+
+	t.Run("adoptByIdUnsignedCheckpoint", func(t *testing.T) {
+		w := newProxyFullWorld(t, "", func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = ""
+			a.Status.ApplicationID = "legacy-a"
+			a.Spec.Adoption = v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID}
+			a.Spec.ExternalRef = &v1alpha1.AccessApplicationExternalReference{ApplicationID: "new-acct-app"}
+		})
+		w.putParent(proxyZoneA, "legacy-a")
+		w.putParent("", "new-acct-app")
+		w.writeUnsignedCheckpoint(t, accessApplicationProxyCheckpoint{
+			ApplicationID: "legacy-a", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "proxy.zone-a.example",
+		})
+
+		input := flarecloudflare.AccessApplicationInput{
+			Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Name: "tenant/proxy", Domain: "proxy.zone-a.example",
+		}
+		if _, err := w.reconciler.reconcileRemoteApplication(ctx, w.remote, testProxyAccountID, flarecloudflare.AccessScope{}, w.stored(t), input, "owner"); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+			t.Fatalf("AdoptById unsigned unknown-zone err = %v, want ownership conflict", err)
+		}
+		cp, err := w.reconciler.proxyEndpointCheckpoint(ctx, w.stored(t))
+		if err != nil || cp == nil || cp.authenticated || cp.ApplicationID != "legacy-a" {
+			t.Fatalf("checkpoint mutated after AdoptById conflict: cp=%#v err=%v", cp, err)
+		}
+	})
+}
+
+func TestAccessApplicationOrphanLedgerBoundToTeardownAndClearedOnActiveRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("staleGetFailureThenActiveRecoverySwitchesPolicyToDelete", func(t *testing.T) {
+		w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, acc *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = proxyZoneB
+			a.Status.ApplicationID = "owned-parent"
+			a.Status.OwnershipVerified = true
+			acc.Spec.Grants = nil
+			a.Status.BypassApplications = []v1alpha1.AccessBypassApplicationStatus{{
+				Hostname:       "proxy.zone-a.example",
+				Path:           "/healthz",
+				ApplicationID:  "child-orphan",
+				Name:           bypassChildApplicationName("tenant/proxy", "proxy.zone-a.example", "/healthz"),
+				DeletionPolicy: v1alpha1.DeletionPolicyOrphan,
+			}}
+		})
+		w.putParent(proxyZoneB, "owned-parent")
+		w.signCheckpoint(t, "owned-parent", proxyZoneB)
+		w.putOwnedBypassChild(t, proxyZoneB, "child-orphan")
+
+		// Teardown 1 writes the ledger then fails before UpdateAccessApplication (child stays owned).
+		w.remote.in(proxyZoneB).Fail("Get:child-orphan", http.ErrHandlerTimeout)
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err == nil {
+			t.Fatal("expected Get:child-orphan failure, got nil")
+		}
+		w.remote.in(proxyZoneB).ClearFailure("Get:child-orphan")
+		var ledger corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); err != nil {
+			t.Fatalf("expected bypass orphan ledger recorded: %v", err)
+		}
+
+		// Target recovers: simulate active reconciliation clearing ledger and changing child policy to Delete.
+		app := w.stored(t)
+		app.Status.BypassApplications[0].DeletionPolicy = v1alpha1.DeletionPolicyDelete
+		if err := w.kube.Status().Update(ctx, app); err != nil {
+			t.Fatal(err)
+		}
+		// Even before reconcileActive deletes the Secret, a new teardown keeps the still-owned child's current Delete policy;
+		// and a different latch digest ignores the stale journal completely.
+		app = w.stored(t)
+		app.Annotations[accessApplicationRevocationAnnotation] = `{"claims":[{"tunnel":"edge","protectionDomain":"proxy-domain-2","hostname":"proxy.zone-a.example","baselineVersion":1}]}`
+		if err := w.kube.Update(ctx, app); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err != nil {
+			t.Fatalf("later teardown after policy changed to Delete: %v", err)
+		}
+		if w.remote.in(proxyZoneB).Has("child-orphan") {
+			t.Fatalf("child-orphan was orphaned instead of deleted under new Delete policy: %v", w.remote.in(proxyZoneB).Calls())
+		}
+	})
+
+	t.Run("reconcileActiveClearsOrphanLedgerSecret", func(t *testing.T) {
+		w := newProxyFullWorld(t, proxyZoneAName, func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = proxyZoneA
+			a.Status.ApplicationID = "owned-parent"
+			delete(a.Annotations, accessApplicationRevocationAnnotation)
+		})
+		w.putParent(proxyZoneA, "owned-parent")
+		w.signCheckpoint(t, "owned-parent", proxyZoneA)
+		if err := w.reconciler.setBypassOrphanLedger(ctx, w.stored(t), map[string]struct{}{"stale-child": {}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+			t.Fatalf("reconcileActive: %v", err)
+		}
+		var ledger corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected reconcileActive to delete stale bypass orphan ledger, got err=%v", err)
+		}
+	})
+}
+
+func TestProxyEndpointAccountScopedImplicitBypassScannedWithEmptyChildLists(t *testing.T) {
+	ctx := context.Background()
+	for _, granted := range []bool{true, false} {
+		name := "granted"
+		if !granted {
+			name = "grantExempt"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := newProxyFullWorld(t, "", func(a *v1alpha1.AccessApplication, acc *v1alpha1.CloudflareAccount) {
+				a.Status.ZoneID = ""
+				a.Status.ApplicationID = "zone-b-parent"
+				a.Status.OwnershipVerified = true
+				a.Status.BypassApplications = nil
+				a.Spec.Bypass.Children = nil
+				if !granted {
+					acc.Spec.Grants = nil
+				}
+			})
+			w.putParent(proxyZoneB, "zone-b-parent")
+			w.signCheckpoint(t, "zone-b-parent", proxyZoneB)
+			// Account-scoped bypass child created before persistChildID wrote Status.BypassApplications.
+			w.putOwnedBypassChild(t, "", "implicit-acct-child")
+
+			if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err != nil {
+				t.Fatalf("deleteManagedRemoteApplications: %v", err)
+			}
+			if w.remote.in("").Has("implicit-acct-child") {
+				t.Fatalf("account-scoped implicit bypass child left behind: %v", w.remote.in("").Calls())
+			}
+			if w.remote.in(proxyZoneB).Has("zone-b-parent") {
+				t.Fatalf("zone-b parent left behind: %v", w.remote.in(proxyZoneB).Calls())
+			}
+		})
+	}
+}
+
+func TestAccessApplicationInvalidationPreservesTokensRevokedAcrossPartialCleanupFailure(t *testing.T) {
+	ctx := context.Background()
+	targetLost := rejectedCompilationLoss("target gateway lost", gatewayapi.AccessTargetLossGateway)
+	w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+		a.Status.ZoneID = proxyZoneB
+		a.Status.ApplicationID = "owned-parent"
+		a.Status.OwnershipVerified = true
+		a.Status.BypassApplications = []v1alpha1.AccessBypassApplicationStatus{{
+			Hostname:       "proxy.zone-a.example",
+			Path:           "/healthz",
+			ApplicationID:  "child-orphan",
+			Name:           bypassChildApplicationName("tenant/proxy", "proxy.zone-a.example", "/healthz"),
+			DeletionPolicy: v1alpha1.DeletionPolicyOrphan,
+		}}
+	})
+	w.putParent(proxyZoneB, "owned-parent")
+	w.signCheckpoint(t, "owned-parent", proxyZoneB)
+	w.putOwnedBypassChild(t, proxyZoneB, "child-orphan")
+	w.remote.in(proxyZoneB).PutTag("user-tag")
+	obs, _ := w.remote.in(proxyZoneB).GetAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, "child-orphan")
+	obs.Tags = append(obs.Tags, "user-tag")
+	w.remote.in(proxyZoneB).Put(obs)
+
+	var failParentDelete atomic.Bool
+	failParentDelete.Store(true)
+	faulty := &faultInjectedAccessClient{
+		AccessAPI: w.remote,
+		deleteErr: func(_ flarecloudflare.AccessScope, id string) error {
+			if id == "owned-parent" && failParentDelete.Load() {
+				return http.ErrHandlerTimeout
+			}
+			return nil
+		},
+	}
+	w.reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) { return faulty, nil }
+
+	// Pass 1 (granted): revocation succeeds, child-orphan markers are stripped, then parent delete fails.
+	if _, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost); err == nil {
+		t.Fatal("expected parent delete error during target-loss invalidation, got nil")
+	}
+	if !w.tokensRevokedInStatus(t) || !w.latchTokensRevoked(t) {
+		t.Fatalf("TokensRevoked was lost when deleteManagedRemoteApplications failed: status=%#v", w.stored(t).Status.Revocation)
+	}
+
+	// Revoke grant before Pass 2 retry.
+	acc := &v1alpha1.CloudflareAccount{}
+	if err := w.kube.Get(ctx, client.ObjectKeyFromObject(w.account), acc); err != nil {
+		t.Fatal(err)
+	}
+	acc.Spec.Grants = nil
+	if err := w.kube.Update(ctx, acc); err != nil {
+		t.Fatal(err)
+	}
+	failParentDelete.Store(false)
+
+	// Pass 2 (grant-exempt): skips verified revocation using preserved TokensRevoked proof,
+	// reads orphan ledger, completes parent delete, clears Status.BypassApplications & ledger.
+	if _, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost); err != nil {
+		t.Fatalf("grant-exempt reconcileInvalidation retry failed: %v", err)
+	}
+	if !w.remote.in(proxyZoneB).Has("child-orphan") || w.remote.in(proxyZoneB).Has("owned-parent") {
+		t.Fatalf("unexpected remote state after retry: %v", w.remote.in(proxyZoneB).Calls())
+	}
+	stored := w.stored(t)
+	if stored.Status.ApplicationID != "" || len(stored.Status.BypassApplications) != 0 {
+		t.Fatalf("status not cleared after invalidation cleanup: %+v", stored.Status)
+	}
+}

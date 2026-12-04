@@ -419,6 +419,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err := r.commitPrivateTunnelLedger(ctx, application, desiredPrivateTunnels); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.deleteBypassOrphanLedger(ctx, application); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.ensureAUDSecretsForAccount(ctx, application, observed, resolved.account.Spec.AccountID, resolved.gateways); err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Access handoff publication failed: "+err.Error()))
 	}
@@ -564,6 +567,9 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), r.now())
 		return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
 	}
+	if application.Status.Revocation != nil {
+		status.Revocation = application.Status.Revocation.DeepCopy()
+	}
 	if application.Generation != evaluatedGeneration || application.UID != evaluatedUID {
 		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 	}
@@ -574,6 +580,7 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 			if account, waiting := cloudflareAccountNotReady(err); waiting {
 				return r.waitForCloudflareAccount(ctx, application, status, account)
 			}
+			status.BypassApplications = application.Status.BypassApplications
 			setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), r.now())
 			return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
 		}
@@ -1048,8 +1055,24 @@ func (r *AccessApplicationReconciler) deletePrivateTunnelLedger(ctx context.Cont
 	return r.setPrivateTunnelLedger(ctx, application, nil)
 }
 
+type bypassOrphanLedgerRecord struct {
+	LatchDigest string   `json:"latchDigest,omitempty"`
+	IDs         []string `json:"ids"`
+}
+
 func bypassOrphanLedgerSecretName(uid types.UID) string {
 	return "bypass-orphans-" + string(uid)
+}
+
+func accessApplicationRevocationLatchDigest(application *v1alpha1.AccessApplication) string {
+	if application == nil || application.UID == "" {
+		return ""
+	}
+	latch, ok := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation])
+	if !ok {
+		return ""
+	}
+	return gatewayapi.AccessRevocationLatchDigest(application.UID, latch.Claims)
 }
 
 func (r *AccessApplicationReconciler) bypassOrphanLedger(ctx context.Context, application *v1alpha1.AccessApplication) (map[string]struct{}, error) {
@@ -1067,25 +1090,34 @@ func (r *AccessApplicationReconciler) bypassOrphanLedger(ctx context.Context, ap
 	if !namespacedLabelMatches(secret.Labels, accessApplicationBypassOrphansLabel, application.Namespace, application.Name) {
 		return nil, errors.New("bypass orphan ledger Secret has an invalid application label")
 	}
-	return parseBypassOrphanIDs(secret.Data[accessApplicationBypassOrphansKey])
-}
-
-func parseBypassOrphanIDs(raw []byte) (map[string]struct{}, error) {
-	if len(raw) == 0 {
-		return nil, errors.New("bypass orphan ledger is empty")
+	record, err := parseBypassOrphanRecord(secret.Data[accessApplicationBypassOrphansKey])
+	if err != nil {
+		return nil, err
 	}
-	var ids []string
-	if err := json.Unmarshal(raw, &ids); err != nil {
-		return nil, fmt.Errorf("decode bypass orphan ledger: %w", err)
+	if record.LatchDigest != accessApplicationRevocationLatchDigest(application) {
+		return nil, nil
 	}
-	result := make(map[string]struct{}, len(ids))
-	for _, id := range ids {
-		if id == "" {
-			return nil, errors.New("bypass orphan ledger contains an empty application ID")
-		}
+	result := make(map[string]struct{}, len(record.IDs))
+	for _, id := range record.IDs {
 		result[id] = struct{}{}
 	}
 	return result, nil
+}
+
+func parseBypassOrphanRecord(raw []byte) (bypassOrphanLedgerRecord, error) {
+	if len(raw) == 0 {
+		return bypassOrphanLedgerRecord{}, errors.New("bypass orphan ledger is empty")
+	}
+	var record bypassOrphanLedgerRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return bypassOrphanLedgerRecord{}, fmt.Errorf("decode bypass orphan ledger: %w", err)
+	}
+	for _, id := range record.IDs {
+		if id == "" {
+			return bypassOrphanLedgerRecord{}, errors.New("bypass orphan ledger contains an empty application ID")
+		}
+	}
+	return record, nil
 }
 
 func (r *AccessApplicationReconciler) setBypassOrphanLedger(ctx context.Context, application *v1alpha1.AccessApplication, ids map[string]struct{}) error {
@@ -1093,13 +1125,6 @@ func (r *AccessApplicationReconciler) setBypassOrphanLedger(ctx context.Context,
 		return nil
 	}
 	keys := sortedStringKeys(ids)
-	current, err := r.bypassOrphanLedger(ctx, application)
-	if err != nil && !strings.Contains(err.Error(), "ledger is empty") {
-		return err
-	}
-	if slices.Equal(sortedStringKeys(current), keys) {
-		return nil
-	}
 	key := types.NamespacedName{Namespace: r.operatorNamespace(), Name: bypassOrphanLedgerSecretName(application.UID)}
 	var secret corev1.Secret
 	getErr := r.Get(ctx, key, &secret)
@@ -1115,7 +1140,19 @@ func (r *AccessApplicationReconciler) setBypassOrphanLedger(ctx context.Context,
 		}
 		return nil
 	}
-	payload, err := json.Marshal(keys)
+	digest := accessApplicationRevocationLatchDigest(application)
+	if getErr == nil {
+		if !namespacedLabelMatches(secret.Labels, accessApplicationBypassOrphansLabel, application.Namespace, application.Name) {
+			return errors.New("bypass orphan ledger Secret has an invalid application label")
+		}
+		if current, err := parseBypassOrphanRecord(secret.Data[accessApplicationBypassOrphansKey]); err == nil && current.LatchDigest == digest {
+			slices.Sort(current.IDs)
+			if slices.Equal(slices.Compact(current.IDs), keys) {
+				return nil
+			}
+		}
+	}
+	payload, err := json.Marshal(bypassOrphanLedgerRecord{LatchDigest: digest, IDs: keys})
 	if err != nil {
 		return fmt.Errorf("encode bypass orphan ledger: %w", err)
 	}
@@ -3107,7 +3144,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx contex
 				if application.Status.Type != "" && application.Status.Type != v1alpha1.AccessApplicationTypeProxyEndpoint {
 					return fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", application.Status.Type)
 				}
-				zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope)
+				zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, true)
 				if err != nil {
 					return err
 				}
@@ -3166,8 +3203,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx contex
 		plan := deleteBypassScopePlan{scope: listScope}
 		for _, id := range sortedStringKeys(childIDs) {
 			status, found := statusByID[id]
-			_, previouslyOrphaned := orphanedIDs[id]
-			if (found && effectiveBypassDeletionPolicy(status.DeletionPolicy) == v1alpha1.DeletionPolicyOrphan) || previouslyOrphaned {
+			if found && effectiveBypassDeletionPolicy(status.DeletionPolicy) == v1alpha1.DeletionPolicyOrphan {
 				plan.orphanIDs = append(plan.orphanIDs, id)
 				newOrphans[id] = struct{}{}
 				continue

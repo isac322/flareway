@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -551,7 +552,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 		if err != nil {
 			return flarecloudflare.AccessApplication{}, err
 		}
-		zone, _, found, err := locateProxyEndpointApplication(ctx, remote, application, scope)
+		zone, _, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, application.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID)
 		if err != nil {
 			return flarecloudflare.AccessApplication{}, err
 		}
@@ -665,7 +666,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 			}
 			return r.replaceProxyEndpoint(ctx, remote, accountID, scope, application, input, "", nil)
 		}
-		zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope)
+		zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, false)
 		if err != nil {
 			return flarecloudflare.AccessApplication{}, err
 		}
@@ -706,6 +707,7 @@ func locateProxyEndpointApplication(
 	remote AccessApplicationCloudflareClient,
 	application *v1alpha1.AccessApplication,
 	scope flarecloudflare.AccessScope,
+	failClosedOnUnknownZone bool,
 ) (string, flarecloudflare.AccessApplication, bool, error) {
 	zones := []string{application.Status.ZoneID}
 	if application.Status.ZoneID == "" && scope.ZoneID != "" {
@@ -723,6 +725,10 @@ func locateProxyEndpointApplication(
 	if len(zones) > 1 {
 		return "", flarecloudflare.AccessApplication{}, false, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is in neither zone %q nor the account scope; restore spec.zone to the zone it was created in",
 			application.Status.ApplicationID, scope.ZoneID)
+	}
+	if failClosedOnUnknownZone && application.Status.ZoneID == "" {
+		return "", flarecloudflare.AccessApplication{}, false, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is not in the account scope; restore spec.zone to the zone it was created in",
+			application.Status.ApplicationID)
 	}
 	return zones[0], flarecloudflare.AccessApplication{}, false, nil
 }
@@ -1266,7 +1272,7 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationIDWithChec
 	case checkpoint.ApplicationID != status:
 		return "", scope, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its unsigned checkpoint identifies %q", status, checkpoint.ApplicationID)
 	}
-	zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope)
+	zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, true)
 	if err != nil {
 		return "", scope, err
 	}
@@ -1455,7 +1461,7 @@ func proxyEndpointBypassScopes(parentScope flarecloudflare.AccessScope, applicat
 		return []flarecloudflare.AccessScope{parentScope, {ZoneID: application.Status.ZoneID}}
 	}
 	if parentScope.ZoneID != "" && application.Status.ZoneID == "" &&
-		(len(application.Status.BypassApplications) > 0 || len(application.Spec.Bypass.Children) > 0) {
+		(len(application.Status.BypassApplications) > 0 || len(application.Spec.Bypass.Children) > 0 || strings.TrimSpace(application.Spec.Zone) == "") {
 		return []flarecloudflare.AccessScope{parentScope, {}}
 	}
 	return []flarecloudflare.AccessScope{parentScope}
@@ -1500,16 +1506,12 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointTokensWithCheckpoint(
 	if application.Status.Type != "" && application.Status.Type != v1alpha1.AccessApplicationTypeProxyEndpoint {
 		return scope, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", application.Status.Type)
 	}
-	zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope)
+	zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, true)
 	if err != nil {
 		return scope, err
 	}
 	locatedScope := flarecloudflare.AccessScope{ZoneID: zone}
 	if !found {
-		if application.Status.ZoneID == "" {
-			return locatedScope, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is not in the account scope; restore spec.zone to the zone it was created in",
-				application.Status.ApplicationID)
-		}
 		return locatedScope, nil
 	}
 	if err := verifyProxyEndpointType(observed, application.Status.ApplicationID); err != nil {
