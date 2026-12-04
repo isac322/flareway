@@ -35,7 +35,6 @@ import (
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
@@ -746,23 +745,28 @@ func (r *AccessApplicationReconciler) proxyEndpointCheckpoint(ctx context.Contex
 	if checkpoint.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
 		return nil, errors.New("ProxyEndpoint identity checkpoint Secret contains an invalid identity")
 	}
-	checkpoint.authenticated = checkpoint.AccountID != "" &&
-		r.proxyEndpointCheckpointSigned(ctx, application.UID, payload, secret.Data[accessApplicationProxySignatureKey])
+	if checkpoint.AccountID != "" {
+		signed, err := r.proxyEndpointCheckpointSigned(ctx, application.UID, payload, secret.Data[accessApplicationProxySignatureKey])
+		if err != nil {
+			return nil, err
+		}
+		checkpoint.authenticated = signed
+	}
 	return &checkpoint, nil
 }
 
-// proxyEndpointCheckpointSigned verifies a checkpoint signature. Without the
-// ownership key nothing verifies, so the checkpoint gets the unsigned rules.
-func (r *AccessApplicationReconciler) proxyEndpointCheckpointSigned(ctx context.Context, uid types.UID, payload, signature []byte) bool {
+// proxyEndpointCheckpointSigned verifies a checkpoint signature. A key that
+// cannot be read is an error, not an invalid signature: treating a signed
+// checkpoint as unsigned during an outage would let cleanup skip what it owns.
+func (r *AccessApplicationReconciler) proxyEndpointCheckpointSigned(ctx context.Context, uid types.UID, payload, signature []byte) (bool, error) {
 	if len(signature) == 0 {
-		return false
+		return false, nil
 	}
 	key, err := r.accessOwnershipKey(ctx)
 	if err != nil {
-		log.FromContext(ctx).Info("ownership key unavailable; treating the ProxyEndpoint checkpoint as unsigned", "error", err.Error())
-		return false
+		return false, fmt.Errorf("verify ProxyEndpoint identity checkpoint: ownership key unavailable: %w", err)
 	}
-	return len(key) > 0 && hmac.Equal(signature, proxyEndpointCheckpointSignature(key, uid, payload))
+	return len(key) > 0 && hmac.Equal(signature, proxyEndpointCheckpointSignature(key, uid, payload)), nil
 }
 
 // persistProxyEndpointCheckpoint writes a signed checkpoint. It refuses to

@@ -432,6 +432,34 @@ func TestProxyEndpointUnsignedCheckpointKeepsStrictRules(t *testing.T) {
 	}
 }
 
+func TestProxyEndpointCleanupWaitsForOwnershipKey(t *testing.T) {
+	// A signed pending intent whose create reached Cloudflare: during a key
+	// outage the checkpoint cannot be verified, and cleanup must wait rather
+	// than treat it as unsigned and release the finalizer.
+	ctx := context.Background()
+	fixture := newProxyFixture(t)
+	fixture.remote.AmbiguousCreates(1)
+	if _, err := fixture.reconcile(ctx); err == nil {
+		t.Fatal("pass with an ambiguous remote create succeeded")
+	}
+	now := metav1.Now()
+	fixture.application.DeletionTimestamp = &now
+	fixture.keyUnavailable.Store(true)
+	if err := fixture.deleteGranted(ctx); err == nil || !strings.Contains(err.Error(), "ownership key unavailable") {
+		t.Fatalf("cleanup during a key outage error = %v", err)
+	}
+	if fixture.remote.ApplicationCount() != 1 {
+		t.Fatalf("cleanup during a key outage changed remote state: %#v", fixture.remote.Calls())
+	}
+	fixture.keyUnavailable.Store(false)
+	if err := fixture.deleteGranted(ctx); err != nil {
+		t.Fatalf("cleanup after the key returned: %v", err)
+	}
+	if fixture.remote.ApplicationCount() != 0 {
+		t.Fatalf("cleanup left the application behind: %#v", fixture.remote.Calls())
+	}
+}
+
 func TestProxyEndpointFailsClosedWithoutOwnershipKey(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {

@@ -9,7 +9,7 @@
 
 ### Changed
 
-- Sign the ProxyEndpoint `AccessApplication` ownership checkpoint (`access-proxy-identity-<uid>`) with the cluster ownership key and record its Cloudflare account and zone. Flareway signs an existing checkpoint on the next reconcile when `status.applicationId` names the same application; an unsigned checkpoint with an empty `status.applicationId` now reports an ownership conflict until you delete it. Flareway no longer creates, replaces, or updates a ProxyEndpoint application while the `flareway-ownership-key` Secret is unreadable. Changing `spec.accountRef` to another Cloudflare account now reports an ownership conflict instead of leaving the old application behind (#233, #238).
+- Sign the ProxyEndpoint `AccessApplication` ownership checkpoint (`access-proxy-identity-<uid>`) with the cluster ownership key and record its Cloudflare account and zone. Flareway signs an existing checkpoint on the next reconcile when `status.applicationId` names the same application; an unsigned checkpoint with an empty `status.applicationId` now reports an ownership conflict until you delete it. Flareway no longer creates, replaces, or updates a ProxyEndpoint application while the `flareway-ownership-key` Secret is unreadable, and cleanup of a signed checkpoint waits for it. Changing `spec.accountRef` to another Cloudflare account under a signed checkpoint now reports an ownership conflict instead of leaving the old application behind (#233, #238).
 
 ### Fixed
 
