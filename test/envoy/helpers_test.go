@@ -21,6 +21,8 @@ package envoy_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +33,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,9 +57,11 @@ import (
 )
 
 const (
-	envoyImage        = "envoyproxy/envoy:v1.40.0"
-	envoyListenerPort = 10080
-	envoyAdminPort    = 19000
+	envoyImage            = "envoyproxy/envoy:v1.40.0"
+	envoyListenerPort     = 10080
+	envoyAdminPort        = 19000
+	nonLinuxDockerPortMin = 32768
+	nonLinuxDockerPortMax = 49151
 )
 
 type envoyImageFlight struct {
@@ -66,8 +71,12 @@ type envoyImageFlight struct {
 }
 
 var (
-	envoyContainerSeq atomic.Uint64
-	envoyImageState   struct {
+	envoyContainerSeq   atomic.Uint64
+	envoyHostPortMu     sync.Mutex
+	envoyAllocatedPorts = make(map[int]struct{})
+	envoyHostPortInit   sync.Once
+	envoyHostPortCursor atomic.Uint32
+	envoyImageState     struct {
 		mu       sync.Mutex
 		ready    map[string]bool
 		inFlight *envoyImageFlight
@@ -719,6 +728,147 @@ type runningEnvoy struct {
 	listenerURLs map[int]string
 }
 
+func isHostLoopbackPortAvailable(port int) bool {
+	portStr := strconv.Itoa(port)
+	if conn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", portStr), 25*time.Millisecond); err == nil {
+		_ = conn.Close()
+		return false
+	}
+	lnLoopback, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", portStr))
+	if err != nil {
+		return false
+	}
+	_ = lnLoopback.Close()
+	lnAny, err := net.Listen("tcp4", net.JoinHostPort("0.0.0.0", portStr))
+	if err != nil {
+		return false
+	}
+	_ = lnAny.Close()
+	return true
+}
+
+func reserveDockerPublishPorts(count int) ([]int, func(), error) {
+	if count <= 0 {
+		return nil, func() {}, nil
+	}
+	envoyHostPortInit.Do(func() {
+		var seed [4]byte
+		if _, err := rand.Read(seed[:]); err == nil {
+			envoyHostPortCursor.Store(binary.BigEndian.Uint32(seed[:]))
+		}
+	})
+
+	const span = nonLinuxDockerPortMax - nonLinuxDockerPortMin + 1
+	envoyHostPortMu.Lock()
+	defer envoyHostPortMu.Unlock()
+
+	start := int(envoyHostPortCursor.Load() % uint32(span))
+	reserved := make([]int, 0, count)
+	for offset := range span {
+		port := nonLinuxDockerPortMin + ((start + offset) % span)
+		if _, busy := envoyAllocatedPorts[port]; busy {
+			continue
+		}
+		if !isHostLoopbackPortAvailable(port) {
+			continue
+		}
+		envoyAllocatedPorts[port] = struct{}{}
+		reserved = append(reserved, port)
+		if len(reserved) == count {
+			envoyHostPortCursor.Store(uint32((start + offset + 1) % span))
+			var releaseOnce sync.Once
+			release := func() {
+				releaseOnce.Do(func() {
+					envoyHostPortMu.Lock()
+					for _, p := range reserved {
+						delete(envoyAllocatedPorts, p)
+					}
+					envoyHostPortMu.Unlock()
+				})
+			}
+			return reserved, release, nil
+		}
+	}
+	for _, p := range reserved {
+		delete(envoyAllocatedPorts, p)
+	}
+	return nil, func() {}, fmt.Errorf("no %d available host ports in [%d, %d]", count, nonLinuxDockerPortMin, nonLinuxDockerPortMax)
+}
+
+func dockerPublishPortArgs(containerPorts []int) ([]string, func(), error) {
+	if runtime.GOOS == "linux" {
+		args := make([]string, 0, len(containerPorts)*2)
+		for _, port := range containerPorts {
+			args = append(args, "-p", "127.0.0.1::"+strconv.Itoa(port))
+		}
+		return args, func() {}, nil
+	}
+	hostPorts, release, err := reserveDockerPublishPorts(len(containerPorts))
+	if err != nil {
+		return nil, func() {}, err
+	}
+	args := make([]string, 0, len(containerPorts)*2)
+	for i, port := range containerPorts {
+		args = append(args, "-p", "127.0.0.1:"+strconv.Itoa(hostPorts[i])+":"+strconv.Itoa(port))
+	}
+	return args, release, nil
+}
+
+func isDockerPortBindConflict(output string) bool {
+	lower := strings.ToLower(output)
+	for _, marker := range []string{
+		"port is already allocated",
+		"address already in use",
+		"bind for 127.0.0.1:",
+		"ports are not available",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func startEnvoyContainerWithPublishedPorts(
+	t *testing.T,
+	ports []int,
+	startFn func(portArgs []string) (cleanupTarget string, output string, err error),
+) string {
+	t.Helper()
+	const maxAttempts = 5
+	for attempt := range maxAttempts {
+		portArgs, releasePorts, err := dockerPublishPortArgs(ports)
+		if err != nil {
+			t.Fatalf("reserve Docker publish ports: %v", err)
+		}
+		cleanupTarget, output, startErr := startFn(portArgs)
+		if startErr == nil {
+			t.Cleanup(releasePorts)
+			t.Cleanup(func() {
+				if cleanupTarget == "" {
+					return
+				}
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cleanupCancel()
+				_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", cleanupTarget).Run()
+			})
+			return cleanupTarget
+		}
+		if cleanupTarget != "" {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", cleanupTarget).Run()
+			cleanupCancel()
+		}
+		releasePorts()
+		if runtime.GOOS != "linux" && attempt+1 < maxAttempts && isDockerPortBindConflict(output) {
+			continue
+		}
+		t.Fatalf("start Envoy container: %v\n%s", startErr, output)
+	}
+	t.Fatal("unreachable")
+	return ""
+}
+
 // startEnvoy runs Envoy with listenerPort and any extraPorts published on
 // loopback. listenerURL addresses listenerPort; listenerURLs maps every
 // published listener port to its host address.
@@ -731,26 +881,20 @@ func startEnvoy(t *testing.T, configPath string, listenerPort int, extraPorts ..
 			t.Fatalf("invalid Envoy listener port %d", port)
 		}
 	}
-	name := nextEnvoyContainerName("flareway-envoy")
+	publishPorts := append(append([]int(nil), ports...), envoyAdminPort)
 	mount := configPath + ":/etc/envoy/envoy.json:ro"
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	args := []string{"run", "-d", "--name", name, "--add-host", "host.docker.internal:host-gateway"}
-	for _, port := range ports {
-		args = append(args, "-p", "127.0.0.1::"+strconv.Itoa(port))
-	}
-	args = append(args,
-		"-p", "127.0.0.1::"+strconv.Itoa(envoyAdminPort),
-		"-v", mount,
-		envoyImage, "envoy", "-c", "/etc/envoy/envoy.json", "--concurrency", "1", "--disable-hot-restart",
-	)
-	if output, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
-		t.Fatalf("start Envoy container: %v\n%s", err, output)
-	}
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cleanupCancel()
-		_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", name).Run()
+	name := startEnvoyContainerWithPublishedPorts(t, publishPorts, func(portArgs []string) (string, string, error) {
+		candidate := nextEnvoyContainerName("flareway-envoy")
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		args := []string{"run", "-d", "--name", candidate, "--add-host", "host.docker.internal:host-gateway"}
+		args = append(args, portArgs...)
+		args = append(args,
+			"-v", mount,
+			envoyImage, "envoy", "-c", "/etc/envoy/envoy.json", "--concurrency", "1", "--disable-hot-restart",
+		)
+		output, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+		return candidate, string(output), err
 	})
 
 	running := runningEnvoy{name: name, listenerURLs: make(map[int]string, len(ports))}
@@ -1074,4 +1218,86 @@ printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n
 			t.Fatalf("exit 1 took %v, expected prompt fallback", elapsed)
 		}
 	})
+}
+
+func TestReserveDockerPublishPortsSkipsBusyAndAvoidsDuplicates(t *testing.T) {
+	t.Parallel()
+	const workers = 6
+	const perWorker = 3
+
+	busyLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen busy port: %v", err)
+	}
+	defer func() { _ = busyLn.Close() }()
+	busyPort := busyLn.Addr().(*net.TCPAddr).Port
+
+	type result struct {
+		ports   []int
+		release func()
+		err     error
+	}
+	results := make(chan result, workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ports, release, rErr := reserveDockerPublishPorts(perWorker)
+			results <- result{ports: ports, release: release, err: rErr}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	seen := make(map[int]struct{}, workers*perWorker)
+	var releases []func()
+	for res := range results {
+		if res.err != nil {
+			t.Fatalf("reserveDockerPublishPorts: %v", res.err)
+		}
+		releases = append(releases, res.release)
+		for _, p := range res.ports {
+			if p < nonLinuxDockerPortMin || p > nonLinuxDockerPortMax {
+				t.Fatalf("port %d outside [%d, %d]", p, nonLinuxDockerPortMin, nonLinuxDockerPortMax)
+			}
+			if p == busyPort {
+				t.Fatalf("reserved busy port %d", p)
+			}
+			if _, dup := seen[p]; dup {
+				t.Fatalf("duplicate reserved port %d", p)
+			}
+			seen[p] = struct{}{}
+		}
+	}
+	for _, release := range releases {
+		release()
+		release()
+	}
+
+	portsAgain, releaseAgain, err := reserveDockerPublishPorts(2)
+	if err != nil {
+		t.Fatalf("reserve after release: %v", err)
+	}
+	releaseAgain()
+	if len(portsAgain) != 2 || portsAgain[0] == portsAgain[1] {
+		t.Fatalf("unexpected second reservation: %v", portsAgain)
+	}
+}
+
+func TestIsDockerPortBindConflict(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		output string
+		want   bool
+	}{
+		{output: "docker: Error response from daemon: driver failed programming external connectivity: Bind for 127.0.0.1:34567 failed: port is already allocated.", want: true},
+		{output: "Error response from daemon: Ports are not available: exposing port TCP 127.0.0.1:34567 -> 0.0.0.0:10080: listen tcp 127.0.0.1:34567: bind: address already in use", want: true},
+		{output: "docker: Error response from daemon: pull access denied", want: false},
+	}
+	for _, tc := range cases {
+		if got := isDockerPortBindConflict(tc.output); got != tc.want {
+			t.Errorf("isDockerPortBindConflict(%q) = %v, want %v", tc.output, got, tc.want)
+		}
+	}
 }

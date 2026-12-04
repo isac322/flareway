@@ -171,31 +171,29 @@ func TestEnvoyXDSKeepaliveIdleStabilityAndBlackholeReconnect(t *testing.T) {
 		t.Fatalf("SetSnapshot v1: %v", err)
 	}
 
-	containerName := nextEnvoyContainerName("flareway-envoy-ka")
-	startCtx, startCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer startCancel()
-	if out, err := exec.CommandContext(startCtx,
-		"docker", "run", "-d", "--name", containerName,
-		"--dns", "127.0.0.1",
-		"--add-host", "host.docker.internal:host-gateway",
-		"--add-host", "flareway-xds.flareway-system.svc.cluster.local:host-gateway",
-		"-p", "127.0.0.1::"+strconv.Itoa(envoyListenerPort),
-		"-p", "127.0.0.1::"+strconv.Itoa(envoyAdminPort),
-		"-v", xdsDir+":/etc/flareway/xds:ro",
-		envoyImage,
-		"envoy",
-		"-c", "/etc/flareway/xds/bootstrap.yaml",
-		"--service-node", podID,
-		"--service-cluster", gwKey.String(),
-		"--concurrency", "1",
-		"--disable-hot-restart",
-	).CombinedOutput(); err != nil {
-		t.Fatalf("start Envoy container: %v\n%s", err, out)
-	}
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cleanupCancel()
-		_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", containerName).Run()
+	containerName := startEnvoyContainerWithPublishedPorts(t, []int{envoyListenerPort, envoyAdminPort}, func(portArgs []string) (string, string, error) {
+		candidate := nextEnvoyContainerName("flareway-envoy-ka")
+		startCtx, startCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer startCancel()
+		args := []string{
+			"run", "-d", "--name", candidate,
+			"--dns", "127.0.0.1",
+			"--add-host", "host.docker.internal:host-gateway",
+			"--add-host", "flareway-xds.flareway-system.svc.cluster.local:host-gateway",
+		}
+		args = append(args, portArgs...)
+		args = append(args,
+			"-v", xdsDir+":/etc/flareway/xds:ro",
+			envoyImage,
+			"envoy",
+			"-c", "/etc/flareway/xds/bootstrap.yaml",
+			"--service-node", podID,
+			"--service-cluster", gwKey.String(),
+			"--concurrency", "1",
+			"--disable-hot-restart",
+		)
+		out, err := exec.CommandContext(startCtx, "docker", args...).CombinedOutput()
+		return candidate, string(out), err
 	})
 
 	listenerAddr := dockerPort(t, containerName, envoyListenerPort)
