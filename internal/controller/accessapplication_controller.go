@@ -630,22 +630,21 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+	}
+	var latchDigest string
+	if latch, ok := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation]); ok {
+		latchDigest = gatewayapi.AccessRevocationLatchDigest(evaluatedUID, latch.Claims)
+	}
+	if latchDigest != "" {
+		status.Revocation = &v1alpha1.AccessApplicationRevocationStatus{
+			LatchDigest:        latchDigest,
+			ObservedGeneration: evaluatedGeneration,
+			Acknowledged:       true,
+			TokensRevoked:      effectiveManagementPolicy(application.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly,
+			Released:           targetInfrastructureUnavailable(invalid) || invalid.NoTargetsResolved,
+		}
 	} else {
-		var latchDigest string
-		if latch, ok := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation]); ok {
-			latchDigest = gatewayapi.AccessRevocationLatchDigest(evaluatedUID, latch.Claims)
-		}
-		if latchDigest != "" {
-			status.Revocation = &v1alpha1.AccessApplicationRevocationStatus{
-				LatchDigest:        latchDigest,
-				ObservedGeneration: evaluatedGeneration,
-				Acknowledged:       true,
-				TokensRevoked:      effectiveManagementPolicy(application.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly,
-				Released:           targetInfrastructureUnavailable(invalid) || invalid.NoTargetsResolved,
-			}
-		} else {
-			status.Revocation = nil
-		}
+		status.Revocation = nil
 	}
 	if invalid.Reason == "AccountUnavailable" {
 		return ctrl.Result{}, r.patchStatus(ctx, application, status)
