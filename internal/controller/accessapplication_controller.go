@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -68,6 +69,11 @@ const (
 	accessApplicationHandoffOwnerIndex    = "flareway.accessApplication.handoffOwner"
 	accessApplicationAUDNamespace         = "flareway-system"
 	accessApplicationRevocationAnnotation = gatewayapi.AccessRevocationAnnotation
+	// accessApplicationCheckpointCleanupAnnotation durably marks a verified
+	// ProxyEndpoint checkpoint Secret awaiting post-status deletion so retries
+	// after a transient Secret delete failure still finish cleanup without
+	// deleting uncleaned checkpoints on unrelated unprogrammed passes.
+	accessApplicationCheckpointCleanupAnnotation = "flareway.bhyoo.com/proxy-checkpoint-cleanup"
 	// accessApplicationRemoteAttemptAnnotation is stamped before the first
 	// Cloudflare write for a Managed application. With status evidence it tells
 	// deletion whether a remote object may exist even if status never recorded
@@ -77,6 +83,8 @@ const (
 	accessApplicationAccountNotReady      = "AccountNotReady"
 	accessApplicationPrivateTunnelsLabel  = "flareway.bhyoo.com/private-tunnels-for"
 	accessApplicationPrivateTunnelsKey    = "tunnels"
+	accessApplicationBypassOrphansLabel   = "flareway.bhyoo.com/bypass-orphans-for"
+	accessApplicationBypassOrphansKey     = "orphaned-ids"
 	accessApplicationAUDReadyKey          = "ready"
 
 	accessApplicationConditionAccepted       = "Accepted"
@@ -251,6 +259,12 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		return handleDependencyError(pendingDependencyErr)
 	}
 
+	if err := r.completeProxyEndpointCheckpointCleanup(ctx, application); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.reconcileBypassOrphansOnActiveRecovery(ctx, remote, resolved.scope, resolved.account, application); err != nil {
+		return ctrl.Result{}, err
+	}
 	if rawLatch, latched := application.Annotations[accessApplicationRevocationAnnotation]; latched {
 		if _, validLatch := gatewayapi.ParseAccessRevocationLatch(rawLatch); !validLatch {
 			if len(application.Status.DataPlanes) > 0 || applicationProgrammed(application) || application.Status.ApplicationID != "" {
@@ -289,15 +303,20 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, reason, message, r.now())
 				return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 			}
-			if err := r.revokeApplicationTokensWithClient(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application); err != nil {
-				// Report the failure instead of a stale wait reason such as
-				// AccountNotReady; the latch stays until revocation succeeds.
-				status := r.desiredStatus(application, resolved.compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
-				preserveLatchedDataPlaneStatus(&status, application)
-				now := r.now()
-				setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "RevocationPending", "Access token revocation failed; the revocation latch stays in place", now)
-				setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), now)
-				return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
+			revocationScope := resolved.scope
+			var revocationCheckpoint *accessApplicationProxyCheckpoint
+			revocationCheckpointLoaded := false
+			if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint &&
+				effectiveManagementPolicy(application.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly {
+				var scopeErr error
+				revocationScope, revocationCheckpoint, scopeErr = r.accessApplicationScopeForCleanup(ctx, application, resolved.account)
+				if scopeErr != nil {
+					return r.failActiveTokenRevocation(ctx, application, resolved.compilation, scopeErr)
+				}
+				revocationCheckpointLoaded = true
+			}
+			if err := r.revokeApplicationTokensWithCheckpoint(ctx, remote, resolved.account.Spec.AccountID, revocationScope, application, revocationCheckpoint, revocationCheckpointLoaded); err != nil {
+				return r.failActiveTokenRevocation(ctx, application, resolved.compilation, err)
 			}
 			if err := r.clearRevocationLatch(ctx, application); err != nil {
 				return ctrl.Result{}, err
@@ -411,6 +430,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err := r.commitPrivateTunnelLedger(ctx, application, desiredPrivateTunnels); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.deleteBypassOrphanLedger(ctx, application); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.ensureAUDSecretsForAccount(ctx, application, observed, resolved.account.Spec.AccountID, resolved.gateways); err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Access handoff publication failed: "+err.Error()))
 	}
@@ -485,6 +507,9 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 				return ctrl.Result{}, err
 			}
 		}
+		if err := r.completeProxyEndpointCheckpointCleanup(ctx, application); err != nil {
+			return ctrl.Result{}, err
+		}
 		if len(application.Status.DataPlanes) == 0 {
 			if err := r.clearRevocationLatch(ctx, application); err != nil {
 				return ctrl.Result{}, err
@@ -556,20 +581,34 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), r.now())
 		return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
 	}
+	if application.Status.Revocation != nil {
+		status.Revocation = application.Status.Revocation.DeepCopy()
+	}
 	if application.Generation != evaluatedGeneration || application.UID != evaluatedUID {
 		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 	}
 	if targetInfrastructureUnavailable(invalid) &&
 		effectiveManagementPolicy(application.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged &&
 		effectiveDeletionPolicy(application.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete {
-		if err := r.deleteManagedRemoteApplications(ctx, application); err != nil {
+		// Retain the verified ProxyEndpoint checkpoint Secret until all remote
+		// tag cleanup succeeds AND the cleared status commits, so retries never
+		// lose signed provenance after remote deletion.
+		verifiedCheckpoint, err := r.deleteManagedRemoteApplicationsWithCheckpointCleanup(ctx, application, false)
+		if err != nil {
 			if account, waiting := cloudflareAccountNotReady(err); waiting {
 				return r.waitForCloudflareAccount(ctx, application, status, account)
 			}
+			status.BypassApplications = application.Status.BypassApplications
 			setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), r.now())
 			return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
 		}
 		if err := r.deletePrivateTunnelLedger(ctx, application); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.deleteBypassOrphanLedger(ctx, application); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.markProxyEndpointCheckpointCleanup(ctx, application, verifiedCheckpoint); err != nil {
 			return ctrl.Result{}, err
 		}
 		status.ApplicationID = ""
@@ -582,25 +621,35 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		status.DataPlanes = nil
 		status.Destinations = nil
 		status.Revocation = nil
+		if err := r.patchStatus(ctx, application, status); err != nil {
+			return ctrl.Result{}, err
+		}
+		application.Status = status
+		if err := r.completeProxyEndpointCheckpointCleanup(ctx, application); err != nil {
+			return ctrl.Result{}, err
+		}
 		if err := r.clearRevocationLatch(ctx, application); err != nil {
 			return ctrl.Result{}, err
 		}
+		if invalid.Reason == "AccountUnavailable" {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+	}
+	var latchDigest string
+	if latch, ok := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation]); ok {
+		latchDigest = gatewayapi.AccessRevocationLatchDigest(evaluatedUID, latch.Claims)
+	}
+	if latchDigest != "" {
+		status.Revocation = &v1alpha1.AccessApplicationRevocationStatus{
+			LatchDigest:        latchDigest,
+			ObservedGeneration: evaluatedGeneration,
+			Acknowledged:       true,
+			TokensRevoked:      effectiveManagementPolicy(application.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly,
+			Released:           targetInfrastructureUnavailable(invalid) || invalid.NoTargetsResolved,
+		}
 	} else {
-		var latchDigest string
-		if latch, ok := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation]); ok {
-			latchDigest = gatewayapi.AccessRevocationLatchDigest(evaluatedUID, latch.Claims)
-		}
-		if latchDigest != "" {
-			status.Revocation = &v1alpha1.AccessApplicationRevocationStatus{
-				LatchDigest:        latchDigest,
-				ObservedGeneration: evaluatedGeneration,
-				Acknowledged:       true,
-				TokensRevoked:      effectiveManagementPolicy(application.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly,
-				Released:           targetInfrastructureUnavailable(invalid) || invalid.NoTargetsResolved,
-			}
-		} else {
-			status.Revocation = nil
-		}
+		status.Revocation = nil
 	}
 	if invalid.Reason == "AccountUnavailable" {
 		return ctrl.Result{}, r.patchStatus(ctx, application, status)
@@ -1035,6 +1084,499 @@ func (r *AccessApplicationReconciler) commitPrivateTunnelLedger(ctx context.Cont
 
 func (r *AccessApplicationReconciler) deletePrivateTunnelLedger(ctx context.Context, application *v1alpha1.AccessApplication) error {
 	return r.setPrivateTunnelLedger(ctx, application, nil)
+}
+
+type bypassOrphanLedgerRecord struct {
+	LatchDigest  string   `json:"latchDigest,omitempty"`
+	IDs          []string `json:"ids,omitempty"`
+	CompletedIDs []string `json:"completedIds,omitempty"`
+}
+
+func bypassOrphanLedgerSecretName(uid types.UID) string {
+	return "bypass-orphans-" + string(uid)
+}
+
+func accessApplicationRevocationLatchDigest(application *v1alpha1.AccessApplication) string {
+	if application == nil || application.UID == "" {
+		return ""
+	}
+	latch, ok := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation])
+	if !ok {
+		return ""
+	}
+	return gatewayapi.AccessRevocationLatchDigest(application.UID, latch.Claims)
+}
+
+func (r *AccessApplicationReconciler) readBypassOrphanLedgerRecord(ctx context.Context, application *v1alpha1.AccessApplication) (*bypassOrphanLedgerRecord, bool, error) {
+	if r.Client == nil || application.UID == "" {
+		return nil, false, nil
+	}
+	var secret corev1.Secret
+	err := r.Get(ctx, types.NamespacedName{Namespace: r.operatorNamespace(), Name: bypassOrphanLedgerSecretName(application.UID)}, &secret)
+	if apierrors.IsNotFound(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("get bypass orphan ledger Secret: %w", err)
+	}
+	record, err := validateBypassOrphanLedgerSecret(&secret, application)
+	if err != nil {
+		return nil, false, err
+	}
+	return &record, true, nil
+}
+
+// bypassOrphanLedgerState separates pending orphan intents (which only apply to
+// the matching revocation latch) from completed marker-stripped orphan IDs
+// (which remain stripped across latch clears and active recovery).
+func (r *AccessApplicationReconciler) bypassOrphanLedgerState(ctx context.Context, application *v1alpha1.AccessApplication) (map[string]struct{}, map[string]struct{}, error) {
+	record, found, err := r.readBypassOrphanLedgerRecord(ctx, application)
+	if err != nil || !found {
+		return nil, nil, err
+	}
+	var completed map[string]struct{}
+	if len(record.CompletedIDs) > 0 {
+		completed = make(map[string]struct{}, len(record.CompletedIDs))
+		for _, id := range record.CompletedIDs {
+			completed[id] = struct{}{}
+		}
+	}
+	if record.LatchDigest != accessApplicationRevocationLatchDigest(application) {
+		return nil, completed, nil
+	}
+	var pending map[string]struct{}
+	if len(record.IDs) > 0 {
+		pending = make(map[string]struct{}, len(record.IDs))
+		for _, id := range record.IDs {
+			pending[id] = struct{}{}
+		}
+	}
+	return pending, completed, nil
+}
+
+func validateBypassOrphanLedgerSecret(secret *corev1.Secret, application *v1alpha1.AccessApplication) (bypassOrphanLedgerRecord, error) {
+	if secret.Type != corev1.SecretTypeOpaque {
+		return bypassOrphanLedgerRecord{}, fmt.Errorf("bypass orphan ledger Secret has unexpected type %q", secret.Type)
+	}
+	if !namespacedLabelMatches(secret.Labels, accessApplicationBypassOrphansLabel, application.Namespace, application.Name) {
+		return bypassOrphanLedgerRecord{}, errors.New("bypass orphan ledger Secret has an invalid application label")
+	}
+	if string(secret.Data[v1alpha1.AccessApplicationNamespacedNameSecretKey]) != application.Namespace+"/"+application.Name {
+		return bypassOrphanLedgerRecord{}, errors.New("bypass orphan ledger Secret has a mismatched application name entry")
+	}
+	return parseBypassOrphanRecord(secret.Data[accessApplicationBypassOrphansKey])
+}
+
+func parseBypassOrphanRecord(raw []byte) (bypassOrphanLedgerRecord, error) {
+	if len(raw) == 0 {
+		return bypassOrphanLedgerRecord{}, errors.New("bypass orphan ledger is empty")
+	}
+	var record bypassOrphanLedgerRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return bypassOrphanLedgerRecord{}, fmt.Errorf("decode bypass orphan ledger: %w", err)
+	}
+	for _, id := range record.IDs {
+		if id == "" {
+			return bypassOrphanLedgerRecord{}, errors.New("bypass orphan ledger contains an empty application ID")
+		}
+	}
+	for _, id := range record.CompletedIDs {
+		if id == "" {
+			return bypassOrphanLedgerRecord{}, errors.New("bypass orphan ledger contains an empty completed application ID")
+		}
+	}
+	return record, nil
+}
+
+func (r *AccessApplicationReconciler) setBypassOrphanLedger(ctx context.Context, application *v1alpha1.AccessApplication, ids map[string]struct{}) error {
+	return r.setBypassOrphanLedgerState(ctx, application, ids, nil)
+}
+
+func (r *AccessApplicationReconciler) setBypassOrphanLedgerState(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	ids map[string]struct{},
+	completedIDs map[string]struct{},
+) error {
+	return r.setBypassOrphanLedgerStateWithDigest(ctx, application, accessApplicationRevocationLatchDigest(application), ids, completedIDs)
+}
+
+func (r *AccessApplicationReconciler) setBypassOrphanLedgerStateWithDigest(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	digest string,
+	ids map[string]struct{},
+	completedIDs map[string]struct{},
+) error {
+	if r.Client == nil || application.UID == "" {
+		return nil
+	}
+	keys := sortedStringKeys(ids)
+	completedKeys := sortedStringKeys(completedIDs)
+	key := types.NamespacedName{Namespace: r.operatorNamespace(), Name: bypassOrphanLedgerSecretName(application.UID)}
+	var secret corev1.Secret
+	getErr := r.Get(ctx, key, &secret)
+	if len(keys) == 0 && len(completedKeys) == 0 {
+		if apierrors.IsNotFound(getErr) {
+			return nil
+		}
+		if getErr != nil {
+			return fmt.Errorf("get bypass orphan ledger Secret for deletion: %w", getErr)
+		}
+		if _, err := validateBypassOrphanLedgerSecret(&secret, application); err != nil {
+			return err
+		}
+		uid, resourceVersion := secret.UID, secret.ResourceVersion
+		if err := r.Delete(ctx, &secret, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete bypass orphan ledger Secret: %w", err)
+		}
+		return nil
+	}
+	if getErr == nil {
+		current, err := validateBypassOrphanLedgerSecret(&secret, application)
+		if err != nil {
+			return err
+		}
+		if current.LatchDigest == digest {
+			slices.Sort(current.IDs)
+			slices.Sort(current.CompletedIDs)
+			if slices.Equal(slices.Compact(current.IDs), keys) && slices.Equal(slices.Compact(current.CompletedIDs), completedKeys) {
+				return nil
+			}
+		}
+	}
+	payload, err := json.Marshal(bypassOrphanLedgerRecord{LatchDigest: digest, IDs: keys, CompletedIDs: completedKeys})
+	if err != nil {
+		return fmt.Errorf("encode bypass orphan ledger: %w", err)
+	}
+	labels := map[string]string{accessApplicationBypassOrphansLabel: namespacedLabelValue(application.Namespace, application.Name)}
+	data := map[string][]byte{
+		accessApplicationBypassOrphansKey:                payload,
+		v1alpha1.AccessApplicationNamespacedNameSecretKey: []byte(application.Namespace + "/" + application.Name),
+	}
+	if apierrors.IsNotFound(getErr) {
+		secret = corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Labels: labels},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       data,
+		}
+		if err := r.Create(ctx, &secret); err != nil {
+			return fmt.Errorf("create bypass orphan ledger Secret: %w", err)
+		}
+		return nil
+	}
+	if getErr != nil {
+		return fmt.Errorf("get bypass orphan ledger Secret: %w", getErr)
+	}
+	before := secret.DeepCopy()
+	secret.Labels = labels
+	secret.Type = corev1.SecretTypeOpaque
+	secret.Data = data
+	if err := r.Patch(ctx, &secret, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("update bypass orphan ledger Secret: %w", err)
+	}
+	return nil
+}
+
+func appendUniqueAccessScope(scopes []flarecloudflare.AccessScope, seen map[string]struct{}, scope flarecloudflare.AccessScope) []flarecloudflare.AccessScope {
+	if _, exists := seen[scope.ZoneID]; exists {
+		return scopes
+	}
+	seen[scope.ZoneID] = struct{}{}
+	return append(scopes, scope)
+}
+
+func bypassChildNameForStatus(application *v1alpha1.AccessApplication, status v1alpha1.AccessBypassApplicationStatus) string {
+	if status.Name != "" {
+		return status.Name
+	}
+	return bypassChildApplicationName(accessApplicationRemoteName(application), status.Hostname, status.Path)
+}
+
+func bypassChildMarkersDetached(child flarecloudflare.AccessApplication, expectedName string, ownerTags, bypassTags []string) bool {
+	if expectedName == "" || child.Name != expectedName || child.Type != flarecloudflare.AccessApplicationTypeSelfHosted {
+		return false
+	}
+	if hasAccessTag(child.Tags, accessManagedTag) || hasAnyAccessTag(child.Tags, ownerTags) || hasAnyAccessTag(child.Tags, bypassTags) {
+		return false
+	}
+	for _, tag := range child.Tags {
+		if strings.HasPrefix(tag, accessOwnerTagPrefix) || strings.HasPrefix(tag, accessBypassTagPrefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *AccessApplicationReconciler) accessStrictOwnerTags(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	ownerTag string,
+	clusterID string,
+) ([]byte, []string, error) {
+	ownerTags := []string{ownerTag}
+	if r.Client == nil {
+		return nil, ownerTags, nil
+	}
+	key, err := r.accessOwnershipKey(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ownership key unavailable: %w", err)
+	}
+	if len(key) == 0 {
+		return nil, ownerTags, nil
+	}
+	if clusterID == "" {
+		clusterID, err = r.accessClusterID(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("cluster ID unavailable: %w", err)
+		}
+	}
+	signedTag := flarecloudflare.SignAccessOwnerTag(key, clusterID, application.Namespace, application.Name, application.UID)
+	if signedTag != "" && signedTag != ownerTag {
+		ownerTags = append(ownerTags, signedTag)
+	}
+	return key, ownerTags, nil
+}
+
+// reconcileBypassOrphansOnActiveRecovery trims already-detached Orphan bypass
+// children from Status.BypassApplications before active bypass reconciliation
+// checks ownership markers. Completed entries are trimmed immediately; pending
+// entries without a completion write are rechecked remotely so positively
+// detached children record completion while still-owned or ambiguous children
+// keep their binding.
+func (r *AccessApplicationReconciler) reconcileBypassOrphansOnActiveRecovery(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	activeScope flarecloudflare.AccessScope,
+	account *v1alpha1.CloudflareAccount,
+	application *v1alpha1.AccessApplication,
+) error {
+	if len(application.Status.BypassApplications) == 0 {
+		return nil
+	}
+	record, found, err := r.readBypassOrphanLedgerRecord(ctx, application)
+	if err != nil || !found {
+		return err
+	}
+	statusByID := make(map[string]v1alpha1.AccessBypassApplicationStatus, len(application.Status.BypassApplications))
+	for _, status := range application.Status.BypassApplications {
+		if status.ApplicationID != "" {
+			statusByID[status.ApplicationID] = status
+		}
+	}
+	completedSet := make(map[string]struct{}, len(record.CompletedIDs))
+	for _, id := range record.CompletedIDs {
+		completedSet[id] = struct{}{}
+	}
+	pendingAllSet := make(map[string]struct{}, len(record.IDs))
+	var pendingRecheck []string
+	for _, id := range record.IDs {
+		pendingAllSet[id] = struct{}{}
+		if _, done := completedSet[id]; done {
+			continue
+		}
+		if _, inStatus := statusByID[id]; inStatus {
+			pendingRecheck = append(pendingRecheck, id)
+		}
+	}
+	if len(pendingRecheck) > 0 {
+		ownerTag, clusterID, err := r.accessIdentity(ctx, application)
+		if err != nil {
+			return err
+		}
+		signingKey, ownerTags, err := r.accessStrictOwnerTags(ctx, application, ownerTag, clusterID)
+		if err != nil {
+			return fmt.Errorf("recheck pending orphan bypass Access applications: %w", err)
+		}
+
+		seenScopes := make(map[string]struct{})
+		scopes := appendUniqueAccessScope(nil, seenScopes, activeScope)
+		if application.Status.ZoneID != "" {
+			scopes = appendUniqueAccessScope(scopes, seenScopes, flarecloudflare.AccessScope{ZoneID: application.Status.ZoneID})
+		}
+		if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+			for _, bypassScope := range proxyEndpointBypassScopes(activeScope, application) {
+				scopes = appendUniqueAccessScope(scopes, seenScopes, bypassScope)
+			}
+			if cleanupScope, _, scopeErr := r.accessApplicationScopeForCleanup(ctx, application, account); scopeErr == nil {
+				for _, bypassScope := range proxyEndpointBypassScopes(cleanupScope, application) {
+					scopes = appendUniqueAccessScope(scopes, seenScopes, bypassScope)
+				}
+			}
+		}
+
+		newlyCompleted := false
+		for _, id := range pendingRecheck {
+			status := statusByID[id]
+			childName := bypassChildNameForStatus(application, status)
+			markers := accessBypassMarkersForOwners(signingKey, ownerTags, childName)
+			for _, checkScope := range scopes {
+				child, getErr := remote.GetAccessApplication(ctx, checkScope, id)
+				if isRemoteNotFound(getErr) {
+					continue
+				}
+				if getErr != nil {
+					return fmt.Errorf("recheck pending orphan bypass Access application %s: %w", id, getErr)
+				}
+				if bypassChildMarkersDetached(child, childName, ownerTags, markers) {
+					completedSet[id] = struct{}{}
+					newlyCompleted = true
+				}
+				break
+			}
+		}
+		if newlyCompleted {
+			if err := r.setBypassOrphanLedgerStateWithDigest(ctx, application, record.LatchDigest, pendingAllSet, completedSet); err != nil {
+				return err
+			}
+		}
+	}
+	if len(completedSet) == 0 {
+		return nil
+	}
+	return r.trimOrphanedBypassStatus(ctx, application, completedSet)
+}
+
+func (r *AccessApplicationReconciler) deleteBypassOrphanLedger(ctx context.Context, application *v1alpha1.AccessApplication) error {
+	return r.setBypassOrphanLedgerState(ctx, application, nil, nil)
+}
+
+type proxyEndpointCheckpointCleanupRecord struct {
+	UID             string `json:"uid,omitempty"`
+	ResourceVersion string `json:"resourceVersion"`
+	DataDigest      string `json:"dataDigest"`
+	Signature       string `json:"signature"`
+}
+
+func proxyEndpointCheckpointCleanupPayload(appUID, secretUID types.UID, resourceVersion, dataDigest string) []byte {
+	return []byte("proxy-checkpoint-cleanup:" + string(appUID) + "\x00" + string(secretUID) + "\x00" + resourceVersion + "\x00" + dataDigest)
+}
+
+func (r *AccessApplicationReconciler) clearProxyEndpointCheckpointCleanupAnnotation(ctx context.Context, application *v1alpha1.AccessApplication) error {
+	if application.Annotations[accessApplicationCheckpointCleanupAnnotation] == "" {
+		return nil
+	}
+	before := application.DeepCopy()
+	delete(application.Annotations, accessApplicationCheckpointCleanupAnnotation)
+	if err := r.Patch(ctx, application, client.MergeFrom(before)); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("clear ProxyEndpoint checkpoint cleanup marker: %w", err)
+	}
+	return nil
+}
+
+func (r *AccessApplicationReconciler) markProxyEndpointCheckpointCleanup(ctx context.Context, application *v1alpha1.AccessApplication, verifiedCheckpoint *corev1.Secret) error {
+	if application.Spec.Type != v1alpha1.AccessApplicationTypeProxyEndpoint || application.UID == "" || r.Client == nil {
+		return nil
+	}
+	if verifiedCheckpoint == nil {
+		return r.clearProxyEndpointCheckpointCleanupAnnotation(ctx, application)
+	}
+	if verifiedCheckpoint.ResourceVersion == "" {
+		return errors.New("refuse to mark ProxyEndpoint checkpoint cleanup without a persisted Secret resourceVersion")
+	}
+	signingKey, err := r.accessOwnershipKey(ctx)
+	if err != nil {
+		return fmt.Errorf("sign ProxyEndpoint checkpoint cleanup marker: ownership key unavailable: %w", err)
+	}
+	if len(signingKey) == 0 {
+		return errors.New("refuse to mark ProxyEndpoint checkpoint cleanup without an ownership key")
+	}
+	dataDigest := proxyEndpointSecretDataDigest(verifiedCheckpoint.Data)
+	payload := proxyEndpointCheckpointCleanupPayload(application.UID, verifiedCheckpoint.UID, verifiedCheckpoint.ResourceVersion, dataDigest)
+	encoded, err := json.Marshal(proxyEndpointCheckpointCleanupRecord{
+		UID:             string(verifiedCheckpoint.UID),
+		ResourceVersion: verifiedCheckpoint.ResourceVersion,
+		DataDigest:      dataDigest,
+		Signature:       string(proxyEndpointCheckpointSignature(signingKey, application.UID, payload)),
+	})
+	if err != nil {
+		return fmt.Errorf("encode ProxyEndpoint checkpoint cleanup marker: %w", err)
+	}
+	value := string(encoded)
+	if application.Annotations[accessApplicationCheckpointCleanupAnnotation] == value {
+		return nil
+	}
+	before := application.DeepCopy()
+	if application.Annotations == nil {
+		application.Annotations = make(map[string]string)
+	}
+	application.Annotations[accessApplicationCheckpointCleanupAnnotation] = value
+	if err := r.Patch(ctx, application, client.MergeFrom(before)); err != nil {
+		return fmt.Errorf("mark ProxyEndpoint checkpoint cleanup pending: %w", err)
+	}
+	return nil
+}
+
+func (r *AccessApplicationReconciler) completeProxyEndpointCheckpointCleanup(ctx context.Context, application *v1alpha1.AccessApplication) error {
+	raw := application.Annotations[accessApplicationCheckpointCleanupAnnotation]
+	if raw == "" {
+		return nil
+	}
+	if application.Status.ApplicationID != "" || len(application.Status.BypassApplications) > 0 || applicationProgrammed(application) {
+		// Cleared status never committed before returning to active mode: keep
+		// the signed checkpoint Secret so active recovery replaces cleanly.
+		return r.clearProxyEndpointCheckpointCleanupAnnotation(ctx, application)
+	}
+	var record proxyEndpointCheckpointCleanupRecord
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		return fmt.Errorf("ownership conflict: invalid ProxyEndpoint checkpoint cleanup marker: %w", err)
+	}
+	if record.ResourceVersion == "" || record.DataDigest == "" || record.Signature == "" {
+		return errors.New("ownership conflict: incomplete ProxyEndpoint checkpoint cleanup marker")
+	}
+	payload := proxyEndpointCheckpointCleanupPayload(application.UID, types.UID(record.UID), record.ResourceVersion, record.DataDigest)
+	signed, err := r.proxyEndpointCheckpointSigned(ctx, application.UID, payload, []byte(record.Signature))
+	if err != nil {
+		return err
+	}
+	if !signed {
+		return errors.New("ownership conflict: ProxyEndpoint checkpoint cleanup marker carries a signature that does not verify")
+	}
+	if err := r.deleteProxyEndpointCheckpointSecret(ctx, application, types.UID(record.UID), record.ResourceVersion, record.DataDigest, true); err != nil {
+		return err
+	}
+	return r.clearProxyEndpointCheckpointCleanupAnnotation(ctx, application)
+}
+
+func (r *AccessApplicationReconciler) trimOrphanedBypassStatus(ctx context.Context, application *v1alpha1.AccessApplication, orphanedIDs map[string]struct{}) error {
+	if len(orphanedIDs) == 0 {
+		return nil
+	}
+	filtered := filterBypassStatuses(application.Status.BypassApplications, orphanedIDs)
+	application.Status.BypassApplications = filtered
+	if r.Client == nil {
+		return nil
+	}
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		var current v1alpha1.AccessApplication
+		if err := r.Get(ctx, client.ObjectKeyFromObject(application), &current); err != nil {
+			return err
+		}
+		updated := filterBypassStatuses(current.Status.BypassApplications, orphanedIDs)
+		if len(updated) == len(current.Status.BypassApplications) {
+			return nil
+		}
+		before := current.DeepCopy()
+		current.Status.BypassApplications = updated
+		return r.Status().Patch(ctx, &current, client.MergeFrom(before))
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+func filterBypassStatuses(values []v1alpha1.AccessBypassApplicationStatus, excludeIDs map[string]struct{}) []v1alpha1.AccessBypassApplicationStatus {
+	if len(values) == 0 || len(excludeIDs) == 0 {
+		return values
+	}
+	var kept []v1alpha1.AccessBypassApplicationStatus
+	for _, value := range values {
+		if _, excluded := excludeIDs[value.ApplicationID]; !excluded {
+			kept = append(kept, value)
+		}
+	}
+	return kept
 }
 
 func (r *AccessApplicationReconciler) currentPrivateTunnelKeys(ctx context.Context, application *v1alpha1.AccessApplication) ([]string, error) {
@@ -2330,6 +2872,22 @@ func accessRevocationPublisherAvailable(ctx context.Context, reader client.Reade
 	return true, nil
 }
 
+func (r *AccessApplicationReconciler) failActiveTokenRevocation(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	compilation gatewayapi.AccessApplicationCompilation,
+	cause error,
+) (ctrl.Result, error) {
+	// Report the failure instead of a stale wait reason such as
+	// AccountNotReady; the latch stays until revocation succeeds.
+	status := r.desiredStatus(application, compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
+	preserveLatchedDataPlaneStatus(&status, application)
+	now := r.now()
+	setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "RevocationPending", "Access token revocation failed; the revocation latch stays in place", now)
+	setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", cause.Error(), now)
+	return ctrl.Result{}, errors.Join(cause, r.patchStatus(ctx, application, status))
+}
+
 func revokeAccessApplicationTokens(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
@@ -2356,6 +2914,37 @@ func revokeAccessApplicationTokens(
 	return nil
 }
 
+func revokeBypassApplicationTokens(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	scopes []flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+) error {
+	ids := make(map[string]struct{}, len(application.Status.BypassApplications))
+	for _, child := range application.Status.BypassApplications {
+		if child.ApplicationID != "" {
+			ids[child.ApplicationID] = struct{}{}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sortedIDs := sortedStringKeys(ids)
+	for _, scope := range scopes {
+		for _, id := range sortedIDs {
+			if err := remote.RevokeAccessApplicationTokens(ctx, scope, id); err != nil && !isRemoteNotFound(err) {
+				return fmt.Errorf("revoke bypass Access application %s tokens: %w", id, err)
+			}
+		}
+	}
+	return nil
+}
+
+type scopedAccessApplicationID struct {
+	scope flarecloudflare.AccessScope
+	id    string
+}
+
 func (r *AccessApplicationReconciler) revokeApplicationTokensAfterHandoff(ctx context.Context, application *v1alpha1.AccessApplication) error {
 	if effectiveManagementPolicy(application.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		return nil
@@ -2368,27 +2957,93 @@ func (r *AccessApplicationReconciler) revokeApplicationTokensAfterHandoff(ctx co
 	if err != nil {
 		return err
 	}
-	scope, err := accessApplicationScopeForDeletion(application, account)
-	if err != nil {
-		return err
-	}
 	remote, granted, err := r.cloudflareClientForVerifiedCleanup(ctx, application, account)
 	if err != nil {
 		return err
 	}
-	if granted {
-		return r.revokeApplicationTokensWithClient(ctx, remote, account.Spec.AccountID, scope, application)
-	}
-	ids, idScope, err := r.verifiedAccessApplicationIDs(ctx, remote, account.Spec.AccountID, scope, application)
+	scope, checkpoint, err := r.accessApplicationScopeForCleanup(ctx, application, account)
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
-		if err := remote.RevokeAccessApplicationTokens(ctx, idScope, id); err != nil && !isRemoteNotFound(err) {
-			return fmt.Errorf("revoke Access application %s tokens: %w", id, err)
+	if granted {
+		return r.revokeApplicationTokensWithCheckpoint(ctx, remote, account.Spec.AccountID, scope, application, checkpoint, true)
+	}
+	targets, err := r.verifiedAccessApplicationTargetsWithCheckpoint(ctx, remote, account.Spec.AccountID, scope, application, checkpoint, true)
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if err := remote.RevokeAccessApplicationTokens(ctx, target.scope, target.id); err != nil && !isRemoteNotFound(err) {
+			return fmt.Errorf("revoke Access application %s tokens: %w", target.id, err)
 		}
 	}
 	return r.markRevocationTokensRevoked(ctx, application)
+}
+
+func (r *AccessApplicationReconciler) verifiedAccessApplicationTargetsWithCheckpoint(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	checkpoint *accessApplicationProxyCheckpoint,
+	checkpointLoaded bool,
+) ([]scopedAccessApplicationID, error) {
+	if application.Spec.Type != v1alpha1.AccessApplicationTypeProxyEndpoint {
+		ids, idScope, err := r.verifiedAccessApplicationIDs(ctx, remote, accountID, scope, application)
+		if err != nil {
+			return nil, err
+		}
+		targets := make([]scopedAccessApplicationID, 0, len(ids))
+		for _, id := range ids {
+			targets = append(targets, scopedAccessApplicationID{scope: idScope, id: id})
+		}
+		return targets, nil
+	}
+	id, bound, _, err := r.verifiedProxyEndpointApplicationIDWithCheckpoint(ctx, remote, accountID, scope, application, false, false, checkpoint, checkpointLoaded)
+	if err != nil {
+		return nil, err
+	}
+	var targets []scopedAccessApplicationID
+	if id != "" {
+		targets = append(targets, scopedAccessApplicationID{scope: bound, id: id})
+	}
+	if len(application.Status.BypassApplications) == 0 && len(application.Spec.Bypass.Children) == 0 {
+		return targets, nil
+	}
+	var orphanedIDs map[string]struct{}
+	if len(application.Status.BypassApplications) > 0 {
+		_, orphanedIDs, err = r.bypassOrphanLedgerState(ctx, application)
+		if err != nil {
+			return nil, err
+		}
+	}
+	ownerTag, _, err := r.accessIdentity(ctx, application)
+	if err != nil {
+		return nil, err
+	}
+	key, signedTag := r.accessSigningIdentity(ctx, application)
+	ownerTags := []string{ownerTag}
+	if signedTag != "" && signedTag != ownerTag {
+		ownerTags = append(ownerTags, signedTag)
+	}
+	for _, bypassScope := range proxyEndpointBypassScopes(bound, application) {
+		applications, err := remote.ListAccessApplications(ctx, bypassScope)
+		if err != nil {
+			return nil, fmt.Errorf("list Access applications for verified revocation: %w", err)
+		}
+		_, childIDs, _, err := accessApplicationDeletionTargets(application, ownerTags, key, applications)
+		if err != nil {
+			return nil, err
+		}
+		if err := verifyOwnedRemoteApplications(application, nil, childIDs, applications, orphanedIDs); err != nil {
+			return nil, err
+		}
+		for _, childID := range sortedStringKeys(childIDs) {
+			targets = append(targets, scopedAccessApplicationID{scope: bypassScope, id: childID})
+		}
+	}
+	return targets, nil
 }
 
 // verifiedAccessApplicationIDs returns the applications this object provably
@@ -2408,6 +3063,14 @@ func (r *AccessApplicationReconciler) verifiedAccessApplicationIDs(
 		}
 		return []string{id}, bound, nil
 	}
+	var orphanedIDs map[string]struct{}
+	if len(application.Status.BypassApplications) > 0 {
+		var err error
+		_, orphanedIDs, err = r.bypassOrphanLedgerState(ctx, application)
+		if err != nil {
+			return nil, scope, err
+		}
+	}
 	ownerTag, _, err := r.accessIdentity(ctx, application)
 	if err != nil {
 		return nil, scope, err
@@ -2425,7 +3088,7 @@ func (r *AccessApplicationReconciler) verifiedAccessApplicationIDs(
 	if err != nil {
 		return nil, scope, err
 	}
-	if err := verifyOwnedRemoteApplications(application, parentIDs, childIDs, applications); err != nil {
+	if err := verifyOwnedRemoteApplications(application, parentIDs, childIDs, applications, orphanedIDs); err != nil {
 		return nil, scope, err
 	}
 	ids := make(map[string]struct{}, len(parentIDs)+len(childIDs))
@@ -2443,6 +3106,7 @@ func verifyOwnedRemoteApplications(
 	parentIDs map[string]struct{},
 	childIDs map[string]struct{},
 	applications []flarecloudflare.AccessApplication,
+	orphanedIDs map[string]struct{},
 ) error {
 	remoteByID := make(map[string]struct{}, len(applications))
 	for i := range applications {
@@ -2461,6 +3125,9 @@ func verifyOwnedRemoteApplications(
 		if child.ApplicationID == "" {
 			continue
 		}
+		if _, orphaned := orphanedIDs[child.ApplicationID]; orphaned {
+			continue
+		}
 		if _, exists := remoteByID[child.ApplicationID]; exists {
 			if _, owned := childIDs[child.ApplicationID]; !owned {
 				return fmt.Errorf("ownership conflict: bypass Access application %q lacks verified ownership markers", child.ApplicationID)
@@ -2477,6 +3144,18 @@ func (r *AccessApplicationReconciler) revokeApplicationTokensWithClient(
 	scope flarecloudflare.AccessScope,
 	application *v1alpha1.AccessApplication,
 ) error {
+	return r.revokeApplicationTokensWithCheckpoint(ctx, remote, accountID, scope, application, nil, false)
+}
+
+func (r *AccessApplicationReconciler) revokeApplicationTokensWithCheckpoint(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	checkpoint *accessApplicationProxyCheckpoint,
+	checkpointLoaded bool,
+) error {
 	if effectiveManagementPolicy(application.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		return nil
 	}
@@ -2485,9 +3164,14 @@ func (r *AccessApplicationReconciler) revokeApplicationTokensWithClient(
 		return err
 	}
 	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
-		if err := r.revokeProxyEndpointCheckpointTokens(ctx, remote, accountID, application); err != nil {
+		parentScope, err := r.revokeProxyEndpointTokensWithCheckpoint(ctx, remote, accountID, scope, application, checkpoint, checkpointLoaded)
+		if err != nil {
 			return err
 		}
+		if err := revokeBypassApplicationTokens(ctx, remote, proxyEndpointBypassScopes(parentScope, application), application); err != nil {
+			return err
+		}
+		return r.markRevocationTokensRevoked(ctx, application)
 	}
 	if err := revokeAccessApplicationTokens(ctx, remote, scope, application); err != nil {
 		return err
@@ -2646,6 +3330,9 @@ func (r *AccessApplicationReconciler) reconcileDelete(ctx context.Context, appli
 	if err := r.deletePrivateTunnelLedger(ctx, application); err != nil {
 		return r.finishDeleteError(ctx, application, err)
 	}
+	if err := r.deleteBypassOrphanLedger(ctx, application); err != nil {
+		return r.finishDeleteError(ctx, application, err)
+	}
 	before := application.DeepCopy()
 	controllerutil.RemoveFinalizer(application, v1alpha1.AccessApplicationFinalizer)
 	if err := r.Patch(ctx, application, client.MergeFrom(before)); err != nil {
@@ -2779,17 +3466,26 @@ func accessStatusHostnames(destinations []v1alpha1.AccessApplicationDestinationS
 }
 
 func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx context.Context, application *v1alpha1.AccessApplication) error {
+	_, err := r.deleteManagedRemoteApplicationsWithCheckpointCleanup(ctx, application, application.DeletionTimestamp.IsZero())
+	return err
+}
+
+func (r *AccessApplicationReconciler) deleteManagedRemoteApplicationsWithCheckpointCleanup(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	cleanupProxyCheckpoint bool,
+) (*corev1.Secret, error) {
 	account, err := r.accountForDeletion(ctx, application)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	remote, granted, err := r.cloudflareClientForVerifiedCleanup(ctx, application, account)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	ownerTag, _, err := r.accessIdentity(ctx, application)
+	ownerTag, clusterID, err := r.accessIdentity(ctx, application)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	key, signedTag := r.accessSigningIdentity(ctx, application)
 	ownerTags := []string{ownerTag}
@@ -2798,39 +3494,191 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx contex
 	} else if signedTag != ownerTag {
 		ownerTags = append(ownerTags, signedTag)
 	}
-	scope, err := accessApplicationScopeForDeletion(application, account)
+	scope, checkpoint, err := r.accessApplicationScopeForCleanup(ctx, application, account)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	applications, err := remote.ListAccessApplications(ctx, scope)
-	if err != nil {
-		return fmt.Errorf("list Access applications for deletion recovery: %w", err)
-	}
-	parentIDs, childIDs, bypassTags, err := accessApplicationDeletionTargets(application, ownerTags, key, applications)
-	if err != nil {
-		return err
-	}
-	if !granted {
-		if err := verifyOwnedRemoteApplications(application, parentIDs, childIDs, applications); err != nil {
-			return err
+	parentScope := scope
+	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+		if checkpoint != nil && checkpoint.authenticated {
+			if !granted && checkpoint.ApplicationID == "" {
+				return nil, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q has only a pending create intent, which grant-exempt cleanup does not act on", application.Name)
+			}
+		} else {
+			if !granted && checkpoint == nil && application.Status.ApplicationID != "" {
+				return nil, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lacks a controller-owned checkpoint Secret", application.Status.ApplicationID)
+			}
+			if checkpoint != nil {
+				if _, err := legacyProxyEndpointBinding(application, *checkpoint, account.Spec.AccountID); err != nil {
+					return nil, err
+				}
+			}
+			if application.Status.ApplicationID != "" {
+				if application.Status.Type != "" && application.Status.Type != v1alpha1.AccessApplicationTypeProxyEndpoint {
+					return nil, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", application.Status.Type)
+				}
+				zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, true)
+				if err != nil {
+					return nil, err
+				}
+				if found {
+					if err := verifyProxyEndpointType(observed, application.Status.ApplicationID); err != nil {
+						return nil, err
+					}
+				}
+				parentScope = flarecloudflare.AccessScope{ZoneID: zone}
+			}
 		}
 	}
+	scopes := []flarecloudflare.AccessScope{parentScope}
 	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
-		clear(parentIDs)
+		scopes = proxyEndpointBypassScopes(parentScope, application)
 	}
 	statusByID := make(map[string]v1alpha1.AccessBypassApplicationStatus, len(application.Status.BypassApplications))
 	for _, status := range application.Status.BypassApplications {
 		statusByID[status.ApplicationID] = status
 	}
-	for _, id := range sortedStringKeys(childIDs) {
-		if status, found := statusByID[id]; found && effectiveBypassDeletionPolicy(status.DeletionPolicy) == v1alpha1.DeletionPolicyOrphan {
-			child, err := remote.GetAccessApplication(ctx, scope, id)
+	var pendingOrphans, completedOrphans map[string]struct{}
+	if len(application.Status.BypassApplications) > 0 {
+		pendingOrphans, completedOrphans, err = r.bypassOrphanLedgerState(ctx, application)
+		if err != nil {
+			return nil, err
+		}
+	}
+	orphanedIDs := make(map[string]struct{}, len(pendingOrphans)+len(completedOrphans))
+	for id := range pendingOrphans {
+		orphanedIDs[id] = struct{}{}
+	}
+	for id := range completedOrphans {
+		orphanedIDs[id] = struct{}{}
+	}
+	type deleteBypassScopePlan struct {
+		scope     flarecloudflare.AccessScope
+		orphanIDs []string
+		deleteIDs []string
+	}
+	scopePlans := make([]deleteBypassScopePlan, 0, len(scopes))
+	bypassTags := make(map[string]struct{})
+	var scopedParents []scopedAccessApplicationID
+	newOrphans := make(map[string]struct{})
+	ownedChildIDs := make(map[string]struct{})
+	remoteByID := make(map[string]flarecloudflare.AccessApplication)
+	// Preflight all scopes before mutating any remote child so a transient list
+	// or ownership error in a later scope cannot strand marker-stripped orphans.
+	for _, listScope := range scopes {
+		applications, err := remote.ListAccessApplications(ctx, listScope)
+		if err != nil {
+			return nil, fmt.Errorf("list Access applications for deletion recovery: %w", err)
+		}
+		for i := range applications {
+			if applications[i].ID != "" {
+				remoteByID[applications[i].ID] = applications[i]
+			}
+		}
+		parentIDs, childIDs, scopeBypassTags, err := accessApplicationDeletionTargets(application, ownerTags, key, applications)
+		if err != nil {
+			return nil, err
+		}
+		if !granted {
+			if err := verifyOwnedRemoteApplications(application, parentIDs, childIDs, applications, orphanedIDs); err != nil {
+				return nil, err
+			}
+		}
+		if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+			clear(parentIDs)
+		}
+		plan := deleteBypassScopePlan{scope: listScope}
+		for _, id := range sortedStringKeys(childIDs) {
+			ownedChildIDs[id] = struct{}{}
+			status, found := statusByID[id]
+			if found && effectiveBypassDeletionPolicy(status.DeletionPolicy) == v1alpha1.DeletionPolicyOrphan {
+				plan.orphanIDs = append(plan.orphanIDs, id)
+				newOrphans[id] = struct{}{}
+				continue
+			}
+			plan.deleteIDs = append(plan.deleteIDs, id)
+		}
+		scopePlans = append(scopePlans, plan)
+		for tagName := range scopeBypassTags {
+			bypassTags[tagName] = struct{}{}
+		}
+		for _, id := range sortedStringKeys(parentIDs) {
+			scopedParents = append(scopedParents, scopedAccessApplicationID{scope: listScope, id: id})
+		}
+	}
+	allOrphanedIDs := make(map[string]struct{}, len(pendingOrphans)+len(newOrphans))
+	for id := range pendingOrphans {
+		if _, nowOwned := ownedChildIDs[id]; nowOwned {
+			if _, stillOrphan := newOrphans[id]; !stillOrphan {
+				continue
+			}
+		}
+		allOrphanedIDs[id] = struct{}{}
+	}
+	for id := range newOrphans {
+		allOrphanedIDs[id] = struct{}{}
+	}
+	allCompletedOrphans := make(map[string]struct{}, len(completedOrphans))
+	for id := range completedOrphans {
+		allCompletedOrphans[id] = struct{}{}
+	}
+	var pendingUnresolved []string
+	for id := range pendingOrphans {
+		if _, done := allCompletedOrphans[id]; done {
+			continue
+		}
+		if _, stillOwned := ownedChildIDs[id]; stillOwned {
+			continue
+		}
+		if _, inStatus := statusByID[id]; inStatus {
+			pendingUnresolved = append(pendingUnresolved, id)
+		}
+	}
+	pendingPromoted := false
+	if len(pendingUnresolved) > 0 {
+		slices.Sort(pendingUnresolved)
+		strictKey, strictOwnerTags, err := r.accessStrictOwnerTags(ctx, application, ownerTag, clusterID)
+		if err != nil {
+			return nil, fmt.Errorf("reconcile pending orphan bypass Access applications: %w", err)
+		}
+		for _, id := range pendingUnresolved {
+			remoteChild, foundRemote := remoteByID[id]
+			if !foundRemote {
+				allCompletedOrphans[id] = struct{}{}
+				pendingPromoted = true
+				continue
+			}
+			childName := bypassChildNameForStatus(application, statusByID[id])
+			markers := accessBypassMarkersForOwners(strictKey, strictOwnerTags, childName)
+			if !bypassChildMarkersDetached(remoteChild, childName, strictOwnerTags, markers) {
+				return nil, fmt.Errorf("ownership conflict: pending orphan bypass Access application %q still carries unexpected ownership or type state", id)
+			}
+			allCompletedOrphans[id] = struct{}{}
+			pendingPromoted = true
+		}
+	}
+	if len(newOrphans) > 0 || pendingPromoted {
+		// Record verified orphan targets and any already-detached pending IDs
+		// before mutating remote objects so retries preserve progress through
+		// status trimming and finalizer removal.
+		if err := r.setBypassOrphanLedgerState(ctx, application, allOrphanedIDs, allCompletedOrphans); err != nil {
+			return nil, err
+		}
+	}
+	for _, plan := range scopePlans {
+		for _, id := range plan.orphanIDs {
+			child, err := remote.GetAccessApplication(ctx, plan.scope, id)
 			if isRemoteNotFound(err) {
+				allCompletedOrphans[id] = struct{}{}
+				if err := r.setBypassOrphanLedgerState(ctx, application, allOrphanedIDs, allCompletedOrphans); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			if err != nil {
-				return fmt.Errorf("get bypass Access application %s for orphaning: %w", id, err)
+				return nil, fmt.Errorf("get bypass Access application %s for orphaning: %w", id, err)
 			}
+			status := statusByID[id]
 			childName := status.Name
 			if childName == "" {
 				childName = bypassChildApplicationName(accessApplicationRemoteName(application), status.Hostname, status.Path)
@@ -2838,37 +3686,60 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx contex
 			input := accessApplicationInputFromObserved(child)
 			input.Tags = removeAccessTags(input.Tags, append(append([]string{accessManagedTag}, ownerTags...), accessBypassMarkersForOwners(key, ownerTags, childName)...)...)
 			if !accessApplicationMatchesInput(child, input) {
-				if _, err := remote.UpdateAccessApplication(ctx, scope, id, input); err != nil {
-					return fmt.Errorf("orphan bypass Access application %s: %w", id, err)
+				if _, err := remote.UpdateAccessApplication(ctx, plan.scope, id, input); err != nil {
+					return nil, fmt.Errorf("orphan bypass Access application %s: %w", id, err)
 				}
 			}
-			continue
+			allCompletedOrphans[id] = struct{}{}
+			if err := r.setBypassOrphanLedgerState(ctx, application, allOrphanedIDs, allCompletedOrphans); err != nil {
+				return nil, err
+			}
 		}
-		if err := remote.DeleteAccessApplication(ctx, scope, id); err != nil && !isRemoteNotFound(err) {
-			return fmt.Errorf("delete bypass Access application %s: %w", id, err)
+		for _, id := range plan.deleteIDs {
+			if err := remote.DeleteAccessApplication(ctx, plan.scope, id); err != nil && !isRemoteNotFound(err) {
+				return nil, fmt.Errorf("delete bypass Access application %s: %w", id, err)
+			}
 		}
 	}
+	var verifiedCheckpoint *corev1.Secret
 	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
-		if err := r.deleteManagedProxyEndpointApplicationWithFallback(ctx, remote, account.Spec.AccountID, scope, application, granted); err != nil {
-			return err
+		verifiedCheckpoint, err = r.deleteManagedProxyEndpointApplicationWithCheckpoint(ctx, remote, account.Spec.AccountID, parentScope, application, granted, false, checkpoint, true)
+		if err != nil {
+			return nil, err
 		}
 	}
-	for _, id := range sortedStringKeys(parentIDs) {
-		if err := remote.DeleteAccessApplication(ctx, scope, id); err != nil && !isRemoteNotFound(err) {
-			return fmt.Errorf("delete Access application %s: %w", id, err)
+	for _, target := range scopedParents {
+		if err := remote.DeleteAccessApplication(ctx, target.scope, target.id); err != nil && !isRemoteNotFound(err) {
+			return nil, fmt.Errorf("delete Access application %s: %w", target.id, err)
 		}
 	}
 	for _, tagName := range sortedStringKeys(bypassTags) {
 		if err := remote.DeleteAccessTag(ctx, tagName); err != nil && !isRemoteNotFound(err) {
-			return fmt.Errorf("delete bypass Access tag %q: %w", tagName, err)
+			return nil, fmt.Errorf("delete bypass Access tag %q: %w", tagName, err)
 		}
 	}
 	for _, tag := range ownerTags {
 		if err := remote.DeleteAccessTag(ctx, tag); err != nil && !isRemoteNotFound(err) {
-			return fmt.Errorf("delete owner Access tag %q: %w", tag, err)
+			return nil, fmt.Errorf("delete owner Access tag %q: %w", tag, err)
 		}
 	}
-	return nil
+	if len(allCompletedOrphans) > 0 {
+		if err := r.trimOrphanedBypassStatus(ctx, application, allCompletedOrphans); err != nil {
+			return nil, err
+		}
+	}
+	if len(allOrphanedIDs) > 0 || len(allCompletedOrphans) > 0 || len(pendingOrphans) > 0 {
+		if err := r.deleteBypassOrphanLedger(ctx, application); err != nil {
+			return nil, err
+		}
+	}
+	if cleanupProxyCheckpoint && application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+		if err := r.deleteVerifiedProxyEndpointCheckpointSecret(ctx, application, verifiedCheckpoint); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	return verifiedCheckpoint, nil
 }
 
 func sortedStringKeys(values map[string]struct{}) []string {

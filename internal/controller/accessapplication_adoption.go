@@ -22,12 +22,14 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -535,9 +537,40 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 	if checkpoint != nil && checkpoint.authenticated && checkpoint.AccountID != accountID {
 		return flarecloudflare.AccessApplication{}, proxyEndpointAccountConflict(*checkpoint, accountID)
 	}
-	if checkpoint != nil && checkpoint.authenticated && application.Spec.Adoption.Mode != v1alpha1.AdoptionModeAdoptByID {
+	if checkpoint != nil && checkpoint.authenticated {
 		if err := proxyEndpointCheckpointAnchored(application, *checkpoint); err != nil {
 			return flarecloudflare.AccessApplication{}, err
+		}
+	}
+	var (
+		hadSecret          bool
+		replacedID         string
+		priorSecret        *corev1.Secret
+		priorAuthenticated bool
+	)
+	if checkpoint != nil && !checkpoint.authenticated {
+		trusted, err := legacyProxyEndpointBinding(application, *checkpoint, accountID)
+		if err != nil {
+			return flarecloudflare.AccessApplication{}, err
+		}
+		zone, _, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, application.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID)
+		if err != nil {
+			return flarecloudflare.AccessApplication{}, err
+		}
+		trusted.ZoneID = zone
+		if found || application.Spec.Adoption.Mode != v1alpha1.AdoptionModeAdoptByID {
+			written, err := r.persistProxyEndpointCheckpointState(ctx, application, trusted)
+			if err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			trusted.authenticated = true
+			trusted.secret = written
+			checkpoint = &trusted
+		} else {
+			hadSecret = true
+			replacedID = trusted.ApplicationID
+			priorSecret = checkpoint.secret
+			checkpoint = nil
 		}
 	}
 	if application.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID {
@@ -545,8 +578,58 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 			return flarecloudflare.AccessApplication{}, errors.New("adoption mode AdoptById for AccessApplication requires externalRef")
 		}
 		id := application.Spec.ExternalRef.ApplicationID
-		if checkpoint != nil && checkpoint.ApplicationID != "" && checkpoint.ApplicationID != id {
-			return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint checkpoint identifies Access application %q, not adopted application %q", checkpoint.ApplicationID, id)
+		if checkpoint != nil && checkpoint.ApplicationID == "" {
+			bound := checkpoint.scope()
+			applications, err := remote.ListAccessApplications(ctx, bound)
+			if err != nil {
+				return flarecloudflare.AccessApplication{}, fmt.Errorf("list Access applications for ProxyEndpoint create recovery: %w", err)
+			}
+			recovered, found, err := findProxyEndpointIntentCandidate(*checkpoint, applications)
+			if err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			if found {
+				completed := *checkpoint
+				completed.ApplicationID = recovered.ID
+				completed.ExistingIDs = nil
+				completed.AttemptName = ""
+				written, err := r.persistProxyEndpointCheckpointState(ctx, application, completed)
+				if err != nil {
+					return flarecloudflare.AccessApplication{}, err
+				}
+				completed.authenticated = true
+				completed.secret = written
+				checkpoint = &completed
+			} else {
+				hadSecret = true
+				replacedID = ""
+				priorSecret = checkpoint.secret
+				priorAuthenticated = checkpoint.authenticated
+				checkpoint = nil
+			}
+		}
+		if checkpoint != nil {
+			if checkpoint.ApplicationID != id {
+				return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint checkpoint identifies Access application %q, not adopted application %q", checkpoint.ApplicationID, id)
+			}
+			if bound := checkpoint.scope(); bound != scope {
+				observedBound, err := remote.GetAccessApplication(ctx, bound, id)
+				if err == nil {
+					if err := verifyProxyEndpointType(observedBound, id); err != nil {
+						return flarecloudflare.AccessApplication{}, err
+					}
+					return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
+						checkpoint.ApplicationID, bound.ZoneID, scope.ZoneID)
+				}
+				if !isRemoteNotFound(err) {
+					return flarecloudflare.AccessApplication{}, err
+				}
+				hadSecret = true
+				replacedID = id
+				priorSecret = checkpoint.secret
+				priorAuthenticated = checkpoint.authenticated
+				checkpoint = nil
+			}
 		}
 		observed, err := remote.GetAccessApplication(ctx, scope, id)
 		if err != nil {
@@ -558,36 +641,25 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 		if err := verifyProxyEndpointType(observed, id); err != nil {
 			return flarecloudflare.AccessApplication{}, err
 		}
-		if checkpoint == nil || checkpoint.ApplicationID == "" {
+		if checkpoint == nil {
 			candidate := proxyEndpointCheckpointFromInput(id, accountID, scope, input)
-			if checkpoint != nil && !proxyEndpointCheckpointMatchesInput(*checkpoint, input) {
-				return flarecloudflare.AccessApplication{}, errors.New("ownership conflict: pending ProxyEndpoint create intent does not exactly match the adopted type, domain, and destinations")
+			var written *corev1.Secret
+			switch {
+			case hadSecret && priorAuthenticated:
+				written, _, err = r.replaceProxyEndpointCheckpointState(ctx, application, replacedID, priorSecret, candidate)
+			case hadSecret:
+				written, err = r.replaceUnsignedProxyEndpointCheckpointState(ctx, application, replacedID, priorSecret, candidate)
+			default:
+				written, err = r.persistProxyEndpointCheckpointState(ctx, application, candidate)
 			}
-			if err := r.persistProxyEndpointCheckpoint(ctx, application, candidate); err != nil {
+			if err != nil {
 				return flarecloudflare.AccessApplication{}, err
 			}
 			candidate.authenticated = true
+			candidate.secret = written
 			checkpoint = &candidate
 		}
 		return r.updateCheckpointedProxyEndpoint(ctx, remote, accountID, scope, application, observed, input, *checkpoint)
-	}
-	if checkpoint != nil && !checkpoint.authenticated {
-		trusted, err := legacyProxyEndpointBinding(application, *checkpoint, accountID)
-		if err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		zone, _, _, err := locateProxyEndpointApplication(ctx, remote, application, scope)
-		if err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		trusted.ZoneID = zone
-		written, err := r.persistProxyEndpointCheckpointState(ctx, application, trusted)
-		if err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		trusted.authenticated = true
-		trusted.secret = written
-		checkpoint = &trusted
 	}
 	if checkpoint == nil {
 		if application.Status.ApplicationID == "" {
@@ -596,7 +668,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 			}
 			return r.replaceProxyEndpoint(ctx, remote, accountID, scope, application, input, "", nil)
 		}
-		zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope)
+		zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, false)
 		if err != nil {
 			return flarecloudflare.AccessApplication{}, err
 		}
@@ -637,6 +709,7 @@ func locateProxyEndpointApplication(
 	remote AccessApplicationCloudflareClient,
 	application *v1alpha1.AccessApplication,
 	scope flarecloudflare.AccessScope,
+	failClosedOnUnknownZone bool,
 ) (string, flarecloudflare.AccessApplication, bool, error) {
 	zones := []string{application.Status.ZoneID}
 	if application.Status.ZoneID == "" && scope.ZoneID != "" {
@@ -654,6 +727,10 @@ func locateProxyEndpointApplication(
 	if len(zones) > 1 {
 		return "", flarecloudflare.AccessApplication{}, false, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is in neither zone %q nor the account scope; restore spec.zone to the zone it was created in",
 			application.Status.ApplicationID, scope.ZoneID)
+	}
+	if failClosedOnUnknownZone && application.Status.ZoneID == "" {
+		return "", flarecloudflare.AccessApplication{}, false, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is not in the account scope; restore spec.zone to the zone it was created in",
+			application.Status.ApplicationID)
 	}
 	return zones[0], flarecloudflare.AccessApplication{}, false, nil
 }
@@ -800,15 +877,15 @@ func (r *AccessApplicationReconciler) updateCheckpointedProxyEndpoint(
 	if checkpoint.ApplicationID != observed.ID {
 		return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint checkpoint identifies Access application %q, not %q", checkpoint.ApplicationID, observed.ID)
 	}
-	if !checkpoint.authenticated || checkpoint.AccountID != accountID || checkpoint.ZoneID != scope.ZoneID {
-		// Sign the binding in this scope before any remote write, so an
-		// unsigned checkpoint never authorizes a Cloudflare change.
-		signed := proxyEndpointCheckpointFromInput(observed.ID, accountID, scope, input)
-		if err := r.persistProxyEndpointCheckpoint(ctx, application, signed); err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		signed.authenticated = true
-		checkpoint = signed
+	if !checkpoint.authenticated {
+		return flarecloudflare.AccessApplication{}, errors.New("ownership conflict: ProxyEndpoint checkpoint is not authenticated")
+	}
+	if checkpoint.AccountID != accountID {
+		return flarecloudflare.AccessApplication{}, proxyEndpointAccountConflict(checkpoint, accountID)
+	}
+	if checkpoint.ZoneID != scope.ZoneID {
+		return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
+			checkpoint.ApplicationID, checkpoint.ZoneID, scope.ZoneID)
 	}
 	if accessApplicationMatchesInput(observed, input) {
 		if !proxyEndpointCheckpointMatchesInput(checkpoint, input) {
@@ -905,12 +982,38 @@ func (r *AccessApplicationReconciler) persistProxyEndpointCheckpoint(ctx context
 }
 
 func (r *AccessApplicationReconciler) persistProxyEndpointCheckpointState(ctx context.Context, application *v1alpha1.AccessApplication, checkpoint accessApplicationProxyCheckpoint) (*corev1.Secret, error) {
-	written, _, err := r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, nil, false, func(current accessApplicationProxyCheckpoint) error {
+	written, _, err := r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, nil, false, false, func(current accessApplicationProxyCheckpoint) error {
+		if !current.authenticated && current.ApplicationID == "" {
+			return errors.New("refuse to overwrite an unsigned pending ProxyEndpoint identity checkpoint")
+		}
+		if current.authenticated && (current.AccountID != checkpoint.AccountID || current.ZoneID != checkpoint.ZoneID) {
+			return fmt.Errorf("refuse to move signed ProxyEndpoint identity checkpoint from account %q zone %q to account %q zone %q",
+				current.AccountID, current.ZoneID, checkpoint.AccountID, checkpoint.ZoneID)
+		}
 		if current.ApplicationID == "" && !proxyEndpointCheckpointsSameIdentity(current, checkpoint) {
 			return errors.New("refuse to change the exact type, domain, or destinations of a pending ProxyEndpoint create intent")
 		}
 		if current.ApplicationID != "" && current.ApplicationID != checkpoint.ApplicationID {
 			return fmt.Errorf("refuse to repoint ProxyEndpoint identity checkpoint from Access application %q to %q", current.ApplicationID, checkpoint.ApplicationID)
+		}
+		return nil
+	})
+	return written, err
+}
+
+func (r *AccessApplicationReconciler) replaceUnsignedProxyEndpointCheckpointState(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	replacedID string,
+	priorSecret *corev1.Secret,
+	checkpoint accessApplicationProxyCheckpoint,
+) (*corev1.Secret, error) {
+	written, _, err := r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, priorSecret, true, false, func(current accessApplicationProxyCheckpoint) error {
+		if current.authenticated {
+			return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s became signed before replacement", application.Namespace, proxyEndpointCheckpointName(application.UID))
+		}
+		if current.ApplicationID != replacedID {
+			return fmt.Errorf("refuse to replace ProxyEndpoint identity checkpoint for Access application %q: it now identifies %q", replacedID, current.ApplicationID)
 		}
 		return nil
 	})
@@ -929,7 +1032,7 @@ func (r *AccessApplicationReconciler) replaceProxyEndpointCheckpointState(
 	priorSecret *corev1.Secret,
 	checkpoint accessApplicationProxyCheckpoint,
 ) (*corev1.Secret, map[string][]byte, error) {
-	return r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, priorSecret, true, func(current accessApplicationProxyCheckpoint) error {
+	return r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, priorSecret, true, true, func(current accessApplicationProxyCheckpoint) error {
 		if current.ApplicationID != replacedID {
 			return fmt.Errorf("refuse to replace ProxyEndpoint identity checkpoint for Access application %q: it now identifies %q", replacedID, current.ApplicationID)
 		}
@@ -984,6 +1087,7 @@ func (r *AccessApplicationReconciler) writeProxyEndpointCheckpointState(
 	checkpoint accessApplicationProxyCheckpoint,
 	priorSecret *corev1.Secret,
 	enforcePrior bool,
+	requirePriorSignature bool,
 	allow func(current accessApplicationProxyCheckpoint) error,
 ) (*corev1.Secret, map[string][]byte, error) {
 	data, signingKey, err := r.signedProxyEndpointCheckpointData(ctx, application, checkpoint)
@@ -1035,11 +1139,19 @@ func (r *AccessApplicationReconciler) writeProxyEndpointCheckpointState(
 			!maps.EqualFunc(secret.Data, priorSecret.Data, bytes.Equal) {
 			return nil, nil, fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed before replacement", key.Namespace, key.Name)
 		}
-		sig := secret.Data[accessApplicationProxySignatureKey]
-		if current.AccountID == "" || len(sig) == 0 || !hmac.Equal(sig, proxyEndpointCheckpointSignature(signingKey, application.UID, payload)) {
-			return nil, nil, fmt.Errorf("ownership conflict: existing ProxyEndpoint identity checkpoint Secret %s/%s carries an unverified signature", key.Namespace, key.Name)
+		if requirePriorSignature {
+			sig := secret.Data[accessApplicationProxySignatureKey]
+			if current.AccountID == "" || len(sig) == 0 || !hmac.Equal(sig, proxyEndpointCheckpointSignature(signingKey, application.UID, payload)) {
+				return nil, nil, fmt.Errorf("ownership conflict: existing ProxyEndpoint identity checkpoint Secret %s/%s carries an unverified signature", key.Namespace, key.Name)
+			}
 		}
 		priorData = cloneSecretData(secret.Data)
+	}
+	if sig := secret.Data[accessApplicationProxySignatureKey]; len(sig) > 0 {
+		if !hmac.Equal(sig, proxyEndpointCheckpointSignature(signingKey, application.UID, payload)) || current.AccountID == "" {
+			return nil, nil, fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s carries a signature that does not verify; delete it to start over", key.Namespace, key.Name)
+		}
+		current.authenticated = true
 	}
 	if err := allow(current); err != nil {
 		return nil, nil, err
@@ -1085,7 +1197,51 @@ func (r *AccessApplicationReconciler) rollbackProxyEndpointCreateIntent(
 	return nil
 }
 
+func proxyEndpointSecretDataDigest(data map[string][]byte) string {
+	keys := make([]string, 0, len(data))
+	for k := range data {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	h := sha256.New()
+	var lenBuf [8]byte
+	for _, k := range keys {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(k)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(k))
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(data[k])))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(data[k])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpoint(ctx context.Context, application *v1alpha1.AccessApplication) error {
+	return r.deleteProxyEndpointCheckpointSecret(ctx, application, "", "", "", false)
+}
+
+func (r *AccessApplicationReconciler) deleteVerifiedProxyEndpointCheckpointSecret(ctx context.Context, application *v1alpha1.AccessApplication, verifiedSecret *corev1.Secret) error {
+	if verifiedSecret == nil {
+		return r.deleteProxyEndpointCheckpoint(ctx, application)
+	}
+	return r.deleteProxyEndpointCheckpointSecret(
+		ctx,
+		application,
+		verifiedSecret.UID,
+		verifiedSecret.ResourceVersion,
+		proxyEndpointSecretDataDigest(verifiedSecret.Data),
+		true,
+	)
+}
+
+func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpointSecret(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	expectedUID types.UID,
+	expectedResourceVersion string,
+	expectedDataDigest string,
+	enforceVersion bool,
+) error {
 	if application.UID == "" {
 		return errors.New("ProxyEndpoint identity checkpoint requires a non-empty AccessApplication UID")
 	}
@@ -1100,7 +1256,29 @@ func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpoint(ctx context.
 	if !metav1.IsControlledBy(&secret, application) {
 		return fmt.Errorf("refuse to delete ProxyEndpoint identity checkpoint Secret %s/%s not controlled by this AccessApplication", key.Namespace, key.Name)
 	}
-	if err := r.Delete(ctx, &secret); err != nil && !apierrors.IsNotFound(err) {
+	if enforceVersion {
+		if secret.UID != expectedUID || expectedDataDigest == "" || proxyEndpointSecretDataDigest(secret.Data) != expectedDataDigest {
+			return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed after cleanup verification", key.Namespace, key.Name)
+		}
+		if secret.ResourceVersion != expectedResourceVersion {
+			// Metadata-only update (same UID and data): revalidate the Secret
+			// type and signature before retrying with the fresh ResourceVersion.
+			if secret.Type != corev1.SecretTypeOpaque {
+				return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed type %q after cleanup verification", key.Namespace, key.Name, secret.Type)
+			}
+			if sig := secret.Data[accessApplicationProxySignatureKey]; len(sig) > 0 {
+				signed, err := r.proxyEndpointCheckpointSigned(ctx, application.UID, secret.Data[accessApplicationProxyIdentityKey], sig)
+				if err != nil {
+					return err
+				}
+				if !signed {
+					return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s signature no longer verifies", key.Namespace, key.Name)
+				}
+			}
+		}
+	}
+	uid, resourceVersion := secret.UID, secret.ResourceVersion
+	if err := r.Delete(ctx, &secret, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete ProxyEndpoint identity checkpoint Secret: %w", err)
 	}
 	return nil
@@ -1121,9 +1299,27 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 	allowStatusFallback bool,
 	cleanupCheckpoint bool,
 ) (string, flarecloudflare.AccessScope, error) {
-	checkpoint, err := r.proxyEndpointCheckpoint(ctx, application)
-	if err != nil {
-		return "", scope, err
+	id, bound, _, err := r.verifiedProxyEndpointApplicationIDWithCheckpoint(ctx, remote, accountID, scope, application, allowStatusFallback, cleanupCheckpoint, nil, false)
+	return id, bound, err
+}
+
+func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationIDWithCheckpoint(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	allowStatusFallback bool,
+	cleanupCheckpoint bool,
+	checkpoint *accessApplicationProxyCheckpoint,
+	checkpointLoaded bool,
+) (string, flarecloudflare.AccessScope, *corev1.Secret, error) {
+	if !checkpointLoaded {
+		var err error
+		checkpoint, err = r.proxyEndpointCheckpoint(ctx, application)
+		if err != nil {
+			return "", scope, nil, err
+		}
 	}
 	if checkpoint != nil && checkpoint.authenticated {
 		return r.verifiedBoundProxyEndpointApplicationID(ctx, remote, accountID, application, *checkpoint, allowStatusFallback, cleanupCheckpoint)
@@ -1133,53 +1329,60 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 	switch {
 	case checkpoint == nil:
 		if status == "" {
-			return "", scope, nil
+			return "", scope, nil, nil
 		}
 		if !allowStatusFallback {
-			return "", scope, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lacks a controller-owned checkpoint Secret", status)
+			return "", scope, nil, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lacks a controller-owned checkpoint Secret", status)
 		}
 		// Status alone names the application; locate it below and write the
 		// checkpoint only for the zone where it was verified.
 		recovered := proxyEndpointCheckpointFromStatus(application, accountID)
 		if recovered.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
-			return "", scope, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type)
+			return "", scope, nil, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type)
 		}
 		checkpoint = &recovered
 		fromStatus = true
 	case status == "":
-		return "", scope, fmt.Errorf("ownership conflict: unsigned ProxyEndpoint checkpoint cannot be verified while status.applicationId is empty; delete Secret %s/%s to release it",
+		return "", scope, nil, fmt.Errorf("ownership conflict: unsigned ProxyEndpoint checkpoint cannot be verified while status.applicationId is empty; delete Secret %s/%s to release it",
 			application.Namespace, proxyEndpointCheckpointName(application.UID))
 	case checkpoint.ApplicationID != status:
-		return "", scope, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its unsigned checkpoint identifies %q", status, checkpoint.ApplicationID)
+		return "", scope, nil, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its unsigned checkpoint identifies %q", status, checkpoint.ApplicationID)
 	}
-	zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope)
+	zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, true)
 	if err != nil {
-		return "", scope, err
+		return "", scope, nil, err
 	}
 	scope = flarecloudflare.AccessScope{ZoneID: zone}
 	if found {
 		if err := verifyProxyEndpointType(observed, checkpoint.ApplicationID); err != nil {
-			return "", scope, err
+			return "", scope, nil, err
 		}
 	}
-	if fromStatus && (found || !cleanupCheckpoint) {
+	verifiedSecret := checkpoint.secret
+	if (fromStatus || !checkpoint.authenticated) && (found || !cleanupCheckpoint) {
 		// Keep the binding in the zone it was verified in (live, or confirmed
 		// absent while finalizing) so a retry after a failed delete or
 		// finalizer patch can finish grant-exempt against the same target.
-		checkpoint.ZoneID = zone
-		if err := r.persistProxyEndpointCheckpoint(ctx, application, *checkpoint); err != nil {
-			return "", scope, err
+		signed := *checkpoint
+		signed.AccountID = accountID
+		signed.ZoneID = zone
+		signed.ExistingIDs = nil
+		written, err := r.persistProxyEndpointCheckpointState(ctx, application, signed)
+		if err != nil {
+			return "", scope, nil, err
 		}
+		verifiedSecret = written
 	}
 	if !found {
 		if cleanupCheckpoint {
-			if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
-				return "", scope, err
+			if err := r.deleteVerifiedProxyEndpointCheckpointSecret(ctx, application, verifiedSecret); err != nil {
+				return "", scope, nil, err
 			}
+			return "", scope, nil, nil
 		}
-		return "", scope, nil
+		return "", scope, verifiedSecret, nil
 	}
-	return checkpoint.ApplicationID, scope, nil
+	return checkpoint.ApplicationID, scope, verifiedSecret, nil
 }
 
 // verifiedBoundProxyEndpointApplicationID resolves an authenticated
@@ -1195,59 +1398,63 @@ func (r *AccessApplicationReconciler) verifiedBoundProxyEndpointApplicationID(
 	checkpoint accessApplicationProxyCheckpoint,
 	granted bool,
 	cleanupCheckpoint bool,
-) (string, flarecloudflare.AccessScope, error) {
+) (string, flarecloudflare.AccessScope, *corev1.Secret, error) {
 	bound := checkpoint.scope()
 	if checkpoint.AccountID != accountID {
-		return "", bound, proxyEndpointAccountConflict(checkpoint, accountID)
+		return "", bound, checkpoint.secret, proxyEndpointAccountConflict(checkpoint, accountID)
 	}
 	if err := proxyEndpointCheckpointAnchored(application, checkpoint); err != nil {
-		return "", bound, err
+		return "", bound, checkpoint.secret, err
 	}
 	if checkpoint.ApplicationID == "" && !granted {
-		return "", bound, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q has only a pending create intent, which grant-exempt cleanup does not act on", application.Name)
+		return "", bound, checkpoint.secret, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q has only a pending create intent, which grant-exempt cleanup does not act on", application.Name)
 	}
 	if checkpoint.ApplicationID == "" {
 		applications, err := remote.ListAccessApplications(ctx, bound)
 		if err != nil {
-			return "", bound, fmt.Errorf("list Access applications for pending ProxyEndpoint deletion: %w", err)
+			return "", bound, checkpoint.secret, fmt.Errorf("list Access applications for pending ProxyEndpoint deletion: %w", err)
 		}
 		recovered, found, err := findProxyEndpointIntentCandidate(checkpoint, applications)
 		if err != nil {
-			return "", bound, err
+			return "", bound, checkpoint.secret, err
 		}
 		if !found {
 			if cleanupCheckpoint {
-				if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
-					return "", bound, err
+				if err := r.deleteVerifiedProxyEndpointCheckpointSecret(ctx, application, checkpoint.secret); err != nil {
+					return "", bound, nil, err
 				}
+				return "", bound, nil, nil
 			}
-			return "", bound, nil
+			return "", bound, checkpoint.secret, nil
 		}
 		completed := checkpoint
 		completed.ApplicationID = recovered.ID
 		completed.ExistingIDs = nil
 		completed.AttemptName = ""
-		if err := r.persistProxyEndpointCheckpoint(ctx, application, completed); err != nil {
-			return "", bound, err
+		written, err := r.persistProxyEndpointCheckpointState(ctx, application, completed)
+		if err != nil {
+			return "", bound, checkpoint.secret, err
 		}
+		completed.secret = written
 		checkpoint = completed
 	}
 	observed, err := remote.GetAccessApplication(ctx, bound, checkpoint.ApplicationID)
 	if isRemoteNotFound(err) {
 		if cleanupCheckpoint {
-			if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
-				return "", bound, err
+			if err := r.deleteVerifiedProxyEndpointCheckpointSecret(ctx, application, checkpoint.secret); err != nil {
+				return "", bound, nil, err
 			}
+			return "", bound, nil, nil
 		}
-		return "", bound, nil
+		return "", bound, checkpoint.secret, nil
 	}
 	if err != nil {
-		return "", bound, fmt.Errorf("get ProxyEndpoint Access application %s for deletion: %w", checkpoint.ApplicationID, err)
+		return "", bound, checkpoint.secret, fmt.Errorf("get ProxyEndpoint Access application %s for deletion: %w", checkpoint.ApplicationID, err)
 	}
 	if err := verifyProxyEndpointType(observed, checkpoint.ApplicationID); err != nil {
-		return "", bound, err
+		return "", bound, checkpoint.secret, err
 	}
-	return checkpoint.ApplicationID, bound, nil
+	return checkpoint.ApplicationID, bound, checkpoint.secret, nil
 }
 
 // revokeProxyEndpointCheckpointTokens revokes the sessions of the application
@@ -1268,10 +1475,23 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointCheckpointTokens(
 	if checkpoint == nil || !checkpoint.authenticated {
 		return nil
 	}
-	if checkpoint.AccountID != accountID {
-		return proxyEndpointAccountConflict(*checkpoint, accountID)
+	return r.revokeAuthenticatedProxyEndpointCheckpointTokens(ctx, remote, accountID, application, *checkpoint)
+}
+
+func (r *AccessApplicationReconciler) revokeAuthenticatedProxyEndpointCheckpointTokens(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	application *v1alpha1.AccessApplication,
+	checkpoint accessApplicationProxyCheckpoint,
+) error {
+	if !checkpoint.authenticated {
+		return nil
 	}
-	if err := proxyEndpointCheckpointAnchored(application, *checkpoint); err != nil {
+	if checkpoint.AccountID != accountID {
+		return proxyEndpointAccountConflict(checkpoint, accountID)
+	}
+	if err := proxyEndpointCheckpointAnchored(application, checkpoint); err != nil {
 		return err
 	}
 	id := checkpoint.ApplicationID
@@ -1280,7 +1500,7 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointCheckpointTokens(
 		if err != nil {
 			return fmt.Errorf("list Access applications for pending ProxyEndpoint revocation: %w", err)
 		}
-		recovered, found, err := findProxyEndpointIntentCandidate(*checkpoint, applications)
+		recovered, found, err := findProxyEndpointIntentCandidate(checkpoint, applications)
 		if err != nil || !found {
 			return err
 		}
@@ -1290,6 +1510,104 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointCheckpointTokens(
 		return fmt.Errorf("revoke Access application %s tokens: %w", id, err)
 	}
 	return nil
+}
+
+// accessApplicationScopeForCleanup resolves the cleanup/revocation scope for
+// an AccessApplication. When a ProxyEndpoint carries an authenticated
+// checkpoint Secret, its recorded account and zone take precedence over
+// status.ZoneID and spec.zone so an empty status zone or unverified spec.zone
+// never blocks cleanup or redirects it to the wrong zone.
+func (r *AccessApplicationReconciler) accessApplicationScopeForCleanup(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	account *v1alpha1.CloudflareAccount,
+) (flarecloudflare.AccessScope, *accessApplicationProxyCheckpoint, error) {
+	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+		checkpoint, err := r.proxyEndpointCheckpoint(ctx, application)
+		if err != nil {
+			return flarecloudflare.AccessScope{}, nil, err
+		}
+		if checkpoint != nil && checkpoint.authenticated {
+			if checkpoint.AccountID != account.Spec.AccountID {
+				return checkpoint.scope(), checkpoint, proxyEndpointAccountConflict(*checkpoint, account.Spec.AccountID)
+			}
+			if err := proxyEndpointCheckpointAnchored(application, *checkpoint); err != nil {
+				return checkpoint.scope(), checkpoint, err
+			}
+			return checkpoint.scope(), checkpoint, nil
+		}
+		scope, err := accessApplicationScopeForDeletion(application, account)
+		return scope, checkpoint, err
+	}
+	scope, err := accessApplicationScopeForDeletion(application, account)
+	return scope, nil, err
+}
+
+func proxyEndpointBypassScopes(parentScope flarecloudflare.AccessScope, application *v1alpha1.AccessApplication) []flarecloudflare.AccessScope {
+	if application.Status.ZoneID != "" && application.Status.ZoneID != parentScope.ZoneID {
+		return []flarecloudflare.AccessScope{parentScope, {ZoneID: application.Status.ZoneID}}
+	}
+	if parentScope.ZoneID != "" && application.Status.ZoneID == "" &&
+		(len(application.Status.BypassApplications) > 0 || len(application.Spec.Bypass.Children) > 0 || strings.TrimSpace(application.Spec.Zone) == "") {
+		return []flarecloudflare.AccessScope{parentScope, {}}
+	}
+	return []flarecloudflare.AccessScope{parentScope}
+}
+
+// revokeProxyEndpointTokensWithCheckpoint revokes tokens for a ProxyEndpoint parent
+// application in its proven zone (authenticated checkpoint or located legacy
+// status binding) and returns that effective parent scope so bypass children
+// are handled separately without touching spec.zone on 404. When
+// checkpointLoaded is true, it reuses the already-validated checkpoint instead
+// of rereading the Secret.
+func (r *AccessApplicationReconciler) revokeProxyEndpointTokensWithCheckpoint(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	checkpoint *accessApplicationProxyCheckpoint,
+	checkpointLoaded bool,
+) (flarecloudflare.AccessScope, error) {
+	if !checkpointLoaded {
+		var err error
+		checkpoint, err = r.proxyEndpointCheckpoint(ctx, application)
+		if err != nil {
+			return scope, err
+		}
+	}
+	if checkpoint != nil && checkpoint.authenticated {
+		if err := r.revokeAuthenticatedProxyEndpointCheckpointTokens(ctx, remote, accountID, application, *checkpoint); err != nil {
+			return checkpoint.scope(), err
+		}
+		return checkpoint.scope(), nil
+	}
+	if checkpoint != nil {
+		if _, err := legacyProxyEndpointBinding(application, *checkpoint, accountID); err != nil {
+			return scope, err
+		}
+	}
+	if application.Status.ApplicationID == "" {
+		return scope, nil
+	}
+	if application.Status.Type != "" && application.Status.Type != v1alpha1.AccessApplicationTypeProxyEndpoint {
+		return scope, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", application.Status.Type)
+	}
+	zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, true)
+	if err != nil {
+		return scope, err
+	}
+	locatedScope := flarecloudflare.AccessScope{ZoneID: zone}
+	if !found {
+		return locatedScope, nil
+	}
+	if err := verifyProxyEndpointType(observed, application.Status.ApplicationID); err != nil {
+		return locatedScope, err
+	}
+	if err := remote.RevokeAccessApplicationTokens(ctx, locatedScope, application.Status.ApplicationID); err != nil && !isRemoteNotFound(err) {
+		return locatedScope, fmt.Errorf("revoke Access application %s tokens: %w", application.Status.ApplicationID, err)
+	}
+	return locatedScope, nil
 }
 
 func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplication(
@@ -1310,21 +1628,37 @@ func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithF
 	application *v1alpha1.AccessApplication,
 	allowStatusFallback bool,
 ) error {
-	cleanupCheckpoint := application.DeletionTimestamp.IsZero()
-	id, bound, err := r.verifiedProxyEndpointApplicationID(ctx, remote, accountID, scope, application, allowStatusFallback, cleanupCheckpoint)
+	_, err := r.deleteManagedProxyEndpointApplicationWithCheckpoint(ctx, remote, accountID, scope, application, allowStatusFallback, application.DeletionTimestamp.IsZero(), nil, false)
+	return err
+}
+
+func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithCheckpoint(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	allowStatusFallback bool,
+	deleteCheckpoint bool,
+	checkpoint *accessApplicationProxyCheckpoint,
+	checkpointLoaded bool,
+) (*corev1.Secret, error) {
+	id, bound, verifiedSecret, err := r.verifiedProxyEndpointApplicationIDWithCheckpoint(ctx, remote, accountID, scope, application, allowStatusFallback, deleteCheckpoint, checkpoint, checkpointLoaded)
 	if err != nil || id == "" {
-		return err
+		return verifiedSecret, err
 	}
 	if err := remote.DeleteAccessApplication(ctx, bound, id); err != nil && !isRemoteNotFound(err) {
-		return fmt.Errorf("delete ProxyEndpoint Access application %s: %w", id, err)
+		return verifiedSecret, fmt.Errorf("delete ProxyEndpoint Access application %s: %w", id, err)
 	}
-	if cleanupCheckpoint {
-		return r.deleteProxyEndpointCheckpoint(ctx, application)
+	if deleteCheckpoint {
+		if err := r.deleteVerifiedProxyEndpointCheckpointSecret(ctx, application, verifiedSecret); err != nil {
+			return verifiedSecret, err
+		}
+		return nil, nil
 	}
-	// When deleting (!DeletionTimestamp.IsZero()), retain the OwnerReference-owned
-	// checkpoint Secret across delete/finalizer retries regardless of grant state
-	// transitions; Kubernetes GC cleans it up once AccessApplication finalization completes.
-	return nil
+	// Caller retains the Secret until all remote tag/status cleanup commits (or
+	// during deletion, Kubernetes GC cleans it up after finalization completes).
+	return verifiedSecret, nil
 }
 
 func effectiveManagementPolicy(policy v1alpha1.ManagementPolicy) v1alpha1.ManagementPolicy {
