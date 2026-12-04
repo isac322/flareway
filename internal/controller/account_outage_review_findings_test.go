@@ -2350,3 +2350,183 @@ func TestFifthReviewFinding2UnverifiedTokenSecretRotationBlocked(t *testing.T) {
 		t.Fatalf("expected Accepted=False(AccountUnavailable), got %+v", acc)
 	}
 }
+
+func TestSixthReviewFinding1GatewayUnverifiedTokenRotationUsesOutageLKGWithoutBackoff(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	account := privatePrerequisiteAccount("tenant", true)
+	account.Generation = 1
+	account.Spec.Grants[0].PrivateRoutes = &v1alpha1.CloudflarePrivateRouteGrant{
+		HostnameRouteSelector: &metav1.LabelSelector{},
+		NetworkRouteSelector:  &metav1.LabelSelector{},
+	}
+	account.Status.Verified.AccountID = account.Spec.AccountID
+	account.Status.Verified.SecretResourceVersion = "1"
+	account.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Verified", ObservedGeneration: 1},
+	}
+
+	// Token Secret has already been rotated in-place to ResourceVersion "2", ahead of Verified.SecretResourceVersion "1".
+	rotatedSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: account.Spec.Credentials.APITokenSecretRef.Name, Namespace: account.Spec.Credentials.APITokenSecretRef.Namespace,
+			ResourceVersion: "2",
+		},
+		Data: map[string][]byte{"token": []byte("rotated-unverified-token")},
+	}
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "tunnel", Namespace: "tenant", Generation: 1, UID: "t-uid"},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef: corev1.LocalObjectReference{Name: account.Name}, ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			Listeners: []v1alpha1.CloudflareTunnelListener{{Name: "private", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "prod"}}},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "tunnel-id", AccountID: account.Spec.AccountID, OwnershipVerified: true,
+			GatewayRef: &corev1.LocalObjectReference{Name: "gateway"}, GatewayUID: "gw-uid",
+			ConnectorTokenSecretRef: &corev1.LocalObjectReference{Name: "conn-tok"},
+			ConfigVersion:           v1alpha1.CloudflareTunnelConfigVersion{Desired: 1, Applied: 1, DesiredHash: "stale-hash"},
+			Listeners:               []v1alpha1.CloudflareTunnelListenerStatus{{Name: "private", Exposure: v1alpha1.ExposurePrivate}},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{{
+				Hostname: "private.internal.example", ProtectionDomain: "private", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1,
+			}},
+			ObservedDeviceSettings: &v1alpha1.CloudflareObservedDeviceSettings{
+				AccountID: account.Spec.AccountID, GatewayProxyEnabled: true, GatewayUDPProxyEnabled: true,
+			},
+		},
+	}
+	k8sGW := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "tenant", UID: "gw-uid", Generation: 1},
+		Spec: gatewayv1.GatewaySpec{
+			GatewayClassName: "flareway",
+			Infrastructure: &gatewayv1.GatewayInfrastructure{ParametersRef: &gatewayv1.LocalParametersReference{
+				Group: v1alpha1.Group, Kind: "CloudflareTunnel", Name: "tunnel",
+			}},
+		},
+	}
+	vnets := []v1alpha1.VirtualNetwork{{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
+		Status: v1alpha1.VirtualNetworkStatus{
+			VirtualNetworkID: "vnet-prod", ObservedGeneration: 1, AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID,
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+		},
+	}}
+	routes := []v1alpha1.HostnameRoute{{
+		ObjectMeta: metav1.ObjectMeta{Name: "priv-hr", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.HostnameRouteSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, Hostname: "private.internal.example", TunnelRef: v1alpha1.TunnelReference{Name: "tunnel"}},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID: "hr-1", ObservedGeneration: 1,
+			Applied:    v1alpha1.HostnameRouteAppliedStatus{ObservedGeneration: 1, AccountID: account.Spec.AccountID, Hostname: "private.internal.example", TunnelID: "tunnel-id"},
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+		},
+	}}
+	apps := []v1alpha1.AccessApplication{{
+		ObjectMeta: metav1.ObjectMeta{Name: "priv-app", Namespace: "tenant"},
+		Spec:       v1alpha1.AccessApplicationSpec{OriginJWT: v1alpha1.AccessOriginJWTSpec{AssumeGatewayTLSDecryption: true}},
+	}}
+	namespaces := []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.CloudflareTunnel{}, &gatewayv1.Gateway{}).
+		WithObjects(&namespaces[0], rotatedSecret, tunnel, k8sGW).
+		Build()
+
+	factoryCalls := 0
+	r := &GatewayReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		Freshness:         freshness.DefaultPolicy(),
+		Invalidator:       freshness.NewLatch(),
+		CloudflareFactory: gatewayCloudflareFactory{api: &privatePrerequisiteAPI{}, calls: &factoryCalls},
+	}
+
+	// (a) Private prerequisites must use converged ObservedDeviceSettings fallback (0 CF calls) and keep forwarding.
+	gw := privatePrerequisiteIR("tenant")
+	gw.Key = types.NamespacedName{Namespace: "tenant", Name: "gateway"}
+	gw.UID = "gw-uid"
+	gw.Cloudflare = &ir.Cloudflare{AccountID: account.Spec.AccountID, TunnelName: "tunnel"}
+	state, err := r.reconcilePrivatePrerequisites(ctx, gw, tunnel, account, privateInputsView(namespaces, vnets, nil, routes, apps))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if factoryCalls != 0 || state.Pending != "" || gw.Domains[0].Guard != ir.GuardForwarding {
+		t.Fatalf("expected unverified token rotation to keep converged private listener forwarding with 0 CF calls, got calls=%d state=%#v guard=%v", factoryCalls, state, gw.Domains[0].Guard)
+	}
+
+	// (b) cloudflared config reconciliation must treat unverified Secret revision as accountUnready without RemoteError/backoff.
+	cfgRes, cfgErr := r.reconcileCloudflaredConfiguration(ctx, gw, tunnel, account)
+	if cfgErr != nil {
+		t.Fatalf("expected nil error (no RemoteError/backoff) on unverified Secret revision, got %v", cfgErr)
+	}
+	if factoryCalls != 0 || !cfgRes.accountUnready {
+		t.Fatalf("expected accountUnready=true and 0 CF calls on unverified Secret revision, got calls=%d res=%+v", factoryCalls, cfgRes)
+	}
+}
+
+func TestSixthReviewFinding2AccountGenerationBumpOnSecretKeyEditWaitsForVerification(t *testing.T) {
+	ctx := context.Background()
+	h := newAccountOutageHarness(t)
+	h.convergeHealthy(t)
+
+	// Add second key in existing Secret and update CloudflareAccount.Spec.Credentials.APITokenSecretRef.Key
+	// without re-reconciling CloudflareAccount: Generation advances (1 -> 2) while Accepted/CredentialsValid
+	// conditions remain ObservedGeneration=1 and Secret ResourceVersion alone might be unchanged.
+	var secret corev1.Secret
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "cf-token"}, &secret); err != nil {
+		t.Fatal(err)
+	}
+	secret.Data["new-key"] = []byte("unverified-key-value")
+	if err := h.kube.Update(ctx, &secret); err != nil {
+		t.Fatal(err)
+	}
+	var acct v1alpha1.CloudflareAccount
+	if err := h.kube.Get(ctx, types.NamespacedName{Name: "acct"}, &acct); err != nil {
+		t.Fatal(err)
+	}
+	acct.Spec.Credentials.APITokenSecretRef.Key = "new-key"
+	acct.Generation = 2
+	if err := h.kube.Update(ctx, &acct); err != nil {
+		t.Fatal(err)
+	}
+	// Restore SecretResourceVersion in status to simulate the key switch while conditions stay at ObservedGeneration=1.
+	if err := h.kube.Get(ctx, types.NamespacedName{Name: "acct"}, &acct); err != nil {
+		t.Fatal(err)
+	}
+	if acct.Generation <= 1 {
+		t.Fatalf("expected CloudflareAccount Generation > 1 after Spec edit, got %d", acct.Generation)
+	}
+
+	h.appCF.mu.Lock()
+	callsBefore := len(h.appCF.calls)
+	h.appCF.mu.Unlock()
+	if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+		t.Fatal(err)
+	}
+	h.appCF.mu.Lock()
+	callsAfter := len(h.appCF.calls)
+	h.appCF.mu.Unlock()
+	if callsAfter != callsBefore {
+		t.Fatalf("expected 0 Cloudflare calls when account conditions have stale ObservedGeneration, got %d", callsAfter-callsBefore)
+	}
+	if len(listAppAUDSecrets(t, h.kube)) != 1 {
+		t.Fatal("stale-generation CloudflareAccount condition must preserve AUD handoff Secret on converged app")
+	}
+	var app v1alpha1.AccessApplication
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "app"}, &app); err != nil {
+		t.Fatal(err)
+	}
+	if acc := conditionByType(app.Status.Conditions, accessApplicationConditionAccepted); acc == nil || acc.Reason != "AccountUnavailable" {
+		t.Fatalf("expected Accepted=False(AccountUnavailable) while awaiting verification of new key generation, got %+v", acc)
+	}
+
+	// Removing namespace grant must still fail closed even while waiting for new generation verification.
+	acct.Spec.Grants = nil
+	if err := h.kube.Update(ctx, &acct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(listAppAUDSecrets(t, h.kube)) != 0 {
+		t.Fatal("revoked namespace grant must fail closed even while account key generation awaits verification")
+	}
+}

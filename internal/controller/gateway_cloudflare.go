@@ -758,7 +758,7 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 	const configFreshnessKind = "CloudflareTunnelConfig"
 	now := r.gatewayNow()
 	gateKey := client.ObjectKeyFromObject(tunnel)
-	if !cloudflareAccountReady(account) {
+	if !r.gatewayAccountReady(ctx, account) {
 		forgetGate(r.Invalidator, configFreshnessKind, gateKey)
 		return cloudflareConfigResult{
 			pending:         fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", account.Name),
@@ -802,6 +802,15 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 	}
 	api, err := r.cloudflareClient(ctx, account)
 	if err != nil {
+		if errors.Is(err, errCloudflareAccountUnavailable) {
+			forgetGate(r.Invalidator, configFreshnessKind, gateKey)
+			return cloudflareConfigResult{
+				pending:         err.Error(),
+				remoteVersion:   tunnel.Status.ConfigVersion.Remote,
+				remoteCreatedAt: tunnel.Status.ConfigVersion.CreatedAt,
+				accountUnready:  true,
+			}, nil
+		}
 		return cloudflareConfigResult{}, r.remoteConfigFailure(ctx, gateway, tunnel, now, err)
 	}
 	remoteTunnel, err := api.GetTunnel(ctx, tunnel.Status.TunnelID)
@@ -929,6 +938,32 @@ func (r *GatewayReconciler) demoteTunnelConfigApplied(ctx context.Context, gatew
 		gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, reason, message, metav1.NewTime(now)))
 }
 
+func (r *GatewayReconciler) gatewayAccountReady(ctx context.Context, account *v1alpha1.CloudflareAccount) bool {
+	if !cloudflareAccountReady(account) {
+		return false
+	}
+	verifiedRV := account.Status.Verified.SecretResourceVersion
+	if r.Client == nil || verifiedRV == "" {
+		return true
+	}
+	ref := account.Spec.Credentials.APITokenSecretRef
+	if ref.Name == "" {
+		return false
+	}
+	var secret corev1.Secret
+	if err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, &secret); err != nil {
+		return false
+	}
+	if secret.ResourceVersion != verifiedRV {
+		return false
+	}
+	key := ref.Key
+	if key == "" {
+		key = "token"
+	}
+	return len(secret.Data[key]) > 0
+}
+
 func (r *GatewayReconciler) cloudflareClient(ctx context.Context, account *v1alpha1.CloudflareAccount) (flarecloudflare.API, error) {
 	if !cloudflareAccountReady(account) {
 		accountName := "<nil>"
@@ -944,6 +979,9 @@ func (r *GatewayReconciler) cloudflareClient(ctx context.Context, account *v1alp
 	key := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
 	var secret corev1.Secret
 	if err := r.Get(ctx, key, &secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: get Cloudflare API token Secret %s: %v", errCloudflareAccountUnavailable, key, err)
+		}
 		return nil, fmt.Errorf("get Cloudflare API token Secret %s: %w", key, err)
 	}
 	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
@@ -954,7 +992,7 @@ func (r *GatewayReconciler) cloudflareClient(ctx context.Context, account *v1alp
 	}
 	token := secret.Data[ref.Key]
 	if len(token) == 0 {
-		return nil, fmt.Errorf("cloudflare API token Secret %s has no %q key", key, ref.Key)
+		return nil, fmt.Errorf("%w: cloudflare API token Secret %s has no %q key", errCloudflareAccountUnavailable, key, ref.Key)
 	}
 	api := r.CloudflareFactory.Client(string(token), account.Spec.AccountID)
 	if api == nil {

@@ -148,11 +148,13 @@ Procedure:
    `Pending` with requeue during dependency recovery) without revoking AUD
    Secrets or latching revocation, requeues on transient `r.cloudflareClient`
    `errCloudflareAccountRevisionChanged` races or routes transient
-   `cloudflareAccountNotReadyError` races (including unready account,
-   missing/empty `APITokenSecretRef` Secret/key, or `Secret.ResourceVersion !=
+   `cloudflareAccountNotReadyError` races (including unready or
+   stale-generation account conditions where `cloudflareAccountReady` enforces
+   current `ObservedGeneration == Generation`, missing/empty
+   `APITokenSecretRef` Secret/key, or `Secret.ResourceVersion !=
    status.verified.secretResourceVersion` on unverified in-place rotations in
-   both `accessAccountAndClient` and `GatewayReconciler.cloudflareClient`)
-   through `reconcileAccountOutage`, and blocks unprovisioned applications with
+   both `accessAccountAndClient` and `GatewayReconciler.cloudflareClient` /
+   `gatewayAccountReady`) through `reconcileAccountOutage`, and blocks unprovisioned applications with
    `403`. `gatewayapi.Translate` rejects mismatched
    `status.verified.accountId != spec.accountId` or legacy stale
    `Accepted.observedGeneration` even for `OriginJWTModeDisabled`, and
@@ -164,8 +166,9 @@ Procedure:
    `403` `Blocked` locally on teardown tunnels during outage (0 CF calls,
    updating `status.hostnames` on Pod ACK), otherwise preserves the last Envoy
    snapshot and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero
-   Cloudflare API calls (`cloudflareAccountReady` gates client construction and
-   `GetDeviceSettings`), keeps `PrivateListenerDegraded=True` (`PodIPFallback`)
+   Cloudflare API calls (`gatewayAccountReady` and `errCloudflareAccountUnavailable`
+   gate `cloudflared` config writes and `GetDeviceSettings` without `RemoteError`
+   backoff), keeps `PrivateListenerDegraded=True` (`PodIPFallback`)
    via `privateActiveUsesPodIPBinding` whenever a PodIP private listener still
    has non-`Blocked` serving domains, and keeps converged private
    `DeviceSettings`/`VirtualNetwork`/`HostnameRoute`/`NetworkRoute` (`Pending` at

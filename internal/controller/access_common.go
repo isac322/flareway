@@ -203,8 +203,27 @@ func (e accessReferencePendingError) Error() string { return e.message }
 
 func cloudflareAccountReady(account *v1alpha1.CloudflareAccount) bool {
 	return account != nil &&
-		metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) &&
-		metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+		cloudflareAccountConditionCurrentTrue(account, v1alpha1.CloudflareAccountConditionAccepted) &&
+		cloudflareAccountConditionCurrentTrue(account, v1alpha1.CloudflareAccountConditionCredentialsValid)
+}
+
+func cloudflareAccountConditionCurrentTrue(account *v1alpha1.CloudflareAccount, conditionType string) bool {
+	for i := range account.Status.Conditions {
+		condition := account.Status.Conditions[i]
+		if condition.Type != conditionType {
+			continue
+		}
+		if condition.Status != metav1.ConditionTrue {
+			return false
+		}
+		if account.Generation > 0 &&
+			(condition.ObservedGeneration > 0 || account.Status.Verified.SecretResourceVersion != "") &&
+			condition.ObservedGeneration != account.Generation {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 func conditionPending(conditions []metav1.Condition, conditionType string) bool {

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -125,6 +126,7 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 		return res, nil
 	}
 
+	accountOutage := fromOutageCache || !r.gatewayAccountReady(ctx, account)
 	for _, listener := range gateway.Listeners {
 		if listener.Exposure != ir.ExposurePrivate || listener.RevocationTombstone {
 			continue
@@ -135,7 +137,7 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 		message := ""
 		blockedUnconverged := false
 		switch {
-		case !cloudflareAccountReady(account):
+		case accountOutage:
 			hasConverged, partialBlock := enforcePrivateListenerOutageConvergence(gateway, listener, tunnel, account.Spec.AccountID)
 			blockedUnconverged = partialBlock
 			if !hasConverged {
@@ -313,7 +315,7 @@ func (r *GatewayReconciler) privateDeviceSettingsForTunnel(ctx context.Context, 
 			}, "", false, false, nil
 		}
 	}
-	if !cloudflareAccountReady(account) {
+	tryOutageLKG := func() (observedDeviceSettings, string, bool, bool, error) {
 		if allowPendingLKG {
 			if cached, ok := r.cachedObservedDeviceSettings(account.Name, account.Spec.AccountID); ok {
 				return cached, "", true, true, nil
@@ -330,8 +332,14 @@ func (r *GatewayReconciler) privateDeviceSettingsForTunnel(ctx context.Context, 
 		}
 		return observedDeviceSettings{}, fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials and no converged DeviceSettings/default was found", account.Name), false, false, nil
 	}
+	if !r.gatewayAccountReady(ctx, account) {
+		return tryOutageLKG()
+	}
 	api, err := r.cloudflareClient(ctx, account)
 	if err != nil {
+		if errors.Is(err, errCloudflareAccountUnavailable) {
+			return tryOutageLKG()
+		}
 		return observedDeviceSettings{}, "Cloudflare device settings could not be read: " + err.Error(), true, false, nil
 	}
 	settings, err := api.GetDeviceSettings(ctx)
