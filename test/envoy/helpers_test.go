@@ -748,49 +748,59 @@ func isHostLoopbackPortAvailable(port int) bool {
 }
 
 func reserveDockerPublishPorts(count int) ([]int, func(), error) {
-	if count <= 0 {
-		return nil, func() {}, nil
-	}
 	envoyHostPortInit.Do(func() {
 		var seed [4]byte
 		if _, err := rand.Read(seed[:]); err == nil {
 			envoyHostPortCursor.Store(binary.BigEndian.Uint32(seed[:]))
 		}
 	})
+	return reserveDockerPublishPortsWithCheck(count, &envoyHostPortMu, envoyAllocatedPorts, &envoyHostPortCursor, isHostLoopbackPortAvailable)
+}
+
+func reserveDockerPublishPortsWithCheck(
+	count int,
+	mu *sync.Mutex,
+	allocated map[int]struct{},
+	cursor *atomic.Uint32,
+	isAvailable func(int) bool,
+) ([]int, func(), error) {
+	if count <= 0 {
+		return nil, func() {}, nil
+	}
 
 	const span = nonLinuxDockerPortMax - nonLinuxDockerPortMin + 1
-	envoyHostPortMu.Lock()
-	defer envoyHostPortMu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
 
-	start := int(envoyHostPortCursor.Load() % uint32(span))
+	start := int(cursor.Load() % uint32(span))
 	reserved := make([]int, 0, count)
 	for offset := range span {
 		port := nonLinuxDockerPortMin + ((start + offset) % span)
-		if _, busy := envoyAllocatedPorts[port]; busy {
+		if _, busy := allocated[port]; busy {
 			continue
 		}
-		if !isHostLoopbackPortAvailable(port) {
+		if !isAvailable(port) {
 			continue
 		}
-		envoyAllocatedPorts[port] = struct{}{}
+		allocated[port] = struct{}{}
 		reserved = append(reserved, port)
 		if len(reserved) == count {
-			envoyHostPortCursor.Store(uint32((start + offset + 1) % span))
+			cursor.Store(uint32((start + offset + 1) % span))
 			var releaseOnce sync.Once
 			release := func() {
 				releaseOnce.Do(func() {
-					envoyHostPortMu.Lock()
+					mu.Lock()
 					for _, p := range reserved {
-						delete(envoyAllocatedPorts, p)
+						delete(allocated, p)
 					}
-					envoyHostPortMu.Unlock()
+					mu.Unlock()
 				})
 			}
 			return reserved, release, nil
 		}
 	}
 	for _, p := range reserved {
-		delete(envoyAllocatedPorts, p)
+		delete(allocated, p)
 	}
 	return nil, func() {}, fmt.Errorf("no %d available host ports in [%d, %d]", count, nonLinuxDockerPortMin, nonLinuxDockerPortMax)
 }
@@ -829,44 +839,92 @@ func isDockerPortBindConflict(output string) bool {
 	return false
 }
 
+func isDockerMissingContainerOutput(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "no such container") || strings.Contains(lower, "no such object")
+}
+
+func runDockerCommandWithTimeout(timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	return string(out), err
+}
+
+func removeDockerContainerConfirmedWith(
+	target string,
+	runDockerFn func(timeout time.Duration, args ...string) (string, error),
+) error {
+	if target == "" {
+		return nil
+	}
+	rmOut, rmErr := runDockerFn(20*time.Second, "rm", "-f", target)
+	if rmErr == nil || isDockerMissingContainerOutput(rmOut) {
+		return nil
+	}
+	inspectOut, inspectErr := runDockerFn(10*time.Second, "container", "inspect", target)
+	if inspectErr != nil && isDockerMissingContainerOutput(inspectOut) {
+		return nil
+	}
+	return fmt.Errorf("docker rm -f %s: %w (%s); inspect: %v (%s)",
+		target, rmErr, strings.TrimSpace(rmOut), inspectErr, strings.TrimSpace(inspectOut))
+}
+
+func removeDockerContainerConfirmed(target string) error {
+	return removeDockerContainerConfirmedWith(target, runDockerCommandWithTimeout)
+}
+
+func tryStartEnvoyContainerWithPublishedPorts(
+	registerCleanup func(func()),
+	ports []int,
+	allowRetry bool,
+	startFn func(portArgs []string) (cleanupTarget string, output string, err error),
+	removeFn func(target string) error,
+) (string, error) {
+	const maxAttempts = 5
+	for attempt := range maxAttempts {
+		portArgs, releasePorts, err := dockerPublishPortArgs(ports)
+		if err != nil {
+			return "", fmt.Errorf("reserve Docker publish ports: %w", err)
+		}
+		cleanupTarget, output, startErr := startFn(portArgs)
+		if startErr == nil {
+			registerCleanup(releasePorts)
+			registerCleanup(func() {
+				_ = removeFn(cleanupTarget)
+			})
+			return cleanupTarget, nil
+		}
+		if rmErr := removeFn(cleanupTarget); rmErr != nil {
+			if cleanupTarget != "" {
+				target := cleanupTarget
+				registerCleanup(func() {
+					_ = removeFn(target)
+				})
+			}
+			releasePorts()
+			return "", fmt.Errorf("start Envoy container: %w\n%s\nfailed container cleanup (%s): %v", startErr, output, cleanupTarget, rmErr)
+		}
+		releasePorts()
+		if allowRetry && attempt+1 < maxAttempts && isDockerPortBindConflict(output) {
+			continue
+		}
+		return "", fmt.Errorf("start Envoy container: %w\n%s", startErr, output)
+	}
+	return "", errors.New("exhausted Docker port publish attempts")
+}
+
 func startEnvoyContainerWithPublishedPorts(
 	t *testing.T,
 	ports []int,
 	startFn func(portArgs []string) (cleanupTarget string, output string, err error),
 ) string {
 	t.Helper()
-	const maxAttempts = 5
-	for attempt := range maxAttempts {
-		portArgs, releasePorts, err := dockerPublishPortArgs(ports)
-		if err != nil {
-			t.Fatalf("reserve Docker publish ports: %v", err)
-		}
-		cleanupTarget, output, startErr := startFn(portArgs)
-		if startErr == nil {
-			t.Cleanup(releasePorts)
-			t.Cleanup(func() {
-				if cleanupTarget == "" {
-					return
-				}
-				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
-				defer cleanupCancel()
-				_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", cleanupTarget).Run()
-			})
-			return cleanupTarget
-		}
-		if cleanupTarget != "" {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
-			_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", cleanupTarget).Run()
-			cleanupCancel()
-		}
-		releasePorts()
-		if runtime.GOOS != "linux" && attempt+1 < maxAttempts && isDockerPortBindConflict(output) {
-			continue
-		}
-		t.Fatalf("start Envoy container: %v\n%s", startErr, output)
+	target, err := tryStartEnvoyContainerWithPublishedPorts(t.Cleanup, ports, runtime.GOOS != "linux", startFn, removeDockerContainerConfirmed)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("unreachable")
-	return ""
+	return target
 }
 
 // startEnvoy runs Envoy with listenerPort and any extraPorts published on
@@ -1220,17 +1278,37 @@ printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n
 	})
 }
 
+func TestIsHostLoopbackPortAvailable(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if isHostLoopbackPortAvailable(port) {
+		_ = ln.Close()
+		t.Fatalf("expected busy port %d to be reported unavailable", port)
+	}
+	_ = ln.Close()
+	if !isHostLoopbackPortAvailable(port) {
+		t.Fatalf("expected released port %d to become available", port)
+	}
+}
+
 func TestReserveDockerPublishPortsSkipsBusyAndAvoidsDuplicates(t *testing.T) {
 	t.Parallel()
 	const workers = 6
 	const perWorker = 3
 
-	busyLn, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen busy port: %v", err)
+	busyPort := nonLinuxDockerPortMin
+	var (
+		mu        sync.Mutex
+		allocated = make(map[int]struct{})
+		cursor    atomic.Uint32
+	)
+	check := func(port int) bool {
+		return port != busyPort
 	}
-	defer func() { _ = busyLn.Close() }()
-	busyPort := busyLn.Addr().(*net.TCPAddr).Port
 
 	type result struct {
 		ports   []int
@@ -1243,7 +1321,7 @@ func TestReserveDockerPublishPortsSkipsBusyAndAvoidsDuplicates(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ports, release, rErr := reserveDockerPublishPorts(perWorker)
+			ports, release, rErr := reserveDockerPublishPortsWithCheck(perWorker, &mu, allocated, &cursor, check)
 			results <- result{ports: ports, release: release, err: rErr}
 		}()
 	}
@@ -1254,7 +1332,7 @@ func TestReserveDockerPublishPortsSkipsBusyAndAvoidsDuplicates(t *testing.T) {
 	var releases []func()
 	for res := range results {
 		if res.err != nil {
-			t.Fatalf("reserveDockerPublishPorts: %v", res.err)
+			t.Fatalf("reserveDockerPublishPortsWithCheck: %v", res.err)
 		}
 		releases = append(releases, res.release)
 		for _, p := range res.ports {
@@ -1275,13 +1353,67 @@ func TestReserveDockerPublishPortsSkipsBusyAndAvoidsDuplicates(t *testing.T) {
 		release()
 	}
 
-	portsAgain, releaseAgain, err := reserveDockerPublishPorts(2)
+	portsAgain, releaseAgain, err := reserveDockerPublishPortsWithCheck(2, &mu, allocated, &cursor, check)
 	if err != nil {
 		t.Fatalf("reserve after release: %v", err)
 	}
 	releaseAgain()
 	if len(portsAgain) != 2 || portsAgain[0] == portsAgain[1] {
 		t.Fatalf("unexpected second reservation: %v", portsAgain)
+	}
+}
+
+func TestRemoveDockerContainerConfirmedAndRetryGuards(t *testing.T) {
+	t.Parallel()
+	if err := removeDockerContainerConfirmedWith("cid-missing", func(_ time.Duration, args ...string) (string, error) {
+		if args[0] == "rm" {
+			return "Error response from daemon: No such container: cid-missing", errors.New("exit 1")
+		}
+		return "should not inspect", errors.New("unexpected")
+	}); err != nil {
+		t.Fatalf("expected no-such-container rm to succeed: %v", err)
+	}
+
+	if err := removeDockerContainerConfirmedWith("cid-raced", func(_ time.Duration, args ...string) (string, error) {
+		if args[0] == "rm" {
+			return "timed out", errors.New("exit 1")
+		}
+		return "Error: No such object: cid-raced", errors.New("exit 1")
+	}); err != nil {
+		t.Fatalf("expected inspect no-such-object to confirm absence: %v", err)
+	}
+
+	if err := removeDockerContainerConfirmedWith("cid-stuck", func(_ time.Duration, args ...string) (string, error) {
+		if args[0] == "rm" {
+			return "daemon busy", errors.New("exit 1")
+		}
+		return `[{"Id":"cid-stuck"}]`, nil
+	}); err == nil {
+		t.Fatal("expected error when container still exists after failed rm")
+	}
+
+	var cleanups []func()
+	attempts := 0
+	_, startErr := tryStartEnvoyContainerWithPublishedPorts(
+		func(fn func()) { cleanups = append(cleanups, fn) },
+		[]int{envoyListenerPort},
+		true,
+		func(_ []string) (string, string, error) {
+			attempts++
+			return fmt.Sprintf("stuck-%d", attempts), "Bind for 127.0.0.1:34567 failed: port is already allocated.", errors.New("exit 125")
+		},
+		func(target string) error {
+			return fmt.Errorf("rm failed for %s", target)
+		},
+	)
+	if startErr == nil || !strings.Contains(startErr.Error(), "failed container cleanup (stuck-1)") {
+		t.Fatalf("expected cleanup error without retry, got %v", startErr)
+	}
+	if attempts != 1 {
+		t.Fatalf("expected retries to stop when removal fails, got %d attempts", attempts)
+	}
+	if len(cleanups) != 1 {
+		t.Fatalf("expected 1 retained final cleanup hook, got %d", len(cleanups))
 	}
 }
 
