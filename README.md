@@ -72,6 +72,7 @@ You need Helm 4.3 or a compatible Helm 3 client.
 ```sh
 helm template flareway oci://ghcr.io/isac322/charts/flareway \
   --namespace flareway-system \
+  --kube-version 1.29.0 \
   --set gatewayClass.create=true \
   --set gatewayClass.config.accountRefName=example-account
 ```
@@ -85,7 +86,7 @@ install cannot silently take ownership of an existing `GatewayClass`.
 
 ## Start here
 
-You need a Kubernetes cluster with the Gateway API v1.7.0 Standard CRDs, Helm,
+You need a Kubernetes `>= 1.31` cluster for a fresh install of Flareway's bundled CRDs and upstream Gateway API `v1.7.0` Standard CRDs (`>= 1.29` on the control plane and eligible data-plane kubelets for native sidecar data-plane Pods; `Chart.yaml` keeps `kubeVersion: ">= 1.29.0-0"` for upgrades and `--skip-crds` installs on clusters with pre-installed compatible CRDs), Helm,
 a Cloudflare account with a scoped API token, and a DNS zone in that account
 for public hostnames. Then follow the guides in order:
 
@@ -102,6 +103,8 @@ for public hostnames. Then follow the guides in order:
 | `v0.1.0` - `v0.3.1` | v1.6.2 | v1.37 (client-go v0.37.0) | `distroless-v1.39.0` | `2026.9.0` |
 
 A Flareway controller built for Gateway API v1.7.0 remains backward-compatible with clusters running Gateway API v1.6.x Standard CRDs for all v1.6.x resources and fields. Gateway API v1.7.0 Standard CRD features such as `HTTPRoute.spec.rules[].retry` require the v1.7.0 CRDs installed on the cluster.
+
+Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` on both the control plane and eligible data-plane nodes (`initContainers[].restartPolicy: Always` native sidecars), enforced by `kubeVersion: ">= 1.29.0-0"` in `charts/flareway/Chart.yaml`. Fresh cluster creation of Flareway's bundled CRDs (`NetworkRoute` and `CloudflareTunnel` `isCIDR()`/`cidr()` CEL rules) requires Kubernetes `>= 1.31` because Kubernetes `1.30` evaluates new CRD CEL expressions in its `1.29` compatibility environment; upstream Gateway API `v1.7.0` `standard-install.yaml` also requires Kubernetes `>= 1.31` (`ValidatingAdmissionPolicy` and `TLSRoute` CEL rules; upstream `v1.6.3` `standard-install.yaml` requires `>= 1.30`). Keeping `>= 1.29.0-0` in `Chart.yaml` permits upgrades and `--skip-crds` installs when compatible CRDs are already installed on `1.29`/`1.30`, as well as offline `helm template --kube-version 1.29.0` previews.
 
 ## When it fits, and when it doesn't
 

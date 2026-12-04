@@ -34,7 +34,7 @@ Kinds by area:
 | `v0.3.3` | v1.6.3 | v1.37 (client-go v0.37.1) | `distroless-v1.39.3` | `2026.10.0` |
 | `v0.1.0` - `v0.3.1` | v1.6.2 | v1.37 (client-go v0.37.0) | `distroless-v1.39.0` | `2026.9.0` |
 
-A Flareway controller built for Gateway API v1.7.0 remains backward-compatible with clusters running Gateway API v1.6.x Standard CRDs for all v1.6.x resources and fields. Gateway API v1.7.0 Standard CRD features such as `HTTPRoute.spec.rules[].retry` require the v1.7.0 CRDs installed on the cluster.
+A Flareway controller built for Gateway API v1.7.0 remains backward-compatible with clusters running Gateway API v1.6.x Standard CRDs for all v1.6.x resources and fields. Gateway API v1.7.0 Standard CRD features such as `HTTPRoute.spec.rules[].retry` require the v1.7.0 CRDs installed on the cluster. Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` for native sidecar `initContainers`.
 
 ## Gateway class configuration
 
@@ -390,7 +390,7 @@ The Secret uses `CF-Access-Client-Id` and `CF-Access-Client-Secret`. During a gr
 
 `CloudflareTunnel.spec.configuration.mode` defaults to `Gateway`. The Gateway controller owns the complete Cloudflare configuration and may use these Gateway-mode overrides:
 
-- `connector`: image, replicas, `Auto|QUIC|HTTP2`, grace period, resources;
+- `connector`: image, replicas, `Auto|QUIC|HTTP2`, grace period (Cloudflare-mode Pod `terminationGracePeriodSeconds` scales dynamically as `max(90, ceil(gracePeriod) + 45s)`), resources;
 - `proxy`: image, resources, stream idle timeout, concurrency;
 - `privateDNS`: image and resources;
 - `originRequest`: `connectTimeout`, `keepAliveTimeout`, `tcpKeepAlive`, `keepAliveConnections`, `noHappyEyeballs`, `disableChunkedEncoding`, and `http2Origin`, the subset valid for a loopback Envoy origin; `connectTimeout`, `keepAliveTimeout`, and `tcpKeepAlive` must be non-negative and use whole-second precision;

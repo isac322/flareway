@@ -45,7 +45,9 @@ func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operat
 		}
 	}
 	// Kubelet probes commonly originate from node addresses, which Kubernetes
-	// NetworkPolicy cannot select. Limit that unavoidable allowance to 19001.
+	// NetworkPolicy cannot select. Limit that unavoidable allowance to 19001;
+	// private CoreDNS /ready on :8181 relies on local-node kubelet probe
+	// semantics without opening ingress from cluster peers.
 	ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
 		Ports: networkPorts([]int32{EnvoyHealthPort}, corev1.ProtocolTCP),
 	})

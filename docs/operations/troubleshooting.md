@@ -93,6 +93,18 @@ missing initial versions still require an acknowledged response. Closing a
 stream or clearing the Gateway snapshot discards its proof; a replacement
 stream cannot inherit another stream's ACK.
 
+New Cloudflare-mode Pods wait in `Init` until the `envoy` native sidecar passes
+its `/healthz` `startupProbe` on port `19001` (and `dns` passes `/ready` on port
+`8181` using local-node kubelet probe semantics when private listeners exist).
+Because Envoy bootstrap `cds_config` and `lds_config` set
+`initial_fetch_timeout: 0s`, `:19001/healthz` stays closed while xDS is
+unreachable on cold start, preventing `cloudflared` from registering with the
+Cloudflare edge. Under unmodified distroless images and loopback `:19000`/`:53`,
+Envoy v1.40 still marks LDS initialized and opens `/healthz` if it receives and
+NACKs an invalid first dynamic LDS push (while `AckTracker` keeps `Gateway`
+`Programmed=False`), and CoreDNS starts `/ready` in `OnStartup` before Caddy
+binds `127.0.0.1:53` and while `hosts` reads `/etc/hosts`.
+
 ## Events
 
 Flareway emits these warning reasons only when entering the corresponding condition state:

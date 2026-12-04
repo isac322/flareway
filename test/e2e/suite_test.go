@@ -418,9 +418,10 @@ func dataplaneDiagnostics() string {
 	var summary strings.Builder
 	for index := range pods.Items {
 		pod := &pods.Items[index]
-		fmt.Fprintf(&summary, "Pod %s phase=%s conditions=%v containerStatuses=%v\n", pod.Name, pod.Status.Phase, pod.Status.Conditions, pod.Status.ContainerStatuses)
-		for _, container := range pod.Spec.Containers {
-			if container.Name != "cloudflared" && container.Name != "envoy" {
+		fmt.Fprintf(&summary, "Pod %s phase=%s conditions=%v initContainerStatuses=%v containerStatuses=%v\n", pod.Name, pod.Status.Phase, pod.Status.Conditions, pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses)
+		allContainers := append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
+		for _, container := range allContainers {
+			if container.Name != "cloudflared" && container.Name != "envoy" && container.Name != "dns" {
 				continue
 			}
 			tailLines := int64(80)

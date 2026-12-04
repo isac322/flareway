@@ -17,10 +17,12 @@ limitations under the License.
 package dataplane
 
 import (
+	"math"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/ir"
@@ -89,20 +91,26 @@ func TestBuildDeploymentConformanceContract(t *testing.T) {
 	}
 	assertPodSecurity(t, deployment.Spec.Template.Spec.SecurityContext)
 
+	if len(deployment.Spec.Template.Spec.InitContainers) != 0 {
+		t.Fatalf("conformance initContainers = %v, want none", containerNames(deployment.Spec.Template.Spec.InitContainers))
+	}
 	containers := deployment.Spec.Template.Spec.Containers
 	if len(containers) != 1 || containers[0].Name != "envoy" {
 		t.Fatalf("conformance containers = %v, want Envoy only", containerNames(containers))
 	}
 	envoy := containers[0]
+	if envoy.RestartPolicy != nil {
+		t.Fatalf("conformance envoy RestartPolicy = %v, want nil", *envoy.RestartPolicy)
+	}
 	assertContainerSecurity(t, envoy.SecurityContext, 65532)
 	for _, arg := range []string{"-c", "/etc/envoy/bootstrap.yaml", "--service-node", "$(POD_NAMESPACE)/$(GATEWAY_NAME)/$(POD_UID)", "--service-cluster", "apps/example", "--concurrency", "1", "--disable-hot-restart", "--drain-time-s", "30"} {
 		if !slices.Contains(envoy.Args, arg) {
 			t.Errorf("Envoy args do not contain %q: %v", arg, envoy.Args)
 		}
 	}
-	if envoy.ReadinessProbe == nil || envoy.ReadinessProbe.HTTPGet == nil || envoy.ReadinessProbe.HTTPGet.Path != "/healthz" || envoy.ReadinessProbe.HTTPGet.Port.StrVal != "health" {
-		t.Fatalf("unexpected Envoy readiness probe: %#v", envoy.ReadinessProbe)
-	}
+	assertHTTPProbe(t, "envoy startupProbe", envoy.StartupProbe, "/healthz", "health", 1, 2, 150)
+	assertHTTPProbe(t, "envoy readinessProbe", envoy.ReadinessProbe, "/healthz", "health", 1, 2, 3)
+	assertHTTPProbe(t, "envoy livenessProbe", envoy.LivenessProbe, "/healthz", "health", 10, 10, 3)
 	if !hasContainerPort(envoy, 10080) || !hasContainerPort(envoy, 10443) || !hasContainerPort(envoy, EnvoyHealthPort) {
 		t.Fatalf("Envoy ports = %v, want listener target ports and health", envoy.Ports)
 	}
@@ -124,8 +132,19 @@ func TestBuildDeploymentCloudflareReadyContract(t *testing.T) {
 	cfg := testConfig(false)
 
 	deployment := BuildDeployment(gw, cfg, BootstrapConfigMapName(gw), "hash")
-	if got := containerNames(deployment.Spec.Template.Spec.Containers); !slices.Equal(got, []string{"cloudflared", "envoy"}) {
-		t.Fatalf("containers = %v, want cloudflared and Envoy", got)
+	if got := deployment.Spec.Template.Spec.TerminationGracePeriodSeconds; got == nil || *got != 105 {
+		t.Fatalf("termination grace = %v, want 105 for default 60s connector grace", got)
+	}
+	if got := containerNames(deployment.Spec.Template.Spec.InitContainers); !slices.Equal(got, []string{"envoy"}) {
+		t.Fatalf("initContainers = %v, want [envoy]", got)
+	}
+	envoy := deployment.Spec.Template.Spec.InitContainers[0]
+	if envoy.RestartPolicy == nil || *envoy.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+		t.Fatalf("envoy RestartPolicy = %v, want Always", envoy.RestartPolicy)
+	}
+	assertHTTPProbe(t, "envoy startupProbe", envoy.StartupProbe, "/healthz", "health", 1, 2, 150)
+	if got := containerNames(deployment.Spec.Template.Spec.Containers); !slices.Equal(got, []string{"cloudflared"}) {
+		t.Fatalf("containers = %v, want [cloudflared]", got)
 	}
 	cloudflared := deployment.Spec.Template.Spec.Containers[0]
 	assertContainerSecurity(t, cloudflared.SecurityContext, 65532)
@@ -137,8 +156,8 @@ func TestBuildDeploymentCloudflareReadyContract(t *testing.T) {
 		t.Fatalf("unexpected tunnel token source: %#v", token)
 	}
 	policy := BuildNetworkPolicy(gw, cfg, "operator-system")
-	if policyHasIngressPort(policy.Spec.Ingress, 18080) || policyHasIngressPort(policy.Spec.Ingress, 443) {
-		t.Fatalf("Cloudflare-mode NetworkPolicy exposed loopback Envoy listeners: %#v", policy.Spec.Ingress)
+	if policyHasIngressPort(policy.Spec.Ingress, 18080) || policyHasIngressPort(policy.Spec.Ingress, 443) || policyHasIngressPort(policy.Spec.Ingress, PrivateDNSReadyPort) {
+		t.Fatalf("Cloudflare-mode public NetworkPolicy exposed loopback/private-only ports: %#v", policy.Spec.Ingress)
 	}
 	if !policyHasIngressPort(policy.Spec.Ingress, CloudflaredMetricsPort) || !policyHasIngressPort(policy.Spec.Ingress, EnvoyHealthPort) {
 		t.Fatalf("Cloudflare-mode probe ports are missing: %#v", policy.Spec.Ingress)
@@ -190,6 +209,7 @@ func TestBuildPrivateDNSDataplaneIsPodLocal(t *testing.T) {
 	corefile := configMap.Data["Corefile"]
 	for _, want := range []string{
 		"bind 127.0.0.1",
+		"ready :8181",
 		"127.0.0.1 admin.internal.example",
 		`match "^[^.]+[.]apps[.]internal[.]example[.]?$"`,
 		`answer "{{ .Name }} 30 IN A 127.0.0.1"`,
@@ -201,10 +221,28 @@ func TestBuildPrivateDNSDataplaneIsPodLocal(t *testing.T) {
 	}
 
 	deployment := BuildDeployment(gw, cfg, BootstrapConfigMapName(gw), "hash")
-	if got := containerNames(deployment.Spec.Template.Spec.Containers); !slices.Equal(got, []string{"cloudflared", "envoy", "dns"}) {
-		t.Fatalf("containers = %v, want cloudflared, Envoy, and DNS", got)
+	if got := containerNames(deployment.Spec.Template.Spec.InitContainers); !slices.Equal(got, []string{"dns", "envoy"}) {
+		t.Fatalf("initContainers = %v, want [dns, envoy]", got)
 	}
-	envoy := deployment.Spec.Template.Spec.Containers[1]
+	if got := containerNames(deployment.Spec.Template.Spec.Containers); !slices.Equal(got, []string{"cloudflared"}) {
+		t.Fatalf("containers = %v, want [cloudflared]", got)
+	}
+	dns := deployment.Spec.Template.Spec.InitContainers[0]
+	if dns.RestartPolicy == nil || *dns.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+		t.Fatalf("dns RestartPolicy = %v, want Always", dns.RestartPolicy)
+	}
+	if !hasContainerPort(dns, PrivateDNSReadyPort) {
+		t.Fatalf("dns ports = %v, want ready port %d", dns.Ports, PrivateDNSReadyPort)
+	}
+	assertHTTPProbe(t, "dns startupProbe", dns.StartupProbe, "/ready", "ready", 1, 1, 30)
+	assertHTTPProbe(t, "dns readinessProbe", dns.ReadinessProbe, "/ready", "ready", 1, 5, 3)
+	if dns.LivenessProbe != nil {
+		t.Fatalf("dns LivenessProbe = %#v, want nil (avoid :8080 reservation or spurious CoreDNS kills)", dns.LivenessProbe)
+	}
+	envoy := deployment.Spec.Template.Spec.InitContainers[1]
+	if envoy.RestartPolicy == nil || *envoy.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+		t.Fatalf("envoy RestartPolicy = %v, want Always", envoy.RestartPolicy)
+	}
 	if envoy.SecurityContext == nil || envoy.SecurityContext.Capabilities == nil ||
 		!slices.Contains(envoy.SecurityContext.Capabilities.Add, corev1.Capability("NET_BIND_SERVICE")) {
 		t.Fatalf("private Envoy capabilities = %#v", envoy.SecurityContext)
@@ -213,7 +251,6 @@ func TestBuildPrivateDNSDataplaneIsPodLocal(t *testing.T) {
 	if resolver := envVar(cloudflared, "TUNNEL_DNS_RESOLVER_ADDRS"); resolver == nil || resolver.Value != "127.0.0.1:53" {
 		t.Fatalf("cloudflared DNS resolver = %#v", resolver)
 	}
-	dns := deployment.Spec.Template.Spec.Containers[2]
 	if !hasMount(dns, privateDNSVolumeName, "/etc/coredns", true) {
 		t.Fatalf("DNS mounts = %v", dns.VolumeMounts)
 	}
@@ -222,8 +259,8 @@ func TestBuildPrivateDNSDataplaneIsPodLocal(t *testing.T) {
 		t.Fatalf("DNS capabilities = %#v", dns.SecurityContext)
 	}
 	policy := BuildNetworkPolicy(gw, cfg, "operator-system")
-	if policyHasIngressPort(policy.Spec.Ingress, 443) {
-		t.Fatalf("private listener ports escaped pod isolation: %#v", policy.Spec.Ingress)
+	if policyHasIngressPort(policy.Spec.Ingress, 443) || policyHasIngressPort(policy.Spec.Ingress, 8181) {
+		t.Fatalf("shared private NetworkPolicy exposed private/probe ports: %#v", policy.Spec.Ingress)
 	}
 }
 
@@ -1006,4 +1043,94 @@ func networkPolicyPortsContain(ports []networkingv1.NetworkPolicyPort, port int3
 	return slices.ContainsFunc(ports, func(candidate networkingv1.NetworkPolicyPort) bool {
 		return candidate.Port != nil && candidate.Port.Type == intstr.Int && candidate.Port.IntVal == port
 	})
+}
+
+func assertHTTPProbe(t *testing.T, name string, probe *corev1.Probe, path, portName string, initialDelay, period, failureThreshold int32) {
+	t.Helper()
+	if probe == nil || probe.HTTPGet == nil {
+		t.Fatalf("%s = %#v, want HTTPGet probe", name, probe)
+	}
+	if probe.HTTPGet.Path != path || probe.HTTPGet.Port.StrVal != portName {
+		t.Fatalf("%s HTTPGet = (%q, %q), want (%q, %q)", name, probe.HTTPGet.Path, probe.HTTPGet.Port.StrVal, path, portName)
+	}
+	if probe.InitialDelaySeconds != initialDelay || probe.PeriodSeconds != period || probe.FailureThreshold != failureThreshold {
+		t.Fatalf("%s timing = (%d, %d, %d), want (%d, %d, %d)",
+			name, probe.InitialDelaySeconds, probe.PeriodSeconds, probe.FailureThreshold,
+			initialDelay, period, failureThreshold)
+	}
+}
+
+func TestBuildDeploymentCloudflareTerminationGracePeriod(t *testing.T) {
+	cases := []struct {
+		name        string
+		nilConfig   bool
+		gracePeriod time.Duration
+		conformance bool
+		want        int64
+	}{
+		{name: "nil config defaults to 60s+45s", nilConfig: true, want: 105},
+		{name: "zero falls back to 60s+45s", gracePeriod: 0, want: 105},
+		{name: "negative falls back to 60s+45s", gracePeriod: -10 * time.Second, want: 105},
+		{name: "10s clamps to floor 90", gracePeriod: 10 * time.Second, want: 90},
+		{name: "45s equals floor 90", gracePeriod: 45 * time.Second, want: 90},
+		{name: "45s+1ns rounds up to 91", gracePeriod: 45*time.Second + time.Nanosecond, want: 91},
+		{name: "60.5s rounds up to 106", gracePeriod: 60500 * time.Millisecond, want: 106},
+		{name: "120s scales to 165", gracePeriod: 2 * time.Minute, want: 165},
+		{name: "1h scales to 3645", gracePeriod: time.Hour, want: 3645},
+		{name: "conformance stays 90 despite 1h grace", gracePeriod: time.Hour, conformance: true, want: 90},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := testGateway(tc.conformance)
+			var cfg *v1alpha1.GatewayClassConfig
+			if !tc.nilConfig {
+				cfg = testConfig(tc.conformance)
+				cfg.Spec.Connector.GracePeriod = metav1.Duration{Duration: tc.gracePeriod}
+			}
+			dep := BuildDeployment(gw, cfg, BootstrapConfigMapName(gw), "hash")
+			got := dep.Spec.Template.Spec.TerminationGracePeriodSeconds
+			if got == nil || *got != tc.want {
+				t.Fatalf("TerminationGracePeriodSeconds = %v, want %d", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("max int64 duration does not overflow negative", func(t *testing.T) {
+		gw := testGateway(false)
+		cfg := testConfig(false)
+		cfg.Spec.Connector.GracePeriod = metav1.Duration{Duration: time.Duration(math.MaxInt64)}
+		dep := BuildDeployment(gw, cfg, BootstrapConfigMapName(gw), "hash")
+		got := dep.Spec.Template.Spec.TerminationGracePeriodSeconds
+		if got == nil || *got <= 0 {
+			t.Fatalf("TerminationGracePeriodSeconds overflowed: %v", got)
+		}
+	})
+}
+
+func TestBuildNetworkPolicyDoesNotExposePrivateDNSProbePort(t *testing.T) {
+	pubGW := testGateway(false)
+	pubPolicy := BuildNetworkPolicy(pubGW, testConfig(false), "operator-system")
+	if policyHasIngressPort(pubPolicy.Spec.Ingress, PrivateDNSReadyPort) {
+		t.Fatalf("public-only NetworkPolicy exposed port %d: %#v", PrivateDNSReadyPort, pubPolicy.Spec.Ingress)
+	}
+
+	confGW := testGateway(true)
+	confGW.Listeners = append(confGW.Listeners, ir.Listener{
+		Name: "priv", Hostname: "priv.internal.example", Port: 443, EnvoyPort: 10443,
+		Protocol: "HTTPS", Exposure: ir.ExposurePrivate,
+	})
+	confPolicy := BuildNetworkPolicy(confGW, testConfig(true), "operator-system")
+	if policyHasIngressPort(confPolicy.Spec.Ingress, PrivateDNSReadyPort) {
+		t.Fatalf("conformance NetworkPolicy exposed port %d: %#v", PrivateDNSReadyPort, confPolicy.Spec.Ingress)
+	}
+
+	privGW := testGateway(false)
+	privGW.Listeners = append(privGW.Listeners, ir.Listener{
+		Name: "priv", Hostname: "priv.internal.example", Port: 443, EnvoyPort: 443,
+		Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingPodIP,
+	})
+	privPolicy := BuildNetworkPolicy(privGW, testConfig(false), "operator-system")
+	if policyHasIngressPort(privPolicy.Spec.Ingress, PrivateDNSReadyPort) {
+		t.Fatalf("private NetworkPolicy exposed port %d without Pod isolation: %#v", PrivateDNSReadyPort, privPolicy.Spec.Ingress)
+	}
 }

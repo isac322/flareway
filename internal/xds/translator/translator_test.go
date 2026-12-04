@@ -1452,3 +1452,69 @@ func TestBuildRoutesAccessDeniedReturns403BeforeInvalidRedirectAndForwarding(t *
 		t.Fatalf("AccessDenied route = %#v, want single 403 DirectResponse on PathSeparatedPrefix /admin", routes)
 	}
 }
+
+// TestBuildPreservesADSConfigSourceWithoutInitialFetchTimeout ensures EDS,
+// RDS, and SDS retain the default ConfigSource identity (omitting
+// initial_fetch_timeout) so rolling upgrades from v0.6.1 do not alter Envoy's
+// Secret/RDS provider cache keys while cold-start blocking still lives on
+// bootstrap cds_config and lds_config.
+func TestBuildPreservesADSConfigSourceWithoutInitialFetchTimeout(t *testing.T) {
+	gw := &ir.Gateway{
+		Key:             types.NamespacedName{Namespace: "default", Name: "gateway"},
+		ConformanceMode: true,
+		Listeners: []ir.Listener{{
+			Name: "https", Hostname: "example.com", Port: 443, EnvoyPort: 10443,
+			Protocol: "HTTPS", Exposure: ir.ExposurePublic, TLS: &ir.TLSRef{Secret: "listener-cert"},
+		}},
+		Domains: []ir.ProtectionDomain{{
+			Name: "public", ListenerName: "https", EnvoyPort: 10443,
+			VirtualHosts: []ir.VirtualHost{{
+				Name: "main", Hostname: "example.com",
+				Routes: []ir.Route{{
+					Name: "ok", Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"},
+					Backends: []ir.BackendRef{{Name: "a", ClusterName: "backend-a", Weight: 1}},
+				}},
+			}},
+		}},
+		Clusters: []ir.Cluster{{
+			Name: "backend-a", Port: 8080, Endpoints: []ir.Endpoint{{Address: "10.0.0.2", Port: 8080}},
+		}},
+		Secrets: []ir.TLSSecret{{Name: "listener-cert", Certificate: []byte("cert"), PrivateKey: []byte("key")}},
+	}
+	snap, err := Build(gw, nil)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	for _, res := range snap.GetResources(resourcev3.ClusterType) {
+		cluster := res.(*clusterv3.Cluster)
+		if cluster.GetEdsClusterConfig() == nil || cluster.GetEdsClusterConfig().GetEdsConfig().GetInitialFetchTimeout() != nil {
+			t.Fatalf("cluster %s EDS ConfigSource unexpectedly sets InitialFetchTimeout: %#v", cluster.Name, cluster.GetEdsClusterConfig())
+		}
+	}
+	for _, res := range snap.GetResources(resourcev3.ListenerType) {
+		listener := res.(*listenerv3.Listener)
+		for _, fc := range listener.FilterChains {
+			if fc.TransportSocket != nil {
+				var tlsCtx tlsv3.DownstreamTlsContext
+				if err := fc.TransportSocket.GetTypedConfig().UnmarshalTo(&tlsCtx); err != nil {
+					t.Fatal(err)
+				}
+				for _, sds := range tlsCtx.GetCommonTlsContext().GetTlsCertificateSdsSecretConfigs() {
+					if sds.GetSdsConfig().GetInitialFetchTimeout() != nil {
+						t.Fatalf("SDS %s ConfigSource unexpectedly sets InitialFetchTimeout: %#v", sds.Name, sds.GetSdsConfig())
+					}
+				}
+			}
+			for _, f := range fc.Filters {
+				var hcm hcmv3.HttpConnectionManager
+				if err := f.GetTypedConfig().UnmarshalTo(&hcm); err != nil {
+					t.Fatal(err)
+				}
+				rdsCfg := hcm.GetRds().GetConfigSource()
+				if rdsCfg == nil || rdsCfg.GetInitialFetchTimeout() != nil {
+					t.Fatalf("RDS ConfigSource unexpectedly sets InitialFetchTimeout: %#v", rdsCfg)
+				}
+			}
+		}
+	}
+}

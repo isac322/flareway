@@ -17,6 +17,7 @@ limitations under the License.
 package dataplane
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -69,13 +70,24 @@ func BuildDeployment(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, bootstrap
 	}
 
 	replicas := connectorReplicas(cfg)
-	containers := []corev1.Container{buildEnvoyContainer(gw, cfg)}
-	if !conformanceMode(gw, cfg) {
-		containers = append([]corev1.Container{buildCloudflaredContainer(gw, cfg)}, containers...)
-	}
-	privateDNS := hasPrivateListeners(gw)
-	if privateDNS {
-		containers = append(containers, buildPrivateDNSContainer(gw, cfg))
+	conformance := conformanceMode(gw, cfg)
+	privateDNS := !conformance && hasPrivateListeners(gw)
+	var initContainers []corev1.Container
+	var containers []corev1.Container
+	terminationGrace := int64(90)
+	if conformance {
+		containers = []corev1.Container{buildEnvoyContainer(gw, cfg)}
+	} else {
+		if privateDNS {
+			dns := buildPrivateDNSContainer(gw, cfg)
+			dns.RestartPolicy = ptr.To(corev1.ContainerRestartPolicyAlways)
+			initContainers = append(initContainers, dns)
+		}
+		envoy := buildEnvoyContainer(gw, cfg)
+		envoy.RestartPolicy = ptr.To(corev1.ContainerRestartPolicyAlways)
+		initContainers = append(initContainers, envoy)
+		containers = []corev1.Container{buildCloudflaredContainer(gw, cfg)}
+		terminationGrace = cloudflareTerminationGracePeriodSeconds(cfg)
 	}
 	nodeSelector, tolerations, affinity, topologySpread := dataplaneScheduling(gw, cfg)
 	volumes := []corev1.Volume{
@@ -150,11 +162,12 @@ func BuildDeployment(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, bootstrap
 						FSGroupChangePolicy: ptr.To(corev1.FSGroupChangeOnRootMismatch),
 						SeccompProfile:      &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
-					TerminationGracePeriodSeconds: ptr.To[int64](90),
+					TerminationGracePeriodSeconds: ptr.To(terminationGrace),
 					NodeSelector:                  nodeSelector,
 					Tolerations:                   tolerations,
 					Affinity:                      affinity,
 					TopologySpreadConstraints:     topologySpread,
+					InitContainers:                initContainers,
 					Containers:                    containers,
 					Volumes:                       volumes,
 				},
@@ -208,6 +221,7 @@ func buildEnvoyContainer(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) corev
 			{Name: "GATEWAY_NAME", Value: gw.Key.Name},
 		},
 		Ports:           ports,
+		StartupProbe:    httpProbe("/healthz", "health", 1, 2, 150),
 		ReadinessProbe:  httpProbe("/healthz", "health", 1, 2, 3),
 		LivenessProbe:   httpProbe("/healthz", "health", 10, 10, 3),
 		Resources:       resources,
@@ -284,6 +298,9 @@ func buildPrivateDNSContainer(_ *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) c
 			Name:      "POD_IP",
 			ValueFrom: downwardAPIField("status.podIP"),
 		}},
+		Ports:           []corev1.ContainerPort{{Name: "ready", ContainerPort: PrivateDNSReadyPort, Protocol: corev1.ProtocolTCP}},
+		StartupProbe:    httpProbe("/ready", "ready", 1, 1, 30),
+		ReadinessProbe:  httpProbe("/ready", "ready", 1, 5, 3),
 		Resources:       resources,
 		SecurityContext: securityContext,
 		VolumeMounts: []corev1.VolumeMount{{
@@ -355,6 +372,25 @@ func connectorReplicas(cfg *v1alpha1.GatewayClassConfig) int32 {
 		return *cfg.Spec.Connector.Replicas
 	}
 	return 2
+}
+
+func cloudflareTerminationGracePeriodSeconds(cfg *v1alpha1.GatewayClassConfig) int64 {
+	const (
+		minPodTerminationGraceSeconds int64 = 90
+		envoyDrainAndBufferSeconds    int64 = 45 // 30s Envoy drain + 15s sidecar shutdown buffer
+	)
+	gracePeriod := time.Minute
+	if cfg != nil && cfg.Spec.Connector.GracePeriod.Duration > 0 {
+		gracePeriod = cfg.Spec.Connector.GracePeriod.Duration
+	}
+	graceSeconds := int64(gracePeriod / time.Second)
+	if gracePeriod%time.Second > 0 {
+		graceSeconds++
+	}
+	if graceSeconds > math.MaxInt64-envoyDrainAndBufferSeconds {
+		return math.MaxInt64
+	}
+	return max(minPodTerminationGraceSeconds, graceSeconds+envoyDrainAndBufferSeconds)
 }
 
 func conformanceMode(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) bool {

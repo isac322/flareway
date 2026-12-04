@@ -136,7 +136,7 @@ func renderPrivateCorefile(hosts []privateDNSHost) string {
 	}
 
 	var builder strings.Builder
-	builder.WriteString(".:53 {\n    bind 127.0.0.1\n")
+	builder.WriteString(".:53 {\n    bind 127.0.0.1\n    ready :8181\n")
 	// CoreDNS runs `template` before `hosts` regardless of Corefile order, so
 	// emit exact 127.0.0.1 overrides ahead of overlapping PodIP wildcards.
 	for _, host := range exact {
