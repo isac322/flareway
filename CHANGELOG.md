@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.7.0 - 2026-12-05
+
 ### Added
 
 - Add `CloudflareAccount.status.verified.{accountId,secretResourceVersion}` to bind retained control-plane verification facts (`teamName`, `authDomain`, `zones`) to the verified Cloudflare account and API token Secret revision, `appliedGeneration`/`appliedAccountId` checkpoints (`status.applied.accountId` on routes), `CloudflareTunnel.status.observedDeviceSettings` fallback persistence across controller restarts (for both `Forwarding` and `Unprotected` private listeners), and AUD handoff Secret `accountId` binding with healthy backfill (#219).
