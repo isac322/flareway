@@ -22,6 +22,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1196,8 +1197,41 @@ func (r *AccessApplicationReconciler) rollbackProxyEndpointCreateIntent(
 	return nil
 }
 
+func proxyEndpointSecretDataDigest(data map[string][]byte) string {
+	keys := make([]string, 0, len(data))
+	for k := range data {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	h := sha256.New()
+	var lenBuf [8]byte
+	for _, k := range keys {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(k)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(k))
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(data[k])))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(data[k])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpoint(ctx context.Context, application *v1alpha1.AccessApplication) error {
-	return r.deleteProxyEndpointCheckpointSecret(ctx, application, "", "", false)
+	return r.deleteProxyEndpointCheckpointSecret(ctx, application, "", "", "", false)
+}
+
+func (r *AccessApplicationReconciler) deleteVerifiedProxyEndpointCheckpointSecret(ctx context.Context, application *v1alpha1.AccessApplication, verifiedSecret *corev1.Secret) error {
+	if verifiedSecret == nil {
+		return r.deleteProxyEndpointCheckpoint(ctx, application)
+	}
+	return r.deleteProxyEndpointCheckpointSecret(
+		ctx,
+		application,
+		verifiedSecret.UID,
+		verifiedSecret.ResourceVersion,
+		proxyEndpointSecretDataDigest(verifiedSecret.Data),
+		true,
+	)
 }
 
 func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpointSecret(
@@ -1205,6 +1239,7 @@ func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpointSecret(
 	application *v1alpha1.AccessApplication,
 	expectedUID types.UID,
 	expectedResourceVersion string,
+	expectedDataDigest string,
 	enforceVersion bool,
 ) error {
 	if application.UID == "" {
@@ -1221,8 +1256,26 @@ func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpointSecret(
 	if !metav1.IsControlledBy(&secret, application) {
 		return fmt.Errorf("refuse to delete ProxyEndpoint identity checkpoint Secret %s/%s not controlled by this AccessApplication", key.Namespace, key.Name)
 	}
-	if enforceVersion && (secret.UID != expectedUID || secret.ResourceVersion != expectedResourceVersion) {
-		return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed after cleanup verification", key.Namespace, key.Name)
+	if enforceVersion {
+		if secret.UID != expectedUID || expectedDataDigest == "" || proxyEndpointSecretDataDigest(secret.Data) != expectedDataDigest {
+			return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed after cleanup verification", key.Namespace, key.Name)
+		}
+		if secret.ResourceVersion != expectedResourceVersion {
+			// Metadata-only update (same UID and data): revalidate the Secret
+			// type and signature before retrying with the fresh ResourceVersion.
+			if secret.Type != corev1.SecretTypeOpaque {
+				return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed type %q after cleanup verification", key.Namespace, key.Name, secret.Type)
+			}
+			if sig := secret.Data[accessApplicationProxySignatureKey]; len(sig) > 0 {
+				signed, err := r.proxyEndpointCheckpointSigned(ctx, application.UID, secret.Data[accessApplicationProxyIdentityKey], sig)
+				if err != nil {
+					return err
+				}
+				if !signed {
+					return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s signature no longer verifies", key.Namespace, key.Name)
+				}
+			}
+		}
 	}
 	uid, resourceVersion := secret.UID, secret.ResourceVersion
 	if err := r.Delete(ctx, &secret, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}); err != nil && !apierrors.IsNotFound(err) {
@@ -1322,11 +1375,7 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationIDWithChec
 	}
 	if !found {
 		if cleanupCheckpoint {
-			if verifiedSecret != nil {
-				if err := r.deleteProxyEndpointCheckpointSecret(ctx, application, verifiedSecret.UID, verifiedSecret.ResourceVersion, true); err != nil {
-					return "", scope, nil, err
-				}
-			} else if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
+			if err := r.deleteVerifiedProxyEndpointCheckpointSecret(ctx, application, verifiedSecret); err != nil {
 				return "", scope, nil, err
 			}
 			return "", scope, nil, nil
@@ -1371,11 +1420,7 @@ func (r *AccessApplicationReconciler) verifiedBoundProxyEndpointApplicationID(
 		}
 		if !found {
 			if cleanupCheckpoint {
-				if checkpoint.secret != nil {
-					if err := r.deleteProxyEndpointCheckpointSecret(ctx, application, checkpoint.secret.UID, checkpoint.secret.ResourceVersion, true); err != nil {
-						return "", bound, nil, err
-					}
-				} else if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
+				if err := r.deleteVerifiedProxyEndpointCheckpointSecret(ctx, application, checkpoint.secret); err != nil {
 					return "", bound, nil, err
 				}
 				return "", bound, nil, nil
@@ -1396,11 +1441,7 @@ func (r *AccessApplicationReconciler) verifiedBoundProxyEndpointApplicationID(
 	observed, err := remote.GetAccessApplication(ctx, bound, checkpoint.ApplicationID)
 	if isRemoteNotFound(err) {
 		if cleanupCheckpoint {
-			if checkpoint.secret != nil {
-				if err := r.deleteProxyEndpointCheckpointSecret(ctx, application, checkpoint.secret.UID, checkpoint.secret.ResourceVersion, true); err != nil {
-					return "", bound, nil, err
-				}
-			} else if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
+			if err := r.deleteVerifiedProxyEndpointCheckpointSecret(ctx, application, checkpoint.secret); err != nil {
 				return "", bound, nil, err
 			}
 			return "", bound, nil, nil
@@ -1610,12 +1651,8 @@ func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithC
 		return verifiedSecret, fmt.Errorf("delete ProxyEndpoint Access application %s: %w", id, err)
 	}
 	if deleteCheckpoint {
-		if verifiedSecret != nil {
-			if err := r.deleteProxyEndpointCheckpointSecret(ctx, application, verifiedSecret.UID, verifiedSecret.ResourceVersion, true); err != nil {
-				return verifiedSecret, err
-			}
-		} else if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
-			return nil, err
+		if err := r.deleteVerifiedProxyEndpointCheckpointSecret(ctx, application, verifiedSecret); err != nil {
+			return verifiedSecret, err
 		}
 		return nil, nil
 	}

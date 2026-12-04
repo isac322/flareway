@@ -2380,6 +2380,7 @@ type clientWithInterceptor struct {
 	client.Client
 	statusPatch func(context.Context, client.SubResourceWriter, client.Object, client.Patch, ...client.SubResourcePatchOption) error
 	deleteObj   func(context.Context, client.Client, client.Object, ...client.DeleteOption) error
+	patchObj    func(context.Context, client.Client, client.Object, client.Patch, ...client.PatchOption) error
 }
 
 func (c clientWithInterceptor) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
@@ -2387,6 +2388,13 @@ func (c clientWithInterceptor) Delete(ctx context.Context, obj client.Object, op
 		return c.deleteObj(ctx, c.Client, obj, opts...)
 	}
 	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func (c clientWithInterceptor) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if c.patchObj != nil {
+		return c.patchObj(ctx, c.Client, obj, patch, opts...)
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
 }
 
 func (c clientWithInterceptor) Status() client.SubResourceWriter {
@@ -2681,24 +2689,63 @@ func TestProxyEndpointActiveRecoveryAfterStatusPatchFailureAndCleanupProof(t *te
 			t.Fatalf("forged cleanup marker deleted checkpoint Secret: %v", err)
 		}
 
-		// Valid controller marker bound to exact UID+RV must fail if Secret RV changed.
+		// Valid controller marker bound to exact UID+RV must reject mutated Secret data.
 		if err := w.reconciler.markProxyEndpointCheckpointCleanup(ctx, w.stored(t), &cpSecret); err != nil {
 			t.Fatal(err)
 		}
-		beforeRV := cpSecret.ResourceVersion
-		cpSecret.StringData = map[string]string{"bump": "1"}
+		origData := copySecretData(cpSecret.Data)
+		cpSecret.Data["extra"] = []byte("tampered")
 		if err := w.kube.Update(ctx, &cpSecret); err != nil {
 			t.Fatal(err)
 		}
 		if err := w.reconciler.completeProxyEndpointCheckpointCleanup(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "changed after cleanup verification") {
-			t.Fatalf("expected version conflict after Secret mutation, got %v", err)
+			t.Fatalf("expected conflict after Secret data mutation, got %v", err)
 		}
 		if err := w.kube.Get(ctx, client.ObjectKeyFromObject(&cpSecret), &cpSecret); err != nil {
-			t.Fatalf("mismatched Secret version was deleted: %v", err)
+			t.Fatalf("mutated Secret was deleted: %v", err)
 		}
 
-		// Re-mark against current Secret and verify Preconditions{UID, ResourceVersion} passed on delete.
+		// Valid controller marker must reject recreated Secret with different UID even if data matches.
+		if err := w.kube.Delete(ctx, &cpSecret); err != nil {
+			t.Fatal(err)
+		}
+		recreated := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: cpSecret.Name, Namespace: cpSecret.Namespace, UID: types.UID("cp-uid-recreated")},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       copySecretData(origData),
+		}
+		if err := controllerutil.SetControllerReference(w.application, recreated, w.kube.Scheme()); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.kube.Create(ctx, recreated); err != nil {
+			t.Fatal(err)
+		}
+		recreated.UID = types.UID("cp-uid-1")
+		if err := w.kube.Update(ctx, recreated); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.reconciler.markProxyEndpointCheckpointCleanup(ctx, w.stored(t), recreated); err != nil {
+			t.Fatal(err)
+		}
+		recreated.UID = types.UID("cp-uid-2")
+		if err := w.kube.Update(ctx, recreated); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.reconciler.completeProxyEndpointCheckpointCleanup(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "changed after cleanup verification") {
+			t.Fatalf("expected UID conflict after Secret replacement, got %v", err)
+		}
+
+		// Metadata-only RV bump (same UID, identical DataDigest, valid signature) must
+		// revalidate and retry deletion with the fresh ResourceVersion precondition.
+		if err := w.kube.Get(ctx, client.ObjectKeyFromObject(recreated), &cpSecret); err != nil {
+			t.Fatal(err)
+		}
 		if err := w.reconciler.markProxyEndpointCheckpointCleanup(ctx, w.stored(t), &cpSecret); err != nil {
+			t.Fatal(err)
+		}
+		beforeRV := cpSecret.ResourceVersion
+		cpSecret.Labels = map[string]string{"reconcile.test/label-bump": "v2"}
+		if err := w.kube.Update(ctx, &cpSecret); err != nil {
 			t.Fatal(err)
 		}
 		var sawPrecond bool
@@ -2727,10 +2774,10 @@ func TestProxyEndpointActiveRecoveryAfterStatusPatchFailureAndCleanupProof(t *te
 			},
 		}
 		if err := w.reconciler.completeProxyEndpointCheckpointCleanup(ctx, w.stored(t)); err != nil {
-			t.Fatalf("completeProxyEndpointCheckpointCleanup: %v", err)
+			t.Fatalf("completeProxyEndpointCheckpointCleanup after metadata RV bump: %v", err)
 		}
 		if !sawPrecond || gotUID != cpSecret.UID || gotRV != cpSecret.ResourceVersion || gotRV == beforeRV {
-			t.Fatalf("checkpoint delete preconditions = (saw=%t uid=%q rv=%q), want (%q %q)", sawPrecond, gotUID, gotRV, cpSecret.UID, cpSecret.ResourceVersion)
+			t.Fatalf("checkpoint delete preconditions = (saw=%t uid=%q rv=%q), want (%q %q, before=%q)", sawPrecond, gotUID, gotRV, cpSecret.UID, cpSecret.ResourceVersion, beforeRV)
 		}
 		if err := baseClient.Get(ctx, client.ObjectKeyFromObject(&cpSecret), &cpSecret); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected checkpoint Secret deleted, got err=%v", err)
@@ -2873,6 +2920,63 @@ func TestAccessApplicationActiveRecoveryReconcilesCompletedBypassOrphansOnly(t *
 		}
 		var ledger corev1.Secret
 		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected bypass orphan ledger deleted after active recovery, got err=%v", err)
+		}
+	})
+
+	t.Run("detachedPendingIntentWithoutCompletionWriteRecoversOnActiveReconcile", func(t *testing.T) {
+		w, _ := newBypassZoneRecoveryWorld(t, "child-detached-no-ack")
+
+		var failCompletionPatch atomic.Bool
+		failCompletionPatch.Store(true)
+		baseClient := w.kube
+		wrappedClient := clientWithInterceptor{
+			Client: baseClient,
+			patchObj: func(ctx context.Context, c client.Client, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == bypassOrphanLedgerSecretName(w.application.UID) && failCompletionPatch.Load() {
+					return http.ErrHandlerTimeout
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}
+		w.reconciler.Client = wrappedClient
+		w.reconciler.APIReader = wrappedClient
+
+		_, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost)
+		if err == nil || !strings.Contains(err.Error(), http.ErrHandlerTimeout.Error()) {
+			t.Fatalf("expected completion ledger patch failure, got %v", err)
+		}
+		failCompletionPatch.Store(false)
+
+		// Verify child markers were stripped remotely while ledger still only has pending IDs.
+		detachedRemote, err := w.remote.GetAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, "child-detached-no-ack")
+		if err != nil {
+			t.Fatalf("expected detached child retained remotely: %v", err)
+		}
+		if hasAccessTag(detachedRemote.Tags, accessManagedTag) || !hasAccessTag(detachedRemote.Tags, "user-tag") {
+			t.Fatalf("expected only user-tag kept on detached child, got tags=%v", detachedRemote.Tags)
+		}
+		var ledger corev1.Secret
+		if err := baseClient.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); err != nil {
+			t.Fatalf("expected pending orphan ledger Secret present: %v", err)
+		}
+		rec, err := parseBypassOrphanRecord(ledger.Data[accessApplicationBypassOrphansKey])
+		if err != nil || len(rec.CompletedIDs) != 0 || len(rec.IDs) != 1 || rec.IDs[0] != "child-detached-no-ack" {
+			t.Fatalf("expected pending-only orphan record without CompletedIDs, got rec=%#v err=%v", rec, err)
+		}
+
+		// Active recovery rechecks the pending child remotely, promotes completion, trims status, and converges cleanly.
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+			t.Fatalf("reconcileActive pass 1: %v", err)
+		}
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+			t.Fatalf("reconcileActive pass 2: %v", err)
+		}
+		stored := w.stored(t)
+		if len(stored.Status.BypassApplications) != 1 || stored.Status.BypassApplications[0].ApplicationID == "" || stored.Status.BypassApplications[0].ApplicationID == "child-detached-no-ack" {
+			t.Fatalf("expected detached child status replaced by fresh active child, got %+v", stored.Status.BypassApplications)
+		}
+		if err := baseClient.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected bypass orphan ledger deleted after active recovery, got err=%v", err)
 		}
 	})
