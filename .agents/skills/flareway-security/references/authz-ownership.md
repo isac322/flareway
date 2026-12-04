@@ -131,11 +131,13 @@ Procedure:
    - ProxyEndpoint applications cannot carry tags; ownership is the checkpoint
      Secret (`access-proxy-identity-<uid>`) recording the application ID plus
      the type/domain/destinations identity and the pre-create ID baseline.
-     In replacement reconciliation and granted cleanup, a
-     `status.applicationId` that differs from the checkpoint, or meets a
-     pending create intent, is an ownership conflict unless Cloudflare returns
-     404 for it. That 404 only lets replacement recovery continue; it never
-     selects a remote target. Grant-exempt cleanup still requires status to
+     `status.applicationId` is the controller-written binding: a completed
+     checkpoint is honored only when status is unset or names the same ID.
+     A replacement records the successor in status before it completes the
+     checkpoint. With no checkpoint or a pending create intent, a status ID
+     that Cloudflare returns 404 for is stale and treated as unset (reconcile
+     and granted cleanup only); a live status must name the application the
+     pending intent created. Grant-exempt cleanup still requires status to
      match the checkpoint.
    - CloudflareTunnel ownership is explicit adoption plus
      `status.ownershipVerified` bound to `status.tunnelId` — an observed ID
