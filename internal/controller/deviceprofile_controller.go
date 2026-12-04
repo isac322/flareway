@@ -1151,6 +1151,11 @@ func (r *DeviceProfileReconciler) reconcileDelete(ctx context.Context, object *v
 	if shouldDelete {
 		api, account, err := r.clientForVerifiedDeletion(ctx, object)
 		if err != nil {
+			var problem *deviceProfileProblem
+			if errors.As(err, &problem) {
+				status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, problem.reason, problem.message)
+				return r.patchStatus(ctx, object, status)
+			}
 			if privateIsValidationError(err) {
 				status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
 				return r.patchStatus(ctx, object, status)

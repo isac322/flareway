@@ -200,8 +200,9 @@ Procedure:
    (active reconciliation evaluates the namespace `PlatformObjects` grant before
    `verifiedAccountAPIToken` credential checks and surfaces `RefNotPermitted`; ownership-verified
    deletion via `clientForVerifiedDeletion` uses the `ownershipVerified` grant exemption while still
-   enforcing `verifiedAccountAPIToken` credential readiness; both paths wait with `Pending` without
-   error backoff on unready accounts or unverified Secret revisions), preventing
+   enforcing `verifiedAccountAPIToken` credential readiness; both paths surface `InvalidAccountRef`
+   when `accountRef.name` is empty or the `CloudflareAccount` is absent and wait with `Pending`
+   without error backoff on unready accounts or unverified Secret revisions), preventing
    `CloudflareError` disruption on established private listeners.
    `CloudflareTunnelReconciler.reconcileDelete` and `cloudflareClient` gate
    client creation and remote cleanup on `cloudflareAccountReady` plus matching

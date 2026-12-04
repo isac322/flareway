@@ -1455,3 +1455,174 @@ func TestDeviceProfileWriterConflictsAfterGrantRestoration(t *testing.T) {
 		t.Fatal("expected remote custom profile deleted when peer is excluded by target-reference RefNotPermitted")
 	}
 }
+
+func TestDeviceProfileDeleteSurfacesInvalidAccountRefAndRecovers(t *testing.T) {
+	ctx := context.Background()
+	scheme := deviceProfileAggregateScheme(t)
+	acctID := "0123456789abcdef0123456789abcdef"
+
+	acct := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: acctID,
+			Credentials: v1alpha1.CloudflareAccountCredentials{
+				APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "apps", Name: "cf-token", Key: "token"},
+			},
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 1},
+			},
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+				AccountID:             acctID,
+				SecretResourceVersion: "1",
+			},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: "apps", ResourceVersion: "1"},
+		Data:       map[string][]byte{"token": []byte("tok")},
+	}
+	nsApps := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"tenant": "true"}}}
+	newProfile := func(name, accountName string) *v1alpha1.DeviceProfile {
+		return &v1alpha1.DeviceProfile{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "apps", Generation: 1,
+				Finalizers: []string{v1alpha1.DeviceProfileFinalizer},
+			},
+			Spec: v1alpha1.DeviceProfileSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: accountName},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+				Profile: v1alpha1.DeviceProfileTarget{
+					Kind:       v1alpha1.DeviceProfileKindCustom,
+					Match:      new(`identity.email == "user@example.com"`),
+					Precedence: new(int64(100)),
+					Fields:     &v1alpha1.DeviceProfileFields{Name: new("custom-prof"), Enabled: new(true)},
+				},
+				SplitTunnel: v1alpha1.DeviceProfileSplitTunnel{Mode: v1alpha1.DeviceProfileSplitTunnelModeInclude},
+			},
+			Status: v1alpha1.DeviceProfileStatus{
+				ProfileID:          "custom-1",
+				OwnershipVerified:  true,
+				ObservedGeneration: 1,
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.DeviceProfileConditionAccepted, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+					{Type: v1alpha1.DeviceProfileConditionReady, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+				},
+			},
+		}
+	}
+
+	profile := newProfile("delete-missing-acct", "acct")
+	emptyRefProfile := newProfile("delete-empty-acct", "")
+
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.DeviceProfile{}, &v1alpha1.CloudflareAccount{}).
+		WithIndex(&v1alpha1.DeviceProfile{}, deviceProfileAccountIndex, func(object client.Object) []string {
+			return []string{object.(*v1alpha1.DeviceProfile).Spec.AccountRef.Name}
+		}).
+		WithIndex(&v1alpha1.CloudflareAccount{}, deviceProfileCloudflareAccountIDIndex, func(object client.Object) []string {
+			accountID := object.(*v1alpha1.CloudflareAccount).Spec.AccountID
+			if accountID == "" {
+				return nil
+			}
+			return []string{accountID}
+		}).
+		WithIndex(&v1alpha1.CloudflareAccount{}, deviceProfileAccountCredentialIndex, func(object client.Object) []string {
+			ref := object.(*v1alpha1.CloudflareAccount).Spec.Credentials.APITokenSecretRef
+			if ref.Namespace == "" || ref.Name == "" {
+				return nil
+			}
+			return []string{ref.Namespace + "/" + ref.Name}
+		}).
+		WithObjects(nsApps, secret, profile, emptyRefProfile).
+		Build()
+
+	remote := newFakeDeviceProfileCloudflare()
+	remote.custom["custom-1"] = flarecloudflare.DeviceProfile{PolicyID: "custom-1", Name: "custom-prof"}
+	factoryCalls := 0
+	r := &DeviceProfileReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		NewCloudflareClient: func(token, accountID string) (flarecloudflare.DeviceProfileAPI, error) {
+			factoryCalls++
+			return remote.Client(token, accountID)
+		},
+	}
+
+	// (1) Missing CloudflareAccount on verified deletion surfaces InvalidAccountRef without error backoff or remote calls.
+	if err := kube.Delete(ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("missing-account delete: expected nil error and RequeueAfter=0, got res=%+v err=%v", res, err)
+	}
+	if factoryCalls != 0 {
+		t.Fatalf("missing-account delete: expected 0 CF calls, got %d", factoryCalls)
+	}
+	var stored v1alpha1.DeviceProfile
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(profile), &stored); err != nil {
+		t.Fatalf("missing-account delete: expected profile retained with finalizer, got %v", err)
+	}
+	acc := conditionByType(stored.Status.Conditions, v1alpha1.DeviceProfileConditionAccepted)
+	rdy := conditionByType(stored.Status.Conditions, v1alpha1.DeviceProfileConditionReady)
+	if acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != "InvalidAccountRef" || rdy == nil || rdy.Status != metav1.ConditionFalse || rdy.Reason != "InvalidAccountRef" {
+		t.Fatalf("missing-account delete: expected Accepted/Ready=False(InvalidAccountRef), got acc=%+v rdy=%+v", acc, rdy)
+	}
+	if stored.Status.ProfileID != "custom-1" || !stored.Status.OwnershipVerified {
+		t.Fatalf("missing-account delete: expected ProfileID and OwnershipVerified preserved, got %+v", stored.Status)
+	}
+
+	// (2) Recreating and verifying the CloudflareAccount re-enqueues the terminating profile and completes remote deletion.
+	if err := kube.Create(ctx, acct.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	requeued := r.profilesForAccount(ctx, acct)
+	foundRequeue := false
+	for _, req := range requeued {
+		if req.NamespacedName == client.ObjectKeyFromObject(profile) {
+			foundRequeue = true
+			break
+		}
+	}
+	if !foundRequeue {
+		t.Fatalf("expected profilesForAccount to enqueue terminating DeviceProfile %s, got %+v", profile.Name, requeued)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil {
+		t.Fatalf("recovered-account delete: unexpected error: %v", err)
+	}
+	if factoryCalls == 0 {
+		t.Fatal("recovered-account delete: expected Cloudflare delete call after account recovery")
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(profile), &stored); !apierrors.IsNotFound(err) {
+		t.Fatalf("recovered-account delete: expected profile deleted after finalizer removal, got %v", err)
+	}
+	if _, exists := remote.custom["custom-1"]; exists {
+		t.Fatal("recovered-account delete: expected remote custom profile deleted")
+	}
+
+	// (3) Empty spec.accountRef.name on verified deletion also surfaces InvalidAccountRef cleanly without remote calls.
+	prevCalls := factoryCalls
+	if err := kube.Delete(ctx, emptyRefProfile); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(emptyRefProfile)}); err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("empty-accountRef delete: expected nil error and RequeueAfter=0, got res=%+v err=%v", res, err)
+	}
+	if factoryCalls != prevCalls {
+		t.Fatalf("empty-accountRef delete: expected 0 additional CF calls, got %d", factoryCalls-prevCalls)
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(emptyRefProfile), &stored); err != nil {
+		t.Fatalf("empty-accountRef delete: expected profile retained with finalizer, got %v", err)
+	}
+	acc = conditionByType(stored.Status.Conditions, v1alpha1.DeviceProfileConditionAccepted)
+	rdy = conditionByType(stored.Status.Conditions, v1alpha1.DeviceProfileConditionReady)
+	if acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != "InvalidAccountRef" || rdy == nil || rdy.Status != metav1.ConditionFalse || rdy.Reason != "InvalidAccountRef" {
+		t.Fatalf("empty-accountRef delete: expected Accepted/Ready=False(InvalidAccountRef), got acc=%+v rdy=%+v", acc, rdy)
+	}
+}
