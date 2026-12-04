@@ -34,12 +34,14 @@ Procedure:
 4. Denials must surface as status/condition reasons (`RefNotPermitted` and
    friends), not panics, retries, or silent skips.
 5. Grant-gated cleanup and deletion paths — for example `ServiceToken` and
-   `AccessStandaloneApplication` teardown, which build their client through
-   `accessClientForRecordedZone` (delegating to `accessClientForAccount` when
-   `recordedZoneID` is empty) — still evaluate the namespace grant, with the
-   verified zone matching `status.zoneId` when zone-scoped or an empty
-   `authz.Request{}` when no operation-specific gate applies, before reading
-   credentials. `Evaluate` always requires a
+   `AccessStandaloneApplication` teardown via `accessClientForRecordedZone`
+   (delegating to `accessClientForAccount` when `recordedZoneID` is empty),
+   and `AccessGroup` teardown via `accessClientForRecordedZoneAccount` — still
+   evaluate the namespace grant before reading credentials (`AccessStandaloneApplication`
+   and `ServiceToken` include the verified zone matching `status.zoneId`;
+   `AccessGroup` evaluates `PlatformObject: true` and verifies that a
+   non-empty `status.zoneId` belongs to the selected `CloudflareAccount.status.verified.zones`,
+   or an empty `authz.Request{}` when no operation-specific gate applies). `Evaluate` always requires a
    namespace-matching grant, so an empty request is not a bypass. Do not add a
    "deletion mode" that skips the call for unverified resources.
    Already-verified cleanup and revocation are the narrow exceptions aligned with

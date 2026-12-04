@@ -512,6 +512,77 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
+		name           string
+		accountRefName string
+		verifiedZones  []v1alpha1.CloudflareVerifiedZone
+	}{
+		{
+			name:           "account_ref_switched_unverified_zone_blocks_delete",
+			accountRefName: "other-account",
+			verifiedZones:  []v1alpha1.CloudflareVerifiedZone{{ID: "zone-other", Name: "other.example.com"}},
+		},
+		{
+			name:           "recorded_zone_removed_from_account_blocks_delete",
+			accountRefName: "account",
+			verifiedZones:  []v1alpha1.CloudflareVerifiedZone{{ID: "zone-b", Name: "b.example.com"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cf := &zonedAccessGroupCloudflare{}
+			cf.ensureZone("zone-a")["grp-1"] = flarecloudflare.AccessGroup{ID: "grp-1", Name: "grp"}
+			clientCalls := 0
+			otherAccount := newAccount(v1alpha1.GrantPermissionAllowed)
+			otherAccount.Name = "other-account"
+			otherAccount.Spec.AccountID = "fedcba9876543210fedcba9876543210"
+			otherAccount.Status.Verified.AccountID = otherAccount.Spec.AccountID
+			otherAccount.Status.Verified.Zones = []v1alpha1.CloudflareVerifiedZone{{ID: "zone-other", Name: "other.example.com"}}
+			primaryAccount := newAccount(v1alpha1.GrantPermissionAllowed)
+			primaryAccount.Status.Verified.Zones = tc.verifiedZones
+
+			grp := newGroup("b.example.com")
+			grp.Spec.AccountRef = corev1.LocalObjectReference{Name: tc.accountRefName}
+			grp.Finalizers = []string{v1alpha1.AccessGroupFinalizer}
+			grp.Status = v1alpha1.AccessGroupStatus{GroupID: "grp-1", ZoneID: "zone-a", OwnershipVerified: true}
+
+			kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&v1alpha1.AccessGroup{}).
+				WithObjects(
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+					primaryAccount,
+					otherAccount,
+					grp,
+				).Build()
+			r := &AccessGroupReconciler{
+				Client:    kube,
+				APIReader: kube,
+				Scheme:    scheme,
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+					clientCalls++
+					return cf, nil
+				},
+				Now: func() time.Time { return clock },
+			}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(grp)}
+			if err := kube.Delete(ctx, grp); err != nil {
+				t.Fatal(err)
+			}
+			_, err := r.Reconcile(ctx, req)
+			if !errors.Is(err, errRecordedZoneNotVerified) || clientCalls != 0 {
+				t.Fatalf("expected errRecordedZoneNotVerified with 0 client calls, err=%v clientCalls=%d", err, clientCalls)
+			}
+			if _, ok := cf.zones["zone-a"]["grp-1"]; !ok {
+				t.Fatal("remote group in zone-a was unexpectedly deleted")
+			}
+			var retained v1alpha1.AccessGroup
+			if err := kube.Get(ctx, req.NamespacedName, &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessGroupFinalizer) {
+				t.Fatalf("expected finalizer kept on unverified recorded zone delete, err=%v finalizers=%v", err, retained.Finalizers)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
 		name     string
 		mutate   func(*v1alpha1.AccessGroup)
 		verified bool

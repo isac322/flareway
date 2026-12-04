@@ -141,6 +141,29 @@ func accessClientForAccount(
 	}, nil)
 }
 
+func accessClientForRecordedZoneAccount(
+	ctx context.Context,
+	reader client.Reader,
+	namespaceName string,
+	accountName string,
+	recordedZoneID string,
+	operation authz.Request,
+	factory NewAccessCloudflareClient,
+) (flarecloudflare.AccessAPI, *v1alpha1.CloudflareAccount, error) {
+	if namespaceName == "" {
+		return nil, nil, errors.New("request namespace is required")
+	}
+	if recordedZoneID == "" {
+		return accessClientForAccount(ctx, reader, namespaceName, accountName, operation, factory)
+	}
+	return accessAccountAndClient(ctx, reader, accountName, factory, func(account *v1alpha1.CloudflareAccount) error {
+		return authorizeAccessAccountNamespace(ctx, reader, account, namespaceName, operation)
+	}, func(account *v1alpha1.CloudflareAccount) error {
+		_, err := verifiedZoneNameForID(account, recordedZoneID)
+		return err
+	})
+}
+
 func accessClientForRecordedZone(
 	ctx context.Context,
 	reader client.Reader,

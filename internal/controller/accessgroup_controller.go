@@ -346,7 +346,7 @@ func (r *AccessGroupReconciler) reconcileDelete(ctx context.Context, object *v1a
 		return nil
 	}
 	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete && object.Status.GroupID != "" && object.Status.OwnershipVerified {
-		api, _, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		api, _, err := accessClientForRecordedZoneAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
 			return err
 		}
