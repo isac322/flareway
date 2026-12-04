@@ -248,7 +248,16 @@ Procedure:
    keep them distinct.
 2. SCIM journals before creating. `reserveSCIMCreateIntent` writes the pending
    remote name into the destination Secret's annotations *before* issuing the
-   remote create, and the provider is created with SCIM disabled. A crashed
+   remote create (`prepared` -> `issued`), `CreateIdentityProvider` disables SDK
+   retries (`option.WithMaxRetries(0)`) and tags pre-send request-build failures
+   with `ErrIdentityProviderPreSend`, and the provider is created with SCIM
+   disabled. When a fresh `prepared` -> `issued` dispatch (`dispatchPreparedSCIMCreate`)
+   fails with a guaranteed non-creation error (`IsDefiniteNonCreationClientError`,
+   `ErrRateLimitWait`, or `ErrIdentityProviderPreSend`), `clearSCIMCreateIntent`
+   removes only the `scim-create-intent` and `scim-create-state` annotations
+   (never deleting the Secret or rolling back an already-`issued` re-entry),
+   so subsequent `AdoptById`, SCIM disablement, or grant-revoked deletion make
+   zero Cloudflare calls; if clearing fails, `issued` stays fail-closed. A crashed
    reconcile resumes via `resumeSCIMCreateIntent` instead of creating a
    duplicate remote object whose secret is unrecoverable. The remote identity
    is checkpointed (`checkpointIdentityProvider`) before SCIM is enabled, and
@@ -268,16 +277,20 @@ Procedure:
    remote create and the credential write resumes through
    `recoverServiceToken` instead of blindly re-creating. `CreateServiceToken`
    disables SDK retries (`option.WithMaxRetries(0)`) so non-idempotent POST
-   attempts never retry silently after ambiguous errors. Definite
-   non-creation `4xx` create responses (`IsDefiniteNonCreationClientError`,
-   excluding `408`, `409`, and `429`) persist journal phase `rejected`
-   (retrying transient Kubernetes API errors briefly before falling back to
-   `dispatched`), record per-CR exponential backoff (reset when CR
-   generation, `CloudflareAccount` RV, or resolved remote name changes) before
-   cleanup, validate `rejected` has neither `issuedID` nor `retiringID`, remove
-   any empty reserved destination Secret (skipped on `ObserveOnly` deletion),
-   release the attempt finalizer with an optimistic-lock fresh read, delete the
-   journal Secret with `UID`/`ResourceVersion` preconditions via
+   attempts never retry silently after ambiguous errors, and `ListServiceTokens`
+   returns a non-nil empty slice so fresh creates do not double-list. Guaranteed
+   non-creation failures — definite non-creation `4xx` create responses
+   (`IsDefiniteNonCreationClientError`, excluding `408`, `409`, and `429`) and
+   client-side `ErrRateLimitWait` before sending — persist journal phase
+   `rejected` (retrying transient Kubernetes API errors briefly with a
+   deadline-detached local rollback context while preserving explicit
+   cancellation, before falling back to `dispatched`), record per-CR
+   exponential backoff (reset when CR generation, `CloudflareAccount` RV, or
+   resolved remote name changes) before cleanup, validate `rejected` has
+   neither `issuedID` nor `retiringID`, remove any empty reserved destination
+   Secret (skipped on `ObserveOnly` deletion), release the attempt finalizer
+   with an optimistic-lock fresh read, delete the journal Secret with
+   `UID`/`ResourceVersion` preconditions via
    `cleanupRejectedServiceTokenAttempt`, and surface the API error without
    entering `RecoveryPending`. An interrupted `rejected` rollback finishes
    locally in `Reconcile` or `reconcileDelete` with zero remote calls.

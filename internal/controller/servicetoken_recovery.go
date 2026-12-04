@@ -477,7 +477,7 @@ func (r *ServiceTokenReconciler) recoverServiceToken(ctx context.Context, object
 
 	switch journal.phase {
 	case serviceTokenJournalPhasePrepared:
-		return r.resumePreparedServiceToken(ctx, object, api, account, scope, input, clusterID, journalSecret, journal, "", nil)
+		return r.resumePreparedServiceToken(ctx, object, api, account, scope, input, clusterID, journalSecret, journal, "", nil, false)
 	case serviceTokenJournalPhaseDispatched:
 		return r.resumeDispatchedServiceToken(ctx, object, api, account, scope, input, journalSecret, journal)
 	case serviceTokenJournalPhaseRetiring:
@@ -490,7 +490,7 @@ func (r *ServiceTokenReconciler) recoverServiceToken(ctx context.Context, object
 // resumePreparedServiceToken continues a journaled attempt whose create was
 // never durably dispatched. Zero remote matches is the only state that
 // justifies sending the create.
-func (r *ServiceTokenReconciler) resumePreparedServiceToken(ctx context.Context, object *v1alpha1.ServiceToken, api flarecloudflare.AccessAPI, account *v1alpha1.CloudflareAccount, scope flarecloudflare.AccessScope, input flarecloudflare.ServiceTokenInput, clusterID string, journalSecret *corev1.Secret, journal *serviceTokenJournal, excludeID string, tokens []flarecloudflare.ServiceToken) (ctrl.Result, error) {
+func (r *ServiceTokenReconciler) resumePreparedServiceToken(ctx context.Context, object *v1alpha1.ServiceToken, api flarecloudflare.AccessAPI, account *v1alpha1.CloudflareAccount, scope flarecloudflare.AccessScope, input flarecloudflare.ServiceTokenInput, clusterID string, journalSecret *corev1.Secret, journal *serviceTokenJournal, excludeID string, tokens []flarecloudflare.ServiceToken, tokensListed bool) (ctrl.Result, error) {
 	if journal.nonce == "" || journal.attemptName == "" {
 		return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Conflict", "service token journal is incomplete or malformed", serviceTokenStatusUpdate{})
 	}
@@ -500,7 +500,7 @@ func (r *ServiceTokenReconciler) resumePreparedServiceToken(ctx context.Context,
 		}
 		return ctrl.Result{}, err
 	}
-	if tokens == nil {
+	if !tokensListed {
 		var err error
 		tokens, err = api.ListServiceTokens(ctx, scope)
 		if err != nil {
@@ -536,16 +536,18 @@ func (r *ServiceTokenReconciler) dispatchServiceTokenCreate(ctx context.Context,
 		Enabled:  input.Enabled,
 	})
 	if createErr != nil {
-		if flarecloudflare.IsDefiniteNonCreationClientError(createErr) {
-			persistedSecret, persistErr := r.persistRejectedServiceTokenJournal(ctx, object, journalSecret, journal)
+		if isGuaranteedServiceTokenNonCreationError(createErr) {
+			rbCtx, cancel := rollbackContext(ctx)
+			defer cancel()
+			persistedSecret, persistErr := r.persistRejectedServiceTokenJournal(rbCtx, object, journalSecret, journal)
 			if persistErr != nil {
-				return ctrl.Result{}, r.finishRemoteErrorForAttempt(ctx, object, errors.Join(createErr, persistErr), attemptedUID, attemptedGeneration)
+				return ctrl.Result{}, r.finishRemoteErrorForAttempt(rbCtx, object, errors.Join(createErr, persistErr), attemptedUID, attemptedGeneration)
 			}
 			delay := r.recordServiceTokenCreateBackoff(client.ObjectKeyFromObject(object), attemptedGeneration, account.ResourceVersion, input.Name, r.now())
-			if rbErr := r.cleanupRejectedServiceTokenAttempt(ctx, object, persistedSecret, journal, true); rbErr != nil {
-				return ctrl.Result{}, r.finishRemoteErrorForAttempt(ctx, object, errors.Join(createErr, rbErr), attemptedUID, attemptedGeneration)
+			if rbErr := r.cleanupRejectedServiceTokenAttempt(rbCtx, object, persistedSecret, journal, true); rbErr != nil {
+				return ctrl.Result{}, r.finishRemoteErrorForAttempt(rbCtx, object, errors.Join(createErr, rbErr), attemptedUID, attemptedGeneration)
 			}
-			if patchErr := r.patchRemoteErrorForAttempt(ctx, object, createErr, attemptedUID, attemptedGeneration); patchErr != nil {
+			if patchErr := r.patchRemoteErrorForAttempt(rbCtx, object, createErr, attemptedUID, attemptedGeneration); patchErr != nil {
 				return ctrl.Result{}, errors.Join(createErr, patchErr)
 			}
 			return ctrl.Result{RequeueAfter: delay}, nil
@@ -573,6 +575,26 @@ func (r *ServiceTokenReconciler) dispatchServiceTokenCreate(ctx context.Context,
 		remote = refreshed
 	}
 	return r.convergeCapturedServiceToken(ctx, object, api, journal.accountID, scope, input, journal.attemptName, journalSecret, remote)
+}
+
+// isGuaranteedServiceTokenNonCreationError reports whether createErr proves no
+// remote service token was created. ErrRateLimitWait is safe here only because
+// CreateServiceToken enforces option.WithMaxRetries(0) and rateLimitMiddleware
+// runs before HTTP transmission.
+func isGuaranteedServiceTokenNonCreationError(err error) bool {
+	return flarecloudflare.IsDefiniteNonCreationClientError(err) || errors.Is(err, flarecloudflare.ErrRateLimitWait)
+}
+
+// rollbackContext detaches a tight caller deadline for local Kubernetes rollback
+// while preserving explicit parent cancellation.
+func rollbackContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Err() == context.Canceled {
+		return ctx, func() {}
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 }
 
 func (journal *serviceTokenJournal) sameAttemptBinding(other *serviceTokenJournal) bool {
@@ -869,7 +891,7 @@ func (r *ServiceTokenReconciler) resumeRetiringServiceToken(ctx context.Context,
 	if err := r.persistServiceTokenJournal(ctx, journalSecret, journal); err != nil {
 		return ctrl.Result{}, err
 	}
-	return r.resumePreparedServiceToken(ctx, object, api, account, scope, input, clusterID, journalSecret, journal, retiredID, tokens)
+	return r.resumePreparedServiceToken(ctx, object, api, account, scope, input, clusterID, journalSecret, journal, retiredID, tokens, true)
 }
 
 // convergeCommittedServiceToken finishes a journaled attempt whose credential
@@ -942,7 +964,7 @@ func (r *ServiceTokenReconciler) createServiceToken(ctx context.Context, object 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	return r.resumePreparedServiceToken(ctx, object, api, account, scope, input, clusterID, journalSecret, journal, "", tokens)
+	return r.resumePreparedServiceToken(ctx, object, api, account, scope, input, clusterID, journalSecret, journal, "", tokens, true)
 }
 
 // cleanupPendingServiceTokenJournal removes remote tokens recorded by a

@@ -110,7 +110,7 @@ func (client *Client) ListServiceTokens(ctx context.Context, scope AccessScope) 
 	params := zero_trust.AccessServiceTokenListParams{}
 	applyAccessScope(client.accountID, scope, func(value string) { params.AccountID = cloudflaresdk.F(value) }, func(value string) { params.ZoneID = cloudflaresdk.F(value) })
 	pager := client.sdk.ZeroTrust.Access.ServiceTokens.ListAutoPaging(ctx, params)
-	var result []ServiceToken
+	result := make([]ServiceToken, 0)
 	for pager.Next() {
 		value := pager.Current()
 		result = append(result, serviceTokenFromSDK(&value))

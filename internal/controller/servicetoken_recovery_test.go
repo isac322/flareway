@@ -22,19 +22,26 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/go-logr/logr"
+	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/test/cfstub"
 )
 
 // serviceTokenFaultClient injects failures at the Secret-write and
@@ -1894,6 +1901,8 @@ func TestServiceTokenAmbiguousCreateErrorsRetainRecoveryPending(t *testing.T) {
 		{name: "http_429", createErr: cloudflareStatusError(http.StatusTooManyRequests)},
 		{name: "http_500", createErr: cloudflareStatusError(http.StatusInternalServerError)},
 		{name: "transport", createErr: errors.New("dial tcp: i/o timeout")},
+		{name: "bare_deadline_exceeded", createErr: context.DeadlineExceeded},
+		{name: "bare_canceled", createErr: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1941,4 +1950,334 @@ func TestServiceTokenAmbiguousCreateErrorsRetainRecoveryPending(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServiceTokenErrRateLimitWaitRollsBackJournalAndAllowsDelete(t *testing.T) {
+	for _, revokeGrantOnDelete := range []bool{false, true} {
+		name := "delete_granted"
+		if revokeGrantOnDelete {
+			name = "delete_grant_revoked"
+		}
+		t.Run(name, func(t *testing.T) {
+			stub := cfstub.New(t)
+			// Burst 1: createServiceToken's single ListServiceTokens consumes the 1 token
+			// (proving ListServiceTokens returns non-nil empty slice and does not double-list),
+			// then CreateServiceToken hits ErrRateLimitWait with 0 POSTs.
+			limiter := rate.NewLimiter(rate.Limit(1e-9), 1)
+			clock := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+
+			scheme := runtime.NewScheme()
+			if err := corev1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			if err := v1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			account := &v1alpha1.CloudflareAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "account", ResourceVersion: "1"},
+				Spec: v1alpha1.CloudflareAccountSpec{
+					AccountID:   "0123456789abcdef0123456789abcdef",
+					Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "tenant", Name: "api-token", Key: "token"}},
+					Grants: []v1alpha1.CloudflareAccountGrant{{
+						NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+						PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+						AccessPolicyRefs:  v1alpha1.GrantPermissionAllowed,
+					}},
+				},
+				Status: v1alpha1.CloudflareAccountStatus{Conditions: []metav1.Condition{
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", LastTransitionTime: metav1.NewTime(clock)},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", LastTransitionTime: metav1.NewTime(clock)},
+				}},
+			}
+			tenantNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}
+			token := &v1alpha1.ServiceToken{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:  "tenant",
+					Name:       "token",
+					UID:        types.UID("token-uid-rlw"),
+					Generation: 1,
+					Finalizers: []string{v1alpha1.ServiceTokenFinalizer},
+				},
+				Spec: v1alpha1.ServiceTokenSpec{
+					AccountRef:       corev1.LocalObjectReference{Name: account.Name},
+					Name:             "token",
+					Enabled:          true,
+					Duration:         "8760h",
+					SecretRef:        corev1.LocalObjectReference{Name: "token-credentials"},
+					Rotation:         v1alpha1.ServiceTokenRotationSpec{Mode: v1alpha1.ServiceTokenRotationManual, GraceDuration: "1h"},
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+					DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+				},
+			}
+			kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&v1alpha1.ServiceToken{}).
+				WithObjects(
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-id")}},
+					tenantNS,
+					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("api-token")}},
+					account, token,
+				).Build()
+
+			reconciler := &ServiceTokenReconciler{
+				Client:    kube,
+				APIReader: kube,
+				Scheme:    scheme,
+				Now:       func() time.Time { return clock },
+				NewCloudflareClient: func(tok, acct string) (flarecloudflare.AccessAPI, error) {
+					return flarecloudflare.New(tok, acct, logr.Discard(),
+						flarecloudflare.WithBaseURL(stub.URL),
+						flarecloudflare.WithLimiter(limiter),
+					), nil
+				},
+			}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(token)}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			res, err := reconciler.Reconcile(ctx, req)
+			if err != nil {
+				t.Fatalf("reconcile returned unexpected error on ErrRateLimitWait rollback: %v", err)
+			}
+			if res.RequeueAfter != serviceTokenCreateBackoffBase {
+				t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, serviceTokenCreateBackoffBase)
+			}
+			listCalls := 0
+			for _, call := range stub.Journal() {
+				if call.Method == http.MethodPost {
+					t.Fatalf("expected 0 POST calls on ErrRateLimitWait, got %#v", call)
+				}
+				if call.Method == http.MethodGet && strings.Contains(call.Path, "/service_tokens") {
+					listCalls++
+				}
+			}
+			if listCalls != 1 {
+				t.Fatalf("expected exactly 1 ListServiceTokens call (no nil-slice re-list), got %d", listCalls)
+			}
+
+			var current v1alpha1.ServiceToken
+			if err := kube.Get(context.Background(), req.NamespacedName, &current); err != nil {
+				t.Fatal(err)
+			}
+			if controllerutil.ContainsFinalizer(&current, serviceTokenAttemptFinalizer) {
+				t.Fatal("attempt finalizer still present after ErrRateLimitWait rollback")
+			}
+			ready := serviceTokenCondition(current.Status.Conditions, "Ready")
+			if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "RemoteError" {
+				t.Fatalf("Ready condition = %#v, want False (RemoteError)", ready)
+			}
+			journals, err := serviceTokenJournalSecrets(context.Background(), kube, &current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(journals) != 0 {
+				t.Fatalf("expected 0 journals after ErrRateLimitWait rollback, got %d", len(journals))
+			}
+			var dest corev1.Secret
+			if err := kube.Get(context.Background(), types.NamespacedName{Namespace: "tenant", Name: "token-credentials"}, &dest); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected empty reserved destination Secret deleted, got err=%v", err)
+			}
+
+			// Immediate re-reconcile during backoff makes 0 remote calls and keeps RemoteError.
+			limiter = rate.NewLimiter(rate.Inf, 0)
+			callsBefore := len(stub.Journal())
+			res2, err2 := reconciler.Reconcile(context.Background(), req)
+			if err2 != nil || res2.RequeueAfter != serviceTokenCreateBackoffBase {
+				t.Fatalf("reconcile during backoff = (%v, %v), want (%v, nil)", res2, err2, serviceTokenCreateBackoffBase)
+			}
+			if len(stub.Journal()) != callsBefore {
+				t.Fatalf("reconcile during backoff made remote calls: before=%d after=%d", callsBefore, len(stub.Journal()))
+			}
+
+			if revokeGrantOnDelete {
+				if err := kube.Get(context.Background(), types.NamespacedName{Name: "tenant"}, tenantNS); err != nil {
+					t.Fatal(err)
+				}
+				tenantNS.Labels = map[string]string{}
+				if err := kube.Update(context.Background(), tenantNS); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if !revokeGrantOnDelete {
+				// Advancing clock past backoff lets healthy reconcile succeed.
+				clock = clock.Add(serviceTokenCreateBackoffBase)
+				if _, err := reconciler.Reconcile(context.Background(), req); err != nil {
+					t.Fatalf("healthy recovery reconcile failed: %v", err)
+				}
+				if err := kube.Get(context.Background(), req.NamespacedName, &current); err != nil {
+					t.Fatal(err)
+				}
+				if ready := serviceTokenCondition(current.Status.Conditions, "Ready"); ready == nil || ready.Status != metav1.ConditionTrue {
+					t.Fatalf("expected Ready=True after backoff recovery, got %#v", ready)
+				}
+				return
+			}
+
+			// Deleting during backoff with revoked grant completes cleanly with 0 additional remote calls.
+			callsBeforeDelete := len(stub.Journal())
+			if err := kube.Delete(context.Background(), &current); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reconciler.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("delete reconcile failed with revoked grant after ErrRateLimitWait rollback: %v", err)
+			}
+			if len(stub.Journal()) != callsBeforeDelete {
+				t.Fatalf("delete made remote calls after ErrRateLimitWait rollback: %v", stub.Journal()[callsBeforeDelete:])
+			}
+			if err := kube.Get(context.Background(), req.NamespacedName, &current); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected ServiceToken deleted, got err=%v conditions=%#v", err, current.Status.Conditions)
+			}
+		})
+	}
+}
+
+type serviceTokenErrCallbackAPI struct {
+	*serviceTokenFakeAPI
+	onCreate func()
+}
+
+func (a *serviceTokenErrCallbackAPI) CreateServiceToken(ctx context.Context, scope flarecloudflare.AccessScope, input flarecloudflare.ServiceTokenInput) (flarecloudflare.ServiceTokenSecret, error) {
+	if a.onCreate != nil {
+		a.onCreate()
+	}
+	return a.serviceTokenFakeAPI.CreateServiceToken(ctx, scope, input)
+}
+
+func TestServiceTokenErrRateLimitWaitTightDeadlineAndCanceledContext(t *testing.T) {
+	t.Run("expired_deadline_still_rolls_back", func(t *testing.T) {
+		clock := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+		// Deadline expires right as CreateServiceToken returns ErrRateLimitWait,
+		// so rollback sees ctx.Err() == context.DeadlineExceeded.
+		ctx, cancelDeadline := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancelDeadline()
+
+		baseAPI := &serviceTokenFakeAPI{
+			now:       func() time.Time { return clock },
+			tokens:    make(map[string]flarecloudflare.ServiceToken),
+			secrets:   make(map[string]string),
+			createErr: fmt.Errorf("create: %w: rate: Wait(n=1) would exceed context deadline", flarecloudflare.ErrRateLimitWait),
+		}
+		api := &serviceTokenErrCallbackAPI{
+			serviceTokenFakeAPI: baseAPI,
+			onCreate: func() {
+				<-ctx.Done()
+			},
+		}
+		world := newServiceTokenWorld(t, baseAPI, clock)
+		world.reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) { return api, nil }
+
+		res, err := world.reconciler.Reconcile(ctx, world.request)
+		if err != nil {
+			t.Fatalf("reconcile failed when deadline expired after ErrRateLimitWait: %v", err)
+		}
+		if res.RequeueAfter != serviceTokenCreateBackoffBase {
+			t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, serviceTokenCreateBackoffBase)
+		}
+		var current v1alpha1.ServiceToken
+		if err := world.kube.Get(context.Background(), world.request.NamespacedName, &current); err != nil {
+			t.Fatal(err)
+		}
+		if controllerutil.ContainsFinalizer(&current, serviceTokenAttemptFinalizer) {
+			t.Fatal("attempt finalizer survived tight-deadline ErrRateLimitWait rollback")
+		}
+		journals, err := serviceTokenJournalSecrets(context.Background(), world.kube, &current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(journals) != 0 {
+			t.Fatalf("expected journal deleted after tight-deadline ErrRateLimitWait rollback, got %d", len(journals))
+		}
+	})
+
+	t.Run("canceled_context_not_swallowed", func(t *testing.T) {
+		clock := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+		ctx, cancel := context.WithCancel(context.Background())
+
+		baseAPI := &serviceTokenFakeAPI{
+			now:       func() time.Time { return clock },
+			tokens:    make(map[string]flarecloudflare.ServiceToken),
+			secrets:   make(map[string]string),
+			createErr: fmt.Errorf("create: %w: %w", flarecloudflare.ErrRateLimitWait, context.Canceled),
+		}
+		api := &serviceTokenErrCallbackAPI{
+			serviceTokenFakeAPI: baseAPI,
+			onCreate: func() {
+				cancel()
+			},
+		}
+		// Wrap client so K8s writes honor ctx.Err() == context.Canceled (controller-runtime fake ignores ctx.Err() unless checked).
+		world := newServiceTokenWorld(t, baseAPI, clock)
+		canceledKube := &contextCheckingClient{Client: world.kube}
+		world.reconciler.Client = canceledKube
+		world.reconciler.APIReader = canceledKube
+		world.reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) { return api, nil }
+
+		_, err := world.reconciler.Reconcile(ctx, world.request)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled not swallowed on shutdown, got %v", err)
+		}
+	})
+}
+
+type contextCheckingClient struct {
+	client.Client
+}
+
+func (c *contextCheckingClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+func TestServiceTokenZoneRetiringReplacementErrRateLimitWaitRollsBack(t *testing.T) {
+	ctx := context.Background()
+	clock := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	api := &serviceTokenFakeAPI{now: func() time.Time { return clock }, tokens: make(map[string]flarecloudflare.ServiceToken), secrets: make(map[string]string)}
+	world := newZoneServiceTokenWorld(t, api, clock)
+	faults := &serviceTokenFaultClient{Client: world.kube, credentialName: "token-credentials", failCredentialWriteAt: 1}
+	world.restart(faults)
+
+	if _, err := world.reconciler.Reconcile(ctx, world.request); err == nil {
+		t.Fatal("reconcile unexpectedly succeeded while credential Secret write failed")
+	}
+
+	// Pass 2: enters retiring and deletes the stranded token.
+	world.restart(nil)
+	if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+		t.Fatalf("retiring delete reconcile failed: %v", err)
+	}
+
+	// Pass 3: replacement CreateServiceToken hits ErrRateLimitWait -> must roll back cleanly (no RecoveryPending).
+	api.createErr = fmt.Errorf("create: %w: rate: Wait(n=1) would exceed context deadline", flarecloudflare.ErrRateLimitWait)
+	res, err := world.reconciler.Reconcile(ctx, world.request)
+	if err != nil {
+		t.Fatalf("replacement ErrRateLimitWait reconcile returned unexpected error: %v", err)
+	}
+	if res.RequeueAfter != serviceTokenCreateBackoffBase {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, serviceTokenCreateBackoffBase)
+	}
+	var current v1alpha1.ServiceToken
+	if err := world.kube.Get(ctx, world.request.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	ready := serviceTokenCondition(current.Status.Conditions, "Ready")
+	if ready == nil || ready.Reason != "RemoteError" {
+		t.Fatalf("Ready condition = %#v, want RemoteError (not RecoveryPending)", ready)
+	}
+	journals, err := serviceTokenJournalSecrets(ctx, world.kube, &current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(journals) != 0 {
+		t.Fatalf("expected 0 journals after replacement ErrRateLimitWait rollback, got %d", len(journals))
+	}
+
+	// Pass 4: after backoff clears, healthy reconcile creates replacement and reaches Ready.
+	api.createErr = nil
+	world.clock = clock.Add(serviceTokenCreateBackoffBase)
+	if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+		t.Fatalf("healthy recovery after zone replacement rollback failed: %v", err)
+	}
+	serviceTokenReady(ctx, t, world)
 }

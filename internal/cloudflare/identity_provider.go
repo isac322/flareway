@@ -26,10 +26,15 @@ import (
 	"time"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 )
+
+// ErrIdentityProviderPreSend marks a local IdentityProvider request-build
+// failure that happened before any HTTP request was sent to Cloudflare.
+var ErrIdentityProviderPreSend = errors.New("build Cloudflare Access identity provider request")
 
 // IdentityProviderAPI is part of the Flareway API.
 type IdentityProviderAPI interface {
@@ -105,12 +110,12 @@ type IdentityProviderSCIMGroup struct {
 func (client *Client) CreateIdentityProvider(ctx context.Context, input IdentityProviderInput) (IdentityProvider, error) {
 	body, err := identityProviderBody(input)
 	if err != nil {
-		return IdentityProvider{}, err
+		return IdentityProvider{}, fmt.Errorf("%w: %w", ErrIdentityProviderPreSend, err)
 	}
 	result, err := client.sdk.ZeroTrust.IdentityProviders.New(ctx, zero_trust.IdentityProviderNewParams{
 		AccountID:        cloudflaresdk.F(client.accountID),
 		IdentityProvider: body,
-	})
+	}, option.WithMaxRetries(0))
 	if err != nil {
 		return IdentityProvider{}, fmt.Errorf("create Access identity provider: %w", err)
 	}
