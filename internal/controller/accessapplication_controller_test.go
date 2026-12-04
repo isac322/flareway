@@ -237,6 +237,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		observed, err := (&AccessApplicationReconciler{}).reconcileRemoteApplication(
 			testContext,
 			remote,
+			testProxyAccountID,
 			flarecloudflare.AccessScope{},
 			application,
 			flarecloudflare.AccessApplicationInput{
@@ -267,7 +268,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			}},
 		}}
 		_, err := (&AccessApplicationReconciler{}).reconcileRemoteApplication(
-			testContext, remote, flarecloudflare.AccessScope{}, application,
+			testContext, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application,
 			flarecloudflare.AccessApplicationInput{
 				Type: flarecloudflare.AccessApplicationTypeSelfHosted, Name: "tenant/app", Domain: "expected.example",
 			},

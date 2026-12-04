@@ -533,7 +533,7 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			}
 
 			// First pass: delete the remote app and keep the checkpoint Secret so a subsequent retry still has provenance.
-			if err := reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, remote, flarecloudflare.AccessScope{}, app, false); err != nil {
+			if err := reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, app, false); err != nil {
 				t.Fatalf("first ProxyEndpoint cleanup failed: %v", err)
 			}
 			if !slices.Contains(remote.Calls(), "Delete:proxy-1") {
@@ -731,7 +731,7 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 					URI:  "new.example.com",
 				}},
 			}
-			recreated, err := reconciler.reconcileRemoteApplication(ctx, remote, flarecloudflare.AccessScope{}, app, newInput, "unused-owner-tag")
+			recreated, err := reconciler.reconcileRemoteApplication(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, app, newInput, "unused-owner-tag")
 			if err != nil {
 				t.Fatalf("changed-hostname ProxyEndpoint recovery failed after target loss: %v", err)
 			}

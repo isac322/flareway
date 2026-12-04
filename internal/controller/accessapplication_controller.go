@@ -289,7 +289,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, reason, message, r.now())
 				return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 			}
-			if err := r.revokeApplicationTokensWithClient(ctx, remote, resolved.scope, application); err != nil {
+			if err := r.revokeApplicationTokensWithClient(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application); err != nil {
 				// Report the failure instead of a stale wait reason such as
 				// AccountNotReady; the latch stays until revocation succeeds.
 				status := r.desiredStatus(application, resolved.compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
@@ -393,7 +393,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err := referenceChecks.run(ctx); err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
 	}
-	observed, err := r.reconcileRemoteApplication(ctx, remote, resolved.scope, application, input, ownerTag)
+	observed, err := r.reconcileRemoteApplication(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application, input, ownerTag)
 	if err != nil {
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote Access application reconciliation failed: "+err.Error()))
 	}
@@ -1513,6 +1513,16 @@ func (r *AccessApplicationReconciler) cloudflareClient(ctx context.Context, name
 	return remote, nil
 }
 
+// sameCloudflareAccount rejects a client built from a different account
+// snapshot than the one the reconcile resolved, so ownership checks against
+// the resolved account ID always describe the account the client acts in.
+func sameCloudflareAccount(resolved, current *v1alpha1.CloudflareAccount) error {
+	if current == nil || current.Spec.AccountID != resolved.Spec.AccountID {
+		return fmt.Errorf("CloudflareAccount %q changed its account ID during reconcile; retrying", resolved.Name)
+	}
+	return nil
+}
+
 func (r *AccessApplicationReconciler) cloudflareClientForVerifiedCleanup(
 	ctx context.Context,
 	application *v1alpha1.AccessApplication,
@@ -1525,9 +1535,12 @@ func (r *AccessApplicationReconciler) cloudflareClientForVerifiedCleanup(
 	if !application.Status.OwnershipVerified || privateErrorReason(err) != authz.ReasonRefNotPermitted {
 		return nil, false, err
 	}
-	verified, _, verifiedErr := accessClientForVerifiedCleanup(ctx, r.Client, account.Name, application.Status.OwnershipVerified, r.NewCloudflareClient)
+	verified, current, verifiedErr := accessClientForVerifiedCleanup(ctx, r.Client, account.Name, application.Status.OwnershipVerified, r.NewCloudflareClient)
 	if verifiedErr != nil {
 		return nil, false, verifiedErr
+	}
+	if err := sameCloudflareAccount(account, current); err != nil {
+		return nil, false, err
 	}
 	return verified, false, nil
 }
@@ -2364,36 +2377,40 @@ func (r *AccessApplicationReconciler) revokeApplicationTokensAfterHandoff(ctx co
 		return err
 	}
 	if granted {
-		return r.revokeApplicationTokensWithClient(ctx, remote, scope, application)
+		return r.revokeApplicationTokensWithClient(ctx, remote, account.Spec.AccountID, scope, application)
 	}
-	ids, err := r.verifiedAccessApplicationIDs(ctx, remote, scope, application)
+	ids, idScope, err := r.verifiedAccessApplicationIDs(ctx, remote, account.Spec.AccountID, scope, application)
 	if err != nil {
 		return err
 	}
 	for _, id := range ids {
-		if err := remote.RevokeAccessApplicationTokens(ctx, scope, id); err != nil && !isRemoteNotFound(err) {
+		if err := remote.RevokeAccessApplicationTokens(ctx, idScope, id); err != nil && !isRemoteNotFound(err) {
 			return fmt.Errorf("revoke Access application %s tokens: %w", id, err)
 		}
 	}
 	return r.markRevocationTokensRevoked(ctx, application)
 }
 
+// verifiedAccessApplicationIDs returns the applications this object provably
+// owns and the scope they live in. A ProxyEndpoint checkpoint records its own
+// zone, which can differ from scope after a zone change.
 func (r *AccessApplicationReconciler) verifiedAccessApplicationIDs(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
+	accountID string,
 	scope flarecloudflare.AccessScope,
 	application *v1alpha1.AccessApplication,
-) ([]string, error) {
+) ([]string, flarecloudflare.AccessScope, error) {
 	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
-		id, err := r.verifiedProxyEndpointApplicationID(ctx, remote, scope, application, false, false)
+		id, bound, err := r.verifiedProxyEndpointApplicationID(ctx, remote, accountID, scope, application, false, false)
 		if err != nil || id == "" {
-			return nil, err
+			return nil, bound, err
 		}
-		return []string{id}, nil
+		return []string{id}, bound, nil
 	}
 	ownerTag, _, err := r.accessIdentity(ctx, application)
 	if err != nil {
-		return nil, err
+		return nil, scope, err
 	}
 	key, signedTag := r.accessSigningIdentity(ctx, application)
 	ownerTags := []string{ownerTag}
@@ -2402,14 +2419,14 @@ func (r *AccessApplicationReconciler) verifiedAccessApplicationIDs(
 	}
 	applications, err := remote.ListAccessApplications(ctx, scope)
 	if err != nil {
-		return nil, fmt.Errorf("list Access applications for verified revocation: %w", err)
+		return nil, scope, fmt.Errorf("list Access applications for verified revocation: %w", err)
 	}
 	parentIDs, childIDs, _, err := accessApplicationDeletionTargets(application, ownerTags, key, applications)
 	if err != nil {
-		return nil, err
+		return nil, scope, err
 	}
 	if err := verifyOwnedRemoteApplications(application, parentIDs, childIDs, applications); err != nil {
-		return nil, err
+		return nil, scope, err
 	}
 	ids := make(map[string]struct{}, len(parentIDs)+len(childIDs))
 	for id := range parentIDs {
@@ -2418,7 +2435,7 @@ func (r *AccessApplicationReconciler) verifiedAccessApplicationIDs(
 	for id := range childIDs {
 		ids[id] = struct{}{}
 	}
-	return sortedStringKeys(ids), nil
+	return sortedStringKeys(ids), scope, nil
 }
 
 func verifyOwnedRemoteApplications(
@@ -2456,6 +2473,7 @@ func verifyOwnedRemoteApplications(
 func (r *AccessApplicationReconciler) revokeApplicationTokensWithClient(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
+	accountID string,
 	scope flarecloudflare.AccessScope,
 	application *v1alpha1.AccessApplication,
 ) error {
@@ -2465,6 +2483,11 @@ func (r *AccessApplicationReconciler) revokeApplicationTokensWithClient(
 	revoked, err := revocationTokensAlreadyRevoked(application)
 	if err != nil || revoked {
 		return err
+	}
+	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+		if err := r.revokeProxyEndpointCheckpointTokens(ctx, remote, accountID, application); err != nil {
+			return err
+		}
 	}
 	if err := revokeAccessApplicationTokens(ctx, remote, scope, application); err != nil {
 		return err
@@ -2826,7 +2849,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx contex
 		}
 	}
 	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
-		if err := r.deleteManagedProxyEndpointApplicationWithFallback(ctx, remote, scope, application, granted); err != nil {
+		if err := r.deleteManagedProxyEndpointApplicationWithFallback(ctx, remote, account.Spec.AccountID, scope, application, granted); err != nil {
 			return err
 		}
 	}

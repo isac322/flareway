@@ -65,6 +65,7 @@ func TestProxyEndpointRejectsUnsupportedApplicationTags(t *testing.T) {
 	_, err := (&AccessApplicationReconciler{}).reconcileRemoteApplication(
 		context.Background(),
 		newFakeAccessApplicationCloudflare(),
+		testProxyAccountID,
 		flarecloudflare.AccessScope{},
 		application,
 		flarecloudflare.AccessApplicationInput{Type: flarecloudflare.AccessApplicationTypeProxyEndpoint},
@@ -116,7 +117,7 @@ func TestProxyEndpointCheckpointLifecycleDoesNotClaimForeignMatch(t *testing.T) 
 		}},
 	}
 
-	created, err := reconciler.reconcileRemoteApplication(ctx, remote, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")
+	created, err := reconciler.reconcileRemoteApplication(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +133,7 @@ func TestProxyEndpointCheckpointLifecycleDoesNotClaimForeignMatch(t *testing.T) 
 		t.Fatalf("created checkpoint = %#v", checkpoint)
 	}
 
-	recovered, err := reconciler.reconcileRemoteApplication(ctx, remote, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")
+	recovered, err := reconciler.reconcileRemoteApplication(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +152,7 @@ func TestProxyEndpointCheckpointLifecycleDoesNotClaimForeignMatch(t *testing.T) 
 
 	updatedInput := input
 	updatedInput.Domain = "updated.example.test"
-	updated, err := reconciler.reconcileRemoteApplication(ctx, remote, flarecloudflare.AccessScope{}, application, updatedInput, "unused-owner-tag")
+	updated, err := reconciler.reconcileRemoteApplication(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application, updatedInput, "unused-owner-tag")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +167,7 @@ func TestProxyEndpointCheckpointLifecycleDoesNotClaimForeignMatch(t *testing.T) 
 	application.Status.ApplicationID = created.ID
 	application.Status.Type = v1alpha1.AccessApplicationTypeProxyEndpoint
 	application.Status.Domain = updatedInput.Domain
-	if err := reconciler.deleteManagedProxyEndpointApplication(ctx, remote, flarecloudflare.AccessScope{}, application); err != nil {
+	if err := reconciler.deleteManagedProxyEndpointApplication(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application); err != nil {
 		t.Fatal(err)
 	}
 	if remote.Has(created.ID) {
@@ -208,20 +209,24 @@ func TestProxyEndpointRecoversCreateAfterCheckpointCompletionFailure(t *testing.
 			URI:  "proxy.example.test",
 		}},
 	}
-	intent := proxyEndpointCheckpointFromInput("", input)
+	intent := proxyEndpointCheckpointFromInput("", testProxyAccountID, flarecloudflare.AccessScope{}, input)
 	intent.ExistingIDs = []string{"foreign-before-intent"}
+	intent.AttemptName = proxyEndpointAttemptName(input.Name, "0123456789abcdef")
 	if err := reconciler.persistProxyEndpointCheckpoint(ctx, application, intent); err != nil {
 		t.Fatal(err)
 	}
 	remote := newFakeAccessApplicationCloudflare()
 	remote.Put(flarecloudflare.AccessApplication{
-		ID: "foreign-before-intent", Type: input.Type, Name: input.Name, Domain: input.Domain,
+		ID: "foreign-before-intent", Type: input.Type, Name: intent.AttemptName, Domain: input.Domain,
 	})
 	remote.Put(flarecloudflare.AccessApplication{
-		ID: "created-after-intent", Type: input.Type, Name: input.Name, Domain: input.Domain,
+		ID: "foreign-without-attempt-name", Type: input.Type, Name: input.Name, Domain: input.Domain,
+	})
+	remote.Put(flarecloudflare.AccessApplication{
+		ID: "created-after-intent", Type: input.Type, Name: intent.AttemptName, Domain: input.Domain,
 	})
 
-	recovered, err := reconciler.reconcileRemoteApplication(ctx, remote, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")
+	recovered, err := reconciler.reconcileRemoteApplication(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +282,7 @@ func TestProxyEndpointAdoptsOnlyExplicitIDAndCheckpointsIt(t *testing.T) {
 		Name: "proxy-endpoint", Domain: "proxy.example.test",
 	}
 
-	adopted, err := reconciler.reconcileRemoteApplication(ctx, remote, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")
+	adopted, err := reconciler.reconcileRemoteApplication(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,13 +319,13 @@ func TestProxyEndpointCheckpointPreventsAdoptionRepoint(t *testing.T) {
 	kube := controllerfake.NewClientBuilder().WithScheme(scheme).WithObjects(application).Build()
 	reconciler := &AccessApplicationReconciler{Client: kube, Scheme: scheme}
 	input := flarecloudflare.AccessApplicationInput{Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "proxy.example.test"}
-	if err := reconciler.persistProxyEndpointCheckpoint(ctx, application, proxyEndpointCheckpointFromInput("owned", input)); err != nil {
+	if err := reconciler.persistProxyEndpointCheckpoint(ctx, application, proxyEndpointCheckpointFromInput("owned", testProxyAccountID, flarecloudflare.AccessScope{}, input)); err != nil {
 		t.Fatal(err)
 	}
 	remote := newFakeAccessApplicationCloudflare()
 	remote.Put(flarecloudflare.AccessApplication{ID: "foreign", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: input.Domain})
 
-	_, err := reconciler.reconcileRemoteApplication(ctx, remote, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")
+	_, err := reconciler.reconcileRemoteApplication(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")
 	if err == nil || !strings.Contains(err.Error(), "checkpoint identifies") {
 		t.Fatalf("adoption repoint error = %v", err)
 	}
