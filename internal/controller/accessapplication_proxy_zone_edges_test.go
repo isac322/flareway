@@ -53,13 +53,14 @@ const (
 )
 
 type proxyFullWorld struct {
-	kube           client.Client
-	reconciler     *AccessApplicationReconciler
-	remote         *zonedAccessCloudflare
-	application    *v1alpha1.AccessApplication
-	account        *v1alpha1.CloudflareAccount
-	keyUnavailable atomic.Bool
-	cfClientCalls  atomic.Int32
+	kube                      client.Client
+	reconciler                *AccessApplicationReconciler
+	remote                    *zonedAccessCloudflare
+	application               *v1alpha1.AccessApplication
+	account                   *v1alpha1.CloudflareAccount
+	keyUnavailable            atomic.Bool
+	deleteCheckpointAfterRead atomic.Bool
+	cfClientCalls             atomic.Int32
 }
 
 func newProxyFullWorld(t *testing.T, specZone string, mutate func(*v1alpha1.AccessApplication, *v1alpha1.CloudflareAccount)) *proxyFullWorld {
@@ -196,7 +197,13 @@ func newProxyFullWorld(t *testing.T, specZone string, mutate func(*v1alpha1.Acce
 				if key.Name == ownership.SecretName && w.keyUnavailable.Load() {
 					return apierrors.NewServiceUnavailable("injected ownership key outage")
 				}
-				return c.Get(ctx, key, obj, opts...)
+				err := c.Get(ctx, key, obj, opts...)
+				if err == nil && key.Name == proxyEndpointCheckpointName(w.application.UID) && key.Namespace == w.application.Namespace && w.deleteCheckpointAfterRead.CompareAndSwap(true, false) {
+					if delErr := c.Delete(ctx, obj.DeepCopyObject().(client.Object)); delErr != nil && !apierrors.IsNotFound(delErr) {
+						return delErr
+					}
+				}
+				return err
 			},
 		}).
 		Build()
@@ -1621,6 +1628,359 @@ func TestProxyEndpointPersistCheckpointImmutabilityAndUpgrade(t *testing.T) {
 		cp := fixture.checkpoint(t)
 		if !cp.authenticated || cp.AccountID != testProxyAccountID || cp.ZoneID != proxyZoneA {
 			t.Fatalf("upgraded checkpoint = %#v", cp)
+		}
+	})
+}
+
+type faultInjectedAccessClient struct {
+	flarecloudflare.AccessAPI
+	listErr   func(flarecloudflare.AccessScope) error
+	updateErr func(flarecloudflare.AccessScope, string) error
+	deleteErr func(flarecloudflare.AccessScope, string) error
+}
+
+func (f *faultInjectedAccessClient) ListAccessApplications(ctx context.Context, scope flarecloudflare.AccessScope) ([]flarecloudflare.AccessApplication, error) {
+	if f.listErr != nil {
+		if err := f.listErr(scope); err != nil {
+			return nil, err
+		}
+	}
+	return f.AccessAPI.ListAccessApplications(ctx, scope)
+}
+
+func (f *faultInjectedAccessClient) UpdateAccessApplication(ctx context.Context, scope flarecloudflare.AccessScope, id string, input flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplication, error) {
+	if f.updateErr != nil {
+		if err := f.updateErr(scope, id); err != nil {
+			return flarecloudflare.AccessApplication{}, err
+		}
+	}
+	return f.AccessAPI.UpdateAccessApplication(ctx, scope, id, input)
+}
+
+func (f *faultInjectedAccessClient) DeleteAccessApplication(ctx context.Context, scope flarecloudflare.AccessScope, id string) error {
+	if f.deleteErr != nil {
+		if err := f.deleteErr(scope, id); err != nil {
+			return err
+		}
+	}
+	return f.AccessAPI.DeleteAccessApplication(ctx, scope, id)
+}
+
+func TestSelfHostedActiveRevocationUsesResolvedScopeBeforeStatusZoneUpdates(t *testing.T) {
+	ctx := context.Background()
+	w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+		a.Spec.Type = v1alpha1.AccessApplicationTypeSelfHosted
+		a.Spec.ProxyEndpoint = nil
+		a.Spec.SelfHosted = &v1alpha1.AccessSelfHostedApplicationSpec{}
+		a.Status.Type = v1alpha1.AccessApplicationTypeSelfHosted
+		a.Status.ZoneID = proxyZoneA
+		a.Status.ApplicationID = "new-app-zone-b"
+	})
+	w.remote.in(proxyZoneB).Put(flarecloudflare.AccessApplication{
+		ID: "new-app-zone-b", Type: flarecloudflare.AccessApplicationTypeSelfHosted,
+		Name: "tenant/proxy", Domain: "proxy.zone-a.example",
+	})
+
+	if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+		t.Fatalf("reconcileActive: %v", err)
+	}
+	if !containsAccessCall(w.remote.in(proxyZoneB).Calls(), "Revoke:new-app-zone-b") {
+		t.Fatalf("zone-b calls = %v, want Revoke:new-app-zone-b", w.remote.in(proxyZoneB).Calls())
+	}
+	if len(w.remote.in(proxyZoneA).Calls()) != 0 {
+		t.Fatalf("zone-a unexpectedly called: %v", w.remote.in(proxyZoneA).Calls())
+	}
+	if w.stored(t).Annotations[accessApplicationRevocationAnnotation] != "" {
+		t.Fatalf("revocation latch not cleared: %q", w.stored(t).Annotations[accessApplicationRevocationAnnotation])
+	}
+}
+
+func TestProxyEndpointCheckpointRevocationUsesSingleValidatedRead(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("reconcileActive", func(t *testing.T) {
+		w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = ""
+		})
+		w.putParent(proxyZoneA, "signed-app")
+		w.signCheckpoint(t, "signed-app", proxyZoneA)
+		w.deleteCheckpointAfterRead.Store(true)
+
+		if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
+			t.Fatalf("reconcileActive: %v", err)
+		}
+		if !containsAccessCall(w.remote.in(proxyZoneA).Calls(), "Revoke:signed-app") {
+			t.Fatalf("zone-a calls = %v, want Revoke:signed-app", w.remote.in(proxyZoneA).Calls())
+		}
+		if w.stored(t).Annotations[accessApplicationRevocationAnnotation] != "" {
+			t.Fatalf("revocation latch not cleared")
+		}
+	})
+
+	for _, granted := range []bool{true, false} {
+		name := "handoff_granted"
+		if !granted {
+			name = "handoff_grantExempt"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, acc *v1alpha1.CloudflareAccount) {
+				a.Status.ZoneID = ""
+				a.Status.ApplicationID = "signed-app"
+				a.Status.OwnershipVerified = true
+				if !granted {
+					acc.Spec.Grants = nil
+				}
+			})
+			w.putParent(proxyZoneA, "signed-app")
+			w.signCheckpoint(t, "signed-app", proxyZoneA)
+			w.deleteCheckpointAfterRead.Store(true)
+
+			if err := w.reconciler.revokeApplicationTokensAfterHandoff(ctx, w.stored(t)); err != nil {
+				t.Fatalf("revokeApplicationTokensAfterHandoff: %v", err)
+			}
+			if !containsAccessCall(w.remote.in(proxyZoneA).Calls(), "Revoke:signed-app") {
+				t.Fatalf("zone-a calls = %v, want Revoke:signed-app", w.remote.in(proxyZoneA).Calls())
+			}
+			if !w.latchTokensRevoked(t) {
+				t.Fatalf("latch TokensRevoked = false, want true")
+			}
+		})
+	}
+}
+
+func TestProxyEndpointLegacyUnknownZoneWithClearedSpecZoneFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"unsigned", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			w := newProxyFullWorld(t, "", func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+				a.Status.ZoneID = ""
+				a.Status.ApplicationID = "legacy-a"
+			})
+			w.putParent(proxyZoneA, "legacy-a")
+			if mode == "unsigned" {
+				w.writeUnsignedCheckpoint(t, accessApplicationProxyCheckpoint{
+					ApplicationID: "legacy-a", Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Domain: "proxy.zone-a.example",
+				})
+			}
+
+			if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+				t.Fatalf("reconcileActive err = %v, want ownership conflict", err)
+			}
+			if cond := meta.FindStatusCondition(w.stored(t).Status.Conditions, accessApplicationConditionProgrammed); cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "RevocationPending" {
+				t.Fatalf("expected Programmed=False (RevocationPending) on active revocation failure, got %#v", cond)
+			}
+			if w.stored(t).Annotations[accessApplicationRevocationAnnotation] == "" {
+				t.Fatalf("expected revocation latch preserved on unknown legacy zone")
+			}
+			if err := w.reconciler.revokeApplicationTokensAfterHandoff(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+				t.Fatalf("revokeApplicationTokensAfterHandoff err = %v, want ownership conflict", err)
+			}
+			if w.latchTokensRevoked(t) {
+				t.Fatalf("TokensRevoked latched true despite unknown legacy zone")
+			}
+			if containsAccessCall(w.remote.in(proxyZoneA).Calls(), "Revoke:legacy-a") || containsAccessCall(w.remote.in("").Calls(), "Revoke:legacy-a") {
+				t.Fatalf("unexpected revoke calls: zoneA=%v acct=%v", w.remote.in(proxyZoneA).Calls(), w.remote.in("").Calls())
+			}
+		})
+	}
+}
+
+func TestProxyEndpointAccountScopedBypassWithSignedZoneCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	for _, granted := range []bool{true, false} {
+		name := "granted"
+		if !granted {
+			name = "grantExempt"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, acc *v1alpha1.CloudflareAccount) {
+				a.Status.ZoneID = ""
+				a.Status.ApplicationID = "zone-b-parent"
+				a.Status.OwnershipVerified = true
+				a.Status.BypassApplications = []v1alpha1.AccessBypassApplicationStatus{{
+					Hostname:       "proxy.zone-a.example",
+					Path:           "/healthz",
+					ApplicationID:  "child-acct",
+					Name:           bypassChildApplicationName("tenant/proxy", "proxy.zone-a.example", "/healthz"),
+					DeletionPolicy: v1alpha1.DeletionPolicyDelete,
+				}}
+				if !granted {
+					acc.Spec.Grants = nil
+				}
+			})
+			w.putParent(proxyZoneB, "zone-b-parent")
+			w.signCheckpoint(t, "zone-b-parent", proxyZoneB)
+			w.putOwnedBypassChild(t, "", "child-acct")
+
+			if err := w.reconciler.revokeApplicationTokensAfterHandoff(ctx, w.stored(t)); err != nil {
+				t.Fatalf("revokeApplicationTokensAfterHandoff: %v", err)
+			}
+			if !containsAccessCall(w.remote.in("").Calls(), "Revoke:child-acct") {
+				t.Fatalf("account scope missed Revoke:child-acct: %v", w.remote.in("").Calls())
+			}
+			if !containsAccessCall(w.remote.in(proxyZoneB).Calls(), "Revoke:zone-b-parent") {
+				t.Fatalf("zone-b missed Revoke:zone-b-parent: %v", w.remote.in(proxyZoneB).Calls())
+			}
+			if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err != nil {
+				t.Fatalf("deleteManagedRemoteApplications: %v", err)
+			}
+			if w.remote.in("").Has("child-acct") {
+				t.Fatalf("account-scoped bypass child was left behind: %v", w.remote.in("").Calls())
+			}
+			if w.remote.in(proxyZoneB).Has("zone-b-parent") {
+				t.Fatalf("zone-b parent was left behind: %v", w.remote.in(proxyZoneB).Calls())
+			}
+		})
+	}
+}
+
+func TestAccessApplicationDeleteOrphanBypassPreflightAndRetrySafety(t *testing.T) {
+	ctx := context.Background()
+	setupSplitZoneOrphanWorld := func(t *testing.T) *proxyFullWorld {
+		t.Helper()
+		w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, acc *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = proxyZoneA
+			a.Status.ApplicationID = "owned-parent"
+			a.Status.OwnershipVerified = true
+			acc.Spec.Grants = nil
+			a.Status.BypassApplications = []v1alpha1.AccessBypassApplicationStatus{{
+				Hostname:       "proxy.zone-a.example",
+				Path:           "/healthz",
+				ApplicationID:  "child-orphan",
+				Name:           bypassChildApplicationName("tenant/proxy", "proxy.zone-a.example", "/healthz"),
+				DeletionPolicy: v1alpha1.DeletionPolicyOrphan,
+			}}
+		})
+		w.putParent(proxyZoneB, "owned-parent")
+		w.signCheckpoint(t, "owned-parent", proxyZoneB)
+		w.putOwnedBypassChild(t, proxyZoneB, "child-orphan")
+		w.remote.in(proxyZoneB).PutTag("user-tag")
+		obs, err := w.remote.in(proxyZoneB).GetAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, "child-orphan")
+		if err != nil {
+			t.Fatal(err)
+		}
+		obs.Tags = append(obs.Tags, "user-tag")
+		w.remote.in(proxyZoneB).Put(obs)
+		return w
+	}
+
+	t.Run("preflightsAllScopesBeforeStrippingMarkers", func(t *testing.T) {
+		w := setupSplitZoneOrphanWorld(t)
+		var failZoneAList atomic.Bool
+		failZoneAList.Store(true)
+		faulty := &faultInjectedAccessClient{
+			AccessAPI: w.remote,
+			listErr: func(scope flarecloudflare.AccessScope) error {
+				if scope.ZoneID == proxyZoneA && failZoneAList.Load() {
+					return http.ErrHandlerTimeout
+				}
+				return nil
+			},
+		}
+		w.reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) { return faulty, nil }
+
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err == nil {
+			t.Fatal("expected list error from zone-a preflight, got nil")
+		}
+		if countAccessCallsWithPrefix(w.remote.in(proxyZoneB).Calls(), "Update:") != 0 {
+			t.Fatalf("zone-b orphan child was updated before zone-a preflight passed: %v", w.remote.in(proxyZoneB).Calls())
+		}
+		failZoneAList.Store(false)
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err != nil {
+			t.Fatalf("retry deleteManagedRemoteApplications: %v", err)
+		}
+		if !w.remote.in(proxyZoneB).Has("child-orphan") || w.remote.in(proxyZoneB).Has("owned-parent") {
+			t.Fatalf("unexpected remote state after retry: calls=%v", w.remote.in(proxyZoneB).Calls())
+		}
+		obs, _ := w.remote.in(proxyZoneB).GetAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, "child-orphan")
+		if hasAccessTag(obs.Tags, accessManagedTag) || !hasAccessTag(obs.Tags, "user-tag") {
+			t.Fatalf("orphaned child tags = %v, want only user-tag", obs.Tags)
+		}
+		if len(w.stored(t).Status.BypassApplications) != 0 {
+			t.Fatalf("Status.BypassApplications = %+v, want empty", w.stored(t).Status.BypassApplications)
+		}
+		var secret corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &secret); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected bypass orphan ledger Secret deleted, got err=%v", err)
+		}
+	})
+
+	t.Run("retriesSafelyAfterParentDeleteFailsPostOrphanStrip", func(t *testing.T) {
+		w := setupSplitZoneOrphanWorld(t)
+		var failParentDelete atomic.Bool
+		failParentDelete.Store(true)
+		faulty := &faultInjectedAccessClient{
+			AccessAPI: w.remote,
+			deleteErr: func(_ flarecloudflare.AccessScope, id string) error {
+				if id == "owned-parent" && failParentDelete.Load() {
+					return http.ErrHandlerTimeout
+				}
+				return nil
+			},
+		}
+		w.reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) { return faulty, nil }
+
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err == nil {
+			t.Fatal("expected parent delete failure, got nil")
+		}
+		var ledger corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); err != nil {
+			t.Fatalf("expected bypass orphan ledger Secret recorded before strip: %v", err)
+		}
+		failParentDelete.Store(false)
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err != nil {
+			t.Fatalf("grant-exempt retry after orphan strip failed: %v", err)
+		}
+		if !w.remote.in(proxyZoneB).Has("child-orphan") || w.remote.in(proxyZoneB).Has("owned-parent") {
+			t.Fatalf("unexpected remote state after retry: calls=%v", w.remote.in(proxyZoneB).Calls())
+		}
+		if len(w.stored(t).Status.BypassApplications) != 0 {
+			t.Fatalf("Status.BypassApplications = %+v, want empty", w.stored(t).Status.BypassApplications)
+		}
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected bypass orphan ledger Secret deleted after recovery, got err=%v", err)
+		}
+	})
+
+	t.Run("retriesOrphanUpdateWithoutDeletingAfterUpdateFailure", func(t *testing.T) {
+		w := setupSplitZoneOrphanWorld(t)
+		var failOrphanUpdate atomic.Bool
+		failOrphanUpdate.Store(true)
+		faulty := &faultInjectedAccessClient{
+			AccessAPI: w.remote,
+			updateErr: func(_ flarecloudflare.AccessScope, id string) error {
+				if id == "child-orphan" && failOrphanUpdate.Load() {
+					return http.ErrHandlerTimeout
+				}
+				return nil
+			},
+		}
+		w.reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) { return faulty, nil }
+
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err == nil {
+			t.Fatal("expected orphan UpdateAccessApplication failure, got nil")
+		}
+		failOrphanUpdate.Store(false)
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err != nil {
+			t.Fatalf("retry after orphan update failure: %v", err)
+		}
+		if !w.remote.in(proxyZoneB).Has("child-orphan") {
+			t.Fatalf("child-orphan was deleted instead of orphaned on retry: %v", w.remote.in(proxyZoneB).Calls())
+		}
+		obs, _ := w.remote.in(proxyZoneB).GetAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, "child-orphan")
+		if hasAccessTag(obs.Tags, accessManagedTag) || !hasAccessTag(obs.Tags, "user-tag") {
+			t.Fatalf("orphaned child tags = %v, want only user-tag", obs.Tags)
+		}
+	})
+
+	t.Run("unrecordedUntaggedBypassChildStillConflicts", func(t *testing.T) {
+		w := setupSplitZoneOrphanWorld(t)
+		obs, _ := w.remote.in(proxyZoneB).GetAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, "child-orphan")
+		obs.Tags = []string{"user-tag"}
+		w.remote.in(proxyZoneB).Put(obs)
+
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+			t.Fatalf("expected ownership conflict for unrecorded untagged bypass child, got %v", err)
 		}
 	})
 }

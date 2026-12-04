@@ -1218,9 +1218,26 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 	allowStatusFallback bool,
 	cleanupCheckpoint bool,
 ) (string, flarecloudflare.AccessScope, error) {
-	checkpoint, err := r.proxyEndpointCheckpoint(ctx, application)
-	if err != nil {
-		return "", scope, err
+	return r.verifiedProxyEndpointApplicationIDWithCheckpoint(ctx, remote, accountID, scope, application, allowStatusFallback, cleanupCheckpoint, nil, false)
+}
+
+func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationIDWithCheckpoint(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	allowStatusFallback bool,
+	cleanupCheckpoint bool,
+	checkpoint *accessApplicationProxyCheckpoint,
+	checkpointLoaded bool,
+) (string, flarecloudflare.AccessScope, error) {
+	if !checkpointLoaded {
+		var err error
+		checkpoint, err = r.proxyEndpointCheckpoint(ctx, application)
+		if err != nil {
+			return "", scope, err
+		}
 	}
 	if checkpoint != nil && checkpoint.authenticated {
 		return r.verifiedBoundProxyEndpointApplicationID(ctx, remote, accountID, application, *checkpoint, allowStatusFallback, cleanupCheckpoint)
@@ -1365,10 +1382,23 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointCheckpointTokens(
 	if checkpoint == nil || !checkpoint.authenticated {
 		return nil
 	}
-	if checkpoint.AccountID != accountID {
-		return proxyEndpointAccountConflict(*checkpoint, accountID)
+	return r.revokeAuthenticatedProxyEndpointCheckpointTokens(ctx, remote, accountID, application, *checkpoint)
+}
+
+func (r *AccessApplicationReconciler) revokeAuthenticatedProxyEndpointCheckpointTokens(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	application *v1alpha1.AccessApplication,
+	checkpoint accessApplicationProxyCheckpoint,
+) error {
+	if !checkpoint.authenticated {
+		return nil
 	}
-	if err := proxyEndpointCheckpointAnchored(application, *checkpoint); err != nil {
+	if checkpoint.AccountID != accountID {
+		return proxyEndpointAccountConflict(checkpoint, accountID)
+	}
+	if err := proxyEndpointCheckpointAnchored(application, checkpoint); err != nil {
 		return err
 	}
 	id := checkpoint.ApplicationID
@@ -1377,7 +1407,7 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointCheckpointTokens(
 		if err != nil {
 			return fmt.Errorf("list Access applications for pending ProxyEndpoint revocation: %w", err)
 		}
-		recovered, found, err := findProxyEndpointIntentCandidate(*checkpoint, applications)
+		recovered, found, err := findProxyEndpointIntentCandidate(checkpoint, applications)
 		if err != nil || !found {
 			return err
 		}
@@ -1424,26 +1454,37 @@ func proxyEndpointBypassScopes(parentScope flarecloudflare.AccessScope, applicat
 	if application.Status.ZoneID != "" && application.Status.ZoneID != parentScope.ZoneID {
 		return []flarecloudflare.AccessScope{parentScope, {ZoneID: application.Status.ZoneID}}
 	}
+	if parentScope.ZoneID != "" && application.Status.ZoneID == "" &&
+		(len(application.Status.BypassApplications) > 0 || len(application.Spec.Bypass.Children) > 0) {
+		return []flarecloudflare.AccessScope{parentScope, {}}
+	}
 	return []flarecloudflare.AccessScope{parentScope}
 }
 
-// revokeProxyEndpointTokens revokes tokens for a ProxyEndpoint parent
+// revokeProxyEndpointTokensWithCheckpoint revokes tokens for a ProxyEndpoint parent
 // application in its proven zone (authenticated checkpoint or located legacy
 // status binding) and returns that effective parent scope so bypass children
-// are handled separately without touching spec.zone on 404.
-func (r *AccessApplicationReconciler) revokeProxyEndpointTokens(
+// are handled separately without touching spec.zone on 404. When
+// checkpointLoaded is true, it reuses the already-validated checkpoint instead
+// of rereading the Secret.
+func (r *AccessApplicationReconciler) revokeProxyEndpointTokensWithCheckpoint(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
 	accountID string,
 	scope flarecloudflare.AccessScope,
 	application *v1alpha1.AccessApplication,
+	checkpoint *accessApplicationProxyCheckpoint,
+	checkpointLoaded bool,
 ) (flarecloudflare.AccessScope, error) {
-	checkpoint, err := r.proxyEndpointCheckpoint(ctx, application)
-	if err != nil {
-		return scope, err
+	if !checkpointLoaded {
+		var err error
+		checkpoint, err = r.proxyEndpointCheckpoint(ctx, application)
+		if err != nil {
+			return scope, err
+		}
 	}
 	if checkpoint != nil && checkpoint.authenticated {
-		if err := r.revokeProxyEndpointCheckpointTokens(ctx, remote, accountID, application); err != nil {
+		if err := r.revokeAuthenticatedProxyEndpointCheckpointTokens(ctx, remote, accountID, application, *checkpoint); err != nil {
 			return checkpoint.scope(), err
 		}
 		return checkpoint.scope(), nil
@@ -1465,6 +1506,10 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointTokens(
 	}
 	locatedScope := flarecloudflare.AccessScope{ZoneID: zone}
 	if !found {
+		if application.Status.ZoneID == "" {
+			return locatedScope, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is not in the account scope; restore spec.zone to the zone it was created in",
+				application.Status.ApplicationID)
+		}
 		return locatedScope, nil
 	}
 	if err := verifyProxyEndpointType(observed, application.Status.ApplicationID); err != nil {
@@ -1494,8 +1539,21 @@ func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithF
 	application *v1alpha1.AccessApplication,
 	allowStatusFallback bool,
 ) error {
+	return r.deleteManagedProxyEndpointApplicationWithCheckpoint(ctx, remote, accountID, scope, application, allowStatusFallback, nil, false)
+}
+
+func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithCheckpoint(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	allowStatusFallback bool,
+	checkpoint *accessApplicationProxyCheckpoint,
+	checkpointLoaded bool,
+) error {
 	cleanupCheckpoint := application.DeletionTimestamp.IsZero()
-	id, bound, err := r.verifiedProxyEndpointApplicationID(ctx, remote, accountID, scope, application, allowStatusFallback, cleanupCheckpoint)
+	id, bound, err := r.verifiedProxyEndpointApplicationIDWithCheckpoint(ctx, remote, accountID, scope, application, allowStatusFallback, cleanupCheckpoint, checkpoint, checkpointLoaded)
 	if err != nil || id == "" {
 		return err
 	}
