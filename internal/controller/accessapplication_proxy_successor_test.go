@@ -702,6 +702,47 @@ func TestProxyEndpointCreateRenamesAttemptName(t *testing.T) {
 	fixture.requireBound(t, observed, "")
 }
 
+func TestProxyEndpointRevocationCoversPendingSuccessor(t *testing.T) {
+	// The create reached Cloudflare but the intent never completed: the
+	// attempt-named application already exists and must lose its sessions.
+	ctx := context.Background()
+	fixture := newProxyFixture(t)
+	fixture.remote.AmbiguousCreates(1)
+	if _, err := fixture.reconcile(ctx); err == nil {
+		t.Fatal("pass with an ambiguous remote create succeeded")
+	}
+	if err := fixture.reconciler.revokeProxyEndpointCheckpointTokens(ctx, fixture.remote, fixture.accountID, fixture.application); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if !containsAccessCall(fixture.remote.Calls(), "Revoke:access-app-1") {
+		t.Fatalf("revocation missed the pending successor: %#v", fixture.remote.Calls())
+	}
+}
+
+func TestProxyEndpointUnknownLegacyZoneKeepsBinding(t *testing.T) {
+	// Status recorded the ID but not the zone, and spec.zone changed before
+	// the zone was recorded. The application is in neither the new zone nor
+	// the account scope, so its zone is unknown and the binding stays.
+	ctx := context.Background()
+	fixture := newProxyFixture(t)
+	fixture.putRemote(proxyZoneA, "old-app")
+	fixture.writeUnsignedCheckpoint(t, accessApplicationProxyCheckpoint{ApplicationID: "old-app", Type: fixture.input.Type, Domain: fixture.input.Domain})
+	fixture.setStatus("old-app", "")
+	fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneB}
+	if _, err := fixture.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "without recording its zone") {
+		t.Fatalf("reconcile with an unknown legacy zone error = %v", err)
+	}
+	if err := fixture.deleteGranted(ctx); err == nil || !strings.Contains(err.Error(), "without recording its zone") {
+		t.Fatalf("delete with an unknown legacy zone error = %v", err)
+	}
+	if countAccessCallsWithPrefix(fixture.remote.in(proxyZoneB).Calls(), "Create:") != 0 || !fixture.remote.in(proxyZoneA).Has("old-app") {
+		t.Fatalf("unknown legacy zone changed remote state: zone-b %#v", fixture.remote.in(proxyZoneB).Calls())
+	}
+	if checkpoint := fixture.checkpoint(t); checkpoint == nil || checkpoint.ApplicationID != "old-app" {
+		t.Fatalf("unknown legacy zone dropped the binding: %#v", checkpoint)
+	}
+}
+
 func TestProxyEndpointRevocationCoversCheckpointSuccessor(t *testing.T) {
 	// The checkpoint names a successor in zone-a that status has not recorded
 	// yet; revocation must reach it in its zone, not only status's ID.

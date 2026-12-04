@@ -598,8 +598,10 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 // locateProxyEndpointApplication finds the zone the application named by
 // status.applicationId lives in. Earlier releases could record the ID before
 // status.zoneId, so an empty status zone does not prove an account-scoped
-// application and the current zone is checked first. When no candidate zone
-// holds it, the first candidate is returned with found=false.
+// application and the current zone is checked first. When the status zone is
+// known and the application is absent there, it is gone (found=false). When
+// the zone was never recorded and no candidate holds it, the application may
+// live in a zone Flareway cannot name, so the binding is kept as a conflict.
 func locateProxyEndpointApplication(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
@@ -618,6 +620,10 @@ func locateProxyEndpointApplication(
 		if !isRemoteNotFound(err) {
 			return "", flarecloudflare.AccessApplication{}, false, fmt.Errorf("get ProxyEndpoint status Access application %s: %w", application.Status.ApplicationID, err)
 		}
+	}
+	if len(zones) > 1 {
+		return "", flarecloudflare.AccessApplication{}, false, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is in neither zone %q nor the account scope; restore spec.zone to the zone it was created in",
+			application.Status.ApplicationID, scope.ZoneID)
 	}
 	return zones[0], flarecloudflare.AccessApplication{}, false, nil
 }
@@ -1022,17 +1028,18 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 	case checkpoint.ApplicationID != status:
 		return "", scope, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its unsigned checkpoint identifies %q", status, checkpoint.ApplicationID)
 	}
-	observed, err := remote.GetAccessApplication(ctx, scope, checkpoint.ApplicationID)
-	if isRemoteNotFound(err) {
+	zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope)
+	if err != nil {
+		return "", scope, err
+	}
+	scope = flarecloudflare.AccessScope{ZoneID: zone}
+	if !found {
 		if cleanupCheckpoint {
 			if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
 				return "", scope, err
 			}
 		}
 		return "", scope, nil
-	}
-	if err != nil {
-		return "", scope, fmt.Errorf("get ProxyEndpoint Access application %s for deletion: %w", checkpoint.ApplicationID, err)
 	}
 	if err := verifyProxyEndpointType(observed, checkpoint.ApplicationID); err != nil {
 		return "", scope, err
@@ -1109,8 +1116,10 @@ func (r *AccessApplicationReconciler) verifiedBoundProxyEndpointApplicationID(
 }
 
 // revokeProxyEndpointCheckpointTokens revokes the sessions of the application
-// a signed checkpoint binds, in the zone it records. A checkpoint one write
-// ahead of status names a successor that status-based revocation would miss.
+// a signed checkpoint binds, in the zone it records: the completed binding,
+// or the attempt-named application a pending create already produced. A
+// checkpoint ahead of status names a successor that status-based revocation
+// would miss.
 func (r *AccessApplicationReconciler) revokeProxyEndpointCheckpointTokens(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
@@ -1121,7 +1130,7 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointCheckpointTokens(
 	if err != nil {
 		return err
 	}
-	if checkpoint == nil || !checkpoint.authenticated || checkpoint.ApplicationID == "" {
+	if checkpoint == nil || !checkpoint.authenticated {
 		return nil
 	}
 	if checkpoint.AccountID != accountID {
@@ -1130,8 +1139,20 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointCheckpointTokens(
 	if err := proxyEndpointCheckpointAnchored(application, *checkpoint); err != nil {
 		return err
 	}
-	if err := remote.RevokeAccessApplicationTokens(ctx, checkpoint.scope(), checkpoint.ApplicationID); err != nil && !isRemoteNotFound(err) {
-		return fmt.Errorf("revoke Access application %s tokens: %w", checkpoint.ApplicationID, err)
+	id := checkpoint.ApplicationID
+	if id == "" {
+		applications, err := remote.ListAccessApplications(ctx, checkpoint.scope())
+		if err != nil {
+			return fmt.Errorf("list Access applications for pending ProxyEndpoint revocation: %w", err)
+		}
+		recovered, found, err := findProxyEndpointIntentCandidate(*checkpoint, applications)
+		if err != nil || !found {
+			return err
+		}
+		id = recovered.ID
+	}
+	if err := remote.RevokeAccessApplicationTokens(ctx, checkpoint.scope(), id); err != nil && !isRemoteNotFound(err) {
+		return fmt.Errorf("revoke Access application %s tokens: %w", id, err)
 	}
 	return nil
 }
