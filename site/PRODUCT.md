@@ -31,7 +31,7 @@ The primary promise: your standard `Gateway` and `HTTPRoute` become a managed Cl
 
 ## Operating Context
 
-Evaluated through: `helm template` rendering of the published chart `oci://ghcr.io/isac322/charts/flareway` (no cluster or credentials needed), `config/samples/` manifests, `kubectl explain`, the Gateway API conformance report, and the design document. Installed only from that public OCI chart; user-facing docs never build from source, `go run`, or apply Kustomize overlays. Installed on Kubernetes `>= 1.29` (both control plane and eligible data-plane kubelets with native sidecars enabled for Cloudflare-mode data-plane Pods) with Gateway API CRDs (v1.7.0 Standard on `>= 1.30` or v1.6.x on `1.29`), a Cloudflare account with a scoped API token, a DNS zone for public listeners, and WARP prerequisites for private listeners.
+Evaluated through: `helm template` rendering of the published chart `oci://ghcr.io/isac322/charts/flareway` (no cluster or credentials needed), `config/samples/` manifests, `kubectl explain`, the Gateway API conformance report, and the design document. Installed only from that public OCI chart; user-facing docs never build from source, `go run`, or apply Kustomize overlays. Installed on Kubernetes `>= 1.29` (both control plane and eligible data-plane kubelets with native sidecars enabled for Cloudflare-mode data-plane Pods; `>= 1.30` for bundled `NetworkRoute` CEL validation and `>= 1.31` for upstream Gateway API `v1.7.0` `standard-install.yaml`) with Gateway API CRDs, a Cloudflare account with a scoped API token, a DNS zone for public listeners, and WARP prerequisites for private listeners.
 
 ## Capabilities and Constraints
 

@@ -1466,7 +1466,7 @@ func (r *GatewayReconciler) desiredResources(gateway *ir.Gateway, cfg *v1alpha1.
 	pdb := dataplane.BuildPDB(gateway, cfg)
 	networkPolicy := dataplane.BuildNetworkPolicy(gateway, cfg, r.operatorNamespace())
 	resources = append(resources, pdb, networkPolicy)
-	if probePolicy := dataplane.BuildPrivateDNSProbeNetworkPolicy(gateway, cfg); probePolicy != nil {
+	if probePolicy := dataplane.BuildPrivateDNSProbeNetworkPolicy(gateway, cfg, hash); probePolicy != nil {
 		resources = append(resources, probePolicy)
 	}
 	if privateDNS := dataplane.BuildPrivateDNSConfigMap(gateway); privateDNS != nil {
@@ -1499,6 +1499,7 @@ func (r *GatewayReconciler) preserveExistingDeploymentSelector(
 	if !sameControllerIdentity(metav1.GetControllerOf(&existing), expectedOwner) || existing.Spec.Selector == nil {
 		return nil
 	}
+	preserveNativeSidecarProbeConfigHashes(&existing, compiled, resources)
 	preserved := existing.Spec.Selector.MatchLabels[dataplane.GatewayLabelKey]
 	defaultLabel := dataplane.GatewayLabelValueForKey(compiled.Key.Namespace, compiled.Key.Name)
 	if preserved == "" || preserved == defaultLabel {
@@ -1506,6 +1507,42 @@ func (r *GatewayReconciler) preserveExistingDeploymentSelector(
 	}
 	overrideGatewaySelectorLabel(resources, defaultLabel, preserved)
 	return nil
+}
+
+func preserveNativeSidecarProbeConfigHashes(
+	existing *appsv1.Deployment,
+	compiled *ir.Gateway,
+	resources []client.Object,
+) {
+	if existing == nil || compiled == nil {
+		return
+	}
+	existingHash := existing.Spec.Template.Labels[dataplane.ConfigHashKey]
+	if existingHash == "" || !existingDeploymentHasNativePrivateDNSSidecar(existing) {
+		return
+	}
+	probeName := dataplane.PrivateDNSProbeNetworkPolicyName(compiled)
+	for _, object := range resources {
+		probePolicy, ok := object.(*networkingv1.NetworkPolicy)
+		if !ok || probePolicy.Name != probeName {
+			continue
+		}
+		dataplane.AddPrivateDNSProbeConfigHashes(probePolicy, existingHash)
+	}
+}
+
+func existingDeploymentHasNativePrivateDNSSidecar(deployment *appsv1.Deployment) bool {
+	if deployment == nil {
+		return false
+	}
+	for _, container := range deployment.Spec.Template.Spec.InitContainers {
+		if container.Name == "dns" &&
+			container.RestartPolicy != nil &&
+			*container.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			return true
+		}
+	}
+	return false
 }
 
 func overrideGatewaySelectorLabel(resources []client.Object, defaultLabel, preserved string) {
@@ -2499,7 +2536,12 @@ func (r *GatewayReconciler) deleteGatewayOwnedObjectIfExists(
 	if !sameControllerIdentity(metav1.GetControllerOf(target), expectedOwner) {
 		return nil
 	}
-	if err := r.Delete(ctx, target); client.IgnoreNotFound(err) != nil {
+	uid := target.GetUID()
+	resourceVersion := target.GetResourceVersion()
+	if err := r.Delete(ctx, target, client.Preconditions{
+		UID:             &uid,
+		ResourceVersion: &resourceVersion,
+	}); client.IgnoreNotFound(err) != nil {
 		return fmt.Errorf("delete obsolete %T %s/%s: %w", target, key.Namespace, key.Name, rejectDataplaneMutation(err))
 	}
 	return nil

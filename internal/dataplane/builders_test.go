@@ -265,12 +265,15 @@ func TestBuildPrivateDNSDataplaneIsPodLocal(t *testing.T) {
 	if policyHasIngressPort(policy.Spec.Ingress, 443) || policyHasIngressPort(policy.Spec.Ingress, 8181) {
 		t.Fatalf("shared private NetworkPolicy exposed private/probe ports across old Pods: %#v", policy.Spec.Ingress)
 	}
-	probePolicy := BuildPrivateDNSProbeNetworkPolicy(gw, cfg)
+	probePolicy := BuildPrivateDNSProbeNetworkPolicy(gw, cfg, "hash")
 	if probePolicy == nil || !policyHasIngressPort(probePolicy.Spec.Ingress, 8181) {
 		t.Fatalf("private-dns-probe NetworkPolicy = %#v, want port 8181 ingress", probePolicy)
 	}
 	if probePolicy.Spec.PodSelector.MatchLabels[PrivateDNSReadyProbeLabelKey] != "true" {
 		t.Fatalf("private-dns-probe selector = %#v, want %s=true", probePolicy.Spec.PodSelector.MatchLabels, PrivateDNSReadyProbeLabelKey)
+	}
+	if !hasMatchExpression(probePolicy.Spec.PodSelector.MatchExpressions, ConfigHashKey, metav1.LabelSelectorOpIn, []string{configHashLabel("hash")}) {
+		t.Fatalf("private-dns-probe matchExpressions = %#v, want %s in [%s]", probePolicy.Spec.PodSelector.MatchExpressions, ConfigHashKey, configHashLabel("hash"))
 	}
 }
 
@@ -1149,17 +1152,46 @@ func TestBuildNetworkPolicyPrivateDNSProbeIngress(t *testing.T) {
 	if policyHasIngressPort(privPolicy.Spec.Ingress, 8181) {
 		t.Fatalf("shared private NetworkPolicy must not expose port 8181 across old Pods: %#v", privPolicy.Spec.Ingress)
 	}
-	probePolicy := BuildPrivateDNSProbeNetworkPolicy(privGW, testConfig(false))
+	probePolicy := BuildPrivateDNSProbeNetworkPolicy(privGW, testConfig(false), "hash-a", "hash-b", "hash-a")
 	if probePolicy == nil {
 		t.Fatal("private Cloudflare Gateway missing private-dns-probe NetworkPolicy")
 	}
 	if probePolicy.Name != PrivateDNSProbeNetworkPolicyName(privGW) {
 		t.Fatalf("probePolicy.Name = %q, want %q", probePolicy.Name, PrivateDNSProbeNetworkPolicyName(privGW))
 	}
+	if !strings.HasPrefix(probePolicy.Name, "flareway-dnsprobe-") {
+		t.Fatalf("probePolicy.Name = %q, want flareway-dnsprobe- prefix", probePolicy.Name)
+	}
+	// A sibling Gateway named "<name>-private-dns-probe" must have a disjoint NetworkPolicy name.
+	collidingGW := testGateway(false)
+	collidingGW.Key.Name = privGW.Key.Name + "-private-dns-probe"
+	if BuildNetworkPolicy(collidingGW, testConfig(false), "operator-system").Name == probePolicy.Name {
+		t.Fatalf("probePolicy name %q collides with sibling Gateway NetworkPolicy", probePolicy.Name)
+	}
 	if got := probePolicy.Spec.PodSelector.MatchLabels[PrivateDNSReadyProbeLabelKey]; got != "true" {
 		t.Fatalf("probePolicy podSelector missing %s=true: %#v", PrivateDNSReadyProbeLabelKey, probePolicy.Spec.PodSelector.MatchLabels)
+	}
+	wantHashes := []string{configHashLabel("hash-a"), configHashLabel("hash-b")}
+	if !hasMatchExpression(probePolicy.Spec.PodSelector.MatchExpressions, ConfigHashKey, metav1.LabelSelectorOpIn, wantHashes) {
+		t.Fatalf("probePolicy matchExpressions = %#v, want %s in %v", probePolicy.Spec.PodSelector.MatchExpressions, ConfigHashKey, wantHashes)
 	}
 	if !policyHasIngressPort(probePolicy.Spec.Ingress, 8181) {
 		t.Fatalf("private-dns-probe NetworkPolicy missing port 8181 ingress: %#v", probePolicy.Spec.Ingress)
 	}
+
+	// User InfrastructureLabels must not inject PrivateDNSReadyProbeLabelKey onto public/conformance Pods.
+	pubGW.InfrastructureLabels = map[string]string{PrivateDNSReadyProbeLabelKey: "true"}
+	if got, exists := BuildDeployment(pubGW, testConfig(false), BootstrapConfigMapName(pubGW), "hash").Spec.Template.Labels[PrivateDNSReadyProbeLabelKey]; exists {
+		t.Fatalf("public Deployment retained user-injected %s=%q", PrivateDNSReadyProbeLabelKey, got)
+	}
+	confGW.InfrastructureLabels = map[string]string{PrivateDNSReadyProbeLabelKey: "true"}
+	if got, exists := BuildDeployment(confGW, testConfig(true), BootstrapConfigMapName(confGW), "hash").Spec.Template.Labels[PrivateDNSReadyProbeLabelKey]; exists {
+		t.Fatalf("conformance Deployment retained user-injected %s=%q", PrivateDNSReadyProbeLabelKey, got)
+	}
+}
+
+func hasMatchExpression(exprs []metav1.LabelSelectorRequirement, key string, op metav1.LabelSelectorOperator, values []string) bool {
+	return slices.ContainsFunc(exprs, func(expr metav1.LabelSelectorRequirement) bool {
+		return expr.Key == key && expr.Operator == op && slices.Equal(expr.Values, values)
+	})
 }

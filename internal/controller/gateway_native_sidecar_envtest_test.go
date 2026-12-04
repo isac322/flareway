@@ -100,7 +100,7 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 		gomega.Eventually(func() error {
 			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, privNP.DeepCopy())
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
-		privProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(privIR, nil)
+		privProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(privIR, nil, "hash-priv")
 		gomega.Expect(privProbeNP).NotTo(gomega.BeNil())
 		privProbeKey := types.NamespacedName{Namespace: namespaceName, Name: privProbeNP.Name}
 		gomega.Eventually(func() error {
@@ -127,6 +127,11 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 		}
 		gomega.Expect(testAPIReader.Get(testContext, privProbeKey, &scopedProbeNP)).To(gomega.Succeed())
 		gomega.Expect(scopedProbeNP.Spec.PodSelector.MatchLabels).To(gomega.HaveKeyWithValue(dataplane.PrivateDNSReadyProbeLabelKey, "true"))
+		gomega.Expect(scopedProbeNP.Spec.PodSelector.MatchExpressions).To(gomega.ContainElement(metav1.LabelSelectorRequirement{
+			Key:      dataplane.ConfigHashKey,
+			Operator: metav1.LabelSelectorOpIn,
+			Values:   []string{"hash-priv"},
+		}))
 
 		// Verify CreateDataplanePods persists InitContainerStatuses to the API server.
 		createdPods, err := envtesthelpers.CreateDataplanePods(testContext, testClient, &upgraded, 1)
@@ -284,6 +289,33 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 	if err := h.direct.Create(h.ctx, legacy, client.FieldOwner(gatewayFieldManager)); err != nil {
 		t.Fatal(err)
 	}
+	// Verify preserveNativeSidecarProbeConfigHashes excludes legacy sibling-container hashes
+	// while retaining an active native-sidecar revision during rolling replacement.
+	privIR := &ir.Gateway{
+		Key: gwKey,
+		UID: gw.UID,
+		Listeners: []ir.Listener{{
+			Name: "priv", Hostname: "admin.internal.example", Port: 443, EnvoyPort: 443,
+			Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback,
+		}},
+	}
+	newProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(privIR, nil, "hash-new")
+	legacyPriv := dataplane.BuildDeployment(privIR, nil, "boot", "hash-legacy-priv")
+	legacyPriv.Spec.Template.Spec.Containers = append(legacyPriv.Spec.Template.Spec.Containers, legacyPriv.Spec.Template.Spec.InitContainers...)
+	legacyPriv.Spec.Template.Spec.InitContainers = nil
+	preserveNativeSidecarProbeConfigHashes(legacyPriv, privIR, []client.Object{newProbeNP})
+	if len(newProbeNP.Spec.PodSelector.MatchExpressions) != 1 ||
+		len(newProbeNP.Spec.PodSelector.MatchExpressions[0].Values) != 1 ||
+		newProbeNP.Spec.PodSelector.MatchExpressions[0].Values[0] != "hash-new" {
+		t.Fatalf("legacy sibling Deployment leaked hash into probe NetworkPolicy selector: %#v", newProbeNP.Spec.PodSelector.MatchExpressions)
+	}
+	activeNativePriv := dataplane.BuildDeployment(privIR, nil, "boot", "hash-old-native")
+	preserveNativeSidecarProbeConfigHashes(activeNativePriv, privIR, []client.Object{newProbeNP})
+	gotExpr := newProbeNP.Spec.PodSelector.MatchExpressions[0].Values
+	if len(gotExpr) != 2 || gotExpr[0] != "hash-new" || gotExpr[1] != "hash-old-native" {
+		t.Fatalf("active native-sidecar rollout hashes = %v, want [hash-new, hash-old-native]", gotExpr)
+	}
+
 	// Pre-seed an obsolete private-dns-probe NetworkPolicy owned by this public Gateway so
 	// GatewayReconciler proves it cleans up 8181 probe ingress when private listeners are absent.
 	staleProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(&ir.Gateway{

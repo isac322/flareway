@@ -102,20 +102,23 @@ func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operat
 
 // PrivateDNSProbeNetworkPolicyName returns the name of the NetworkPolicy that
 // allows kubelet probe ingress on PrivateDNSReadyPort for private-DNS Pods.
+// Uses a prefix disjoint from ResourceName ("flareway-gw-") so a Gateway named
+// "<other>-private-dns-probe" cannot collide with another Gateway's probe policy.
 func PrivateDNSProbeNetworkPolicyName(gw *ir.Gateway) string {
-	return ResourceName(gw) + "-private-dns-probe"
+	return dnsLabelName("flareway-dnsprobe-", gw.Key.Name, "")
 }
 
 // BuildPrivateDNSProbeNetworkPolicy returns a dedicated NetworkPolicy allowing
-// TCP 8181 probe ingress scoped strictly to new data-plane Pods carrying
-// PrivateDNSReadyProbeLabelKey, or nil when CoreDNS /ready is not active.
-func BuildPrivateDNSProbeNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) *networkingv1.NetworkPolicy {
+// TCP 8181 probe ingress scoped strictly to native-sidecar data-plane Pods
+// carrying PrivateDNSReadyProbeLabelKey and an allowed ConfigHashKey revision,
+// or nil when CoreDNS /ready is not active.
+func BuildPrivateDNSProbeNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, configHashes ...string) *networkingv1.NetworkPolicy {
 	if gw == nil || conformanceMode(gw, cfg) || !hasPrivateListeners(gw) {
 		return nil
 	}
 	podSelector := selectorLabels(gw)
 	podSelector[PrivateDNSReadyProbeLabelKey] = "true"
-	return &networkingv1.NetworkPolicy{
+	policy := &networkingv1.NetworkPolicy{
 		TypeMeta: metav1.TypeMeta{APIVersion: networkingv1.SchemeGroupVersion.String(), Kind: "NetworkPolicy"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            PrivateDNSProbeNetworkPolicyName(gw),
@@ -132,6 +135,61 @@ func BuildPrivateDNSProbeNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClas
 			}},
 		},
 	}
+	AddPrivateDNSProbeConfigHashes(policy, configHashes...)
+	return policy
+}
+
+// AddPrivateDNSProbeConfigHashes expands policy's PodSelector MatchExpressions
+// for ConfigHashKey to keep existing active native-sidecar Pod revisions
+// probeable during a rolling replacement.
+func AddPrivateDNSProbeConfigHashes(policy *networkingv1.NetworkPolicy, configHashes ...string) {
+	if policy == nil {
+		return
+	}
+	combined := make([]string, 0, len(configHashes))
+	otherExprs := make([]metav1.LabelSelectorRequirement, 0, len(policy.Spec.PodSelector.MatchExpressions))
+	for _, expr := range policy.Spec.PodSelector.MatchExpressions {
+		if expr.Key == ConfigHashKey && expr.Operator == metav1.LabelSelectorOpIn {
+			combined = append(combined, expr.Values...)
+			continue
+		}
+		otherExprs = append(otherExprs, expr)
+	}
+	combined = append(combined, configHashes...)
+	values := uniqueSortedConfigHashLabels(combined)
+	if len(values) == 0 {
+		return
+	}
+	otherExprs = append(otherExprs, metav1.LabelSelectorRequirement{
+		Key:      ConfigHashKey,
+		Operator: metav1.LabelSelectorOpIn,
+		Values:   values,
+	})
+	policy.Spec.PodSelector.MatchExpressions = otherExprs
+}
+
+func uniqueSortedConfigHashLabels(configHashes []string) []string {
+	if len(configHashes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(configHashes))
+	values := make([]string, 0, len(configHashes))
+	for _, hash := range configHashes {
+		if hash == "" {
+			continue
+		}
+		label := configHashLabel(hash)
+		if _, ok := seen[label]; ok {
+			continue
+		}
+		seen[label] = struct{}{}
+		values = append(values, label)
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	sort.Strings(values)
+	return values
 }
 
 func listenerEnvoyPorts(gw *ir.Gateway) []int32 {

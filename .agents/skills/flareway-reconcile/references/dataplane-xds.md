@@ -45,9 +45,9 @@ in Cloudflare mode on both control plane and data-plane kubelets:
 `max(90, ceil(connector.gracePeriod) + 45s)`; `conformanceMode` keeps
 `containers: [envoy]` with `90s` grace), bootstrap ConfigMap, Service, PDB,
 shared NetworkPolicy (allowing node probe ingress on `19001` only), an optional
-Pod-scoped `<name>-private-dns-probe` NetworkPolicy (allowing `8181` probe
+Pod-scoped `flareway-dnsprobe-<name>` NetworkPolicy (allowing `8181` probe
 ingress only to Pods carrying `flareway.bhyoo.com/private-dns-ready: "true"`
-when `!conformanceMode && hasPrivateListeners`), and the private-DNS ConfigMap. The bootstrap ConfigMap hash lands in the
+and an allowed native-sidecar `flareway.bhyoo.com/config-hash` revision when `!conformanceMode && hasPrivateListeners`), and the private-DNS ConfigMap. The bootstrap ConfigMap hash lands in the
 `flareway.bhyoo.com/config-hash` label/annotation so bootstrap changes roll
 the Pods.
 

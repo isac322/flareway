@@ -74,6 +74,9 @@ func BuildDeployment(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, bootstrap
 	privateDNS := !conformance && hasPrivateListeners(gw)
 	if privateDNS {
 		podLabels[PrivateDNSReadyProbeLabelKey] = "true"
+	} else {
+		// Prevent user-supplied InfrastructureLabels from granting 8181 probe ingress.
+		delete(podLabels, PrivateDNSReadyProbeLabelKey)
 	}
 	var initContainers []corev1.Container
 	var containers []corev1.Container
