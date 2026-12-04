@@ -131,20 +131,25 @@ Procedure:
    - ProxyEndpoint applications cannot carry tags; ownership is the checkpoint
      Secret (`access-proxy-identity-<uid>`) recording the application ID plus
      the type/domain/destinations identity and the pre-create ID baseline.
-     The checkpoint also records the account ID, zone ID, and `previousId`
-     (the status ID when it was written), and `identity.sig` is an HMAC
-     (cluster ownership key) over the object UID and the exact
-     `identity.json` bytes. A verified signature is ownership proof (reconcile,
-     granted and grant-exempt cleanup) only while it agrees with the
-     controller-written `status.applicationId` (empty, equal to the ID, or
-     equal to `previousId`), which refuses replay of an older signed copy.
-     Absence is checked and deletes run in the recorded zone; a different
-     account is an ownership conflict. An unsigned or unverifiable checkpoint
-     is honored only where status names the same completed ID, then signed;
-     with an empty status it is a conflict, and granted cleanup touches no
-     remote object. Every checkpoint write needs the key (fail closed), and a
-     replacement overwrites the old binding with the create intent in one
-     conditional write, never a delete-then-create.
+     The checkpoint also records the account ID, zone ID, `previousId` (the
+     status ID when it was written) and, for a pending intent, the
+     per-attempt name `<name> [<nonce>]` the create uses. `identity.sig` is an
+     HMAC (cluster ownership key, read without creating it) over the object
+     UID and the exact `identity.json` bytes. A verified signature is
+     ownership proof only while it agrees with the controller-written
+     `status.applicationId` (empty, equal to the ID, or equal to
+     `previousId`), which refuses replay of an older signed copy; a signature
+     that does not verify is a conflict. Pending recovery claims only the
+     exact attempt name outside the baseline; grant-exempt cleanup never acts
+     on a pending intent. Absence is checked and deletes run in the recorded
+     zone; a zone change with the application still live there, or a
+     different account, is an ownership conflict (no move from reconcile).
+     An unsigned checkpoint is honored only where status names the same
+     completed ID (located in the status zone, or the current then account
+     scope when status has no zone), then signed; otherwise it is a conflict
+     in reconcile and cleanup alike. Every checkpoint write needs the key
+     (fail closed), and a replacement overwrites the old binding with the
+     create intent in one conditional write, never a delete-then-create.
    - CloudflareTunnel ownership is explicit adoption plus
      `status.ownershipVerified` bound to `status.tunnelId` — an observed ID
      alone is not ownership.

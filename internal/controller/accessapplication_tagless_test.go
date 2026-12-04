@@ -211,15 +211,19 @@ func TestProxyEndpointRecoversCreateAfterCheckpointCompletionFailure(t *testing.
 	}
 	intent := proxyEndpointCheckpointFromInput("", testProxyAccountID, flarecloudflare.AccessScope{}, input)
 	intent.ExistingIDs = []string{"foreign-before-intent"}
+	intent.AttemptName = proxyEndpointAttemptName(input.Name, "0123456789abcdef")
 	if err := reconciler.persistProxyEndpointCheckpoint(ctx, application, intent); err != nil {
 		t.Fatal(err)
 	}
 	remote := newFakeAccessApplicationCloudflare()
 	remote.Put(flarecloudflare.AccessApplication{
-		ID: "foreign-before-intent", Type: input.Type, Name: input.Name, Domain: input.Domain,
+		ID: "foreign-before-intent", Type: input.Type, Name: intent.AttemptName, Domain: input.Domain,
 	})
 	remote.Put(flarecloudflare.AccessApplication{
-		ID: "created-after-intent", Type: input.Type, Name: input.Name, Domain: input.Domain,
+		ID: "foreign-without-attempt-name", Type: input.Type, Name: input.Name, Domain: input.Domain,
+	})
+	remote.Put(flarecloudflare.AccessApplication{
+		ID: "created-after-intent", Type: input.Type, Name: intent.AttemptName, Domain: input.Domain,
 	})
 
 	recovered, err := reconciler.reconcileRemoteApplication(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application, input, "unused-owner-tag")

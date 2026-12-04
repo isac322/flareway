@@ -1513,6 +1513,16 @@ func (r *AccessApplicationReconciler) cloudflareClient(ctx context.Context, name
 	return remote, nil
 }
 
+// sameCloudflareAccount rejects a client built from a different account
+// snapshot than the one the reconcile resolved, so ownership checks against
+// the resolved account ID always describe the account the client acts in.
+func sameCloudflareAccount(resolved, current *v1alpha1.CloudflareAccount) error {
+	if current == nil || current.Spec.AccountID != resolved.Spec.AccountID {
+		return fmt.Errorf("CloudflareAccount %q changed its account ID during reconcile; retrying", resolved.Name)
+	}
+	return nil
+}
+
 func (r *AccessApplicationReconciler) cloudflareClientForVerifiedCleanup(
 	ctx context.Context,
 	application *v1alpha1.AccessApplication,
@@ -1525,9 +1535,12 @@ func (r *AccessApplicationReconciler) cloudflareClientForVerifiedCleanup(
 	if !application.Status.OwnershipVerified || privateErrorReason(err) != authz.ReasonRefNotPermitted {
 		return nil, false, err
 	}
-	verified, _, verifiedErr := accessClientForVerifiedCleanup(ctx, r.Client, account.Name, application.Status.OwnershipVerified, r.NewCloudflareClient)
+	verified, current, verifiedErr := accessClientForVerifiedCleanup(ctx, r.Client, account.Name, application.Status.OwnershipVerified, r.NewCloudflareClient)
 	if verifiedErr != nil {
 		return nil, false, verifiedErr
+	}
+	if err := sameCloudflareAccount(account, current); err != nil {
+		return nil, false, err
 	}
 	return verified, false, nil
 }
@@ -2469,6 +2482,11 @@ func (r *AccessApplicationReconciler) revokeApplicationTokensWithClient(
 	revoked, err := revocationTokensAlreadyRevoked(application)
 	if err != nil || revoked {
 		return err
+	}
+	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+		if err := r.revokeProxyEndpointCheckpointTokens(ctx, remote, application); err != nil {
+			return err
+		}
 	}
 	if err := revokeAccessApplicationTokens(ctx, remote, scope, application); err != nil {
 		return err

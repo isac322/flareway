@@ -52,6 +52,10 @@ const (
 type zonedAccessCloudflare struct {
 	*fakeAccessApplicationCloudflare
 	zones map[string]*fakeAccessApplicationCloudflare
+	// failCreates fails this many upcoming creates with a 503 before they
+	// reach Cloudflare; the attempt name differs per attempt, so the fake's
+	// per-operation failures cannot target it.
+	failCreates atomic.Int32
 }
 
 func newZonedAccessCloudflare() *zonedAccessCloudflare {
@@ -68,6 +72,10 @@ func (z *zonedAccessCloudflare) in(zone string) *fakeAccessApplicationCloudflare
 }
 
 func (z *zonedAccessCloudflare) CreateAccessApplication(ctx context.Context, scope flarecloudflare.AccessScope, input flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error) {
+	if z.failCreates.Load() > 0 {
+		z.failCreates.Add(-1)
+		return flarecloudflare.AccessApplicationCreateResult{}, &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable}
+	}
 	return z.in(scope.ZoneID).CreateAccessApplication(ctx, scope, input)
 }
 
@@ -81,6 +89,10 @@ func (z *zonedAccessCloudflare) GetAccessApplication(ctx context.Context, scope 
 
 func (z *zonedAccessCloudflare) ListAccessApplications(ctx context.Context, scope flarecloudflare.AccessScope) ([]flarecloudflare.AccessApplication, error) {
 	return z.in(scope.ZoneID).ListAccessApplications(ctx, scope)
+}
+
+func (z *zonedAccessCloudflare) RevokeAccessApplicationTokens(ctx context.Context, scope flarecloudflare.AccessScope, id string) error {
+	return z.in(scope.ZoneID).RevokeAccessApplicationTokens(ctx, scope, id)
 }
 
 func (z *zonedAccessCloudflare) DeleteAccessApplication(ctx context.Context, scope flarecloudflare.AccessScope, id string) error {
@@ -279,6 +291,9 @@ func (f *proxyFixture) requireBound(t *testing.T, observed flarecloudflare.Acces
 	if observed.ID == "" || observed.ID == lostProxyEndpointID || !remote.Has(observed.ID) {
 		t.Fatalf("bound application = %#v, remote calls %#v", observed, remote.Calls())
 	}
+	if observed.Name != f.input.Name {
+		t.Fatalf("bound application kept its attempt name %q, want %q", observed.Name, f.input.Name)
+	}
 	if count := remote.ApplicationCount(); count != 1 {
 		t.Fatalf("zone %q holds %d applications: %#v", zone, count, remote.Calls())
 	}
@@ -312,11 +327,10 @@ func TestProxyEndpointReplacesLostApplicationAfterTransientCheckpointWriteFailur
 func TestProxyEndpointReplacesLostApplicationAfterTransientRemoteCreateFailure(t *testing.T) {
 	ctx := context.Background()
 	fixture := newLostLegacyProxyFixture(t)
-	fixture.remote.Fail("Create:proxy-endpoint", &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable})
+	fixture.remote.failCreates.Store(1)
 	if _, err := fixture.reconcile(ctx); err == nil {
 		t.Fatal("pass with a failing remote create succeeded")
 	}
-	fixture.remote.ClearFailure("Create:proxy-endpoint")
 	observed := fixture.converge(ctx, t)
 	fixture.requireBound(t, observed, "")
 }
@@ -486,110 +500,98 @@ func TestProxyEndpointFailsClosedWithoutOwnershipKey(t *testing.T) {
 	}
 }
 
-func TestProxyEndpointZoneChangeMovesApplication(t *testing.T) {
+func TestProxyEndpointZoneChangeKeepsLiveBinding(t *testing.T) {
+	// #238: a zone change must not forget a live application in the old zone.
+	// Moving it would bypass the teardown order, so the binding stays and the
+	// change reports an ownership conflict until spec.zone is restored or the
+	// object is deleted, which then cleans up in the recorded zone.
 	const old = "old-app"
-	cases := []struct {
-		name         string
-		policy       v1alpha1.DeletionPolicy
-		bind         func(t *testing.T, fixture *proxyFixture)
-		oldGone      bool
-		keepsOld     bool
-		deleteFaults bool
+	for _, tc := range []struct {
+		name string
+		bind func(t *testing.T, fixture *proxyFixture)
 	}{
-		{name: "signed, deletionPolicy Delete", policy: v1alpha1.DeletionPolicyDelete},
-		{name: "signed, deletionPolicy Orphan", policy: v1alpha1.DeletionPolicyOrphan, keepsOld: true},
-		{name: "signed, old application already gone", oldGone: true},
-		{name: "signed, transient delete failure", deleteFaults: true},
-		{name: "unsigned with status in the old zone", bind: func(t *testing.T, fixture *proxyFixture) {
-			fixture.writeUnsignedCheckpoint(t, accessApplicationProxyCheckpoint{ApplicationID: old, Type: fixture.input.Type, Domain: fixture.input.Domain})
+		{name: "signed checkpoint", bind: func(t *testing.T, fixture *proxyFixture) {
+			fixture.setStatus(old, proxyZoneA)
+			fixture.signCheckpoint(t, old, proxyZoneA)
 		}},
-	}
-	for _, tc := range cases {
+		{name: "unsigned checkpoint with status in the old zone", bind: func(t *testing.T, fixture *proxyFixture) {
+			fixture.writeUnsignedCheckpoint(t, accessApplicationProxyCheckpoint{ApplicationID: old, Type: fixture.input.Type, Domain: fixture.input.Domain})
+			fixture.setStatus(old, proxyZoneA)
+		}},
+		{name: "status zone not yet recorded", bind: func(t *testing.T, fixture *proxyFixture) {
+			fixture.writeUnsignedCheckpoint(t, accessApplicationProxyCheckpoint{ApplicationID: old, Type: fixture.input.Type, Domain: fixture.input.Domain})
+			fixture.setStatus(old, "")
+		}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			fixture := newProxyFixture(t)
-			fixture.application.Spec.DeletionPolicy = tc.policy
-			if !tc.oldGone {
-				fixture.putRemote(proxyZoneA, old)
+			fixture.putRemote(proxyZoneA, old)
+			tc.bind(t, fixture)
+			fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneA}
+			if tc.name == "status zone not yet recorded" {
+				// The application was created in zone-a, and status
+				// recorded its ID but not yet its zone.
+				fixture.converge(ctx, t)
+				if checkpoint := fixture.checkpoint(t); checkpoint.ZoneID != proxyZoneA || checkpoint.ApplicationID != old {
+					t.Fatalf("legacy binding signed in the wrong zone: %#v", checkpoint)
+				}
 			}
-			if tc.bind != nil {
-				tc.bind(t, fixture)
-			} else {
-				fixture.signCheckpoint(t, old, proxyZoneA)
-			}
-			fixture.setStatus(old, proxyZoneA)
 			fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneB}
-			if tc.deleteFaults {
-				fixture.remote.in(proxyZoneA).Fail("Delete:"+old, &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable})
-				if _, err := fixture.reconcile(ctx); err == nil {
-					t.Fatal("zone move with a failing delete succeeded")
-				}
-				if checkpoint := fixture.checkpoint(t); checkpoint.ApplicationID != old || fixture.remote.in(proxyZoneB).ApplicationCount() != 0 {
-					t.Fatalf("zone move went ahead after a failed delete: checkpoint %#v", checkpoint)
-				}
-				fixture.remote.in(proxyZoneA).ClearFailure("Delete:" + old)
+			if _, err := fixture.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+				t.Fatalf("zone change over a live application error = %v", err)
 			}
-			observed := fixture.converge(ctx, t)
-			fixture.requireBound(t, observed, proxyZoneB)
-			if got := fixture.remote.in(proxyZoneA).Has(old); got != tc.keepsOld && !tc.oldGone {
-				t.Fatalf("old application kept = %t, want %t (calls %#v)", got, tc.keepsOld, fixture.remote.in(proxyZoneA).Calls())
+			if !fixture.remote.in(proxyZoneA).Has(old) || len(fixture.remote.in(proxyZoneB).Calls()) != 0 {
+				t.Fatalf("zone change reached Cloudflare: zone-a %#v, zone-b %#v", fixture.remote.in(proxyZoneA).Calls(), fixture.remote.in(proxyZoneB).Calls())
+			}
+			if checkpoint := fixture.checkpoint(t); checkpoint.ApplicationID != old || checkpoint.ZoneID != proxyZoneA {
+				t.Fatalf("zone change dropped the binding: %#v", checkpoint)
+			}
+			if err := fixture.deleteGranted(ctx); err != nil {
+				t.Fatalf("granted delete after a zone change: %v", err)
+			}
+			if fixture.remote.in(proxyZoneA).Has(old) {
+				t.Fatalf("delete missed the recorded zone: %#v", fixture.remote.in(proxyZoneA).Calls())
 			}
 		})
 	}
 }
 
-func TestProxyEndpointRefusesReplayedSignedCheckpoint(t *testing.T) {
+func TestProxyEndpointZoneChangeReplacesApplicationGoneFromOldZone(t *testing.T) {
 	ctx := context.Background()
-	t.Run("older version after a replacement", func(t *testing.T) {
-		fixture := newProxyFixture(t)
-		first := fixture.converge(ctx, t)
-		replayed := fixture.checkpointData(t)
-		if err := fixture.remote.DeleteAccessApplication(ctx, flarecloudflare.AccessScope{}, first.ID); err != nil {
-			t.Fatal(err)
-		}
-		second := fixture.converge(ctx, t)
-		fixture.writeCheckpointData(t, replayed)
-		if _, err := fixture.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
-			t.Fatalf("reconcile over a replayed checkpoint error = %v", err)
-		}
-		if err := fixture.deleteGranted(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
-			t.Fatalf("delete over a replayed checkpoint error = %v", err)
-		}
-		if !fixture.remote.Has(second.ID) || fixture.remote.ApplicationCount() != 1 {
-			t.Fatalf("replayed checkpoint changed remote state: %#v", fixture.remote.Calls())
-		}
-	})
-	t.Run("released application after an Orphan zone move", func(t *testing.T) {
-		fixture := newProxyFixture(t)
-		fixture.application.Spec.DeletionPolicy = v1alpha1.DeletionPolicyOrphan
-		// Each zone fake numbers its own IDs; take zone-b's first ID so the
-		// moved application cannot share the released one's ID.
-		if _, err := fixture.remote.in(proxyZoneB).CreateAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, flarecloudflare.AccessApplicationInput{
-			Type: fixture.input.Type, Name: "unrelated", Domain: "unrelated.example.test",
-		}); err != nil {
-			t.Fatal(err)
-		}
-		fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneA}
-		released := fixture.converge(ctx, t)
-		replayed := fixture.checkpointData(t)
-		fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneB}
-		fixture.converge(ctx, t)
-		fixture.writeCheckpointData(t, replayed)
-		fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneA}
-		before := len(fixture.remote.in(proxyZoneA).Calls())
-		if _, err := fixture.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
-			t.Fatalf("reconcile over a replayed released binding error = %v", err)
-		}
-		if calls := fixture.remote.in(proxyZoneA).Calls()[before:]; len(calls) != 0 || !fixture.remote.in(proxyZoneA).Has(released.ID) {
-			t.Fatalf("replayed binding reached the released application: %#v", calls)
-		}
-	})
+	fixture := newProxyFixture(t)
+	fixture.setStatus("old-app", proxyZoneA)
+	fixture.signCheckpoint(t, "old-app", proxyZoneA)
+	fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneB}
+	observed := fixture.converge(ctx, t)
+	fixture.requireBound(t, observed, proxyZoneB)
 }
 
-func TestProxyEndpointUnsignedCheckpointWithoutStatusClaimsNothing(t *testing.T) {
-	// Anyone who can write Secrets in the namespace can write an unsigned
-	// checkpoint. With no status to agree with it, it must not let Flareway
-	// claim, update, or delete the application it names.
+func TestProxyEndpointRefusesReplayedSignedCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	fixture := newProxyFixture(t)
+	first := fixture.converge(ctx, t)
+	replayed := fixture.checkpointData(t)
+	if err := fixture.remote.DeleteAccessApplication(ctx, flarecloudflare.AccessScope{}, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	second := fixture.converge(ctx, t)
+	fixture.writeCheckpointData(t, replayed)
+	if _, err := fixture.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+		t.Fatalf("reconcile over a replayed checkpoint error = %v", err)
+	}
+	if err := fixture.deleteGranted(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+		t.Fatalf("delete over a replayed checkpoint error = %v", err)
+	}
+	if !fixture.remote.Has(second.ID) || fixture.remote.ApplicationCount() != 1 {
+		t.Fatalf("replayed checkpoint changed remote state: %#v", fixture.remote.Calls())
+	}
+}
+
+func TestProxyEndpointUnverifiableCheckpointClaimsNothing(t *testing.T) {
+	// Anyone who can write Secrets in the namespace can write an unsigned or
+	// badly signed checkpoint. It must not let Flareway claim, update, or
+	// delete the application it names, and cleanup keeps the finalizer.
 	for _, tc := range []struct {
 		name   string
 		id     string
@@ -604,7 +606,11 @@ func TestProxyEndpointUnsignedCheckpointWithoutStatusClaimsNothing(t *testing.T)
 			ctx := context.Background()
 			fixture := newProxyFixture(t)
 			fixture.putRemote("", "victim")
-			record := accessApplicationProxyCheckpoint{ApplicationID: tc.id, Type: fixture.input.Type, Domain: fixture.input.Domain}
+			// A signed write creates the ownership key, as a real cluster has.
+			if _, err := fixture.reconciler.accessOwnershipKey(ctx); err != nil {
+				t.Fatal(err)
+			}
+			record := accessApplicationProxyCheckpoint{ApplicationID: tc.id, Type: fixture.input.Type, Domain: fixture.input.Domain, AttemptName: "victim"}
 			if tc.forged {
 				record.AccountID = testProxyAccountID
 				payload, err := json.Marshal(record)
@@ -622,13 +628,93 @@ func TestProxyEndpointUnsignedCheckpointWithoutStatusClaimsNothing(t *testing.T)
 			if _, err := fixture.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
 				t.Fatalf("reconcile over an unverifiable checkpoint error = %v", err)
 			}
-			if err := fixture.deleteGranted(ctx); err != nil {
-				t.Fatalf("granted delete over an unverifiable checkpoint: %v", err)
+			if err := fixture.deleteGranted(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+				t.Fatalf("granted delete over an unverifiable checkpoint error = %v", err)
 			}
 			if len(fixture.remote.Calls()) != 0 || !fixture.remote.Has("victim") {
 				t.Fatalf("unverifiable checkpoint reached Cloudflare: %#v", fixture.remote.Calls())
 			}
 		})
+	}
+}
+
+func TestProxyEndpointTamperedSignedCheckpointIsAConflict(t *testing.T) {
+	// Status still agrees with the ID, but the recorded zone was edited. A
+	// signature that no longer verifies must not fall back to the unsigned
+	// rule, which would accept the record because status matches.
+	ctx := context.Background()
+	fixture := newProxyFixture(t)
+	fixture.putRemote(proxyZoneA, "owned")
+	fixture.setStatus("owned", proxyZoneA)
+	fixture.signCheckpoint(t, "owned", proxyZoneA)
+	data := fixture.checkpointData(t)
+	data[accessApplicationProxyIdentityKey] = []byte(strings.Replace(string(data[accessApplicationProxyIdentityKey]), proxyZoneA, proxyZoneB, 1))
+	fixture.writeCheckpointData(t, data)
+	fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneA}
+	if _, err := fixture.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("reconcile over a tampered checkpoint error = %v", err)
+	}
+	if err := fixture.deleteGranted(ctx); err == nil || !strings.Contains(err.Error(), "does not verify") {
+		t.Fatalf("delete over a tampered checkpoint error = %v", err)
+	}
+	if len(fixture.remote.in(proxyZoneA).Calls()) != 0 || len(fixture.remote.in(proxyZoneB).Calls()) != 0 {
+		t.Fatalf("tampered checkpoint reached Cloudflare: zone-a %#v, zone-b %#v", fixture.remote.in(proxyZoneA).Calls(), fixture.remote.in(proxyZoneB).Calls())
+	}
+}
+
+func TestProxyEndpointRecoveryClaimsOnlyItsOwnAttempt(t *testing.T) {
+	// Another writer creates an application with the same type and domain
+	// while a create intent is pending. Only the attempt-named application
+	// may complete the intent.
+	ctx := context.Background()
+	fixture := newLostLegacyProxyFixture(t)
+	fixture.remote.failCreates.Store(1)
+	if _, err := fixture.reconcile(ctx); err == nil {
+		t.Fatal("pass with a failing remote create succeeded")
+	}
+	intent := fixture.checkpoint(t)
+	if intent.ApplicationID != "" || !strings.HasPrefix(intent.AttemptName, fixture.input.Name+" [") {
+		t.Fatalf("pending intent = %#v", intent)
+	}
+	fixture.putRemote("", "intruder")
+	observed := fixture.converge(ctx, t)
+	if observed.ID == "intruder" || !fixture.remote.Has("intruder") || fixture.remote.ApplicationCount() != 2 {
+		t.Fatalf("recovery claimed another writer's application: %#v, calls %#v", observed, fixture.remote.Calls())
+	}
+	if checkpoint := fixture.checkpoint(t); checkpoint.ApplicationID != observed.ID {
+		t.Fatalf("checkpoint = %#v, want %q", checkpoint, observed.ID)
+	}
+}
+
+func TestProxyEndpointCreateRenamesAttemptName(t *testing.T) {
+	ctx := context.Background()
+	fixture := newProxyFixture(t)
+	fixture.remote.Fail("Update:access-app-1", &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable})
+	if _, err := fixture.reconcile(ctx); err == nil {
+		t.Fatal("pass with a failing rename succeeded")
+	}
+	applications, err := fixture.remote.ListAccessApplications(ctx, flarecloudflare.AccessScope{})
+	if err != nil || len(applications) != 1 || !strings.HasPrefix(applications[0].Name, fixture.input.Name+" [") {
+		t.Fatalf("created application = %#v, %v", applications, err)
+	}
+	fixture.remote.ClearFailure("Update:access-app-1")
+	observed := fixture.converge(ctx, t)
+	fixture.requireBound(t, observed, "")
+}
+
+func TestProxyEndpointRevocationCoversCheckpointSuccessor(t *testing.T) {
+	// The checkpoint names a successor in zone-a that status has not recorded
+	// yet; revocation must reach it in its zone, not only status's ID.
+	ctx := context.Background()
+	fixture := newProxyFixture(t)
+	fixture.putRemote(proxyZoneA, "successor")
+	fixture.setStatus(lostProxyEndpointID, "")
+	fixture.signCheckpoint(t, "successor", proxyZoneA)
+	if err := fixture.reconciler.revokeProxyEndpointCheckpointTokens(ctx, fixture.remote, fixture.application); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if !containsAccessCall(fixture.remote.in(proxyZoneA).Calls(), "Revoke:successor") {
+		t.Fatalf("revocation missed the checkpoint successor: %#v", fixture.remote.in(proxyZoneA).Calls())
 	}
 }
 
@@ -673,11 +759,10 @@ var replacementStates = []struct {
 	setup        func(ctx context.Context, t *testing.T, fixture *proxyFixture)
 }{
 	{name: "pending without remote successor", setup: func(ctx context.Context, t *testing.T, fixture *proxyFixture) {
-		fixture.remote.Fail("Create:proxy-endpoint", &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable})
+		fixture.remote.failCreates.Store(1)
 		if _, err := fixture.reconcile(ctx); err == nil {
 			t.Fatal("pass with a failing remote create succeeded")
 		}
-		fixture.remote.ClearFailure("Create:proxy-endpoint")
 	}},
 	{name: "pending with ambiguous remote successor", hasSuccessor: true, setup: func(ctx context.Context, t *testing.T, fixture *proxyFixture) {
 		fixture.remote.AmbiguousCreates(1)
@@ -757,6 +842,20 @@ func TestProxyEndpointGrantExemptCleanupTrustsSignedCheckpointOnly(t *testing.T)
 		ids, scope, err := fixture.reconciler.verifiedAccessApplicationIDs(ctx, fixture.remote, fixture.accountID, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, fixture.application)
 		if err != nil || len(ids) != 1 || ids[0] != "owned" || scope.ZoneID != proxyZoneA {
 			t.Fatalf("grant-exempt targets = %v in %#v, %v", ids, scope, err)
+		}
+	})
+	t.Run("signed pending intent", func(t *testing.T) {
+		fixture := newProxyFixture(t)
+		fixture.remote.AmbiguousCreates(1)
+		if _, err := fixture.reconcile(ctx); err == nil {
+			t.Fatal("pass with an ambiguous remote create succeeded")
+		}
+		before := len(fixture.remote.Calls())
+		if ids, _, err := fixture.reconciler.verifiedAccessApplicationIDs(ctx, fixture.remote, fixture.accountID, flarecloudflare.AccessScope{}, fixture.application); err == nil || len(ids) != 0 {
+			t.Fatalf("grant-exempt cleanup acted on a pending intent: %v, %v", ids, err)
+		}
+		if calls := fixture.remote.Calls()[before:]; len(calls) != 0 {
+			t.Fatalf("grant-exempt cleanup reached Cloudflare: %#v", calls)
 		}
 	})
 	t.Run("unsigned checkpoint with a mismatched status", func(t *testing.T) {
