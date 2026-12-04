@@ -1458,7 +1458,8 @@ func TestAccessApplicationApplicationWideTargetAbsenceThroughReconcile(t *testin
 		}
 		gw := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "tenant", UID: "gw-uid"}}
 		baseRemote := newFakeAccessApplicationCloudflare()
-		baseRemote.Put(flarecloudflare.AccessApplication{ID: "remote-id", Name: "tenant/app", Type: flarecloudflare.AccessApplicationTypeSelfHosted})
+		baseOwnerTag := accessDigestTag(accessOwnerTagPrefix, flarecloudflare.OwnerTag("cluster-uid", "tenant", "app", "app-uid"))
+		baseRemote.Put(flarecloudflare.AccessApplication{ID: "remote-id", Name: "tenant/app", Type: flarecloudflare.AccessApplicationTypeSelfHosted, Tags: []string{accessManagedTag, baseOwnerTag}})
 		kube := accessApplicationTestClientBuilder(scheme).
 			WithStatusSubresource(app).
 			WithObjects(
@@ -1685,7 +1686,8 @@ func TestAccessApplicationApplicationWideTargetAbsenceThroughReconcile(t *testin
 			Status: v1alpha1.AccessApplicationStatus{ApplicationID: "remote-id", OwnershipVerified: true},
 		}
 		remote := newFakeAccessApplicationCloudflare()
-		remote.Put(flarecloudflare.AccessApplication{ID: "remote-id", Name: "tenant/app", Type: flarecloudflare.AccessApplicationTypeSelfHosted})
+		ownerTag := accessDigestTag(accessOwnerTagPrefix, flarecloudflare.OwnerTag("cluster-uid", "tenant", "app", "app-uid"))
+		remote.Put(flarecloudflare.AccessApplication{ID: "remote-id", Name: "tenant/app", Type: flarecloudflare.AccessApplicationTypeSelfHosted, Tags: []string{accessManagedTag, ownerTag}})
 		kube := accessApplicationTestClientBuilder(scheme).
 			WithStatusSubresource(app).
 			WithObjects(
@@ -1892,7 +1894,8 @@ func TestAccessApplicationApplicationWideTargetAbsenceThroughReconcile(t *testin
 				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "token", Namespace: "tenant"}, Data: map[string][]byte{"token": []byte("test-token")}},
 			).Build()
 		remote := newFakeAccessApplicationCloudflare()
-		remote.Put(flarecloudflare.AccessApplication{ID: "replacement-id", Name: "tenant/app", Type: flarecloudflare.AccessApplicationTypeSelfHosted})
+		ownerTag := accessDigestTag(accessOwnerTagPrefix, flarecloudflare.OwnerTag("cluster-uid", "tenant", "app", "app-uid"))
+		remote.Put(flarecloudflare.AccessApplication{ID: "replacement-id", Name: "tenant/app", Type: flarecloudflare.AccessApplicationTypeSelfHosted, Tags: []string{accessManagedTag, ownerTag}})
 		r := &AccessApplicationReconciler{
 			Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now.Time },
 			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
@@ -2145,7 +2148,8 @@ func TestAccessApplicationApplicationWideTargetAbsenceThroughReconcile(t *testin
 			},
 		}
 		remote := newFakeAccessApplicationCloudflare()
-		remote.Put(flarecloudflare.AccessApplication{ID: "remote-id", Name: "tenant/app", Type: flarecloudflare.AccessApplicationTypeSelfHosted})
+		ownerTag := accessDigestTag(accessOwnerTagPrefix, flarecloudflare.OwnerTag("cluster-uid", "tenant", "app", "app-uid"))
+		remote.Put(flarecloudflare.AccessApplication{ID: "remote-id", Name: "tenant/app", Type: flarecloudflare.AccessApplicationTypeSelfHosted, Tags: []string{accessManagedTag, ownerTag}})
 		failClear := true
 		kube := accessApplicationTestClientBuilder(scheme).
 			WithStatusSubresource(app).
@@ -2157,7 +2161,7 @@ func TestAccessApplicationApplicationWideTargetAbsenceThroughReconcile(t *testin
 					return c.Patch(ctx, obj, patch, opts...)
 				},
 			}).
-			WithObjects(app).
+			WithObjects(app, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}}).
 			Build()
 		r := &AccessApplicationReconciler{Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now.Time }}
 		if err := r.revokeApplicationTokensWithClient(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, app); err != nil {

@@ -80,11 +80,38 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	if input.Type == flarecloudflare.AccessApplicationTypeProxyEndpoint {
 		return r.reconcileProxyEndpointApplication(ctx, remote, accountID, scope, application, input)
 	}
-	_, ownerTags, _ := r.accessOwnerTags(ctx, application, ownerTag)
+	signingKey, ownerTags, _ := r.accessOwnerTags(ctx, application, ownerTag)
+	if err := r.checkRecordedScopeConflict(ctx, remote, accountID, scope, application, ownerTag); err != nil {
+		return flarecloudflare.AccessApplication{}, err
+	}
+	crossZoneCleared := accessApplicationZoneRecorded(application) && application.Status.ZoneID != scope.ZoneID
 	input = r.writtenApplicationInput(ctx, application, input, ownerTag)
 	if application.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID {
 		if application.Spec.ExternalRef == nil {
 			return flarecloudflare.AccessApplication{}, errors.New("adoption mode AdoptById for AccessApplication requires externalRef")
+		}
+		if !crossZoneCleared && application.Status.ApplicationID != "" && application.Status.ApplicationID != application.Spec.ExternalRef.ApplicationID {
+			current, err := remote.GetAccessApplication(ctx, scope, application.Status.ApplicationID)
+			if err == nil {
+				if hasAccessTag(current.Tags, accessManagedTag) && hasAnyAccessTag(current.Tags, ownerTags) {
+					return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: Access application %q is still owned by this resource", application.Status.ApplicationID)
+				}
+			} else if !isRemoteNotFound(err) {
+				return flarecloudflare.AccessApplication{}, err
+			}
+		}
+		attempt, verifiedAttempt, attemptErr := r.parseVerifiedRemoteAttempt(ctx, application, accountID)
+		if attemptErr != nil {
+			return flarecloudflare.AccessApplication{}, attemptErr
+		}
+		if attemptNames := attemptParentNamesForScope(attempt, verifiedAttempt, scope); len(attemptNames) > 0 {
+			pendingOwned, found, err := findOwnedParentApplicationByNames(ctx, remote, scope, ownerTags, signingKey, attemptNames)
+			if err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			if found && pendingOwned.ID != application.Spec.ExternalRef.ApplicationID {
+				return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: Access application %q is still owned by this resource", pendingOwned.ID)
+			}
 		}
 		observed, err := remote.GetAccessApplication(ctx, scope, application.Spec.ExternalRef.ApplicationID)
 		if err != nil {
@@ -106,7 +133,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 		}
 		return remote.UpdateAccessApplication(ctx, scope, observed.ID, input)
 	}
-	if application.Status.ApplicationID != "" {
+	if !crossZoneCleared && application.Status.ApplicationID != "" {
 		current, err := remote.GetAccessApplication(ctx, scope, application.Status.ApplicationID)
 		if err == nil {
 			if !hasAnyAccessTag(current.Tags, ownerTags) || !hasAccessTag(current.Tags, accessManagedTag) {
@@ -127,7 +154,13 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	if application.Spec.ExternalRef != nil {
 		return flarecloudflare.AccessApplication{}, errors.New("managed AccessApplication externalRef requires adoption.mode AdoptById")
 	}
-	recovered, found, err := findOwnedParentApplication(ctx, remote, scope, ownerTags, input.Name)
+	candidateNames := appendUniqueStrings(nil, input.Name)
+	attempt, verifiedAttempt, attemptErr := r.parseVerifiedRemoteAttempt(ctx, application, accountID)
+	if attemptErr != nil {
+		return flarecloudflare.AccessApplication{}, attemptErr
+	}
+	candidateNames = appendUniqueStrings(candidateNames, attemptParentNamesForScope(attempt, verifiedAttempt, scope)...)
+	recovered, found, err := findOwnedParentApplicationByNames(ctx, remote, scope, ownerTags, signingKey, candidateNames)
 	if err != nil {
 		return flarecloudflare.AccessApplication{}, err
 	}
@@ -147,7 +180,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	if createErr == nil {
 		return created.Application, nil
 	}
-	recovered, found, recoveryErr := findOwnedParentApplication(ctx, remote, scope, ownerTags, input.Name)
+	recovered, found, recoveryErr := findOwnedParentApplicationByNames(ctx, remote, scope, ownerTags, signingKey, candidateNames)
 	if recoveryErr != nil {
 		return flarecloudflare.AccessApplication{}, errors.Join(createErr, recoveryErr)
 	}
@@ -184,29 +217,40 @@ func verifyAccessApplicationExpectation(observed flarecloudflare.AccessApplicati
 	return nil
 }
 
-// findOwnedParentApplication recovers a managed parent by name and ownership
-// marker. During the HMAC transition ownerTags carries the legacy plaintext
-// tag and, when the cluster key is available, the signed tag; either proves
-// ownership. A candidate that also carries a foreign owner marker is a
-// contradiction (D8): it is never adopted.
-func findOwnedParentApplication(ctx context.Context, remote AccessApplicationCloudflareClient, scope flarecloudflare.AccessScope, ownerTags []string, name string) (flarecloudflare.AccessApplication, bool, error) {
+// findOwnedParentApplicationByNames recovers a managed parent matching any
+// candidate name and ownership marker, excluding Bypass children. During the
+// HMAC transition ownerTags carries the legacy plaintext tag and, when the
+// cluster key is available, the signed tag; either proves ownership. A
+// candidate that also carries a foreign owner marker is a contradiction (D8):
+// it is never adopted.
+func findOwnedParentApplicationByNames(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	scope flarecloudflare.AccessScope,
+	ownerTags []string,
+	signingKey []byte,
+	names []string,
+) (flarecloudflare.AccessApplication, bool, error) {
 	applications, err := remote.ListAccessApplications(ctx, scope)
 	if err != nil {
 		return flarecloudflare.AccessApplication{}, false, fmt.Errorf("list Access applications for ownership recovery: %w", err)
 	}
 	var found flarecloudflare.AccessApplication
 	for _, application := range applications {
-		if application.Name != name ||
+		if !slices.Contains(names, application.Name) ||
 			!hasAccessTag(application.Tags, accessManagedTag) ||
 			!hasAnyAccessTag(application.Tags, ownerTags) {
 			continue
 		}
 		if foreign := foreignAccessOwnerTags(application.Tags, ownerTags); len(foreign) > 0 {
 			return flarecloudflare.AccessApplication{}, false, fmt.Errorf(
-				"access application %q (%s) carries conflicting owner markers %v", name, application.ID, foreign)
+				"access application %q (%s) carries conflicting owner markers %v", application.Name, application.ID, foreign)
+		}
+		if _, isBypass := ownedBypassApplicationTag(application, ownerTags, signingKey); isBypass {
+			continue
 		}
 		if found.ID != "" && found.ID != application.ID {
-			return flarecloudflare.AccessApplication{}, false, fmt.Errorf("multiple Access applications carry owner tags %v and name %q", ownerTags, name)
+			return flarecloudflare.AccessApplication{}, false, fmt.Errorf("multiple Access applications carry owner tags %v and attempted names %v", ownerTags, names)
 		}
 		found = application
 	}
@@ -214,18 +258,411 @@ func findOwnedParentApplication(ctx context.Context, remote AccessApplicationClo
 }
 
 func (r *AccessApplicationReconciler) persistParentID(ctx context.Context, application *v1alpha1.AccessApplication, id string) error {
+	return r.persistParentIdentity(ctx, application, id, application.Status.ZoneID, application.Status.Type)
+}
+
+func (r *AccessApplicationReconciler) persistParentIdentity(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	id string,
+	zoneID string,
+	appType v1alpha1.AccessApplicationType,
+) error {
+	if r.Client == nil {
+		return nil
+	}
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		var current v1alpha1.AccessApplication
 		if err := r.Get(ctx, client.ObjectKeyFromObject(application), &current); err != nil {
 			return err
 		}
 		before := current.DeepCopy()
-		if current.Status.ApplicationID != id {
+		zoneChanged := accessApplicationZoneRecorded(&current) && current.Status.ZoneID != zoneID
+		if current.Status.ApplicationID != id || zoneChanged {
 			current.Status.Revocation = nil
 		}
+		if zoneChanged {
+			current.Status.BypassApplications = nil
+		}
 		current.Status.ApplicationID = id
+		current.Status.ZoneID = zoneID
+		if appType != "" {
+			current.Status.Type = appType
+		}
 		return r.Status().Patch(ctx, &current, client.MergeFrom(before))
 	})
+}
+
+const accessRemoteAttemptSignatureDomain = "flareway.bhyoo.com/access-remote-attempt/v1"
+
+type accessRemoteAttemptPayload struct {
+	AccountID              string                             `json:"accountId"`
+	ZoneID                 *string                            `json:"zoneId,omitempty"`
+	ParentNames            []string                           `json:"parentNames,omitempty"`
+	PendingZoneID          *string                            `json:"pendingZoneId,omitempty"`
+	PendingParentNames     []string                           `json:"pendingParentNames,omitempty"`
+	BypassDeletionPolicies map[string]v1alpha1.DeletionPolicy `json:"bypassDeletionPolicies,omitempty"`
+	ManagedProxyID         string                             `json:"managedProxyId,omitempty"`
+	ObservedProxyID        string                             `json:"observedProxyId,omitempty"`
+	OrphanedBypassIDs      []string                           `json:"orphanedBypassIds,omitempty"`
+	OrphanedBypassTags     []string                           `json:"orphanedBypassTags,omitempty"`
+}
+
+type accessRemoteAttemptRecord struct {
+	AccountID              string                             `json:"accountId,omitempty"`
+	ZoneID                 *string                            `json:"zoneId,omitempty"`
+	ParentNames            []string                           `json:"parentNames,omitempty"`
+	PendingZoneID          *string                            `json:"pendingZoneId,omitempty"`
+	PendingParentNames     []string                           `json:"pendingParentNames,omitempty"`
+	BypassDeletionPolicies map[string]v1alpha1.DeletionPolicy `json:"bypassDeletionPolicies,omitempty"`
+	ManagedProxyID         string                             `json:"managedProxyId,omitempty"`
+	ObservedProxyID        string                             `json:"observedProxyId,omitempty"`
+	OrphanedBypassIDs      []string                           `json:"orphanedBypassIds,omitempty"`
+	OrphanedBypassTags     []string                           `json:"orphanedBypassTags,omitempty"`
+	Signature              string                             `json:"sig,omitempty"`
+}
+
+func accessRemoteAttemptSignature(key []byte, uid types.UID, payload []byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	message := make([]byte, 0, len(accessRemoteAttemptSignatureDomain)+len(uid)+len(payload)+2)
+	message = append(message, accessRemoteAttemptSignatureDomain...)
+	message = append(message, 0)
+	message = append(message, uid...)
+	message = append(message, 0)
+	message = append(message, payload...)
+	_, _ = mac.Write(message)
+	return hex.AppendEncode(nil, mac.Sum(nil))
+}
+
+func (r *AccessApplicationReconciler) formatSignedRemoteAttempt(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	payload accessRemoteAttemptPayload,
+) (string, error) {
+	if application.UID == "" {
+		return "", errors.New("remote Access attempt requires a non-empty AccessApplication UID")
+	}
+	key, err := r.accessOwnershipKey(ctx)
+	if err != nil {
+		return "", fmt.Errorf("load cluster ownership key for Access remote attempt: %w", err)
+	}
+	if len(key) == 0 {
+		return "", nil
+	}
+	canonicalBytes, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("encode Access remote attempt payload: %w", err)
+	}
+	record := accessRemoteAttemptRecord{
+		AccountID:              payload.AccountID,
+		ZoneID:                 payload.ZoneID,
+		ParentNames:            payload.ParentNames,
+		PendingZoneID:          payload.PendingZoneID,
+		PendingParentNames:     payload.PendingParentNames,
+		BypassDeletionPolicies: payload.BypassDeletionPolicies,
+		ManagedProxyID:         payload.ManagedProxyID,
+		ObservedProxyID:        payload.ObservedProxyID,
+		OrphanedBypassIDs:      payload.OrphanedBypassIDs,
+		OrphanedBypassTags:     payload.OrphanedBypassTags,
+		Signature:              string(accessRemoteAttemptSignature(key, application.UID, canonicalBytes)),
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		return "", fmt.Errorf("encode signed Access remote attempt: %w", err)
+	}
+	return string(encoded), nil
+}
+
+// parseVerifiedRemoteAttempt decodes and authenticates the remote attempt
+// annotation against the cluster ownership key, application UID, and Cloudflare
+// account ID. Legacy ("true") or untrusted/tampered annotations return
+// verified=false so untrusted metadata never drives Cloudflare requests; a
+// validly signed record for a different Cloudflare account fails closed.
+func (r *AccessApplicationReconciler) parseVerifiedRemoteAttempt(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	accountID string,
+) (accessRemoteAttemptPayload, bool, error) {
+	raw, attempted := application.Annotations[accessApplicationRemoteAttemptAnnotation]
+	if !attempted || raw == "" || application.UID == "" || r.Client == nil {
+		return accessRemoteAttemptPayload{}, false, nil
+	}
+	var record accessRemoteAttemptRecord
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		return accessRemoteAttemptPayload{}, false, nil
+	}
+	if record.Signature == "" || (record.ZoneID == nil && record.PendingZoneID == nil) {
+		return accessRemoteAttemptPayload{}, false, nil
+	}
+	sigBytes, err := hex.DecodeString(record.Signature)
+	if err != nil {
+		return accessRemoteAttemptPayload{}, false, nil
+	}
+	key, err := r.accessOwnershipKey(ctx)
+	if err != nil {
+		return accessRemoteAttemptPayload{}, false, fmt.Errorf("load cluster ownership key for Access remote attempt: %w", err)
+	}
+	if len(key) == 0 {
+		return accessRemoteAttemptPayload{}, false, nil
+	}
+	payload := accessRemoteAttemptPayload{
+		AccountID:              record.AccountID,
+		ZoneID:                 record.ZoneID,
+		ParentNames:            record.ParentNames,
+		PendingZoneID:          record.PendingZoneID,
+		PendingParentNames:     record.PendingParentNames,
+		BypassDeletionPolicies: record.BypassDeletionPolicies,
+		ManagedProxyID:         record.ManagedProxyID,
+		ObservedProxyID:        record.ObservedProxyID,
+		OrphanedBypassIDs:      record.OrphanedBypassIDs,
+		OrphanedBypassTags:     record.OrphanedBypassTags,
+	}
+	canonicalBytes, err := json.Marshal(payload)
+	if err != nil {
+		return accessRemoteAttemptPayload{}, false, nil
+	}
+	expectedHex := accessRemoteAttemptSignature(key, application.UID, canonicalBytes)
+	expectedBytes, decodeErr := hex.DecodeString(string(expectedHex))
+	if decodeErr != nil || !hmac.Equal(sigBytes, expectedBytes) {
+		return accessRemoteAttemptPayload{}, false, nil
+	}
+	if payload.AccountID == "" || (accountID != "" && payload.AccountID != accountID) {
+		return accessRemoteAttemptPayload{}, false, fmt.Errorf("ownership conflict: Access remote attempt binds Cloudflare account %q, not account %q; restore accountRef to manage or delete it",
+			payload.AccountID, accountID)
+	}
+	return payload, true, nil
+}
+
+func attemptParentNamesForScope(attempt accessRemoteAttemptPayload, verified bool, scope flarecloudflare.AccessScope) []string {
+	if !verified {
+		return nil
+	}
+	var names []string
+	if attempt.ZoneID != nil && *attempt.ZoneID == scope.ZoneID {
+		names = appendUniqueStrings(names, attempt.ParentNames...)
+	}
+	if attempt.PendingZoneID != nil && *attempt.PendingZoneID == scope.ZoneID {
+		names = appendUniqueStrings(names, attempt.PendingParentNames...)
+	}
+	return names
+}
+
+// accessApplicationZoneRecorded reports whether status already binds this
+// AccessApplication to a concrete scope (either a non-empty zoneId or an
+// account-scoped convergence that stamped type or ownershipVerified).
+func accessApplicationZoneRecorded(application *v1alpha1.AccessApplication) bool {
+	return application.Status.ZoneID != "" ||
+		application.Status.Type != "" ||
+		application.Status.OwnershipVerified
+}
+
+func hasNonEmptyBypassID(children []v1alpha1.AccessBypassApplicationStatus) bool {
+	for _, child := range children {
+		if child.ApplicationID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRecordedRemoteReference(application *v1alpha1.AccessApplication) bool {
+	return application.Status.ApplicationID != "" || hasNonEmptyBypassID(application.Status.BypassApplications)
+}
+
+func recordedRemoteReferenceIDs(application *v1alpha1.AccessApplication) map[string]struct{} {
+	ids := make(map[string]struct{}, len(application.Status.BypassApplications)+1)
+	if application.Spec.Type != v1alpha1.AccessApplicationTypeProxyEndpoint && application.Status.ApplicationID != "" {
+		ids[application.Status.ApplicationID] = struct{}{}
+	}
+	for _, child := range application.Status.BypassApplications {
+		if child.ApplicationID != "" {
+			ids[child.ApplicationID] = struct{}{}
+		}
+	}
+	return ids
+}
+
+func matchRemoteInRecordedScope(
+	application *v1alpha1.AccessApplication,
+	apps []flarecloudflare.AccessApplication,
+	ownerTags []string,
+	signingKey []byte,
+	includeUnownedStatus bool,
+) (flarecloudflare.AccessApplication, bool) {
+	isProxy := application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint
+	for _, candidate := range apps {
+		if !isProxy {
+			if hasAccessTag(candidate.Tags, accessManagedTag) && hasAnyAccessTag(candidate.Tags, ownerTags) {
+				return candidate, true
+			}
+			continue
+		}
+		if _, owned := ownedBypassApplicationTag(candidate, ownerTags, signingKey); owned {
+			return candidate, true
+		}
+	}
+	if !includeUnownedStatus {
+		return flarecloudflare.AccessApplication{}, false
+	}
+	statusIDs := recordedRemoteReferenceIDs(application)
+	for _, candidate := range apps {
+		if _, matched := statusIDs[candidate.ID]; matched {
+			return candidate, true
+		}
+	}
+	return flarecloudflare.AccessApplication{}, false
+}
+
+func (r *AccessApplicationReconciler) checkCandidateScopeConflict(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	candidateScope flarecloudflare.AccessScope,
+	currentScope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	ownerTags []string,
+	signingKey []byte,
+	includeUnownedStatus bool,
+	anchorIfFound bool,
+	listLabel string,
+) error {
+	apps, err := remote.ListAccessApplications(ctx, candidateScope)
+	if err != nil {
+		return fmt.Errorf("list Access applications in %s %q: %w", listLabel, candidateScope.ZoneID, err)
+	}
+	match, found := matchRemoteInRecordedScope(application, apps, ownerTags, signingKey, includeUnownedStatus)
+	if !found {
+		return nil
+	}
+	if anchorIfFound && application.Spec.Type != v1alpha1.AccessApplicationTypeProxyEndpoint {
+		if _, isBypass := ownedBypassApplicationTag(match, ownerTags, signingKey); !isBypass {
+			appType := v1alpha1.AccessApplicationType(match.Type)
+			if err := r.persistParentIdentity(ctx, application, match.ID, candidateScope.ZoneID, appType); err != nil {
+				return err
+			}
+			application.Status.ApplicationID = match.ID
+			application.Status.ZoneID = candidateScope.ZoneID
+			if appType != "" {
+				application.Status.Type = appType
+			}
+		}
+	}
+	return fmt.Errorf("ownership conflict: Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
+		match.ID, candidateScope.ZoneID, currentScope.ZoneID)
+}
+
+// checkRecordedScopeConflict prevents a spec.zone change from abandoning live
+// owned parent or bypass applications in any recorded, checkpointed, or
+// pending scope (or creating a split-brain parent when only bypass children
+// remain live there).
+func (r *AccessApplicationReconciler) checkRecordedScopeConflict(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	ownerTag string,
+) error {
+	return r.checkRecordedScopeConflictWithCheckpoint(ctx, remote, accountID, scope, application, ownerTag, nil, false)
+}
+
+func (r *AccessApplicationReconciler) checkRecordedScopeConflictWithCheckpoint(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	ownerTag string,
+	checkpoint *accessApplicationProxyCheckpoint,
+	checkpointLoaded bool,
+) error {
+	if effectiveManagementPolicy(application.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
+		return nil
+	}
+	isProxy := application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint
+	signingKey, ownerTags, _ := r.accessOwnerTags(ctx, application, ownerTag)
+	includeUnownedStatus := false
+
+	if isProxy {
+		if !checkpointLoaded {
+			var err error
+			checkpoint, err = r.proxyEndpointCheckpoint(ctx, application)
+			if err != nil {
+				return err
+			}
+		}
+		if checkpoint != nil && checkpoint.authenticated {
+			if checkpoint.AccountID != "" && accountID != "" && checkpoint.AccountID != accountID {
+				return proxyEndpointAccountConflict(*checkpoint, accountID)
+			}
+			if checkpoint.ZoneID != scope.ZoneID {
+				if err := r.checkCandidateScopeConflict(ctx, remote, checkpoint.scope(), scope, application, ownerTags, signingKey, includeUnownedStatus, false, "checkpoint zone"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	attempt, verifiedAttempt, err := r.parseVerifiedRemoteAttempt(ctx, application, accountID)
+	if err != nil {
+		return err
+	}
+	if verifiedAttempt && attempt.PendingZoneID != nil && *attempt.PendingZoneID != scope.ZoneID {
+		pendingScope := flarecloudflare.AccessScope{ZoneID: *attempt.PendingZoneID}
+		if err := r.checkCandidateScopeConflict(ctx, remote, pendingScope, scope, application, ownerTags, signingKey, false, true, "pending zone"); err != nil {
+			return err
+		}
+	}
+
+	if accessApplicationZoneRecorded(application) {
+		if application.Status.ZoneID != scope.ZoneID {
+			recorded := flarecloudflare.AccessScope{ZoneID: application.Status.ZoneID}
+			if err := r.checkCandidateScopeConflict(ctx, remote, recorded, scope, application, ownerTags, signingKey, includeUnownedStatus, false, "recorded zone"); err != nil {
+				return err
+			}
+		}
+		if verifiedAttempt && attempt.ZoneID != nil && *attempt.ZoneID != scope.ZoneID && *attempt.ZoneID != application.Status.ZoneID {
+			attemptScope := flarecloudflare.AccessScope{ZoneID: *attempt.ZoneID}
+			if err := r.checkCandidateScopeConflict(ctx, remote, attemptScope, scope, application, ownerTags, signingKey, false, false, "attempted zone"); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	hasTagCapableStatusRef := (!isProxy && application.Status.ApplicationID != "") || hasNonEmptyBypassID(application.Status.BypassApplications)
+	if hasTagCapableStatusRef {
+		// Mirror locateProxyEndpointApplication: a legacy v0.6.1 crash with
+		// unrecorded zone cannot distinguish an account-scoped OOB deletion from
+		// an abandoned zoned app once spec.zone is cleared to "".
+		if scope.ZoneID == "" {
+			return nil
+		}
+		acctApps, err := remote.ListAccessApplications(ctx, flarecloudflare.AccessScope{})
+		if err != nil {
+			return fmt.Errorf("list Access applications in account scope for legacy zone check: %w", err)
+		}
+		if match, found := matchRemoteInRecordedScope(application, acctApps, ownerTags, signingKey, includeUnownedStatus); found {
+			return fmt.Errorf("ownership conflict: Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
+				match.ID, "", scope.ZoneID)
+		}
+		zoneApps, err := remote.ListAccessApplications(ctx, scope)
+		if err != nil {
+			return fmt.Errorf("list Access applications in zone %q for legacy zone check: %w", scope.ZoneID, err)
+		}
+		if _, found := matchRemoteInRecordedScope(application, zoneApps, ownerTags, signingKey, true); found {
+			return nil
+		}
+		return fmt.Errorf("ownership conflict: AccessApplication status identifies Access applications without recording their zone, and they are in neither zone %q nor the account scope; restore spec.zone to the zone they were created in",
+			scope.ZoneID)
+	}
+
+	if verifiedAttempt && attempt.ZoneID != nil && *attempt.ZoneID != scope.ZoneID {
+		attemptScope := flarecloudflare.AccessScope{ZoneID: *attempt.ZoneID}
+		if err := r.checkCandidateScopeConflict(ctx, remote, attemptScope, scope, application, ownerTags, signingKey, false, true, "attempted zone"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const (
@@ -1325,6 +1762,13 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationIDWithChec
 		return r.verifiedBoundProxyEndpointApplicationID(ctx, remote, accountID, application, *checkpoint, allowStatusFallback, cleanupCheckpoint)
 	}
 	status := application.Status.ApplicationID
+	attempt, verifiedAttempt, err := r.parseVerifiedRemoteAttempt(ctx, application, accountID)
+	if err != nil {
+		return "", scope, nil, err
+	}
+	if status != "" && verifiedAttempt && attempt.ObservedProxyID == status && attempt.ManagedProxyID != status {
+		return "", scope, nil, nil
+	}
 	fromStatus := false
 	switch {
 	case checkpoint == nil:
@@ -1522,10 +1966,23 @@ func (r *AccessApplicationReconciler) accessApplicationScopeForCleanup(
 	application *v1alpha1.AccessApplication,
 	account *v1alpha1.CloudflareAccount,
 ) (flarecloudflare.AccessScope, *accessApplicationProxyCheckpoint, error) {
+	return r.accessApplicationScopeForCleanupWithCheckpoint(ctx, application, account, nil, false)
+}
+
+func (r *AccessApplicationReconciler) accessApplicationScopeForCleanupWithCheckpoint(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	account *v1alpha1.CloudflareAccount,
+	checkpoint *accessApplicationProxyCheckpoint,
+	checkpointLoaded bool,
+) (flarecloudflare.AccessScope, *accessApplicationProxyCheckpoint, error) {
 	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
-		checkpoint, err := r.proxyEndpointCheckpoint(ctx, application)
-		if err != nil {
-			return flarecloudflare.AccessScope{}, nil, err
+		if !checkpointLoaded {
+			var err error
+			checkpoint, err = r.proxyEndpointCheckpoint(ctx, application)
+			if err != nil {
+				return flarecloudflare.AccessScope{}, nil, err
+			}
 		}
 		if checkpoint != nil && checkpoint.authenticated {
 			if checkpoint.AccountID != account.Spec.AccountID {
@@ -1536,10 +1993,10 @@ func (r *AccessApplicationReconciler) accessApplicationScopeForCleanup(
 			}
 			return checkpoint.scope(), checkpoint, nil
 		}
-		scope, err := accessApplicationScopeForDeletion(application, account)
+		scope, err := r.accessApplicationScopeForDeletion(ctx, account, application)
 		return scope, checkpoint, err
 	}
-	scope, err := accessApplicationScopeForDeletion(application, account)
+	scope, err := r.accessApplicationScopeForDeletion(ctx, account, application)
 	return scope, nil, err
 }
 
@@ -1582,12 +2039,20 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointTokensWithCheckpoint(
 		}
 		return checkpoint.scope(), nil
 	}
+	status := application.Status.ApplicationID
+	attempt, verifiedAttempt, err := r.parseVerifiedRemoteAttempt(ctx, application, accountID)
+	if err != nil {
+		return scope, err
+	}
+	if status != "" && verifiedAttempt && attempt.ObservedProxyID == status && attempt.ManagedProxyID != status {
+		return scope, nil
+	}
 	if checkpoint != nil {
 		if _, err := legacyProxyEndpointBinding(application, *checkpoint, accountID); err != nil {
 			return scope, err
 		}
 	}
-	if application.Status.ApplicationID == "" {
+	if status == "" {
 		return scope, nil
 	}
 	if application.Status.Type != "" && application.Status.Type != v1alpha1.AccessApplicationTypeProxyEndpoint {

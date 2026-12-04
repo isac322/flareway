@@ -101,6 +101,15 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 		return result, nil, nil
 	}
 
+	accountID := ""
+	if account != nil {
+		accountID = account.Spec.AccountID
+	}
+	if err := r.checkRecordedScopeConflict(ctx, remote, accountID, scope, application, ownerTag); err != nil {
+		return nil, nil, err
+	}
+	crossZoneCleared := accessApplicationZoneRecorded(application) && application.Status.ZoneID != scope.ZoneID
+
 	parentName := accessApplicationRemoteName(application)
 	// D13: writes carry exactly one owner marker and one bypass marker — the
 	// signed owner tag when the cluster ownership key is available, the legacy
@@ -129,6 +138,8 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 	result := make([]v1alpha1.AccessBypassApplicationStatus, 0, len(bypasses))
 	desiredKeys := make(map[string]struct{}, len(bypasses))
 	desiredTags := make(map[string]struct{}, len(bypasses))
+	chosenIDs := make(map[string]struct{}, len(bypasses))
+	superseded := make(map[string]v1alpha1.AccessBypassApplicationStatus)
 	for _, bypass := range bypasses {
 		key := bypassStatusKey(bypass.Hostname, bypass.Path)
 		desiredKeys[key] = struct{}{}
@@ -174,7 +185,10 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 		var child flarecloudflare.AccessApplication
 		origin := v1alpha1.AccessBypassApplicationOriginRecovered
 		selected := false
-		previous := existing[key]
+		var previous v1alpha1.AccessBypassApplicationStatus
+		if !crossZoneCleared {
+			previous = existing[key]
+		}
 		if declaredFound && declared.ExternalRef != nil {
 			if declared.Adoption.Mode != v1alpha1.AdoptionModeAdoptByID {
 				return nil, nil, fmt.Errorf("managed bypass %s%s externalRef requires adoption.mode AdoptById", bypass.Hostname, bypass.Path)
@@ -235,8 +249,26 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 				break
 			}
 		}
+		accountID := ""
+		if account != nil {
+			accountID = account.Spec.AccountID
+		}
+		candidateStatus := v1alpha1.AccessBypassApplicationStatus{
+			Hostname: bypass.Hostname, Path: bypass.Path, ApplicationID: child.ID,
+			Name: childName, PolicyID: policyID, Origin: origin, DeletionPolicy: deletionPolicy,
+		}
+		needsBypassMutation := !selected || orphanBypassNeedsUpdate(child, input) || !reflect.DeepEqual(existing[key], candidateStatus) || application.Status.ZoneID != scope.ZoneID
+		if needsBypassMutation {
+			recordID := ""
+			if selected {
+				recordID = child.ID
+			}
+			if err := r.recordBypassDeletionPolicy(ctx, application, accountID, scope, recordID, childName, deletionPolicy); err != nil {
+				return nil, nil, err
+			}
+		}
 		if selected {
-			if !accessApplicationMatchesInput(child, input) {
+			if orphanBypassNeedsUpdate(child, input) {
 				if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
 					return nil, nil, fmt.Errorf("ensure bypass Access tags for %s%s: %w", bypass.Hostname, bypass.Path, err)
 				}
@@ -273,41 +305,79 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 			Hostname: bypass.Hostname, Path: bypass.Path, ApplicationID: child.ID,
 			Name: child.Name, PolicyID: policyID, Origin: origin, DeletionPolicy: deletionPolicy,
 		}
-		if !reflect.DeepEqual(existing[key], status) {
-			if err := r.persistChildID(ctx, application, status); err != nil {
+		if !reflect.DeepEqual(existing[key], status) || application.Status.ZoneID != scope.ZoneID {
+			if prev := existing[key]; !crossZoneCleared && prev.ApplicationID != "" && prev.ApplicationID != child.ID {
+				if err := r.recordBypassDeletionPolicy(ctx, application, accountID, scope, prev.ApplicationID, prev.Name, effectiveBypassDeletionPolicy(prev.DeletionPolicy)); err != nil {
+					return nil, nil, err
+				}
+				superseded[prev.ApplicationID] = prev
+			}
+			if err := r.persistChildID(ctx, application, status, scope.ZoneID); err != nil {
 				return nil, nil, err
 			}
 			upsertLocalBypassStatus(application, status)
+			application.Status.ZoneID = scope.ZoneID
 			existing[key] = status
 		}
+		retireKeys := []string{bypassDeletionPolicyIDKey(scope.ZoneID, child.ID)}
+		if !selected || !hasOtherOwnedBypassWithName(ownedRemote, child.ID, childName) {
+			retireKeys = append(retireKeys, bypassDeletionPolicyScopeNameKey(scope.ZoneID, childName))
+		}
+		if err := r.retireBypassDeletionPolicies(ctx, application, accountID, retireKeys); err != nil {
+			return nil, nil, err
+		}
+		chosenIDs[child.ID] = struct{}{}
 		result = append(result, status)
 		expectation.children = append(expectation.children, bypassChildExpectation{id: child.ID, input: input})
 	}
 	expectation.desiredTags = desiredTags
 
-	prune := make(map[string]v1alpha1.AccessBypassApplicationStatus)
-	for _, status := range application.Status.BypassApplications {
-		if _, retained := desiredKeys[bypassStatusKey(status.Hostname, status.Path)]; retained || status.ApplicationID == "" {
-			continue
-		}
-		prune[status.ApplicationID] = status
+	attempt, verifiedAttempt, attemptErr := r.parseVerifiedRemoteAttempt(ctx, application, accountID)
+	if attemptErr != nil {
+		return nil, nil, attemptErr
 	}
-	for tagName, child := range ownedRemote {
-		if _, retained := desiredTags[tagName]; retained {
+	prune := make(map[string]v1alpha1.AccessBypassApplicationStatus)
+	if !crossZoneCleared {
+		for _, status := range application.Status.BypassApplications {
+			if _, retained := desiredKeys[bypassStatusKey(status.Hostname, status.Path)]; retained || status.ApplicationID == "" {
+				continue
+			}
+			prune[status.ApplicationID] = status
+		}
+		for id, prev := range superseded {
+			if _, retained := chosenIDs[id]; retained {
+				continue
+			}
+			if _, known := prune[id]; !known {
+				prune[id] = prev
+			}
+		}
+	}
+	for _, child := range ownedRemote {
+		if _, retained := chosenIDs[child.ID]; retained {
 			continue
 		}
 		if _, known := prune[child.ID]; !known {
+			policy := v1alpha1.DeletionPolicyDelete
+			if recordedPolicy, found := lookupBypassDeletionPolicy(attempt, verifiedAttempt, scope, child); found {
+				policy = effectiveBypassDeletionPolicy(recordedPolicy)
+			}
 			prune[child.ID] = v1alpha1.AccessBypassApplicationStatus{
 				ApplicationID: child.ID, Name: child.Name, Origin: v1alpha1.AccessBypassApplicationOriginRecovered,
-				DeletionPolicy: v1alpha1.DeletionPolicyDelete,
+				DeletionPolicy: policy,
 			}
 		}
 	}
 	deleteTags := make(map[string]struct{})
+	retiredPruneKeys := make([]string, 0, len(prune)*3)
 	for _, id := range sortedBypassPruneIDs(prune) {
 		status := prune[id]
 		child, err := remote.GetAccessApplication(ctx, scope, id)
 		if isRemoteNotFound(err) {
+			retiredPruneKeys = append(retiredPruneKeys,
+				bypassDeletionPolicyIDKey(scope.ZoneID, id),
+				bypassDeletionPolicyScopeNameKey(scope.ZoneID, status.Name),
+			)
 			continue
 		}
 		if err != nil {
@@ -324,7 +394,7 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 		if effectiveBypassDeletionPolicy(status.DeletionPolicy) == v1alpha1.DeletionPolicyOrphan {
 			input := accessApplicationInputFromObserved(child)
 			input.Tags = removeAccessTags(input.Tags, append(append([]string{accessManagedTag}, ownerTags...), pruneMarkers...)...)
-			if !accessApplicationMatchesInput(child, input) {
+			if orphanBypassNeedsUpdate(child, input) {
 				if _, err := remote.UpdateAccessApplication(ctx, scope, child.ID, input); err != nil {
 					return nil, nil, fmt.Errorf("orphan bypass Access application %s: %w", id, err)
 				}
@@ -332,14 +402,34 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 		} else if err := remote.DeleteAccessApplication(ctx, scope, id); err != nil && !isRemoteNotFound(err) {
 			return nil, nil, fmt.Errorf("delete obsolete bypass Access application %s: %w", id, err)
 		}
+		retiredPruneKeys = append(retiredPruneKeys,
+			bypassDeletionPolicyIDKey(scope.ZoneID, id),
+			bypassDeletionPolicyScopeNameKey(scope.ZoneID, status.Name),
+			bypassDeletionPolicyScopeNameKey(scope.ZoneID, child.Name),
+			bypassDeletionPolicyScopeNameKey(scope.ZoneID, childName),
+		)
 		for _, marker := range pruneMarkers {
-			deleteTags[marker] = struct{}{}
+			if _, retained := desiredTags[marker]; !retained {
+				deleteTags[marker] = struct{}{}
+			}
 		}
 	}
 	for _, tagName := range sortedStringKeys(deleteTags) {
 		if err := remote.DeleteAccessTag(ctx, tagName); err != nil && !isRemoteNotFound(err) {
 			return nil, nil, fmt.Errorf("delete obsolete bypass Access tag %q: %w", tagName, err)
 		}
+	}
+	if verifiedAttempt {
+		scopePrefix := bypassDeletionPolicyScopePrefix + scope.ZoneID + "\x00"
+		idPrefix := bypassDeletionPolicyIDPrefix + scope.ZoneID + "\x00"
+		for policyKey := range attempt.BypassDeletionPolicies {
+			if strings.HasPrefix(policyKey, scopePrefix) || strings.HasPrefix(policyKey, idPrefix) {
+				retiredPruneKeys = append(retiredPruneKeys, policyKey)
+			}
+		}
+	}
+	if err := r.retireBypassDeletionPolicies(ctx, application, accountID, retiredPruneKeys); err != nil {
+		return nil, nil, err
 	}
 	sortBypassStatuses(result)
 	return result, expectation, nil
@@ -635,6 +725,11 @@ func sortedBypassPruneIDs(values map[string]v1alpha1.AccessBypassApplicationStat
 	return result
 }
 
+func orphanBypassNeedsUpdate(child flarecloudflare.AccessApplication, input flarecloudflare.AccessApplicationInput) bool {
+	// AccessApplicationMatchesInput omits empty input.Tags, so check canonical tags explicitly when stripping markers.
+	return !slices.Equal(canonicalStrings(child.Tags), canonicalStrings(input.Tags)) || !accessApplicationMatchesInput(child, input)
+}
+
 func removeAccessTags(values []string, removed ...string) []string {
 	remove := make(map[string]struct{}, len(removed))
 	for _, value := range removed {
@@ -659,6 +754,18 @@ func effectiveBypassDeletionPolicy(policy v1alpha1.DeletionPolicy) v1alpha1.Dele
 
 // ownedBypassApplicationTag returns the bypass marker the application carries,
 // accepting both the legacy plaintext and the HMAC marker forms.
+func hasOtherOwnedBypassWithName(ownedRemote map[string]flarecloudflare.AccessApplication, childID, childName string) bool {
+	if childName == "" {
+		return false
+	}
+	for _, remoteChild := range ownedRemote {
+		if remoteChild.ID != childID && remoteChild.Name == childName {
+			return true
+		}
+	}
+	return false
+}
+
 func ownedBypassApplicationTag(application flarecloudflare.AccessApplication, ownerTags []string, key []byte) (string, bool) {
 	if !hasAccessTag(application.Tags, accessManagedTag) || !hasAnyAccessTag(application.Tags, ownerTags) {
 		return "", false
@@ -698,7 +805,10 @@ func bypassChildApplicationName(parentName, hostname, path string) string {
 	return fmt.Sprintf("%s/bypass/%s-%s-%x", parentName, hostName, pathName, identity[:6])
 }
 
-func (r *AccessApplicationReconciler) persistChildID(ctx context.Context, application *v1alpha1.AccessApplication, child v1alpha1.AccessBypassApplicationStatus) error {
+func (r *AccessApplicationReconciler) persistChildID(ctx context.Context, application *v1alpha1.AccessApplication, child v1alpha1.AccessBypassApplicationStatus, zoneID string) error {
+	if r.Client == nil {
+		return nil
+	}
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		var current v1alpha1.AccessApplication
 		if err := r.Get(ctx, client.ObjectKeyFromObject(application), &current); err != nil {
@@ -717,6 +827,7 @@ func (r *AccessApplicationReconciler) persistChildID(ctx context.Context, applic
 		if !replaced {
 			current.Status.BypassApplications = append(current.Status.BypassApplications, child)
 		}
+		current.Status.ZoneID = zoneID
 		return r.Status().Patch(ctx, &current, client.MergeFrom(before))
 	})
 }
@@ -730,6 +841,16 @@ func accessApplicationDeletionTargets(
 	ownerTags []string,
 	key []byte,
 	applications []flarecloudflare.AccessApplication,
+) (map[string]struct{}, map[string]struct{}, map[string]struct{}, error) {
+	return accessApplicationDeletionTargetsWithNames(application, ownerTags, key, applications, nil)
+}
+
+func accessApplicationDeletionTargetsWithNames(
+	application *v1alpha1.AccessApplication,
+	ownerTags []string,
+	key []byte,
+	applications []flarecloudflare.AccessApplication,
+	extraParentNames []string,
 ) (map[string]struct{}, map[string]struct{}, map[string]struct{}, error) {
 	parentIDs := make(map[string]struct{})
 	childIDs := make(map[string]struct{})
@@ -748,7 +869,7 @@ func accessApplicationDeletionTargets(
 		if !hasAccessTag(candidate.Tags, accessManagedTag) || !hasAnyAccessTag(candidate.Tags, ownerTags) {
 			continue
 		}
-		if candidate.ID == application.Status.ApplicationID || candidate.Name == parentName {
+		if candidate.ID == application.Status.ApplicationID {
 			parentIDs[candidate.ID] = struct{}{}
 			continue
 		}
@@ -770,6 +891,10 @@ func accessApplicationDeletionTargets(
 		if owned {
 			childIDs[candidate.ID] = struct{}{}
 			bypassTags[tagName] = struct{}{}
+			continue
+		}
+		if candidate.Name == parentName || slices.Contains(extraParentNames, candidate.Name) {
+			parentIDs[candidate.ID] = struct{}{}
 		}
 	}
 	return parentIDs, childIDs, bypassTags, nil
