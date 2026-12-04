@@ -148,7 +148,18 @@ jobs:
           restore-tools: "false"
       - name: Build manager binary incrementally
         if: steps.mode.outputs.mode == 'prebuilt'
-        run: TARGETPLATFORM=linux/amd64 sh hack/build-manager.sh "${RUNNER_TEMP}/prebuilt/manager"
+        run: |
+          src_dir="${RUNNER_TEMP}/docker-src"
+          rm -rf "${src_dir}"
+          mkdir -p "${src_dir}"
+          {
+            printf 'go.mod\0go.sum\0hack/build-manager.sh\0'
+            find cmd api internal -type f -name '*.go' ! -name '*_test.go' -print0
+          } | tar --null -T - -cf - | tar -xf - -C "${src_dir}"
+          (
+            cd "${src_dir}"
+            TARGETPLATFORM=linux/amd64 sh hack/build-manager.sh "${RUNNER_TEMP}/prebuilt/manager"
+          )
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build container image (full Dockerfile build)

@@ -312,16 +312,6 @@ jobs:
         run: |
           platform_id="${TARGET_PLATFORM//\//-}"
           echo "platform_id=${platform_id}" >> "${GITHUB_OUTPUT}"
-      - name: Set up Go and restore the shared build cache
-        uses: ./.github/actions/go-cache
-        with:
-          restore-gomodcache: "true"
-          restore-tools: "false"
-          restore-gocache: ${{ matrix.platform == 'linux/amd64' && 'true' || 'false' }}
-      - name: Build manager binary (${{ matrix.platform }})
-        env:
-          TARGETPLATFORM: ${{ matrix.platform }}
-        run: sh hack/build-manager.sh "${RUNNER_TEMP}/prebuilt/manager"
       - name: Authenticate to GitHub Container Registry
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -343,8 +333,6 @@ jobs:
             VERSION=${{ needs.metadata.outputs.tag }}
             REVISION=${{ github.sha }}
             CREATED=${{ needs.metadata.outputs.created }}
-            BINARY_STAGE=prebuilt
-          build-contexts: prebuilt=${{ runner.temp }}/prebuilt
           cache-from: type=gha,scope=ci-container
       - name: Record platform digest
         env:

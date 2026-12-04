@@ -88,8 +88,9 @@ resources by hand through the dashboard as the normal workflow.
   `Container build and runtime` runs the full in-container `BINARY_STAGE=build`
   path whenever `Dockerfile`, `.dockerignore`, `hack/build-manager.sh`,
   `go.mod`, or `go.sum` change (refreshing `scope=ci-container` on `main`), and
-  otherwise compiles incrementally with `hack/build-manager.sh` using the shared
-  `GOCACHE` and packages via `BINARY_STAGE=prebuilt` before running
+  otherwise compiles incrementally with `hack/build-manager.sh` from a copy of
+  the `.dockerignore`-filtered source tree using the shared `GOCACHE` and
+  packages via `BINARY_STAGE=prebuilt` before running
   `make verify-container-image` (locally `make verify-container` runs the standalone build).
   The release `quality` job re-checks generated files, lint, and tests on the
   tagged commit.

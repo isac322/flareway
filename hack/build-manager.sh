@@ -12,15 +12,31 @@ target_arch="${TARGETARCH:-}"
 target_variant="${TARGETVARIANT:-}"
 
 if [ -n "${TARGETPLATFORM:-}" ]; then
+  case "${TARGETPLATFORM}" in
+    */*/*/*)
+      echo "invalid TARGETPLATFORM: ${TARGETPLATFORM}" >&2
+      exit 1
+      ;;
+  esac
   IFS='/' read -r plat_os plat_arch plat_variant <<EOF
 ${TARGETPLATFORM}
 EOF
+  if [ -z "${plat_os}" ] || [ -z "${plat_arch}" ]; then
+    echo "invalid TARGETPLATFORM: ${TARGETPLATFORM}" >&2
+    exit 1
+  fi
+  case "${TARGETPLATFORM}" in
+    */*/*)
+      if [ -z "${plat_variant}" ]; then
+        echo "invalid TARGETPLATFORM: ${TARGETPLATFORM}" >&2
+        exit 1
+      fi
+      ;;
+  esac
   target_os="${plat_os}"
   target_arch="${plat_arch}"
   target_variant="${plat_variant:-}"
-fi
-
-if [ -z "${target_arch}" ]; then
+elif [ -z "${target_arch}" ]; then
   target_arch="$(go env GOARCH)"
 fi
 
