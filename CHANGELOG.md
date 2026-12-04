@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Run the drift sweep on its own `0.5 req/s` Cloudflare budget per account instead of also drawing on the `3.5 req/s` reconciler budget (#234).
+
 ## v0.6.1 - 2026-12-03
 
 ### Fixed

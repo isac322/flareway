@@ -115,7 +115,7 @@ Confirmations live in operator memory. After a restart or leader change, each ob
 
 The sweep lists each enabled resource kind once per period, regardless of how many objects exist. For kinds whose listing shows everything a reconciler checks, that listing also stands in for each object's own re-verify (see [Content confirmation](#content-confirmation)), so a converged object reads nothing until the sweep reports drift on it or the sweep stops. For those objects, steady-state Cloudflare API traffic does not grow with their number. Every other object reads its remote once per freshness TTL.
 
-The sweep runs on a dedicated `0.5 req/s` budget for enabled targets, separate from the `3.5 req/s` reconciler budget, so the two together stay inside Cloudflare's `4.0 req/s` account limit. It starts each enabled kind on a staggered delay so a restart does not produce a burst.
+The sweep runs on a dedicated `0.5 req/s` budget per Cloudflare account for enabled targets, separate from the `3.5 req/s` reconciler budget, so the two together stay inside Cloudflare's `4.0 req/s` account limit. The budget counts every HTTP request, including additional pages and retries, and `CloudflareAccount` objects that name the same Cloudflare account share it. Gateway list calls also wait on Flareway's per-account Gateway list limiter, which reconcilers share. The sweep starts each enabled kind on a staggered delay so a restart does not produce a burst.
 
 The sweep never treats a partial page as a complete list, because a partial list would make healthy objects look missing. For most kinds, a listing that fails partway through discards the whole pass.
 

@@ -1189,3 +1189,34 @@ func TestDNSRecordCommentStaysWithinCloudflareLimit(t *testing.T) {
 		t.Fatalf("DNS comment for %q was accepted by distinct owner %q", owner, otherOwner)
 	}
 }
+
+// The drift sweep has its own Cloudflare budget. A sweep client must pace
+// every HTTP request with the sweep limiter and leave the account's
+// reconciler limiter untouched, while reconciler clients keep sharing it.
+func TestFactorySweepClientUsesDedicatedBudget(t *testing.T) {
+	server := cfstub.New(t)
+	accountLimiter := rate.NewLimiter(rate.Every(time.Hour), 1)
+	factory := NewFactory(logr.Discard(), WithBaseURL(server.URL), WithLimiter(accountLimiter))
+	sweepLimiter := rate.NewLimiter(rate.Every(time.Hour), 2)
+	sweepAPI := factory.SweepClient("token", "account-1", sweepLimiter)
+
+	ctx := context.Background()
+	for range 2 {
+		if _, err := sweepAPI.ListTunnels(ctx, TunnelListOptions{}); err != nil {
+			t.Fatalf("sweep ListTunnels() = %v", err)
+		}
+	}
+	if tokens := sweepLimiter.Tokens(); tokens >= 1 {
+		t.Fatalf("sweep limiter tokens = %v after two requests, want both requests paced by it", tokens)
+	}
+	if tokens := accountLimiter.Tokens(); tokens < 1 {
+		t.Fatalf("account limiter tokens = %v, sweep requests consumed the reconciler budget", tokens)
+	}
+
+	if _, err := factory.Client("token", "account-1").ListTunnels(ctx, TunnelListOptions{}); err != nil {
+		t.Fatalf("reconciler ListTunnels() = %v", err)
+	}
+	if tokens := accountLimiter.Tokens(); tokens >= 1 {
+		t.Fatalf("account limiter tokens = %v, reconciler request bypassed the shared budget", tokens)
+	}
+}
