@@ -11,6 +11,7 @@
 
 - Preserve last-known-good `AccessApplication` AUD handoffs, Envoy xDS enforcement, and converged private listeners during transient `CloudflareAccount` verification or API outages (`AccountUnavailable`) and dependency recovery races, evaluate local grants, rule dependencies, SCIM Secrets, and live route targets before `CloudflareAccount` readiness checks, requeue `AccessApplication` cleanly on transient `cloudflareAccountNotReadyError` client races, fail closed when AUD `accountId` is missing during outage or private listeners lack matching hostname convergence proof (including under Managed `DeviceSettings`), enforce local Envoy `403` blocking on teardown tunnels and fail closed on unprovisioned/unapplied specs while preserving `DriftDetected`, gate `CloudflareTunnel` deletion and `Gateway` remote writes with watch-driven readiness (`CredentialsUnavailable`/`AccountUnavailable`) without error backoff, and stop per-account drift sweepers immediately on unverified Secret rotations or account changes (#219).
 - Run the drift sweep on its own `0.5 req/s` Cloudflare budget per account instead of also drawing on the `3.5 req/s` reconciler budget (#234).
+- Replace a ProxyEndpoint `AccessApplication` whose Cloudflare application was deleted even when a transient error interrupted the replacement, instead of leaving it stuck on the deleted `status.applicationId` (#233).
 
 ## v0.6.1 - 2026-12-03
 

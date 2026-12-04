@@ -409,7 +409,13 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 	if checkpoint != nil {
 		if checkpoint.ApplicationID == "" {
 			if application.Status.ApplicationID != "" {
-				return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q while its create checkpoint is still pending", application.Status.ApplicationID)
+				lost, err := proxyEndpointStatusApplicationLost(ctx, remote, scope, application.Status.ApplicationID)
+				if err != nil {
+					return flarecloudflare.AccessApplication{}, err
+				}
+				if !lost {
+					return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q while its create checkpoint is still pending", application.Status.ApplicationID)
+				}
 			}
 			if !proxyEndpointCheckpointMatchesInput(*checkpoint, input) {
 				return flarecloudflare.AccessApplication{}, errors.New("ownership conflict: pending ProxyEndpoint create intent does not exactly match the desired type, domain, and destinations")
@@ -417,7 +423,13 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 			return r.recoverProxyEndpointCreateIntent(ctx, remote, scope, application, input, *checkpoint)
 		}
 		if application.Status.ApplicationID != "" && application.Status.ApplicationID != checkpoint.ApplicationID {
-			return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its checkpoint identifies %q", application.Status.ApplicationID, checkpoint.ApplicationID)
+			lost, err := proxyEndpointStatusApplicationLost(ctx, remote, scope, application.Status.ApplicationID)
+			if err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			if !lost {
+				return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its checkpoint identifies %q", application.Status.ApplicationID, checkpoint.ApplicationID)
+			}
 		}
 		if application.Status.ApplicationID == "" && !proxyEndpointCheckpointMatchesInput(*checkpoint, input) {
 			return flarecloudflare.AccessApplication{}, errors.New("ownership conflict: ProxyEndpoint status is missing and its identity checkpoint does not exactly match the desired type, domain, and destinations")
@@ -442,20 +454,24 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 	}
 	if application.Status.ApplicationID != "" {
 		observed, err := remote.GetAccessApplication(ctx, scope, application.Status.ApplicationID)
-		if err != nil {
-			return flarecloudflare.AccessApplication{}, err
+		// A missing status application that no checkpoint binds was already
+		// released by a failed pass; fall through to create its successor.
+		if !isRemoteNotFound(err) {
+			if err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			if err := verifyProxyEndpointType(observed, application.Status.ApplicationID); err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			recovered := proxyEndpointCheckpointFromStatus(application)
+			if recovered.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
+				return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type)
+			}
+			if err := r.persistProxyEndpointCheckpoint(ctx, application, recovered); err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
+			return r.updateCheckpointedProxyEndpoint(ctx, remote, scope, application, observed, input, recovered)
 		}
-		if err := verifyProxyEndpointType(observed, application.Status.ApplicationID); err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		recovered := proxyEndpointCheckpointFromStatus(application)
-		if recovered.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
-			return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type)
-		}
-		if err := r.persistProxyEndpointCheckpoint(ctx, application, recovered); err != nil {
-			return flarecloudflare.AccessApplication{}, err
-		}
-		return r.updateCheckpointedProxyEndpoint(ctx, remote, scope, application, observed, input, recovered)
 	}
 	if application.Spec.ExternalRef != nil {
 		return flarecloudflare.AccessApplication{}, errors.New("managed AccessApplication externalRef requires adoption.mode AdoptById")
@@ -521,6 +537,22 @@ func (r *AccessApplicationReconciler) updateCheckpointedProxyEndpoint(
 		return flarecloudflare.AccessApplication{}, err
 	}
 	return updated, nil
+}
+
+// proxyEndpointStatusApplicationLost reports whether status.applicationId
+// names an Access application that Cloudflare no longer has. Such a status is
+// stale: a pass failed after the checkpoint moved on to a successor and before
+// the status recorded it. It never selects a remote target; every write still
+// goes to the checkpointed application.
+func proxyEndpointStatusApplicationLost(ctx context.Context, remote AccessApplicationCloudflareClient, scope flarecloudflare.AccessScope, id string) (bool, error) {
+	_, err := remote.GetAccessApplication(ctx, scope, id)
+	if isRemoteNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("get ProxyEndpoint status Access application %s: %w", id, err)
+	}
+	return false, nil
 }
 
 func verifyProxyEndpointType(observed flarecloudflare.AccessApplication, id string) error {
@@ -672,7 +704,13 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 	}
 	if checkpoint.ApplicationID == "" {
 		if application.Status.ApplicationID != "" {
-			return "", fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q while its create checkpoint is still pending", application.Status.ApplicationID)
+			lost, err := proxyEndpointStatusApplicationLost(ctx, remote, scope, application.Status.ApplicationID)
+			if err != nil {
+				return "", err
+			}
+			if !lost {
+				return "", fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q while its create checkpoint is still pending", application.Status.ApplicationID)
+			}
 		}
 		applications, err := remote.ListAccessApplications(ctx, scope)
 		if err != nil {
@@ -699,7 +737,13 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 		checkpoint = &completed
 	}
 	if application.Status.ApplicationID != "" && application.Status.ApplicationID != checkpoint.ApplicationID {
-		return "", fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its checkpoint identifies %q", application.Status.ApplicationID, checkpoint.ApplicationID)
+		lost, err := proxyEndpointStatusApplicationLost(ctx, remote, scope, application.Status.ApplicationID)
+		if err != nil {
+			return "", err
+		}
+		if !lost {
+			return "", fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its checkpoint identifies %q", application.Status.ApplicationID, checkpoint.ApplicationID)
+		}
 	}
 	observed, err := remote.GetAccessApplication(ctx, scope, checkpoint.ApplicationID)
 	if isRemoteNotFound(err) {

@@ -131,6 +131,10 @@ Procedure:
    - ProxyEndpoint applications cannot carry tags; ownership is the checkpoint
      Secret (`access-proxy-identity-<uid>`) recording the application ID plus
      the type/domain/destinations identity and the pre-create ID baseline.
+     Remote writes target only the checkpointed ID. A `status.applicationId`
+     that differs from it blocks as an ownership conflict unless Cloudflare
+     returns 404 for it; that stale ID is left over from a replacement whose
+     status write had not landed and never selects a target.
    - CloudflareTunnel ownership is explicit adoption plus
      `status.ownershipVerified` bound to `status.tunnelId` — an observed ID
      alone is not ownership.
