@@ -153,12 +153,17 @@ Procedure:
      (fail closed), and a replacement overwrites the old binding with the
      create intent in one conditional write, never a delete-then-create.
      `CreateAccessApplication` runs single-attempt (`option.WithMaxRetries(0)`),
-     so `ErrRateLimitWait` proves zero HTTP `POST`s were sent; on
-     `ErrRateLimitWait` (and never on bare context cancellation or remote 4xx/5xx),
-     rollback uses the authoritative Secret's `UID`/`resourceVersion`
-     preconditions to delete a new/unbound intent or patch back the prior
-     signed binding on replacement (never deleting on replacement). `markRemoteAttempt`
-     remains unchanged to preserve G1/G3 grant-gated deletion.
+     so `ErrRateLimitWait` proves the current call sent zero HTTP `POST`s;
+     overwriting or creating a create intent rejects any Secret whose UID,
+     `resourceVersion`, data, or HMAC signature changed since verification (or
+     that appeared concurrently when none existed). On `ErrRateLimitWait`
+     for a newly written intent (and never on bare context cancellation, remote
+     4xx/5xx, or a same-scope retry in `recoverProxyEndpointCreateIntent`,
+     where an earlier POST may still commit), rollback uses the authoritative
+     Secret's `UID`/`resourceVersion` preconditions to delete a freshly created
+     Secret or patch back the prior authenticated signed bytes verbatim on
+     replacement or zone switch. `markRemoteAttempt` remains unchanged to
+     preserve G1/G3 grant-gated deletion.
    - CloudflareTunnel ownership is explicit adoption plus
      `status.ownershipVerified` bound to `status.tunnelId` — an observed ID
      alone is not ownership.

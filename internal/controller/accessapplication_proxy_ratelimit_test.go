@@ -19,6 +19,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -47,8 +48,18 @@ import (
 // existing test helpers.
 type rateLimitProxyRemote struct {
 	*zonedAccessCloudflare
+	onList   func(ctx context.Context, scope flarecloudflare.AccessScope) ([]flarecloudflare.AccessApplication, error, bool)
 	onCreate func(ctx context.Context, scope flarecloudflare.AccessScope, input flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error, bool)
 	onUpdate func(ctx context.Context, scope flarecloudflare.AccessScope, id string, input flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplication, error, bool)
+}
+
+func (r *rateLimitProxyRemote) ListAccessApplications(ctx context.Context, scope flarecloudflare.AccessScope) ([]flarecloudflare.AccessApplication, error) {
+	if r.onList != nil {
+		if res, err, handled := r.onList(ctx, scope); handled {
+			return res, err
+		}
+	}
+	return r.zonedAccessCloudflare.ListAccessApplications(ctx, scope)
 }
 
 func (r *rateLimitProxyRemote) CreateAccessApplication(ctx context.Context, scope flarecloudflare.AccessScope, input flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error) {
@@ -81,6 +92,14 @@ func assertProxySecretNotFound(t *testing.T, fixture *proxyFixture) {
 	}
 }
 
+func copySecretData(src map[string][]byte) map[string][]byte {
+	dst := make(map[string][]byte, len(src))
+	for k, v := range src {
+		dst[k] = bytes.Clone(v)
+	}
+	return dst
+}
+
 func assertSecretDataEqual(t *testing.T, got, want map[string][]byte) {
 	t.Helper()
 	if len(got) != len(want) {
@@ -103,12 +122,12 @@ func TestProxyEndpointCreateRateLimitWaitRollbacks(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				stub := cfstub.New(t)
-				limiter := rate.NewLimiter(rate.Every(time.Minute), 1)
+				limiter := rate.NewLimiter(rate.Every(5*time.Minute), 1)
 				cf := flarecloudflare.New("token", testProxyAccountID, logr.Discard(),
 					flarecloudflare.WithBaseURL(stub.URL), flarecloudflare.WithLimiter(limiter))
 
 				fixture := newProxyFixture(t)
-				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
 
 				var reconcileCtx context.Context
@@ -243,134 +262,155 @@ func TestProxyEndpointCreateRateLimitWaitRollbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("path D zone switch on pending intent deletes if PreviousID empty and restores if non-empty", func(t *testing.T) {
-		t.Run("PreviousID empty deletes Secret", func(t *testing.T) {
-			ctx := context.Background()
-			fixture := newProxyFixture(t)
-			intent := proxyEndpointCheckpointFromInput("", fixture.accountID, flarecloudflare.AccessScope{ZoneID: proxyZoneA}, fixture.input)
-			intent.AttemptName = proxyEndpointAttemptName(fixture.input.Name, "aaaa1111bbbb2222")
-			if err := fixture.reconciler.persistProxyEndpointCheckpoint(ctx, fixture.application, intent); err != nil {
-				t.Fatal(err)
-			}
-
-			fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneB}
-			fixture.input.Domain = "zone-b.example.test"
-			remote := &rateLimitProxyRemote{
-				zonedAccessCloudflare: fixture.remote,
-				onCreate: func(_ context.Context, _ flarecloudflare.AccessScope, _ flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error, bool) {
-					return flarecloudflare.AccessApplicationCreateResult{}, fmt.Errorf("%w: saturated", flarecloudflare.ErrRateLimitWait), true
-				},
-			}
-			_, err := fixture.reconciler.reconcileRemoteApplication(ctx, remote, fixture.accountID, fixture.scope, fixture.application, fixture.input, "unused")
-			if !errors.Is(err, flarecloudflare.ErrRateLimitWait) {
-				t.Fatalf("err = %v, want ErrRateLimitWait", err)
-			}
-			assertProxySecretNotFound(t, fixture)
-
-			remote.onCreate = nil
-			observed := fixture.converge(ctx, t)
-			fixture.requireBound(t, observed, proxyZoneB)
-		})
-
-		t.Run("PreviousID non-empty restores bound checkpoint and fails closed without key", func(t *testing.T) {
-			for _, keyOutage := range []bool{false, true} {
-				sub := "key_present"
-				if keyOutage {
-					sub = "key_unavailable"
+	t.Run("path D zone switch on pending intent restores prior signed intent verbatim without needing key", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			previousID string
+			keyOutage  bool
+		}{
+			{name: "PreviousID empty, key present", previousID: "", keyOutage: false},
+			{name: "PreviousID empty, key unavailable", previousID: "", keyOutage: true},
+			{name: "PreviousID non-empty, key present", previousID: lostProxyEndpointID, keyOutage: false},
+			{name: "PreviousID non-empty, key unavailable", previousID: lostProxyEndpointID, keyOutage: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				fixture := newProxyFixture(t)
+				if tc.previousID != "" {
+					fixture.setStatus(tc.previousID, proxyZoneA)
 				}
-				t.Run(sub, func(t *testing.T) {
-					ctx := context.Background()
-					fixture := newProxyFixture(t)
-					fixture.setStatus(lostProxyEndpointID, proxyZoneA)
-					intent := proxyEndpointCheckpointFromInput("", fixture.accountID, flarecloudflare.AccessScope{ZoneID: proxyZoneA}, fixture.input)
-					intent.AttemptName = proxyEndpointAttemptName(fixture.input.Name, "cccc3333dddd4444")
-					if err := fixture.reconciler.persistProxyEndpointCheckpoint(ctx, fixture.application, intent); err != nil {
-						t.Fatal(err)
-					}
+				attemptName := proxyEndpointAttemptName(fixture.input.Name, "aaaa1111bbbb2222")
+				intent := proxyEndpointCheckpointFromInput("", fixture.accountID, flarecloudflare.AccessScope{ZoneID: proxyZoneA}, fixture.input)
+				intent.AttemptName = attemptName
+				if err := fixture.reconciler.persistProxyEndpointCheckpoint(ctx, fixture.application, intent); err != nil {
+					t.Fatal(err)
+				}
+				beforeData := copySecretData(fixture.checkpointData(t))
 
-					fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneB}
-					fixture.input.Domain = "zone-b.example.test"
-					remote := &rateLimitProxyRemote{
-						zonedAccessCloudflare: fixture.remote,
-						onCreate: func(_ context.Context, _ flarecloudflare.AccessScope, _ flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error, bool) {
-							if keyOutage {
-								fixture.keyUnavailable.Store(true)
-							}
-							return flarecloudflare.AccessApplicationCreateResult{}, fmt.Errorf("%w: saturated", flarecloudflare.ErrRateLimitWait), true
-						},
-					}
-					_, err := fixture.reconciler.reconcileRemoteApplication(ctx, remote, fixture.accountID, fixture.scope, fixture.application, fixture.input, "unused")
-					if !errors.Is(err, flarecloudflare.ErrRateLimitWait) {
-						t.Fatalf("err = %v, want ErrRateLimitWait", err)
-					}
-					if keyOutage {
-						if !strings.Contains(err.Error(), "ownership key unavailable") {
-							t.Fatalf("expected ownership key unavailable in joined error, got: %v", err)
+				fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneB}
+				newDomainInput := fixture.input
+				newDomainInput.Domain = "zone-b.example.test"
+				zoneBCreates := 0
+				remote := &rateLimitProxyRemote{
+					zonedAccessCloudflare: fixture.remote,
+					onCreate: func(_ context.Context, scope flarecloudflare.AccessScope, _ flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error, bool) {
+						if scope.ZoneID == proxyZoneB {
+							zoneBCreates++
 						}
-						fixture.keyUnavailable.Store(false)
-						return
-					}
-					cp := fixture.checkpoint(t)
-					if cp == nil || !cp.authenticated || cp.ApplicationID != lostProxyEndpointID || cp.ZoneID != proxyZoneA {
-						t.Fatalf("restored checkpoint = %#v, want authenticated %q in %q", cp, lostProxyEndpointID, proxyZoneA)
-					}
-				})
-			}
-		})
+						if tc.keyOutage {
+							fixture.keyUnavailable.Store(true)
+						}
+						return flarecloudflare.AccessApplicationCreateResult{}, fmt.Errorf("%w: saturated", flarecloudflare.ErrRateLimitWait), true
+					},
+				}
+				_, err := fixture.reconciler.reconcileRemoteApplication(ctx, remote, fixture.accountID, fixture.scope, fixture.application, newDomainInput, "unused")
+				if !errors.Is(err, flarecloudflare.ErrRateLimitWait) {
+					t.Fatalf("err = %v, want ErrRateLimitWait", err)
+				}
+				if strings.Contains(err.Error(), "restore ProxyEndpoint") || strings.Contains(err.Error(), "ownership key unavailable") {
+					t.Fatalf("expected clean verbatim restore even with keyOutage=%v, got: %v", tc.keyOutage, err)
+				}
+				fixture.keyUnavailable.Store(false)
+
+				// Exact signed Secret bytes (including zone-A AttemptName and PreviousID) are restored verbatim.
+				assertSecretDataEqual(t, fixture.checkpointData(t), beforeData)
+				cp := fixture.checkpoint(t)
+				if cp == nil || !cp.authenticated || cp.ApplicationID != "" || cp.ZoneID != proxyZoneA || cp.AttemptName != attemptName || cp.PreviousID != tc.previousID {
+					t.Fatalf("restored intent = %#v, want AttemptName=%q ZoneID=%q PreviousID=%q", cp, attemptName, proxyZoneA, tc.previousID)
+				}
+
+				// If the earlier zone-A create later becomes visible, next reconcile recovers it in zone-A and surfaces cross-zone conflict cleanly.
+				zoneAAttempt := fixture.input
+				zoneAAttempt.Name = attemptName
+				createdA, err := fixture.remote.CreateAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: proxyZoneA}, zoneAAttempt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				remote.onCreate = nil
+				_, err = fixture.reconciler.reconcileRemoteApplication(ctx, remote, fixture.accountID, fixture.scope, fixture.application, newDomainInput, "unused")
+				if err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+					t.Fatalf("expected zone conflict for recovered zone-A app %q, got err=%v", createdA.Application.ID, err)
+				}
+				if zoneBCreates != 1 {
+					t.Fatalf("zoneB create callback calls = %d, want 1", zoneBCreates)
+				}
+				if cpAfter := fixture.checkpoint(t); cpAfter == nil || !cpAfter.authenticated || cpAfter.ApplicationID != createdA.Application.ID || cpAfter.ZoneID != proxyZoneA {
+					t.Fatalf("expected zone-A app %q bound in checkpoint, got %#v", createdA.Application.ID, cpAfter)
+				}
+			})
+		}
 	})
 
-	t.Run("path E recoverProxyEndpointCreateIntent deletes if PreviousID empty and restores if non-empty", func(t *testing.T) {
-		t.Run("PreviousID empty deletes Secret", func(t *testing.T) {
-			ctx := context.Background()
-			fixture := newProxyFixture(t)
-			intent := proxyEndpointCheckpointFromInput("", fixture.accountID, fixture.scope, fixture.input)
-			intent.AttemptName = proxyEndpointAttemptName(fixture.input.Name, "1111222233334444")
-			if err := fixture.reconciler.persistProxyEndpointCheckpoint(ctx, fixture.application, intent); err != nil {
-				t.Fatal(err)
-			}
-			remote := &rateLimitProxyRemote{
-				zonedAccessCloudflare: fixture.remote,
-				onCreate: func(_ context.Context, _ flarecloudflare.AccessScope, _ flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error, bool) {
-					return flarecloudflare.AccessApplicationCreateResult{}, fmt.Errorf("%w: saturated", flarecloudflare.ErrRateLimitWait), true
-				},
-			}
-			_, err := fixture.reconciler.reconcileRemoteApplication(ctx, remote, fixture.accountID, fixture.scope, fixture.application, fixture.input, "unused")
-			if !errors.Is(err, flarecloudflare.ErrRateLimitWait) {
-				t.Fatalf("err = %v, want ErrRateLimitWait", err)
-			}
-			assertProxySecretNotFound(t, fixture)
+	t.Run("path E recoverProxyEndpointCreateIntent preserves existing intent on ErrRateLimitWait", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			previousID string
+			scopeZone  string
+		}{
+			{name: "PreviousID empty", previousID: "", scopeZone: ""},
+			{name: "PreviousID non-empty", previousID: lostProxyEndpointID, scopeZone: proxyZoneB},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				fixture := newProxyFixture(t)
+				fixture.scope = flarecloudflare.AccessScope{ZoneID: tc.scopeZone}
+				if tc.previousID != "" {
+					fixture.setStatus(tc.previousID, "")
+				}
+				attemptName := proxyEndpointAttemptName(fixture.input.Name, "1111222233334444")
+				intent := proxyEndpointCheckpointFromInput("", fixture.accountID, fixture.scope, fixture.input)
+				intent.AttemptName = attemptName
+				if err := fixture.reconciler.persistProxyEndpointCheckpoint(ctx, fixture.application, intent); err != nil {
+					t.Fatal(err)
+				}
+				beforeData := copySecretData(fixture.checkpointData(t))
 
-			remote.onCreate = nil
-			fixture.input.Domain = "recovered-edited.example.test"
-			observed := fixture.converge(ctx, t)
-			fixture.requireBound(t, observed, "")
-		})
+				// Regression: earlier POST timed out locally and commits asynchronously right AFTER recovery LIST sees no match;
+				// retry POST then hits ErrRateLimitWait (0 POSTs sent). Original intent must survive so next pass recovers it.
+				var committedAsync atomic.Bool
+				remote := &rateLimitProxyRemote{
+					zonedAccessCloudflare: fixture.remote,
+					onList: func(_ context.Context, scope flarecloudflare.AccessScope) ([]flarecloudflare.AccessApplication, error, bool) {
+						if committedAsync.Swap(true) {
+							return nil, nil, false
+						}
+						// Simulate recovery LIST missing the app, then the earlier POST commits before next pass.
+						empty, err := fixture.remote.ListAccessApplications(ctx, scope)
+						if err != nil {
+							return nil, err, true
+						}
+						earlierAttempt := fixture.input
+						earlierAttempt.Name = attemptName
+						if _, err := fixture.remote.CreateAccessApplication(ctx, scope, earlierAttempt); err != nil {
+							return nil, err, true
+						}
+						return empty, nil, true
+					},
+					onCreate: func(_ context.Context, _ flarecloudflare.AccessScope, _ flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error, bool) {
+						return flarecloudflare.AccessApplicationCreateResult{}, fmt.Errorf("%w: saturated", flarecloudflare.ErrRateLimitWait), true
+					},
+				}
 
-		t.Run("PreviousID non-empty restores bound checkpoint", func(t *testing.T) {
-			ctx := context.Background()
-			fixture := newProxyFixture(t)
-			fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneB}
-			fixture.setStatus(lostProxyEndpointID, "")
-			intent := proxyEndpointCheckpointFromInput("", fixture.accountID, fixture.scope, fixture.input)
-			intent.AttemptName = proxyEndpointAttemptName(fixture.input.Name, "5555666677778888")
-			if err := fixture.reconciler.persistProxyEndpointCheckpoint(ctx, fixture.application, intent); err != nil {
-				t.Fatal(err)
-			}
-			remote := &rateLimitProxyRemote{
-				zonedAccessCloudflare: fixture.remote,
-				onCreate: func(_ context.Context, _ flarecloudflare.AccessScope, _ flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error, bool) {
-					return flarecloudflare.AccessApplicationCreateResult{}, fmt.Errorf("%w: saturated", flarecloudflare.ErrRateLimitWait), true
-				},
-			}
-			_, err := fixture.reconciler.reconcileRemoteApplication(ctx, remote, fixture.accountID, fixture.scope, fixture.application, fixture.input, "unused")
-			if !errors.Is(err, flarecloudflare.ErrRateLimitWait) {
-				t.Fatalf("err = %v, want ErrRateLimitWait", err)
-			}
-			cp := fixture.checkpoint(t)
-			if cp == nil || !cp.authenticated || cp.ApplicationID != lostProxyEndpointID || cp.ZoneID != proxyZoneB {
-				t.Fatalf("restored checkpoint = %#v, want authenticated %q in %q", cp, lostProxyEndpointID, proxyZoneB)
-			}
-		})
+				_, err := fixture.reconciler.reconcileRemoteApplication(ctx, remote, fixture.accountID, fixture.scope, fixture.application, fixture.input, "unused")
+				if !errors.Is(err, flarecloudflare.ErrRateLimitWait) {
+					t.Fatalf("err = %v, want ErrRateLimitWait", err)
+				}
+				assertSecretDataEqual(t, fixture.checkpointData(t), beforeData)
+				cp := fixture.checkpoint(t)
+				if cp == nil || !cp.authenticated || cp.ApplicationID != "" || cp.AttemptName != attemptName || cp.PreviousID != tc.previousID {
+					t.Fatalf("existing intent mutated after Path E ErrRateLimitWait: %#v", cp)
+				}
+
+				// Next reconcile (healthy limiter): must recover the delayed application by its original AttemptName with zero duplicate Creates.
+				remote.onCreate = nil
+				remote.onList = nil
+				observed := fixture.converge(ctx, t)
+				fixture.requireBound(t, observed, tc.scopeZone)
+				if calls := fixture.remote.zones[tc.scopeZone].Calls(); countAccessCallsWithPrefix(calls, "Create:") != 1 {
+					t.Fatalf("expected only 1 total Create (the delayed async one, 0 duplicate retry Creates), got calls %#v", calls)
+				}
+			})
+		}
 	})
 }
 
@@ -514,5 +554,139 @@ func TestProxyEndpointCleanupAfterRateLimitWaitRollback(t *testing.T) {
 		remote.onCreate = nil
 		observed := fixture.converge(ctx, t)
 		fixture.requireBound(t, observed, "")
+	})
+}
+
+func TestProxyEndpointCreateRejectsTamperedOrChangedCheckpointBeforeReplace(t *testing.T) {
+	t.Run("rejects forged or version-changed Secret on second read before CreateAccessApplication", func(t *testing.T) {
+		for _, sameRV := range []bool{false, true} {
+			name := "version_changed"
+			if sameRV {
+				name = "same_version_tampered_signature"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				fixture := newProxyFixture(t)
+				fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneA}
+				intent := proxyEndpointCheckpointFromInput("", fixture.accountID, flarecloudflare.AccessScope{ZoneID: proxyZoneA}, fixture.input)
+				intent.AttemptName = proxyEndpointAttemptName(fixture.input.Name, "9999aaaabbbbcccc")
+				if err := fixture.reconciler.persistProxyEndpointCheckpoint(ctx, fixture.application, intent); err != nil {
+					t.Fatal(err)
+				}
+
+				forged := accessApplicationProxyCheckpoint{
+					ApplicationID: "",
+					PreviousID:    "victim-app-id",
+					AccountID:     fixture.accountID,
+					ZoneID:        proxyZoneA,
+					Type:          flarecloudflare.AccessApplicationTypeProxyEndpoint,
+					Domain:        "victim.example.test",
+				}
+				forgedPayload, err := json.Marshal(forged)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var secretGets atomic.Int32
+				baseKube := fixture.kube.(client.WithWatch)
+				fixture.reconciler.Client = interceptor.NewClient(baseKube, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						if key.Namespace == fixture.application.Namespace && key.Name == proxyEndpointCheckpointName(fixture.application.UID) {
+							if secretGets.Add(1) == 2 {
+								if s, ok := obj.(*corev1.Secret); ok {
+									if !sameRV {
+										s.ResourceVersion = "999"
+									}
+									s.Data = map[string][]byte{
+										accessApplicationProxyIdentityKey:  forgedPayload,
+										accessApplicationProxySignatureKey: []byte("forged-signature"),
+									}
+								}
+							}
+						}
+						return nil
+					},
+				})
+
+				fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneB}
+				newInput := fixture.input
+				newInput.Domain = "zone-b.example.test"
+				createCalled := false
+				remote := &rateLimitProxyRemote{
+					zonedAccessCloudflare: fixture.remote,
+					onCreate: func(_ context.Context, _ flarecloudflare.AccessScope, _ flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error, bool) {
+						createCalled = true
+						return flarecloudflare.AccessApplicationCreateResult{}, fmt.Errorf("%w: saturated", flarecloudflare.ErrRateLimitWait), true
+					},
+				}
+
+				_, err = fixture.reconciler.reconcileRemoteApplication(ctx, remote, fixture.accountID, fixture.scope, fixture.application, newInput, "unused")
+				if err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+					t.Fatalf("expected ownership conflict on tampered Read-2 Secret, got: %v", err)
+				}
+				if createCalled {
+					t.Fatal("CreateAccessApplication must not be called when Read-2 checkpoint verification fails")
+				}
+				cp := fixture.checkpoint(t)
+				if cp == nil || !cp.authenticated || cp.AttemptName != intent.AttemptName || cp.PreviousID == "victim-app-id" {
+					t.Fatalf("original Secret altered unexpectedly: %#v", cp)
+				}
+			})
+		}
+	})
+
+	t.Run("path A rejects Secret appearing concurrently between Read 1 and Read 2", func(t *testing.T) {
+		ctx := context.Background()
+		fixture := newProxyFixture(t)
+
+		forged := accessApplicationProxyCheckpoint{
+			ApplicationID: "",
+			AccountID:     fixture.accountID,
+			Type:          flarecloudflare.AccessApplicationTypeProxyEndpoint,
+			Domain:        fixture.input.Domain,
+		}
+		forgedPayload, err := json.Marshal(forged)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var secretGets atomic.Int32
+		baseKube := fixture.kube.(client.WithWatch)
+		fixture.reconciler.Client = interceptor.NewClient(baseKube, interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if key.Namespace == fixture.application.Namespace && key.Name == proxyEndpointCheckpointName(fixture.application.UID) {
+					if secretGets.Add(1) == 2 {
+						if s, ok := obj.(*corev1.Secret); ok {
+							s.Name = key.Name
+							s.Namespace = key.Namespace
+							s.Type = corev1.SecretTypeOpaque
+							s.Data = map[string][]byte{accessApplicationProxyIdentityKey: forgedPayload}
+						}
+						return nil
+					}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+
+		createCalled := false
+		remote := &rateLimitProxyRemote{
+			zonedAccessCloudflare: fixture.remote,
+			onCreate: func(_ context.Context, _ flarecloudflare.AccessScope, _ flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplicationCreateResult, error, bool) {
+				createCalled = true
+				return flarecloudflare.AccessApplicationCreateResult{}, fmt.Errorf("%w: saturated", flarecloudflare.ErrRateLimitWait), true
+			},
+		}
+
+		_, err = fixture.reconciler.reconcileRemoteApplication(ctx, remote, fixture.accountID, fixture.scope, fixture.application, fixture.input, "unused")
+		if err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+			t.Fatalf("expected ownership conflict when Secret appears before create, got: %v", err)
+		}
+		if createCalled {
+			t.Fatal("CreateAccessApplication must not be called when concurrent Secret appeared before create")
+		}
 	})
 }

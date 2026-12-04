@@ -413,8 +413,8 @@ func TestProxyEndpointReconcileRateLimitWaitLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Token budget: GetAccessPolicy(1) + pre-create ListAccessApplications(1) = 2 tokens; CreateAccessApplication saturates.
-		lim := rate.NewLimiter(rate.Every(time.Minute), 2)
+		// Token budget: GetAccessPolicy(1) + pre-create ListAccessApplications(1) = 2 tokens; CreateAccessApplication saturates immediately when remaining deadline < 5m.
+		lim := rate.NewLimiter(rate.Every(5*time.Minute), 2)
 		satClient := flarecloudflare.New("test-token", accountID, logr.Discard(),
 			flarecloudflare.WithBaseURL(stub.URL), flarecloudflare.WithLimiter(lim))
 		useHealthy := false
@@ -437,8 +437,8 @@ func TestProxyEndpointReconcileRateLimitWaitLifecycle(t *testing.T) {
 		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
 			t.Fatal(err)
 		}
-		// Pass 2 hits ErrRateLimitWait on CreateAccessApplication.
-		rCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		// Pass 2 hits ErrRateLimitWait on CreateAccessApplication; 30s covers slow CI envtest API calls while still well below the 5m token refill interval.
+		rCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		res, err := reconciler.Reconcile(rCtx, ctrl.Request{NamespacedName: key})
 		if err != nil {
@@ -574,16 +574,29 @@ func TestProxyEndpointReconcileRateLimitWaitLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Token budget: GetAccessPolicy(1) + GetAccessApplication(404)(1) + ListAccessApplications(empty->1) = 3 tokens; Create saturates.
-		lim := rate.NewLimiter(rate.Every(time.Minute), 3)
+		// Token budget: GetAccessPolicy(1) + GetAccessApplication(404)(1) + ListAccessApplications(empty->1) = 3 tokens; Create saturates immediately when remaining deadline < 5m.
+		lim := rate.NewLimiter(rate.Every(5*time.Minute), 3)
 		satClient := flarecloudflare.New("test-token", accountID, logr.Discard(),
 			flarecloudflare.WithBaseURL(stubC.URL), flarecloudflare.WithLimiter(lim))
 		reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) { return satClient, nil }
 
-		rCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		rCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		if _, err := reconciler.Reconcile(rCtx, ctrl.Request{NamespacedName: key}); err != nil {
 			t.Fatal(err)
+		}
+		var postCount int
+		for _, c := range stubC.Journal() {
+			if c.Method == http.MethodPost && strings.Contains(c.Path, "/access/apps") {
+				postCount++
+			}
+		}
+		if postCount != 1 {
+			t.Fatalf("expected only initial POST /access/apps (0 replacement POSTs on ErrRateLimitWait), got %d: %#v", postCount, stubC.Journal())
+		}
+		restored, err := reconciler.proxyEndpointCheckpoint(ctx, &liveApp)
+		if err != nil || restored == nil || restored.ApplicationID != oldID {
+			t.Fatalf("expected checkpoint Secret restored to oldID %q, got %#v (err=%v)", oldID, restored, err)
 		}
 
 		// Revoke namespace grant and delete AccessApplication; grant-exempt cleanup must succeed and remove finalizer.
