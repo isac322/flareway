@@ -72,7 +72,7 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 			}
 			config.Spec.Scheduling = scheduling
 			return testClient.Update(testContext, &config)
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	}
 
 	withScheduling := v1alpha1.DataplaneSchedulingSpec{

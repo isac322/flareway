@@ -26,15 +26,19 @@ limitations under the License.
 //
 // # Rate budget
 //
-// Every remote call is paced by a dedicated rate.Limiter (default 0.5 req/s,
-// burst 1). The main reconciler budget is DefaultRequestsPerSecond = 3.5
-// req/s (internal/cloudflare/client.go); 3.5 + 0.5 = 4.0 req/s, which does
-// not exceed the Cloudflare account limit of 4.0 req/s. The sweep limiter is
-// a separate instance: it never shares the account limiter or the Gateway
-// Lists limiter, so sweeps cannot starve reconciles and reconciles cannot
-// starve sweeps. When the injected CloudflareFactory implements
-// sweepClientFactory (SweepClient), the returned client is already paced by
-// this limiter and the package skips its own Wait to avoid double-pacing.
+// Every Cloudflare request a sweep sends is paced by a dedicated
+// rate.Limiter (default 0.5 req/s, burst 1), shared by every sweeper for the
+// same Cloudflare account ID. The main reconciler budget is
+// DefaultRequestsPerSecond = 3.5 req/s (internal/cloudflare/client.go);
+// 3.5 + 0.5 = 4.0 req/s, which does not exceed the Cloudflare account limit
+// of 4.0 req/s. The sweep limiter never shares the reconciler account
+// limiter, so sweeps cannot starve reconciles and reconciles cannot starve
+// sweeps. Gateway Lists calls still also wait on the per-account Gateway
+// Lists limiter shared with reconcilers. The production CloudflareFactory
+// implements sweepClientFactory (SweepClient): its client paces each HTTP
+// request, including pagination and SDK retries, with the sweep limiter, and
+// the package skips its own Wait to avoid double-pacing. A factory without
+// SweepClient falls back to one Wait per remote call.
 //
 // # Trigger channel semantics
 //

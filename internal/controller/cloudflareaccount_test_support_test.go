@@ -69,7 +69,7 @@ func waitForCloudflareAccountReady(ctx context.Context, name string) {
 		g.Expect(testAPIReader.Get(ctx, types.NamespacedName{Name: name}, account)).To(gomega.Succeed())
 		g.Expect(statusutil.ConditionTrue(account.Status.Conditions, flarewayv1alpha1.CloudflareAccountConditionAccepted)).To(gomega.BeTrue())
 		g.Expect(statusutil.ConditionTrue(account.Status.Conditions, flarewayv1alpha1.CloudflareAccountConditionCredentialsValid)).To(gomega.BeTrue())
-	}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 
 func (factory *fakeAccountCloudflareFactory) AccountClient(token, accountID string) flarecloudflare.AccountAPI {

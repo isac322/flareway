@@ -76,13 +76,24 @@ resources by hand through the dashboard as the normal workflow.
 - `make conformance` → `hack/run-conformance.sh`: creates or reuses the kind
   cluster, installs Gateway API standard CRDs, builds and loads the controller
   image, applies the conformance `GatewayClass`, and runs the compiled
-  conformance suite — from the host behind cloud-provider-kind on Linux, or as
-  an in-cluster Job elsewhere. `VERSION` and `REPORT_OUTPUT` control where the
-  report lands; the release workflow sets them from the tag.
+  conformance suite — from the host behind `cloud-provider-kind` on Linux when
+  `CONFORMANCE_RUN_MODE=auto`, or as an in-cluster Job otherwise (including
+  `CONFORMANCE_RUN_MODE=in-cluster` in CI). `VERSION` and `REPORT_OUTPUT`
+  control where the report lands; the release workflow sets them from the tag.
 - `conformance.yaml` runs the same script on push/PR/dispatch with the commit
   SHA as the version; `release.yaml` re-runs it per tag and uploads the report
   plus `artifacts/conformance/` diagnostics.
 - `ci.yaml` covers generation diff, lint, unit/envtest, Envoy tests, artifact
-  verification (`make verify-artifacts`), and container verification
-  (`make verify-container`). The release `quality` job re-checks generated
-  files, lint, and tests on the tagged commit.
+  verification (`make verify-artifacts`), and container verification:
+  `Container build and runtime` runs the full in-container `BINARY_STAGE=build`
+  path whenever `Dockerfile.dockerignore` is present or any of `Dockerfile`,
+  `Dockerfile.dockerignore`, `.dockerignore`, `hack/build-manager.sh`, `go.mod`,
+  or `go.sum` change (refreshing `scope=ci-container` on `main`), and otherwise
+  compiles incrementally with `hack/build-manager.sh` from a staged copy of
+  `.dockerignore`-selected inputs (`go.mod`, `go.sum`, `hack/build-manager.sh`,
+  and `cmd/`, `api/`, `internal/` including non-Go assets and excluding
+  `*_test.go`) using the shared `GOCACHE` and packages via
+  `BINARY_STAGE=prebuilt` before running `make verify-container-image` (locally
+  `make verify-container` runs the standalone build).
+  The release `quality` job re-checks generated files, lint, and tests on the
+  tagged commit.

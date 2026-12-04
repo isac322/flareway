@@ -40,8 +40,19 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Go and restore the shared build cache
+        id: go
         uses: ./.github/actions/go-cache
+      - name: Restore golangci-lint analysis cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/golangci-lint-cache
+          key: golangci-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.tools-hash }}-${{ hashFiles('.golangci.yml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            golangci-lint-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.tools-hash }}-${{ hashFiles('.golangci.yml') }}-
+            golangci-lint-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Lint
+        env:
+          GOLANGCI_LINT_CACHE: ${{ runner.temp }}/golangci-lint-cache
         run: make lint
 
   test:
@@ -96,6 +107,93 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Determine container build mode
+        id: mode
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          mode="prebuilt"
+          diff_range=""
+          if [[ -e Dockerfile.dockerignore ]]; then
+            mode="build"
+          elif [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              diff_range="HEAD^1..HEAD"
+            else
+              mode="build"
+            fi
+          elif [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ -n "${BEFORE_SHA}" && "${BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              diff_range="${BEFORE_SHA}..HEAD"
+            else
+              mode="build"
+            fi
+          else
+            mode="build"
+          fi
+
+          if [[ "${mode}" != "build" ]]; then
+            changed="$(git diff --name-only "${diff_range}" -- Dockerfile Dockerfile.dockerignore .dockerignore hack/build-manager.sh go.mod go.sum || echo "fallback")"
+            if [[ -n "${changed}" ]]; then
+              mode="build"
+            fi
+          fi
+          echo "mode=${mode}" >> "${GITHUB_OUTPUT}"
+          echo "Selected container build mode: ${mode}"
+      - name: Set up Go and restore the shared build cache
+        if: steps.mode.outputs.mode == 'prebuilt'
+        uses: ./.github/actions/go-cache
+        with:
+          restore-tools: "false"
+      - name: Build manager binary incrementally
+        if: steps.mode.outputs.mode == 'prebuilt'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for req_file in go.mod go.sum hack/build-manager.sh; do
+            [[ -f "${req_file}" ]] || { echo "missing required build input: ${req_file}" >&2; exit 1; }
+          done
+          for req_dir in cmd api internal; do
+            [[ -d "${req_dir}" ]] || { echo "missing required source directory: ${req_dir}" >&2; exit 1; }
+          done
+          src_dir="${RUNNER_TEMP}/docker-src"
+          src_list="${RUNNER_TEMP}/docker-src.list"
+          rm -rf "${src_dir}" "${src_list}"
+          mkdir -p "${src_dir}"
+          printf 'go.mod\0go.sum\0hack/build-manager.sh\0' > "${src_list}"
+          find cmd api internal -name '*_test.go' -prune -o -print0 >> "${src_list}"
+          tar --no-recursion --null -T "${src_list}" -cf - | tar -xf - -C "${src_dir}"
+          (
+            cd "${src_dir}"
+            TARGETPLATFORM=linux/amd64 sh hack/build-manager.sh "${RUNNER_TEMP}/prebuilt/manager"
+          )
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build container image (full Dockerfile build)
+        if: steps.mode.outputs.mode == 'build'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: flareway:ci
+          cache-from: type=gha,scope=ci-container
+          cache-to: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' && 'type=gha,mode=max,scope=ci-container' || '' }}
+      - name: Package container image from prebuilt binary
+        if: steps.mode.outputs.mode == 'prebuilt'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: flareway:ci
+          build-args: BINARY_STAGE=prebuilt
+          build-contexts: prebuilt=${{ runner.temp }}/prebuilt
+          cache-from: type=gha,scope=ci-container
       - name: Verify container
-        run: make verify-container IMG=flareway:ci
+        run: make verify-container-image IMG=flareway:ci

@@ -173,7 +173,7 @@ var _ = ginkgo.Describe("Gateway reconciler", ginkgo.Ordered, func() {
 			g.Expect(condition.Message).To(gomega.ContainSubstring("rejected test snapshot"))
 			g.Expect(gateway.Status.Addresses).To(gomega.HaveLen(1))
 			g.Expect(gateway.Status.Addresses[0].Value).To(gomega.Equal("gateway.example.test"))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testSnapshots.ACK(snapshotKey)).To(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -212,7 +212,7 @@ var _ = ginkgo.Describe("Gateway reconciler", ginkgo.Ordered, func() {
 				Kinds:      []gatewayv1.RouteGroupKind{{Kind: "HTTPRoute"}},
 			}
 			return testClient.Update(testContext, &current)
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current gatewayv1.Gateway
 			g.Expect(testClient.Get(testContext, gatewayKey, &current)).To(gomega.Succeed())
@@ -235,7 +235,7 @@ var _ = ginkgo.Describe("Gateway reconciler", ginkgo.Ordered, func() {
 					g.Expect(condition.LastTransitionTime).To(gomega.Equal(previous))
 				}
 			}
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("patches computed statuses with current generations before returning a snapshot build error", func() {
@@ -270,7 +270,7 @@ var _ = ginkgo.Describe("Gateway reconciler", ginkgo.Ordered, func() {
 			}
 			gateway.Spec.Listeners[0].AllowedRoutes.Namespaces.From = &fromAll
 			return testClient.Update(testContext, &gateway)
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current gatewayv1.Gateway
@@ -301,7 +301,7 @@ var _ = ginkgo.Describe("Gateway reconciler", ginkgo.Ordered, func() {
 			var currentPolicy gatewayv1.BackendTLSPolicy
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(policy), &currentPolicy)).To(gomega.Succeed())
 			g.Expect(hasControllerAncestorForGateway(currentPolicy.Status.Ancestors, currentPolicy.Namespace, gatewayKey)).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		testSnapshotBuildFailures.Delete(snapshotKey)
 		gomega.Eventually(func() error {
@@ -314,10 +314,10 @@ var _ = ginkgo.Describe("Gateway reconciler", ginkgo.Ordered, func() {
 			}
 			trigger.Annotations["example.net/reconcile"] = "after-build-failure"
 			return testClient.Update(testContext, &trigger)
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Eventually(func() string {
 			return testSnapshots.Version(snapshotKey)
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).ShouldNot(gomega.Equal(previousVersion))
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).ShouldNot(gomega.Equal(previousVersion))
 		gomega.Expect(testSnapshots.ACK(snapshotKey)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current gatewayv1.Gateway
@@ -325,7 +325,7 @@ var _ = ginkgo.Describe("Gateway reconciler", ginkgo.Ordered, func() {
 			programmed := findCondition(current.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
 			g.Expect(programmed).NotTo(gomega.BeNil())
 			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionTrue))
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("updates xDS for EndpointSlice churn without rolling the dataplane Deployment", func() {
@@ -344,7 +344,7 @@ var _ = ginkgo.Describe("Gateway reconciler", ginkgo.Ordered, func() {
 
 		gomega.Eventually(func() string {
 			return testSnapshots.Version(snapshotKey)
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).ShouldNot(gomega.Equal(originalVersion))
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).ShouldNot(gomega.Equal(originalVersion))
 		gomega.Consistently(func(g gomega.Gomega) {
 			var current appsv1.Deployment
 			g.Expect(testClient.Get(testContext, dataplaneKey, &current)).To(gomega.Succeed())
@@ -407,10 +407,10 @@ var _ = ginkgo.Describe("Gateway reconciler", ginkgo.Ordered, func() {
 			}
 			gateway.Spec.GatewayClassName = gatewayv1.ObjectName(foreignClassName)
 			return testClient.Update(testContext, &gateway)
-		}).WithTimeout(5 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Eventually(func() string {
 			return testSnapshots.Version(gatewayKey.String())
-		}).WithTimeout(10 * time.Second).WithPolling(200 * time.Millisecond).Should(gomega.BeEmpty())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeEmpty())
 	})
 })
 

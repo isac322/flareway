@@ -19,6 +19,7 @@ limitations under the License.
 package conformance
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -62,6 +63,10 @@ func TestConformance(t *testing.T) {
 			"..", "..", "docs", "conformance", "v1.7.0", "flareway",
 			"standard-"+version+"-default-report.yaml",
 		)
+	}
+
+	if os.Getenv("CONFORMANCE_CLEANUP_BASE_RESOURCES") == "false" {
+		opts.CleanupBaseResources = false
 	}
 
 	gatewayconformance.RunConformanceWithOptions(t, opts)

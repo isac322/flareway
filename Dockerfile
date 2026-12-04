@@ -5,38 +5,32 @@ ARG SOURCE=https://github.com/isac322/flareway
 ARG VERSION
 ARG REVISION
 ARG CREATED
+ARG BINARY_STAGE=build
 
-FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS certs
+
+FROM certs AS build
+
+WORKDIR /workspace
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY hack/build-manager.sh /usr/local/bin/build-manager.sh
+COPY cmd/ cmd/
+COPY api/ api/
+COPY internal/ internal/
 
 ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
 
-WORKDIR /workspace
+RUN --mount=type=cache,id=flareway-gobuild-${TARGETOS}-${TARGETARCH}-${TARGETVARIANT},target=/root/.cache/go-build,sharing=locked \
+    sh /usr/local/bin/build-manager.sh /manager
 
-COPY go.mod go.sum ./
-RUN --mount=type=cache,id=flareway-gomod,target=/go/pkg/mod,sharing=locked \
-    go mod download
+FROM scratch AS prebuilt
 
-COPY cmd/ cmd/
-COPY api/ api/
-COPY internal/ internal/
-
-RUN --mount=type=cache,id=flareway-gomod,target=/go/pkg/mod,sharing=locked \
-    --mount=type=cache,id=flareway-gobuild-${TARGETOS}-${TARGETARCH}-${TARGETVARIANT},target=/root/.cache/go-build,sharing=locked \
-    set -eu; \
-    if [ "${TARGETARCH}" = "arm" ] && [ -n "${TARGETVARIANT}" ]; then \
-      export GOARM="${TARGETVARIANT#v}"; \
-    fi; \
-    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
-    go build \
-      -mod=readonly \
-      -trimpath \
-      -buildvcs=false \
-      -tags=netgo,osusergo \
-      -ldflags="-s -w -buildid=" \
-      -o /manager \
-      ./cmd
+FROM ${BINARY_STAGE} AS binary
 
 FROM scratch
 
@@ -53,8 +47,8 @@ LABEL org.opencontainers.image.title="Flareway" \
       org.opencontainers.image.created="${CREATED}" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --from=build /manager /manager
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=binary /manager /manager
 
 USER 65532:65532
 

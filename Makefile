@@ -22,17 +22,15 @@ YEAR ?= $(shell date +%Y)
 
 # Extra flags for `go test` invocations that CI parameterizes.
 GO_TEST_FLAGS ?=
+CONTROLLER_TEST_SHARDS ?= 5
+DOCKER_BUILD_FLAGS ?=
 # `-exec true` links each test binary and hands it to `true` instead of running
 # it; `-count=1` keeps those unexecuted runs out of the Go test result cache so
 # a later real run still executes the tests.
 COMPILE_ONLY_TEST_FLAGS := -count=1 -exec true
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
-ifeq (,$(shell go env GOBIN))
-GOBIN=$(shell go env GOPATH)/bin
-else
-GOBIN=$(shell go env GOBIN)
-endif
+GOBIN = $(shell gb="$$(go env GOBIN)"; if [ -z "$$gb" ]; then echo "$$(go env GOPATH)/bin"; else echo "$$gb"; fi)
 
 # CONTAINER_TOOL defines the container tool to be used for building images.
 # Be aware that the target commands are only tested with Docker which is
@@ -104,7 +102,11 @@ test-unit: ## Run unit tests outside the controller envtest package.
 
 .PHONY: test-envtest
 test-envtest: setup-envtest ## Run controller tests with envtest.
-	KUBEBUILDER_ASSETS="$$( "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -timeout=30m ./internal/controller/...
+	@if [ -z "$(strip $(GO_TEST_FLAGS))" ] && [ "$(CONTROLLER_TEST_SHARDS)" != "1" ]; then \
+		KUBEBUILDER_ASSETS="$$( "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" hack/run-controller-tests.sh; \
+	else \
+		KUBEBUILDER_ASSETS="$$( "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $(GO_TEST_FLAGS) -timeout=30m ./internal/controller/...; \
+	fi
 
 .PHONY: test-exploratory-compile
 test-exploratory-compile: ## Vet the tagged harness and run its deterministic tests (artifact safety, oracle predicates).
@@ -149,6 +151,12 @@ test-envoy: $(LOCALBIN) ## Run Envoy component tests without rewriting the pinne
 	go mod edit -modfile="$$mod" -toolchain=none; \
 	go test $(GO_TEST_FLAGS) -modfile="$$mod" -tags envoy ./test/envoy/...
 
+.PHONY: warm-tools
+warm-tools: ## Download and build pinned CI tools and envtest assets into LOCALBIN without polluting GOCACHE.
+	@tmp_gocache="$$(mktemp -d "$${TMPDIR:-/tmp}/flareway-tools-gocache.XXXXXX")"; \
+	trap 'rm -rf "$$tmp_gocache"' EXIT; \
+	GOCACHE="$$tmp_gocache" $(MAKE) controller-gen golangci-lint kustomize kind helm cosign envtest setup-envtest
+
 .PHONY: warm-build-cache
 warm-build-cache: ## Compile every Go artifact CI builds, populating the shared Go build cache.
 	go build ./...
@@ -158,9 +166,8 @@ warm-build-cache: ## Compile every Go artifact CI builds, populating the shared 
 	go test $(COMPILE_ONLY_TEST_FLAGS) -race -tags exploratory ./test/exploratory
 	go test $(COMPILE_ONLY_TEST_FLAGS) -tags e2e ./test/e2e
 	$(MAKE) test-envoy GO_TEST_FLAGS='$(COMPILE_ONLY_TEST_FLAGS)'
-	CGO_ENABLED=0 GOOS=linux go build -o /dev/null ./cmd
+	TARGETPLATFORM="linux/$$(go env GOARCH)" sh hack/build-manager.sh /dev/null
 	CGO_ENABLED=0 GOOS=linux go test -c -tags conformance -o /dev/null ./test/conformance
-	$(MAKE) controller-gen golangci-lint kustomize kind ko helm cosign envtest cloud-provider-kind
 
 .PHONY: kind-up
 kind-up: kind ## Create the conformance Kind cluster if it does not exist.
@@ -284,11 +291,15 @@ chart: helm ## Lint, render, and package the Helm chart.
 # Docker BuildKit builds the digest-pinned image declared by Dockerfile.
 .PHONY: docker-build
 docker-build: ## Build the manager image with Docker BuildKit.
-	$(CONTAINER_TOOL) buildx build --load -t ${IMG} .
+	$(CONTAINER_TOOL) buildx build $(DOCKER_BUILD_FLAGS) --load -t ${IMG} .
+
+.PHONY: verify-container-image
+verify-container-image: ## Verify an already-built container image filesystem, metadata, startup, and compressed size.
+	CONTAINER_TOOL="$(CONTAINER_TOOL)" IMG="$(IMG)" MAX_COMPRESSED_IMAGE_SIZE_BYTES="$(MAX_COMPRESSED_IMAGE_SIZE_BYTES)" hack/verify-container.sh
 
 .PHONY: verify-container
 verify-container: docker-build ## Verify the image filesystem, metadata, startup, and compressed size.
-	CONTAINER_TOOL="$(CONTAINER_TOOL)" IMG="$(IMG)" MAX_COMPRESSED_IMAGE_SIZE_BYTES="$(MAX_COMPRESSED_IMAGE_SIZE_BYTES)" hack/verify-container.sh
+	@$(MAKE) verify-container-image
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
@@ -369,43 +380,50 @@ COSIGN_VERSION ?= v3.1.4
 CLOUD_PROVIDER_KIND_VERSION ?= v0.12.0
 HELM_VERSION ?= v4.3.1
 #ENVTEST_VERSION is the controller-runtime version to use for setup-envtest, derived from go.mod
-ENVTEST_VERSION ?= $(shell v='$(call gomodver,sigs.k8s.io/controller-runtime)'; \
+ENVTEST_VERSION = $(shell v='$(call gomodver,sigs.k8s.io/controller-runtime)'; \
   [ -n "$$v" ] || { echo "Set ENVTEST_VERSION manually (controller-runtime replace has no tag)" >&2; exit 1; }; \
   printf '%s\n' "$$v")
 
 .PHONY: kustomize
-kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
-$(KUSTOMIZE): $(LOCALBIN)
+kustomize: $(KUSTOMIZE)-$(KUSTOMIZE_VERSION) ## Download kustomize locally if necessary.
+	$(call ensure-tool-link,$(KUSTOMIZE),$(KUSTOMIZE_VERSION))
+$(KUSTOMIZE)-$(KUSTOMIZE_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(KUSTOMIZE),sigs.k8s.io/kustomize/kustomize/v5,$(KUSTOMIZE_VERSION))
 
 .PHONY: controller-gen
-controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
-$(CONTROLLER_GEN): $(LOCALBIN)
+controller-gen: $(CONTROLLER_GEN)-$(CONTROLLER_TOOLS_VERSION) ## Download controller-gen locally if necessary.
+	$(call ensure-tool-link,$(CONTROLLER_GEN),$(CONTROLLER_TOOLS_VERSION))
+$(CONTROLLER_GEN)-$(CONTROLLER_TOOLS_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
 
 .PHONY: kind
-kind: $(KIND_LOCAL) ## Download Kind locally if necessary.
-$(KIND_LOCAL): $(LOCALBIN)
+kind: $(KIND_LOCAL)-$(KIND_VERSION) ## Download Kind locally if necessary.
+	$(call ensure-tool-link,$(KIND_LOCAL),$(KIND_VERSION))
+$(KIND_LOCAL)-$(KIND_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(KIND_LOCAL),sigs.k8s.io/kind,$(KIND_VERSION))
 
 .PHONY: ko
-ko: $(KO) ## Download ko locally if necessary.
-$(KO): $(LOCALBIN)
+ko: $(KO)-$(KO_VERSION) ## Download ko locally if necessary.
+	$(call ensure-tool-link,$(KO),$(KO_VERSION))
+$(KO)-$(KO_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(KO),github.com/google/ko,$(KO_VERSION))
 
 .PHONY: helm
-helm: $(HELM) ## Download Helm locally if necessary.
-$(HELM): $(LOCALBIN)
+helm: $(HELM)-$(HELM_VERSION) ## Download Helm locally if necessary.
+	$(call ensure-tool-link,$(HELM),$(HELM_VERSION))
+$(HELM)-$(HELM_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(HELM),helm.sh/helm/v4/cmd/helm,$(HELM_VERSION))
 
 .PHONY: cosign
-cosign: $(COSIGN) ## Download cosign locally if necessary.
-$(COSIGN): $(LOCALBIN)
+cosign: $(COSIGN)-$(COSIGN_VERSION) ## Download cosign locally if necessary.
+	$(call ensure-tool-link,$(COSIGN),$(COSIGN_VERSION))
+$(COSIGN)-$(COSIGN_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(COSIGN),github.com/sigstore/cosign/v3/cmd/cosign,$(COSIGN_VERSION))
 
 .PHONY: cloud-provider-kind
-cloud-provider-kind: $(CLOUD_PROVIDER_KIND) ## Download cloud-provider-kind locally if necessary.
-$(CLOUD_PROVIDER_KIND): $(LOCALBIN)
+cloud-provider-kind: $(CLOUD_PROVIDER_KIND)-$(CLOUD_PROVIDER_KIND_VERSION) ## Download cloud-provider-kind locally if necessary.
+	$(call ensure-tool-link,$(CLOUD_PROVIDER_KIND),$(CLOUD_PROVIDER_KIND_VERSION))
+$(CLOUD_PROVIDER_KIND)-$(CLOUD_PROVIDER_KIND_VERSION): | $(LOCALBIN)
 	$(call go-install-tool,$(CLOUD_PROVIDER_KIND),sigs.k8s.io/cloud-provider-kind,$(CLOUD_PROVIDER_KIND_VERSION))
 
 .PHONY: setup-envtest
@@ -417,26 +435,37 @@ setup-envtest: envtest ## Download the binaries required for ENVTEST in the loca
 	}
 
 .PHONY: envtest
-envtest: $(ENVTEST) ## Download setup-envtest locally if necessary.
-$(ENVTEST): $(LOCALBIN)
+envtest: | $(LOCALBIN) ## Download setup-envtest locally if necessary.
 	$(call go-install-tool,$(ENVTEST),sigs.k8s.io/controller-runtime/tools/setup-envtest,$(ENVTEST_VERSION))
 
 .PHONY: golangci-lint
-golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
-$(GOLANGCI_LINT): $(LOCALBIN)
-	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,$(GOLANGCI_LINT_VERSION))
-	@test -f .custom-gcl.yml && { \
-		echo "Building custom golangci-lint with plugins..." && \
-		GOTOOLCHAIN=go1.27.3 $(GOLANGCI_LINT) custom --destination $(LOCALBIN) --name golangci-lint-custom && \
-		mv -f $(LOCALBIN)/golangci-lint-custom $(GOLANGCI_LINT); \
-	} || true
+golangci-lint: | $(LOCALBIN) ## Download golangci-lint locally if necessary.
+	@if [ -x "$(GOLANGCI_LINT)" ] && cmp -s .custom-gcl.yml "$(GOLANGCI_LINT).gcl.yml" && [ "$$(cat "$(GOLANGCI_LINT).version" 2>/dev/null)" = "$(GOLANGCI_LINT_VERSION)" ]; then \
+		exit 0; \
+	fi; \
+	set -e; \
+	tmp_lint_bin="$$(mktemp -d "$${TMPDIR:-/tmp}/flareway-golangci.XXXXXX")"; \
+	trap 'rm -rf "$$tmp_lint_bin"' EXIT; \
+	echo "Downloading github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)"; \
+	GOTOOLCHAIN=go1.27.3 GOBIN="$$tmp_lint_bin" go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)"; \
+	echo "Building custom golangci-lint with plugins..."; \
+	GOTOOLCHAIN=go1.27.3 "$$tmp_lint_bin/golangci-lint" custom --destination "$(LOCALBIN)" --name golangci-lint-custom; \
+	mv -f "$(LOCALBIN)/golangci-lint-custom" "$(GOLANGCI_LINT)"; \
+	cp .custom-gcl.yml "$(GOLANGCI_LINT).gcl.yml"; \
+	printf '%s\n' "$(GOLANGCI_LINT_VERSION)" > "$(GOLANGCI_LINT).version"; \
+	rm -f "$(GOLANGCI_LINT)-$(GOLANGCI_LINT_VERSION)"
+
+define ensure-tool-link
+@target="$$(realpath "$(1)-$(2)")"; \
+[ "$$(realpath -- "$(1)" 2>/dev/null)" = "$$target" ] || ln -sf "$$target" "$(1)"
+endef
 
 # go-install-tool will 'go install' any package with custom target and name of binary, if it doesn't exist
 # $1 - target path with name of binary
 # $2 - package url which can be installed
 # $3 - specific version of package
 define go-install-tool
-@[ -f "$(1)-$(3)" ] && [ "$$(readlink -- "$(1)" 2>/dev/null)" = "$(1)-$(3)" ] || { \
+@[ -f "$(1)-$(3)" ] && [ "$$(realpath -- "$(1)" 2>/dev/null)" = "$$(realpath "$(1)-$(3)" 2>/dev/null)" ] || { \
 set -e; \
 package=$(2)@$(3) ;\
 echo "Downloading $${package}" ;\

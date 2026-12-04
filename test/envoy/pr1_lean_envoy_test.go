@@ -46,6 +46,7 @@ import (
 )
 
 func TestEnvoyQA1A_WildcardPublicPerPathAccessAndBlockedRemainder(t *testing.T) {
+	t.Parallel()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
@@ -185,6 +186,7 @@ func TestEnvoyQA1A_WildcardPublicPerPathAccessAndBlockedRemainder(t *testing.T) 
 }
 
 func TestEnvoyQA1E_UnprotectedStripsSpoofedAccessHeadersWithAccessAppPresent(t *testing.T) {
+	t.Parallel()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate RSA key: %v", err)
@@ -346,6 +348,7 @@ func TestEnvoyQA1E_UnprotectedStripsSpoofedAccessHeadersWithAccessAppPresent(t *
 }
 
 func TestEnvoyQA1B_PublicPathNormalizationBlocksRejectedAndPendingAUDBeforeRoot(t *testing.T) {
+	t.Parallel()
 	originListener, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		t.Fatalf("listen for echo origin: %v", err)
@@ -590,6 +593,7 @@ func mustTestTLSSecretData(t *testing.T) map[string][]byte {
 }
 
 func TestEnvoyQA1B_WildcardLongerPathDoesNotBeatExactHostWhenAccessDeniedInjected(t *testing.T) {
+	t.Parallel()
 	startTagServer := func(tag string) int {
 		ln, err := net.Listen("tcp", "0.0.0.0:0")
 		if err != nil {
@@ -741,6 +745,7 @@ func TestEnvoyQA1B_WildcardLongerPathDoesNotBeatExactHostWhenAccessDeniedInjecte
 }
 
 func TestEnvoyQA1B_WaitingAUDExactDoesNotShadowWildcardApprovedCarveOut(t *testing.T) {
+	t.Parallel()
 	startTagServer := func(tag string) int {
 		ln, err := net.Listen("tcp", "0.0.0.0:0")
 		if err != nil {

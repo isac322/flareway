@@ -74,7 +74,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -628,10 +627,17 @@ func (tr *managerTrace) invoked(controllerName string, id types.UID) {
 	tr.mu.Lock()
 	gate := tr.gateRelease
 	gated := tr.gateController == controllerName && gate != nil
-	tr.mu.Unlock()
-	if gated {
-		<-gate
+	if !gated {
+		// Record admitted workers under the same lock that checks the gate so
+		// armGate callers draining snapshot() cannot miss a worker admitted
+		// right before the gate was armed.
+		entry := tr.entryFor(controllerName, id)
+		entry.InvokedAt = time.Now()
+		tr.mu.Unlock()
+		return
 	}
+	tr.mu.Unlock()
+	<-gate
 	invokedAt := time.Now()
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
@@ -1689,27 +1695,13 @@ type managerHarnessOpts struct {
 // newManagerHarnessOpts builds the harness with optional wiring.
 func newManagerHarnessOpts(t *testing.T, opts managerHarnessOpts) *managerHarness {
 	t.Helper()
-	// Each test owns its envtest control plane, manager, client, and fake;
-	// env.Stop runs via cleanup even when setup fails partway.
-	env := &envtest.Environment{
-		CRDDirectoryPaths: []string{
-			filepath.Join("..", "..", "config", "crd", "bases"),
-			filepath.Join(managerGatewayAPIDir(), "config", "crd", "standard"),
-		},
-		ErrorIfCRDPathMissing: true,
-	}
-	if dir := managerEnvtestAssets(); dir != "" {
-		env.BinaryAssetsDirectory = dir
-	}
-	cfg, err := env.Start()
-	t.Cleanup(func() {
-		if err := env.Stop(); err != nil {
-			t.Logf("stop envtest: %v", err)
-		}
-	})
+	cfg, err := sharedMgrPool.config()
 	if err != nil {
 		t.Fatalf("start envtest control plane: %v", err)
 	}
+	t.Cleanup(func() {
+		wipeSharedManagerState(t, cfg)
+	})
 
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
@@ -2303,7 +2295,7 @@ func (h *managerHarness) waitFor(t *testing.T, timeout time.Duration, what strin
 			}
 			t.Fatalf("timed out waiting for %s", what)
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 }
 

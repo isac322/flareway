@@ -103,7 +103,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(hostname.Status.Applied.ObservedGeneration).To(gomega.Equal(hostname.Generation))
 			g.Expect(hostname.Status.Applied.TunnelID).NotTo(gomega.BeEmpty())
 			g.Expect(statusutil.ConditionTrue(hostname.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		var deletingTunnel v1alpha1.CloudflareTunnel
 		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &deletingTunnel)).To(gomega.Succeed())
 		base := client.MergeFrom(deletingTunnel.DeepCopy())
@@ -113,18 +113,18 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &deletingTunnel)).To(gomega.Succeed())
 			g.Expect(deletingTunnel.DeletionTimestamp.IsZero()).To(gomega.BeFalse())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, cidr)).To(gomega.Succeed())
 		gomega.Expect(testClient.Delete(testContext, hostname)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(cidr), new(v1alpha1.NetworkRoute))) &&
 				apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(hostname), new(v1alpha1.HostnameRoute)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testClient.Delete(testContext, vnet)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(vnet), new(v1alpha1.VirtualNetwork)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 
 		calls := testPrivateNetworkCloudflare.callsSnapshot()
 		gomega.Expect(calls).To(gomega.ContainElements("CreateVirtualNetwork", "CreateNetworkRoute", "CreateHostnameRoute", "DeleteNetworkRoute", "DeleteHostnameRoute", "DeleteVirtualNetwork"))
@@ -153,7 +153,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(route.Status.IPLookup.Result.RouteID).To(gomega.Equal(route.Status.RouteID))
 			g.Expect(route.Status.IPLookup.Result.Network).To(gomega.Equal("10.96.0.0/12"))
 			g.Expect(route.Status.IPLookup.Result.VirtualNetworkID).To(gomega.Equal(vnet.Status.VirtualNetworkID))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("LookupNetworkRoute")).To(gomega.BeNumerically(">=", 1))
 	})
 
@@ -168,7 +168,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(first), first)).To(gomega.Succeed())
 			g.Expect(first.Status.RouteID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testClient.Create(testContext, second)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(second), second)).To(gomega.Succeed())
@@ -177,7 +177,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("Invalid"))
 			g.Expect(condition.Message).To(gomega.ContainSubstring("overlaps applied NetworkRoute"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateNetworkRoute")).To(gomega.Equal(1))
 	})
 
@@ -198,7 +198,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("RefNotPermitted"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		rejected := fixture.networkRoute("rejected", "10.96.0.0/16", vnet.Name)
 		gomega.Expect(testClient.Create(testContext, rejected)).To(gomega.Succeed())
@@ -209,7 +209,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("Invalid"))
 			g.Expect(condition.Message).To(gomega.ContainSubstring("overlaps earlier unprogrammed NetworkRoute"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		// A status-only update records the peer's disjoint remote claim. The
 		// peer watch must deliver it, or the rejected route stays Invalid.
@@ -223,13 +223,13 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 				VirtualNetworkID: vnet.Status.VirtualNetworkID,
 			}
 			g.Expect(testClient.Status().Update(testContext, peer)).To(gomega.Succeed())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(rejected), rejected)).To(gomega.Succeed())
 			g.Expect(rejected.Status.RouteID).NotTo(gomega.BeEmpty())
 			g.Expect(statusutil.ConditionTrue(rejected.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("re-evaluates a rejected HostnameRoute when a peer's status-only claim changes", func() {
@@ -247,7 +247,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("RefNotPermitted"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		rejected := fixture.hostnameRoute("rejected", "app.private.internal")
 		gomega.Expect(testClient.Create(testContext, rejected)).To(gomega.Succeed())
@@ -258,7 +258,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("Invalid"))
 			g.Expect(condition.Message).To(gomega.ContainSubstring("overlaps earlier unprogrammed HostnameRoute"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		// A status-only update records the peer's disjoint remote claim. The
 		// peer watch must deliver it, or the rejected route stays Invalid.
@@ -268,13 +268,13 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			peer.Status.Hostname = "other.private.internal"
 			peer.Status.Applied = v1alpha1.HostnameRouteAppliedStatus{Hostname: "other.private.internal"}
 			g.Expect(testClient.Status().Update(testContext, peer)).To(gomega.Succeed())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(rejected), rejected)).To(gomega.Succeed())
 			g.Expect(rejected.Status.RouteID).NotTo(gomega.BeEmpty())
 			g.Expect(statusutil.ConditionTrue(rejected.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("keeps applied network and hostname claims when an older route update would overlap a live route", func() {
@@ -298,7 +298,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 				g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(route), route)).To(gomega.Succeed())
 				g.Expect(route.Status.RouteID).NotTo(gomega.BeEmpty())
 			}
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		networkAppliedGeneration := firstNetwork.Status.Applied.ObservedGeneration
 		hostnameAppliedGeneration := firstHostname.Status.Applied.ObservedGeneration
 
@@ -323,7 +323,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(hostnameCondition.Message).To(gomega.ContainSubstring("overlaps applied HostnameRoute"))
 			g.Expect(firstHostname.Status.Applied.Hostname).To(gomega.Equal("one.private.internal"))
 			g.Expect(firstHostname.Status.Applied.ObservedGeneration).To(gomega.Equal(hostnameAppliedGeneration))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("rejects a tunnel namespace excluded by allowedNamespaces without a remote write", func() {
@@ -340,7 +340,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("RefNotPermitted"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateNetworkRoute")).To(gomega.BeZero())
 	})
 
@@ -361,7 +361,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("UnsupportedValue"))
 			g.Expect(condition.Message).To(gomega.ContainSubstring("hostname"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateHostnameRoute")).To(gomega.BeZero())
 	})
 
@@ -381,7 +381,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("RefNotPermitted"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateHostnameRoute")).To(gomega.BeZero())
 	})
 
@@ -418,7 +418,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(route), route)).To(gomega.Succeed())
 			g.Expect(route.Status.RouteID).NotTo(gomega.BeEmpty())
 			g.Expect(statusutil.ConditionTrue(route.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("accepts a generated route for an implicit same-name Gateway-owned Tunnel", func() {
@@ -446,7 +446,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 				UID: sourceGateway.UID, Controller: &controller,
 			}}
 			return testClient.Patch(testContext, &tunnel, base)
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		listenerName := "private"
 		route := fixture.hostnameRoute(privateHostnameRouteName(fixture.tunnelKey.Namespace, fixture.tunnelKey.Name, listenerName), "admin.private.internal")
 		route.Namespace = "flareway-system"
@@ -467,7 +467,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(route), route)).To(gomega.Succeed())
 			g.Expect(route.Status.RouteID).NotTo(gomega.BeEmpty())
 			g.Expect(statusutil.ConditionTrue(route.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("rejects an operator-namespace generated route with a stale Gateway UID proof", func() {
@@ -501,7 +501,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("RefNotPermitted"))
 			g.Expect(condition.Message).To(gomega.ContainSubstring("UID proof"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateHostnameRoute")).To(gomega.BeZero())
 	})
 
@@ -520,7 +520,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(route.Status.RouteID).To(gomega.Equal("external-hostname"))
 			g.Expect(route.Status.OwnershipVerified).To(gomega.BeFalse())
 			g.Expect(statusutil.ConditionTrue(route.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateHostnameRoute")).To(gomega.BeZero())
 		gomega.Expect(testPrivateNetworkCloudflare.count("UpdateHostnameRoute")).To(gomega.BeZero())
 	})
@@ -535,7 +535,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Expect(testClient.Delete(testContext, vnet)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(vnet), new(v1alpha1.VirtualNetwork)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteVirtualNetwork")).To(gomega.BeZero())
 	})
 
@@ -558,7 +558,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Message).To(gomega.ContainSubstring("does not match resolved target"))
 			g.Expect(route.Status.RouteID).To(gomega.BeEmpty())
 			g.Expect(route.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(route), route)).To(gomega.Succeed())
 			condition := statusutil.FindCondition(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
@@ -587,7 +587,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Message).To(gomega.ContainSubstring("does not match resolved target"))
 			g.Expect(route.Status.RouteID).To(gomega.BeEmpty())
 			g.Expect(route.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(route), route)).To(gomega.Succeed())
 			condition := statusutil.FindCondition(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
@@ -616,7 +616,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Message).To(gomega.ContainSubstring("does not match adoption expectation"))
 			g.Expect(vnet.Status.VirtualNetworkID).To(gomega.BeEmpty())
 			g.Expect(vnet.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(vnet), vnet)).To(gomega.Succeed())
 			condition := statusutil.FindCondition(vnet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
@@ -663,7 +663,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(hostnameRoute.Status.RouteID).To(gomega.Equal("adopted-hostname-route"))
 			g.Expect(hostnameRoute.Status.OwnershipVerified).To(gomega.BeTrue())
 			g.Expect(statusutil.ConditionTrue(hostnameRoute.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateVirtualNetwork")).To(gomega.BeZero())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateNetworkRoute")).To(gomega.BeZero())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateHostnameRoute")).To(gomega.BeZero())
@@ -686,7 +686,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 				g.Expect(route.Status.RouteID).NotTo(gomega.BeEmpty())
 				g.Expect(statusutil.ConditionTrue(route.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
 			}
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateNetworkRoute")).To(gomega.Equal(2))
 	})
 
@@ -704,7 +704,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 				g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(object), object)).To(gomega.Succeed())
 				g.Expect(statusutil.ConditionTrue(object.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
 			}
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		base := client.MergeFrom(route.DeepCopy())
 		route.Spec.IPLookup = &v1alpha1.NetworkRouteIPLookupSpec{
@@ -723,7 +723,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(route.Status.Applied.ObservedGeneration).To(gomega.Equal(route.Generation))
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(peer), peer)).To(gomega.Succeed())
 			g.Expect(statusutil.ConditionTrue(peer.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("LookupNetworkRoute")).To(gomega.BeNumerically(">=", 1))
 	})
 
@@ -744,14 +744,14 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			}
 			g.Expect(cidr.Status.RouteID).NotTo(gomega.BeEmpty())
 			g.Expect(hostname.Status.RouteID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, cidr)).To(gomega.Succeed())
 		gomega.Expect(testClient.Delete(testContext, hostname)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(cidr), new(v1alpha1.NetworkRoute))) &&
 				apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(hostname), new(v1alpha1.HostnameRoute)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteNetworkRoute")).To(gomega.BeZero())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteHostnameRoute")).To(gomega.BeZero())
 	})
@@ -766,7 +766,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(route), route)).To(gomega.Succeed())
 			g.Expect(route.Status.RouteID).NotTo(gomega.BeEmpty())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, vnet)).To(gomega.Succeed())
 		gomega.Consistently(func() error {
@@ -777,7 +777,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Expect(testClient.Delete(testContext, route)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(vnet), new(v1alpha1.VirtualNetwork)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteVirtualNetwork")).To(gomega.Equal(1))
 	})
 
@@ -816,7 +816,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(hostnameCondition.Reason).To(gomega.Equal("Conflict"))
 			g.Expect(hostname.Status.RouteID).To(gomega.Equal("external-hostname"))
 			g.Expect(hostname.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateNetworkRoute")).To(gomega.BeZero())
 		gomega.Expect(testPrivateNetworkCloudflare.count("UpdateNetworkRoute")).To(gomega.BeZero())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateHostnameRoute")).To(gomega.BeZero())
@@ -827,7 +827,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(cidr), new(v1alpha1.NetworkRoute))) &&
 				apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(hostname), new(v1alpha1.HostnameRoute)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteNetworkRoute")).To(gomega.BeZero())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteHostnameRoute")).To(gomega.BeZero())
 	})
@@ -849,14 +849,14 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Message).To(gomega.ContainSubstring("does not match spec.name"))
 			g.Expect(vnet.Status.VirtualNetworkID).To(gomega.Equal("external-vnet"))
 			g.Expect(vnet.Status.OwnershipVerified).To(gomega.BeFalse())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("CreateVirtualNetwork")).To(gomega.BeZero())
 		gomega.Expect(testPrivateNetworkCloudflare.count("UpdateVirtualNetwork")).To(gomega.BeZero())
 
 		gomega.Expect(testClient.Delete(testContext, vnet)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(vnet), new(v1alpha1.VirtualNetwork)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteVirtualNetwork")).To(gomega.BeZero())
 	})
 
@@ -882,7 +882,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("Pending"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Consistently(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(failing), failing)).To(gomega.Succeed())
 			g.Expect(failing.Status.Applied.Network).To(gomega.Equal("10.96.0.0/12"))
@@ -893,7 +893,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(peer), peer)).To(gomega.Succeed())
 			g.Expect(statusutil.ConditionTrue(peer.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		overlapping := fixture.networkRoute("overlapping", "10.96.128.0/17", vnet.Name)
 		gomega.Expect(testClient.Create(testContext, overlapping)).To(gomega.Succeed())
@@ -904,7 +904,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("Invalid"))
 			g.Expect(condition.Message).To(gomega.ContainSubstring("overlaps applied NetworkRoute"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("LookupNetworkRoute")).To(gomega.BeNumerically(">=", 2))
 	})
 
@@ -930,7 +930,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("Pending"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("LookupNetworkRoute")).To(gomega.BeNumerically(">=", 1))
 
 		testPrivateNetworkCloudflare.setLookupIDLess(false)
@@ -940,7 +940,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(route.Status.IPLookup).NotTo(gomega.BeNil())
 			g.Expect(route.Status.IPLookup.Result).NotTo(gomega.BeNil())
 			g.Expect(route.Status.IPLookup.Result.RouteID).To(gomega.Equal(route.Status.RouteID))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("does not record an applied claim when the managed write fails", func() {
@@ -983,7 +983,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(hostnameCondition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(hostnameCondition.Reason).To(gomega.Equal("Conflict"))
 			g.Expect(hostnameCondition.Message).To(gomega.ContainSubstring("tunnel type"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
 	ginkgo.It("deletes a half-persisted network route only after live ownership proof", func() {
@@ -1007,12 +1007,12 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 					OwnershipVerified: true,
 				}
 				g.Expect(testClient.Status().Update(testContext, route)).To(gomega.Succeed())
-			}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+			}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(route), route)).To(gomega.Succeed())
 				g.Expect(route.Status.RouteID).To(gomega.Equal("zombie-" + route.Name))
 				g.Expect(route.Status.OwnershipVerified).To(gomega.BeTrue())
-			}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+			}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		}
 		zombie := fixture.networkRoute("zombie", "10.96.0.0/16", vnet.Name)
 		zombie.Spec.TunnelRef.Name = "missing"
@@ -1026,7 +1026,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(peer), peer)).To(gomega.Succeed())
 			g.Expect(statusutil.ConditionTrue(peer.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		blocked := fixture.networkRoute("blocked", "10.96.128.0/17", vnet.Name)
 		gomega.Expect(testClient.Create(testContext, blocked)).To(gomega.Succeed())
@@ -1037,7 +1037,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("Invalid"))
 			g.Expect(condition.Message).To(gomega.ContainSubstring("overlaps observed NetworkRoute"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		testPrivateNetworkCloudflare.putNetworkRoute(flarecloudflare.NetworkRoute{
 			ID: "zombie-zombie", Network: "10.96.0.0/16", TunnelID: fixture.tunnelID(), VirtualNetworkID: vnet.Status.VirtualNetworkID, Comment: zombieOwner,
@@ -1045,7 +1045,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Expect(testClient.Delete(testContext, zombie)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(zombie), new(v1alpha1.NetworkRoute)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteNetworkRoute")).To(gomega.Equal(1))
 
 		changed := fixture.networkRoute("changed", "10.97.0.0/16", vnet.Name)
@@ -1081,7 +1081,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Expect(testClient.Delete(testContext, gone)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(gone), new(v1alpha1.NetworkRoute)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteNetworkRoute")).To(gomega.Equal(1))
 	})
 
@@ -1105,19 +1105,19 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 				OwnershipVerified: true,
 			}
 			g.Expect(testClient.Status().Update(testContext, zombie)).To(gomega.Succeed())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(zombie), zombie)).To(gomega.Succeed())
 			g.Expect(zombie.Status.RouteID).To(gomega.Equal("zombie-hostname-route"))
 			g.Expect(zombie.Status.OwnershipVerified).To(gomega.BeTrue())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		peer := fixture.hostnameRoute("peer", "other.internal")
 		gomega.Expect(testClient.Create(testContext, peer)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(peer), peer)).To(gomega.Succeed())
 			g.Expect(statusutil.ConditionTrue(peer.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		blocked := fixture.hostnameRoute("blocked", "x.private.internal")
 		gomega.Expect(testClient.Create(testContext, blocked)).To(gomega.Succeed())
@@ -1128,7 +1128,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("Invalid"))
 			g.Expect(condition.Message).To(gomega.ContainSubstring("overlaps observed HostnameRoute"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		testPrivateNetworkCloudflare.putHostnameRoute(flarecloudflare.HostnameRoute{
 			ID: "zombie-hostname-route", Hostname: "private.internal", TunnelID: fixture.tunnelID(), Comment: zombieOwner,
@@ -1136,7 +1136,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Expect(testClient.Delete(testContext, zombie)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(zombie), new(v1alpha1.HostnameRoute)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteHostnameRoute")).To(gomega.Equal(1))
 	})
 
@@ -1158,11 +1158,11 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 					OwnershipVerified: true,
 				}
 				g.Expect(testClient.Status().Update(testContext, route)).To(gomega.Succeed())
-			}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+			}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 			gomega.Eventually(func(g gomega.Gomega) {
 				g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(route), route)).To(gomega.Succeed())
 				g.Expect(route.Status.RouteID).To(gomega.Equal("zombie-" + route.Name))
-			}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+			}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		}
 		assertRejected := func(route *v1alpha1.HostnameRoute, message string) {
 			gomega.Expect(testClient.Create(testContext, route)).To(gomega.Succeed())
@@ -1173,7 +1173,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 				g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 				g.Expect(condition.Reason).To(gomega.Equal("Invalid"))
 				g.Expect(condition.Message).To(gomega.ContainSubstring(message))
-			}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+			}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		}
 
 		exact := fixture.hostnameRoute("exact", "*.private.internal")
@@ -1186,7 +1186,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(peer), peer)).To(gomega.Succeed())
 			g.Expect(statusutil.ConditionTrue(peer.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		wild := fixture.hostnameRoute("wild", "wild.private.internal")
 		wild.Spec.TunnelRef.Name = "missing"
@@ -1212,7 +1212,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: fixture.accountName}, &account)).To(gomega.Succeed())
 			g.Expect(account.Spec.Grants[1].Hostnames).To(gomega.Equal([]string{"allowed.private.internal"}))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		zombie := fixture.hostnameRoute("zombie", "*.private.internal")
 		zombie.Spec.TunnelRef.Name = "missing"
@@ -1224,7 +1224,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(condition.Reason).To(gomega.Equal("UnsupportedValue"))
 			g.Expect(condition.Message).To(gomega.ContainSubstring("hostname"))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		zombieOwner, err := privateOwnerComment(testContext, testClient, zombie, zombie.Spec.Comment)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Eventually(func(g gomega.Gomega) {
@@ -1238,11 +1238,11 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 				OwnershipVerified: true,
 			}
 			g.Expect(testClient.Status().Update(testContext, zombie)).To(gomega.Succeed())
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(zombie), zombie)).To(gomega.Succeed())
 			g.Expect(zombie.Status.RouteID).To(gomega.Equal("zombie-hostname-route"))
-		}).WithTimeout(10 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		// Without matching remote ownership comment, deletion refuses to touch the remote route.
 		testPrivateNetworkCloudflare.putHostnameRoute(flarecloudflare.HostnameRoute{
@@ -1261,7 +1261,7 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		})
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(testClient.Get(testContext, client.ObjectKeyFromObject(zombie), new(v1alpha1.HostnameRoute)))
-		}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteHostnameRoute")).To(gomega.Equal(1))
 	})
 })
@@ -1321,7 +1321,7 @@ func (f *privateNetworkFixture) create() {
 		g.Expect(testClient.Get(testContext, types.NamespacedName{Name: f.accountName}, &current)).To(gomega.Succeed())
 		g.Expect(statusutil.ConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)).To(gomega.BeTrue())
 		g.Expect(statusutil.ConditionTrue(current.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)).To(gomega.BeTrue())
-	}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 	hostname := gatewayv1.Hostname("admin.private.internal")
 	gateway := &gatewayv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: f.gatewayKey.Name, Namespace: f.gatewayKey.Namespace}, Spec: gatewayv1.GatewaySpec{
@@ -1342,7 +1342,7 @@ func (f *privateNetworkFixture) create() {
 		g.Expect(testClient.Get(testContext, f.tunnelKey, tunnel)).To(gomega.Succeed())
 		g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
 		g.Expect(statusutil.ConditionTrue(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionAccepted)).To(gomega.BeTrue())
-	}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 
 func (f *privateNetworkFixture) createVirtualNetwork(name string) *v1alpha1.VirtualNetwork {
@@ -1363,7 +1363,7 @@ func (f *privateNetworkFixture) waitVirtualNetworkReady(object *v1alpha1.Virtual
 		g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(object), object)).To(gomega.Succeed())
 		g.Expect(object.Status.VirtualNetworkID).NotTo(gomega.BeEmpty())
 		g.Expect(statusutil.ConditionTrue(object.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
-	}).WithTimeout(15 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
+	}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 
 func (f *privateNetworkFixture) networkRoute(name, network, virtualNetworkName string) *v1alpha1.NetworkRoute {

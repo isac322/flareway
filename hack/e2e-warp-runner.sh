@@ -126,21 +126,57 @@ warp_cli() {
   sudo warp-cli --accept-tos "$@"
 }
 
+warp_pkg_configured() {
+  local status
+  status="$(dpkg-query -W -f='${Status}' cloudflare-warp 2>/dev/null || true)"
+  [[ "${status}" == "install ok installed" ]]
+}
+
 install_warp() {
-  if command -v warp-cli >/dev/null 2>&1; then
+  if command -v warp-cli >/dev/null 2>&1 && warp_pkg_configured; then
     log "cloudflare-warp already installed"
     return 0
   fi
-  local codename
+  local codename pkg_status dpkg_dirty
+  local apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=15)
+  local install_opts=(-y -qq --no-install-recommends)
+  local cache_dir="${E2E_WARP_APT_CACHE_DIR:-}"
+  if [[ -n "${cache_dir}" ]]; then
+    mkdir -p "${cache_dir}"
+    cache_dir="$(CDPATH='' cd -P -- "${cache_dir}" && pwd)"
+    mkdir -p "${cache_dir}/partial"
+    install_opts+=(
+      -o "Dir::Cache::Archives=${cache_dir}"
+      -o "APT::Keep-Downloaded-Packages=true"
+    )
+  fi
+  pkg_status="$(dpkg-query -W -f='${Status}' cloudflare-warp 2>/dev/null || true)"
+  dpkg_dirty="$(sudo dpkg --audit 2>/dev/null || true)"
+  if [[ ( -n "${pkg_status}" && "${pkg_status}" != "install ok installed" ) || -n "${dpkg_dirty}" ]] || compgen -G '/var/lib/dpkg/updates/[0-9]*' >/dev/null; then
+    log "repairing incomplete dpkg state (${pkg_status:-global journal})"
+    sudo DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true
+    install_opts+=(--fix-broken)
+  fi
   codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}")"
   [[ -n "${codename}" ]] || fail "cannot determine the distro codename for the Cloudflare apt repository"
   log "installing cloudflare-warp (${codename})"
-  curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | \
+  curl -fsSL --connect-timeout 15 --max-time 60 https://pkg.cloudflareclient.com/pubkey.gpg | \
     sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
   printf 'deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ %s main\n' \
     "${codename}" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
-  sudo apt-get update -qq
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cloudflare-warp
+  timeout 90 sudo apt-get "${apt_opts[@]}" update -qq
+  local rc=0
+  # Bound only the network download phase so a slow mirror never interrupts an active dpkg transaction.
+  timeout 180 sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install --download-only "${install_opts[@]}" cloudflare-warp || rc=$?
+  if ((rc == 0)); then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get "${apt_opts[@]}" install --no-download "${install_opts[@]}" cloudflare-warp || rc=$?
+  fi
+  if [[ -n "${cache_dir}" ]]; then
+    sudo rm -rf "${cache_dir}/partial" "${cache_dir}/lock"
+    sudo chown -R "$(id -u):$(id -g)" "${cache_dir}"
+  fi
+  ((rc == 0)) || return "${rc}"
+  warp_pkg_configured || fail "cloudflare-warp package not fully configured"
   command -v warp-cli >/dev/null 2>&1 || fail "warp-cli missing after cloudflare-warp install"
 }
 
@@ -433,6 +469,9 @@ bind_vnet() {
 
 action="${1:-}"
 case "${action}" in
+  install)
+    install_warp
+    ;;
   bootstrap)
     trap 'rc=$?; if ((rc != 0)) && [[ -f "${STATE_FILE}" ]]; then log "bootstrap failed; cleaning up partial state"; cleanup || true; fi' EXIT
     bootstrap
@@ -444,6 +483,6 @@ case "${action}" in
     cleanup
     ;;
   *)
-    fail "usage: $0 {bootstrap|bind-vnet VNET_ID|cleanup}"
+    fail "usage: $0 {install|bootstrap|bind-vnet VNET_ID|cleanup}"
     ;;
 esac

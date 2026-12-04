@@ -902,6 +902,8 @@ func TestSecondReviewFinding3AccessGroupAndDevicePosturePendingPreserved(t *test
 		Status: v1alpha1.DevicePostureIntegrationStatus{
 			IntegrationID:      "cf-dpi-1",
 			ObservedGeneration: 1,
+			AppliedGeneration:  1,
+			AppliedAccountID:   acctID,
 			Conditions:         []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1, LastTransitionTime: now}},
 		},
 	}
@@ -1093,6 +1095,52 @@ func TestSecondReviewFinding4NestedAccessGroupAndStalePolicyFailClosed(t *testin
 		errStalePolicyTest, accessDependencyPendingError{message: "pending"}, false,
 	); err == nil {
 		t.Fatal("expected stale Accepted=True policy with ObservedGeneration < Generation to fail closed")
+	}
+
+	// Unapplied spec edit on DevicePostureIntegration during outage (ObservedGeneration==Generation==2,
+	// Accepted=False(Pending), AppliedGeneration==1) must fail closed on AccessApplication.
+	unappliedDPI := &v1alpha1.DevicePostureIntegration{
+		ObjectMeta: metav1.ObjectMeta{Name: "dpi-unapplied", Namespace: "apps", Generation: 2},
+		Spec: v1alpha1.DevicePostureIntegrationSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "acct"},
+			Name:       "apps/dpi-unapplied",
+			Type:       v1alpha1.DevicePostureIntegrationTypeKolide,
+		},
+		Status: v1alpha1.DevicePostureIntegrationStatus{
+			IntegrationID:      "cf-dpi-unapplied",
+			OwnershipVerified:  true,
+			AppliedHash:        "hash-gen1",
+			ObservedGeneration: 2,
+			AppliedGeneration:  1,
+			AppliedAccountID:   acctID,
+			Conditions:         []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 2}},
+		},
+	}
+	postureRule := &v1alpha1.DevicePostureRule{
+		ObjectMeta: metav1.ObjectMeta{Name: "dpr-unapplied", Namespace: "apps", Generation: 1},
+		Spec: v1alpha1.DevicePostureRuleSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "acct"},
+			Name:       "apps/dpr-unapplied",
+			Type:       v1alpha1.DevicePostureRuleTypeKolide,
+			Input:      v1alpha1.DevicePostureInput{IntegrationRef: &v1alpha1.DevicePostureIntegrationReference{ObjectRef: &v1alpha1.NamespacedLocalObjectReference{Name: "dpi-unapplied"}}},
+		},
+		Status: v1alpha1.DevicePostureRuleStatus{
+			RuleID:            "cf-dpr-unapplied",
+			AppliedGeneration: 1,
+			AppliedAccountID:  acctID,
+			Conditions:        []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+		},
+	}
+	if err := h.kube.Create(ctx, unappliedDPI); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.kube.Create(ctx, postureRule); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.appR.validateLocalAccessRule(ctx, "apps", &acct, v1alpha1.AccessRule{
+		DevicePosture: &v1alpha1.AccessDevicePostureRuleReference{RuleRef: v1alpha1.AccessObjectReference{Name: "dpr-unapplied"}},
+	}, false, nil); err == nil {
+		t.Fatal("expected unapplied DevicePostureIntegration spec edit during outage to fail closed")
 	}
 }
 

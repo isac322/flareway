@@ -130,6 +130,8 @@ type DevicePostureIntegrationStatus struct {
 	// +listMapKey=type
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
 	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
+	AppliedGeneration  int64              `json:"appliedGeneration,omitempty"`
+	AppliedAccountID   string             `json:"appliedAccountId,omitempty"`
 	// AppliedHash is the desired-state hash recorded after the last successful remote convergence.
 	// +optional
 	AppliedHash string `json:"appliedHash,omitempty"`

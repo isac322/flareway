@@ -55,6 +55,7 @@ import (
 )
 
 func TestBootstrapRenderValidatesWithRealEnvoy(t *testing.T) {
+	t.Parallel()
 	requireDocker(t)
 
 	gwKey := types.NamespacedName{Namespace: "apps", Name: "edge"}
@@ -99,6 +100,7 @@ func TestBootstrapRenderValidatesWithRealEnvoy(t *testing.T) {
 }
 
 func TestEnvoyXDSKeepaliveIdleStabilityAndBlackholeReconnect(t *testing.T) {
+	t.Parallel()
 	requireDocker(t)
 
 	gwKey := types.NamespacedName{Namespace: "apps", Name: "edge"}
@@ -169,7 +171,7 @@ func TestEnvoyXDSKeepaliveIdleStabilityAndBlackholeReconnect(t *testing.T) {
 		t.Fatalf("SetSnapshot v1: %v", err)
 	}
 
-	containerName := "flareway-envoy-ka-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	containerName := nextEnvoyContainerName("flareway-envoy-ka")
 	startCtx, startCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer startCancel()
 	if out, err := exec.CommandContext(startCtx,

@@ -293,11 +293,7 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 			if expected, ok := devicePostureIntegrationTypeForRule(obj.Spec.Type); ok && integration.Spec.Type != expected {
 				return fmt.Errorf("referenced DevicePostureIntegration type %q is not valid for %s; want %q", integration.Spec.Type, obj.Spec.Type, expected)
 			}
-			integrationAppliedAccountID := ""
-			if account.Spec.AccountID != "" && (integration.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly || (integration.Status.OwnershipVerified && integration.Status.AppliedHash != "")) {
-				integrationAppliedAccountID = account.Spec.AccountID
-			}
-			if hardErr := capturePendingError(&pendingErr, checkStatus(integrationNamespace, "DevicePostureIntegration", integration.Generation, integration.Status.ObservedGeneration, integrationAppliedAccountID, integration.Status.Conditions, authz.Request{PlatformObject: true})); hardErr != nil {
+			if hardErr := capturePendingError(&pendingErr, checkStatus(integrationNamespace, "DevicePostureIntegration", integration.Generation, integration.Status.AppliedGeneration, integration.Status.AppliedAccountID, integration.Status.Conditions, authz.Request{PlatformObject: true})); hardErr != nil {
 				return hardErr
 			}
 		}

@@ -36,17 +36,31 @@ contracts; do not pin those values elsewhere.
   builder image in `Dockerfile` (`ARG GO_IMAGE`), keeping Linux entries and
   normalizing arm64 variants. `PLATFORMS` overrides it for `make
   docker-buildx`; the release workflow always uses discovery.
-- The release builds one buildx invocation for all platforms with
-  `--provenance=mode=max` and `--sbom=true`, tags `ghcr.io/<owner>/flareway:<tag>`,
-  and reads the image-index digest from the build metadata. It then re-inspects
-  the pushed reference and fails if the published platform set differs from
-  the discovered set, and fails if the per-platform SBOM count does not match.
+- `hack/build-manager.sh` compiles the static `manager` binary with
+  `Dockerfile`'s exact `-tags=netgo,osusergo -ldflags="-s -w -buildid="` flags
+  for standalone `Dockerfile` (`BINARY_STAGE=build`) builds, conformance,
+  `e2e.yaml`, and CI incremental builds (`BINARY_STAGE=prebuilt` with
+  `--build-context prebuilt=<dir>`).
+- The `build-image` matrix job builds each discovered platform in parallel using
+  `BINARY_STAGE=build` with `--provenance=mode=max`, `--sbom=true`, and
+  BuildKit GHA caches so every signed release attestation captures the full Go
+  compilation graph, pushing each platform's single-platform OCI index by
+  digest (`push-by-digest=true`) containing the platform image and its SBOM and
+  provenance attestations.
+  `publish` then flattens those per-platform indexes into
+  `ghcr.io/<owner>/flareway:<tag>` with `docker buildx imagetools create` and
+  reads the image-index digest from `dist/build-metadata.json`. It then
+  re-inspects the pushed reference and fails if the published platform set
+  differs from the discovered set, and fails if the per-platform SBOM count does
+  not match.
 - Cosign signs the digest reference recursively (keyless, GitHub OIDC) and the
   workflow immediately verifies it, storing the verification JSON as a release
   asset. Consumers verify with the workflow certificate identity and the
   `token.actions.githubusercontent.com` issuer.
-- `make verify-container` (CI) checks the image filesystem, metadata, startup,
-  and compressed size against `MAX_COMPRESSED_IMAGE_SIZE_BYTES`.
+- `make verify-container-image` (in CI after `docker/build-push-action` with
+  BuildKit GHA cache; locally `make verify-container`) checks the image
+  filesystem, metadata, startup, and compressed size against
+  `MAX_COMPRESSED_IMAGE_SIZE_BYTES`.
 
 ## Helm chart (OCI)
 

@@ -75,9 +75,10 @@ var _ = ginkgo.BeforeSuite(func() {
 		ErrorIfCRDPathMissing: true,
 	}
 
-	config, err := testEnv.Start()
+	config, err := startManagedEnv(testEnv)
 	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 	gomega.Expect(config).NotTo(gomega.BeNil())
+	config.QPS = -1
 
 	scheme := runtime.NewScheme()
 	gomega.Expect(clientgoscheme.AddToScheme(scheme)).To(gomega.Succeed())
@@ -179,7 +180,7 @@ var _ = ginkgo.AfterSuite(func() {
 		testCancel()
 	}
 	if testEnv != nil {
-		gomega.Expect(testEnv.Stop()).To(gomega.Succeed())
+		gomega.Expect(stopManagedEnv(testEnv)).To(gomega.Succeed())
 	}
 })
 

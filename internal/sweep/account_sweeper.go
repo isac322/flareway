@@ -126,6 +126,9 @@ type sweepClientFactory interface {
 	SweepClient(token, accountID string, limiter *rate.Limiter) flarecloudflare.API
 }
 
+// The production factory must keep the sweep on its own budget.
+var _ sweepClientFactory = (*flarecloudflare.DefaultFactory)(nil)
+
 // AccountSweeperOptions carries one account's sweep dependencies.
 type AccountSweeperOptions struct {
 	AccountName       string
@@ -139,6 +142,9 @@ type AccountSweeperOptions struct {
 	OperatorNamespace string
 	RateLimit         float64
 	RateBurst         int
+	// Limiter, when set, is the sweep budget shared by every sweeper for the
+	// same Cloudflare account; RateLimit and RateBurst are then ignored.
+	Limiter *rate.Limiter
 	// Targets defaults to all sweepable kinds only when nil. A non-nil empty
 	// selection starts no target loops.
 	Targets []TargetDescriptor
@@ -192,6 +198,10 @@ func NewAccountSweeper(opts AccountSweeperOptions) *AccountSweeper {
 	if opts.Targets == nil {
 		opts.Targets = defaultTargets()
 	}
+	limiter := opts.Limiter
+	if limiter == nil {
+		limiter = rate.NewLimiter(rate.Limit(opts.RateLimit), opts.RateBurst)
+	}
 	return &AccountSweeper{
 		accountName:       opts.AccountName,
 		accountID:         opts.AccountID,
@@ -202,7 +212,7 @@ func NewAccountSweeper(opts AccountSweeperOptions) *AccountSweeper {
 		invalidator:       opts.Invalidator,
 		policy:            opts.Policy,
 		operatorNamespace: opts.OperatorNamespace,
-		limiter:           rate.NewLimiter(rate.Limit(opts.RateLimit), opts.RateBurst),
+		limiter:           limiter,
 		targets:           opts.Targets,
 		events:            opts.Events,
 		eventSink:         opts.EventSink,
