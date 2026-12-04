@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,9 +40,9 @@ import (
 )
 
 const (
-	// defaultSweepRateLimit is the dedicated remote-call budget. Together
-	// with the reconciler budget (3.5 req/s) it stays within the Cloudflare
-	// account limit of 4.0 req/s.
+	// defaultSweepRateLimit is the dedicated request budget per Cloudflare
+	// account. Together with the reconciler budget (3.5 req/s) it stays
+	// within the Cloudflare account limit of 4.0 req/s.
 	defaultSweepRateLimit = 0.5
 	defaultSweepRateBurst = 1
 	// defaultEventBuffer bounds the wakeup channel. A full buffer drops the
@@ -75,7 +76,8 @@ type SweeperOptions struct {
 	Logger      logr.Logger
 	// OperatorNamespace hosts the cluster-local ownership key Secret.
 	OperatorNamespace string
-	// SweepRateLimit is the dedicated remote-call budget in req/s.
+	// SweepRateLimit is the dedicated request budget in req/s, shared by
+	// every sweeper for the same Cloudflare account ID.
 	SweepRateLimit float64
 	// SweepRateBurst is the limiter burst.
 	SweepRateBurst int
@@ -114,6 +116,8 @@ type Sweeper struct {
 
 	mu       sync.Mutex
 	accounts map[string]*AccountSweeper
+	// limiters holds the sweep budget per Cloudflare account ID.
+	limiters map[string]*rate.Limiter
 }
 
 var _ manager.Runnable = (*Sweeper)(nil)
@@ -159,6 +163,7 @@ func NewSweeper(opts SweeperOptions) *Sweeper {
 		eventBufferSize:   opts.EventBufferSize,
 		kindSubs:          make(map[string][]chan event.GenericEvent),
 		accounts:          make(map[string]*AccountSweeper),
+		limiters:          make(map[string]*rate.Limiter),
 	}
 }
 
@@ -263,6 +268,15 @@ func (s *Sweeper) reconcileAccounts(ctx context.Context) {
 			delete(s.accounts, name)
 		}
 	}
+	inUse := make(map[string]struct{}, len(s.accounts))
+	for _, sweeper := range s.accounts {
+		inUse[sweeper.accountID] = struct{}{}
+	}
+	for accountID := range s.limiters {
+		if _, ok := inUse[accountID]; !ok {
+			delete(s.limiters, accountID)
+		}
+	}
 }
 
 func (s *Sweeper) ensureAccountSweeper(ctx context.Context, account *v1alpha1.CloudflareAccount) {
@@ -277,6 +291,14 @@ func (s *Sweeper) ensureAccountSweeper(ctx context.Context, account *v1alpha1.Cl
 		s.logger.Info("cannot start sweeper for account: token resolution failed", "account", account.Name, "error", err.Error())
 		return
 	}
+	// Every sweeper for the same Cloudflare account shares one budget, so
+	// several CloudflareAccount objects naming that account still stay
+	// within the sweep's share of the account limit.
+	limiter := s.limiters[account.Spec.AccountID]
+	if limiter == nil {
+		limiter = rate.NewLimiter(rate.Limit(s.rateLimit), s.rateBurst)
+		s.limiters[account.Spec.AccountID] = limiter
+	}
 
 	accountSweeper := NewAccountSweeper(AccountSweeperOptions{
 		AccountName:       account.Name,
@@ -288,8 +310,7 @@ func (s *Sweeper) ensureAccountSweeper(ctx context.Context, account *v1alpha1.Cl
 		Invalidator:       s.invalidator,
 		Policy:            s.policy,
 		OperatorNamespace: s.operatorNamespace,
-		RateLimit:         s.rateLimit,
-		RateBurst:         s.rateBurst,
+		Limiter:           limiter,
 		Targets:           s.targets,
 		EventSink:         s.dispatchEvent,
 		Logger:            s.logger.WithValues("account", account.Name),
@@ -339,4 +360,5 @@ func (s *Sweeper) stopAll() {
 		sweeper.Stop()
 		delete(s.accounts, name)
 	}
+	clear(s.limiters)
 }

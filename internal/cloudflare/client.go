@@ -153,6 +153,20 @@ func (factory *DefaultFactory) AccountClient(token, accountID string) AccountAPI
 
 // Client creates an SDK adapter using the supplied token while reusing the account limiter.
 func (factory *DefaultFactory) Client(token, accountID string) API {
+	return factory.client(token, accountID)
+}
+
+// SweepClient creates an SDK adapter for the drift sweep. Every request is
+// paced by the supplied sweep limiter instead of the account's reconciler
+// limiter, so the sweep runs on its own budget. The per-account Gateway Lists
+// limiter and tunnel locks stay shared with reconciler clients.
+func (factory *DefaultFactory) SweepClient(token, accountID string, limiter *rate.Limiter) API {
+	return factory.client(token, accountID, WithLimiter(limiter))
+}
+
+// client builds an account-scoped adapter. Overrides apply after the factory
+// options so a caller-supplied limiter wins over the factory defaults.
+func (factory *DefaultFactory) client(token, accountID string, overrides ...ClientOption) *Client {
 	factory.mu.Lock()
 	limiter := factory.limiters[accountID]
 	if limiter == nil {
@@ -170,6 +184,7 @@ func (factory *DefaultFactory) Client(token, accountID string) API {
 	// overrides the per-account defaults instead of being silently dropped.
 	opts := []ClientOption{WithLimiter(limiter), WithListLimiter(listLimiter), func(options *clientOptions) { options.locks = factory.locks }}
 	opts = append(opts, factory.opts...)
+	opts = append(opts, overrides...)
 	return New(token, accountID, factory.logger, opts...)
 }
 
