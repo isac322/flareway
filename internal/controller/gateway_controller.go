@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -443,7 +444,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{RequeueAfter: programmedRequeue}, nil
 	}
-	if err := r.patchGatewayStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
+	// Admission-only patch: patchGatewayAdmissionStatus strips programming fields
+	// on a copy so a stale reconcile-start snapshot can never overwrite live
+	// Programmed or Addresses on the API server while keeping statuses.Gateway
+	// intact for downstream programming and rejection paths.
+	if err := r.patchGatewayAdmissionStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -2021,12 +2026,31 @@ func prepareConditions(
 	return result
 }
 
+// patchGatewayAdmissionStatus strips programming fields from a copy of desired
+// before calling patchGatewayStatus so an admission-only update never republishes
+// stale Programmed, listener Programmed, or Addresses while downstream
+// tunnel/Cloudflare/dataplane steps are still running.
+func (r *GatewayReconciler) patchGatewayAdmissionStatus(ctx context.Context, key types.NamespacedName, desired gatewayv1.GatewayStatus) error {
+	admission := *desired.DeepCopy()
+	admission.Addresses = nil
+	meta.RemoveStatusCondition(&admission.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+	for index := range admission.Listeners {
+		meta.RemoveStatusCondition(&admission.Listeners[index].Conditions, string(gatewayv1.ListenerConditionProgrammed))
+	}
+	return r.patchGatewayStatus(ctx, key, admission)
+}
+
 func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.NamespacedName, desired gatewayv1.GatewayStatus) error {
 	deleted := false
 	var patched gatewayv1.GatewayStatus
+	now := metav1.Now()
+	if r.Now != nil {
+		now = metav1.NewTime(r.Now())
+	}
+	admissionOnly := meta.FindStatusCondition(desired.Conditions, string(gatewayv1.GatewayConditionProgrammed)) == nil
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current gatewayv1.Gateway
-		if err := r.Get(ctx, key, &current); err != nil {
+		if err := r.directReader().Get(ctx, key, &current); err != nil {
 			if apierrors.IsNotFound(err) {
 				deleted = true
 				return nil
@@ -2038,15 +2062,38 @@ func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.Na
 			string(gatewayv1.GatewayConditionAccepted):   {},
 			string(gatewayv1.GatewayConditionProgrammed): {},
 		}
+		if admissionOnly {
+			delete(ownedGatewayConditions, string(gatewayv1.GatewayConditionProgrammed))
+		}
 		merged := desired
+		if admissionOnly {
+			merged.Addresses = slices.Clone(current.Status.Addresses)
+		}
 		merged.Conditions = make([]metav1.Condition, 0, len(current.Status.Conditions)+len(desired.Conditions))
 		for _, condition := range desired.Conditions {
 			if _, owned := ownedGatewayConditions[condition.Type]; owned {
 				merged.Conditions = append(merged.Conditions, condition)
 			}
 		}
+		if admissionOnly {
+			if prev := meta.FindStatusCondition(current.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed)); prev != nil {
+				merged.Conditions = append(merged.Conditions, *prev.DeepCopy())
+			}
+			merged.Conditions = prepareConditions(
+				merged.Conditions,
+				current.Generation,
+				now,
+				map[string]struct{}{string(gatewayv1.GatewayConditionProgrammed): {}},
+				string(gatewayv1.GatewayConditionProgrammed),
+				string(gatewayv1.GatewayReasonPending),
+				"Reconciling Gateway configuration",
+			)
+		}
 		for _, condition := range current.Status.Conditions {
 			if _, owned := ownedGatewayConditions[condition.Type]; owned {
+				continue
+			}
+			if admissionOnly && condition.Type == string(gatewayv1.GatewayConditionProgrammed) {
 				continue
 			}
 			merged.Conditions = append(merged.Conditions, condition)
@@ -2058,26 +2105,51 @@ func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.Na
 				string(gatewayv1.ListenerConditionConflicted):   {},
 				string(gatewayv1.ListenerConditionProgrammed):   {},
 			}
+			if admissionOnly {
+				delete(ownedListenerConditions, string(gatewayv1.ListenerConditionProgrammed))
+			}
 			merged.Listeners = make([]gatewayv1.ListenerStatus, len(desired.Listeners))
 			for i := range desired.Listeners {
 				merged.Listeners[i] = desired.Listeners[i]
+				var currentListener *gatewayv1.ListenerStatus
+				for j := range current.Status.Listeners {
+					if current.Status.Listeners[j].Name == merged.Listeners[i].Name {
+						currentListener = &current.Status.Listeners[j]
+						break
+					}
+				}
 				merged.Listeners[i].Conditions = make([]metav1.Condition, 0, len(desired.Listeners[i].Conditions))
 				for _, condition := range desired.Listeners[i].Conditions {
 					if _, owned := ownedListenerConditions[condition.Type]; owned {
 						merged.Listeners[i].Conditions = append(merged.Listeners[i].Conditions, condition)
 					}
 				}
-				for j := range current.Status.Listeners {
-					if current.Status.Listeners[j].Name != merged.Listeners[i].Name {
-						continue
+				if currentListener != nil {
+					if admissionOnly {
+						if prev := meta.FindStatusCondition(currentListener.Conditions, string(gatewayv1.ListenerConditionProgrammed)); prev != nil {
+							merged.Listeners[i].Conditions = append(merged.Listeners[i].Conditions, *prev.DeepCopy())
+						}
 					}
-					for _, condition := range current.Status.Listeners[j].Conditions {
+					for _, condition := range currentListener.Conditions {
 						if _, owned := ownedListenerConditions[condition.Type]; owned {
+							continue
+						}
+						if admissionOnly && condition.Type == string(gatewayv1.ListenerConditionProgrammed) {
 							continue
 						}
 						merged.Listeners[i].Conditions = append(merged.Listeners[i].Conditions, condition)
 					}
-					break
+				}
+				if admissionOnly {
+					merged.Listeners[i].Conditions = prepareConditions(
+						merged.Listeners[i].Conditions,
+						current.Generation,
+						now,
+						map[string]struct{}{string(gatewayv1.ListenerConditionProgrammed): {}},
+						string(gatewayv1.ListenerConditionProgrammed),
+						string(gatewayv1.ListenerReasonPending),
+						"Reconciling listener configuration",
+					)
 				}
 			}
 		}

@@ -44,7 +44,10 @@ Status is patched with server-side apply under a dedicated field manager
 `patchOwnedStatus` converts the owned status struct to unstructured, deletes
 fields owned by the other writer, normalizes empty lists to `[]` (teardown
 needs explicit empties; `null` fails the non-nullable schema), and applies
-with `ForceOwnership`.
+with `ForceOwnership`. For `Gateway` status, intermediate admission-only patches
+use `patchGatewayAdmissionStatus` backed by live `directReader` reads so a
+lagging informer cache never overwrites live `Programmed` conditions or
+`Addresses`.
 
 ## CloudflareTunnel status split
 
