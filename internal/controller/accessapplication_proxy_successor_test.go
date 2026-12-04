@@ -92,7 +92,17 @@ func (z *zonedAccessCloudflare) ListAccessApplications(ctx context.Context, scop
 }
 
 func (z *zonedAccessCloudflare) RevokeAccessApplicationTokens(ctx context.Context, scope flarecloudflare.AccessScope, id string) error {
-	return z.in(scope.ZoneID).RevokeAccessApplicationTokens(ctx, scope, id)
+	fake := z.in(scope.ZoneID)
+	if fake == nil {
+		return &cloudflaresdk.Error{StatusCode: http.StatusNotFound}
+	}
+	if err := fake.RevokeAccessApplicationTokens(ctx, scope, id); err != nil {
+		return err
+	}
+	if !fake.Has(id) {
+		return &cloudflaresdk.Error{StatusCode: http.StatusNotFound}
+	}
+	return nil
 }
 
 func (z *zonedAccessCloudflare) DeleteAccessApplication(ctx context.Context, scope flarecloudflare.AccessScope, id string) error {
