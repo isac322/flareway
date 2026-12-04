@@ -171,14 +171,17 @@ func authorizePrivateNamespace(ctx context.Context, kube client.Client, account 
 	return namespace, nil
 }
 
-func privateNetworkClient(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, factory NewPrivateNetworkCloudflareClient) (flarecloudflare.NetworkAPI, error) {
-	if factory == nil {
-		return nil, errors.New("cloudflare private-network client factory is required")
+func verifiedAccountAPIToken(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount) (string, error) {
+	if err := requirePrivateAccountReady(account); err != nil {
+		return "", err
 	}
 	ref := account.Spec.Credentials.APITokenSecretRef
 	secret := new(corev1.Secret)
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
-		return nil, fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+		return "", fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	}
+	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
+		return "", privateInvalid("Pending", "the CloudflareAccount %q API token Secret %s/%s revision %q is not yet verified", account.Name, ref.Namespace, ref.Name, secret.ResourceVersion)
 	}
 	key := ref.Key
 	if key == "" {
@@ -186,7 +189,18 @@ func privateNetworkClient(ctx context.Context, kube client.Client, account *v1al
 	}
 	token := strings.TrimSpace(string(secret.Data[key]))
 	if token == "" {
-		return nil, fmt.Errorf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key)
+		return "", fmt.Errorf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key)
+	}
+	return token, nil
+}
+
+func privateNetworkClient(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, factory NewPrivateNetworkCloudflareClient) (flarecloudflare.NetworkAPI, error) {
+	if factory == nil {
+		return nil, errors.New("cloudflare private-network client factory is required")
+	}
+	token, err := verifiedAccountAPIToken(ctx, kube, account)
+	if err != nil {
+		return nil, err
 	}
 	return factory(token, account.Spec.AccountID)
 }

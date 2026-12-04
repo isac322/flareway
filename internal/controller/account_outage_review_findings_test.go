@@ -2709,3 +2709,282 @@ func TestSeventhReviewFinding1TunnelDeleteWaitsOnUnverifiedOrMissingSecretWithou
 		t.Fatalf("verified-secret-cleanup: expected tunnel deletion to complete once verified Secret is restored, got err=%v", err)
 	}
 }
+
+func TestEighthReviewFinding1PrivateAndGlobalControllersWaitPendingOnUnverifiedSecretRevision(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	acctID := "0123456789abcdef0123456789abcdef"
+
+	grant := v1alpha1.CloudflareAccountGrant{
+		NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+		Hostnames:         []string{"*.internal.example"},
+		Zones:             []string{"*"},
+		Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePrivate},
+		PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+		PrivateRoutes: &v1alpha1.CloudflarePrivateRouteGrant{
+			HostnameRouteSelector: &metav1.LabelSelector{},
+			NetworkRouteSelector:  &metav1.LabelSelector{},
+		},
+	}
+	acct := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: acctID,
+			Credentials: v1alpha1.CloudflareAccountCredentials{
+				APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "apps", Name: "cf-token", Key: "token"},
+			},
+			Grants: []v1alpha1.CloudflareAccountGrant{grant},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 1},
+			},
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+				AccountID:             acctID,
+				SecretResourceVersion: "1",
+			},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: "apps", ResourceVersion: "2"},
+		Data:       map[string][]byte{"token": []byte("rotated-unverified-tok")},
+	}
+	nsApps := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"tenant": "true"}}}
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "apps", Generation: 1},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: "acct"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			Configuration:    v1alpha1.CloudflareTunnelConfiguration{Mode: v1alpha1.CloudflareTunnelConfigurationModeDirect},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "t-1", AccountID: acctID, OwnershipVerified: true,
+			Conditions: []metav1.Condition{{Type: v1alpha1.CloudflareTunnelConditionAccepted, Status: metav1.ConditionTrue}},
+		},
+	}
+	hr := &v1alpha1.HostnameRoute{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "hr-lkg", Namespace: "apps", Generation: 1,
+			Finalizers: []string{v1alpha1.HostnameRouteFinalizer},
+		},
+		Spec: v1alpha1.HostnameRouteSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "acct"},
+			Hostname:   "db.internal.example",
+			TunnelRef:  v1alpha1.TunnelReference{Name: "edge"},
+		},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID:            "hr-1",
+			ObservedGeneration: 1,
+			OwnershipVerified:  true,
+			Applied: v1alpha1.HostnameRouteAppliedStatus{
+				ObservedGeneration: 1, AccountID: acctID, Hostname: "db.internal.example", TunnelID: "t-1",
+			},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+				{Type: v1alpha1.PrivateNetworkConditionReady, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+			},
+		},
+	}
+	ds := &v1alpha1.DeviceSettings{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "ds-lkg", Namespace: "apps", Generation: 1,
+			Finalizers: []string{v1alpha1.DeviceSettingsFinalizer},
+		},
+		Spec: v1alpha1.DeviceSettingsSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: "acct"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+		},
+		Status: v1alpha1.DeviceSettingsStatus{
+			ObservedGeneration: 1,
+			AppliedGeneration:  1,
+			AppliedAccountID:   acctID,
+			Conditions: []metav1.Condition{
+				{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+				{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+			},
+		},
+	}
+
+	var injectGetErr error
+	kube := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.HostnameRoute{}, &v1alpha1.DeviceSettings{}, &v1alpha1.CloudflareAccount{}).
+		WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+			nsApps, secret, acct, tunnel, hr, ds,
+		).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if injectGetErr != nil {
+					if _, isSecret := obj.(*corev1.Secret); isSecret && key == (types.NamespacedName{Namespace: "apps", Name: "cf-token"}) {
+						return injectGetErr
+					}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	hrFactoryCalls := 0
+	hrR := &HostnameRouteReconciler{
+		Client: kube, Scheme: scheme,
+		NewCloudflareClient: func(_, _ string) (flarecloudflare.NetworkAPI, error) {
+			hrFactoryCalls++
+			return nil, errors.New("unexpected private-network CF client construction")
+		},
+	}
+	dsFactoryCalls := 0
+	dsR := &DeviceSettingsReconciler{
+		Client: kube, Scheme: scheme,
+		NewCloudflareClient: func(_, _ string) (flarecloudflare.DeviceSettingsAPI, error) {
+			dsFactoryCalls++
+			return nil, errors.New("unexpected device-settings CF client construction")
+		},
+	}
+
+	assertPending := func(stage, wantMsgSubstr string) {
+		t.Helper()
+		res, err := hrR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hr)})
+		if err != nil {
+			t.Fatalf("%s HostnameRoute: expected nil error on Pending wait, got %v", stage, err)
+		}
+		if res.RequeueAfter == 0 {
+			t.Fatalf("%s HostnameRoute: expected RequeueAfter > 0 on Pending wait, got 0", stage)
+		}
+		if hrFactoryCalls != 0 {
+			t.Fatalf("%s HostnameRoute: expected 0 CF client calls, got %d", stage, hrFactoryCalls)
+		}
+		var gotHR v1alpha1.HostnameRoute
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(hr), &gotHR); err != nil {
+			t.Fatal(err)
+		}
+		if acc := conditionByType(gotHR.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted); acc == nil || acc.Reason != "Pending" || !strings.Contains(acc.Message, wantMsgSubstr) {
+			t.Fatalf("%s HostnameRoute: expected Accepted=False(Pending) mentioning %q, got %+v", stage, wantMsgSubstr, acc)
+		}
+		if gotHR.Status.Applied.ObservedGeneration != 1 || gotHR.Status.Applied.AccountID != acctID {
+			t.Fatalf("%s HostnameRoute: expected LKG Applied checkpoint preserved, got %+v", stage, gotHR.Status.Applied)
+		}
+
+		resDS, err := dsR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+		if err != nil {
+			t.Fatalf("%s DeviceSettings: expected nil error on Pending wait, got %v", stage, err)
+		}
+		if resDS.RequeueAfter == 0 {
+			t.Fatalf("%s DeviceSettings: expected RequeueAfter > 0 on Pending wait, got 0", stage)
+		}
+		if dsFactoryCalls != 0 {
+			t.Fatalf("%s DeviceSettings: expected 0 CF client calls, got %d", stage, dsFactoryCalls)
+		}
+		var gotDS v1alpha1.DeviceSettings
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(ds), &gotDS); err != nil {
+			t.Fatal(err)
+		}
+		if rdy := conditionByType(gotDS.Status.Conditions, "Ready"); rdy == nil || rdy.Reason != "Pending" || !strings.Contains(rdy.Message, wantMsgSubstr) {
+			t.Fatalf("%s DeviceSettings: expected Ready=False(Pending) mentioning %q, got %+v", stage, wantMsgSubstr, rdy)
+		}
+	}
+
+	assertPendingError := func(stage, wantMsgSubstr string) {
+		t.Helper()
+		_, err := hrR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hr)})
+		if err == nil {
+			t.Fatalf("%s HostnameRoute: expected non-nil error while preserving Pending condition", stage)
+		}
+		if hrFactoryCalls != 0 {
+			t.Fatalf("%s HostnameRoute: expected 0 CF client calls, got %d", stage, hrFactoryCalls)
+		}
+		var gotHR v1alpha1.HostnameRoute
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(hr), &gotHR); err != nil {
+			t.Fatal(err)
+		}
+		if acc := conditionByType(gotHR.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted); acc == nil || acc.Reason != "Pending" || !strings.Contains(acc.Message, wantMsgSubstr) {
+			t.Fatalf("%s HostnameRoute: expected Accepted=False(Pending) mentioning %q, got %+v", stage, wantMsgSubstr, acc)
+		}
+		if gotHR.Status.Applied.ObservedGeneration != 1 || gotHR.Status.Applied.AccountID != acctID {
+			t.Fatalf("%s HostnameRoute: expected LKG Applied checkpoint preserved, got %+v", stage, gotHR.Status.Applied)
+		}
+
+		_, errDS := dsR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+		if errDS == nil {
+			t.Fatalf("%s DeviceSettings: expected non-nil error while preserving Pending condition", stage)
+		}
+		if dsFactoryCalls != 0 {
+			t.Fatalf("%s DeviceSettings: expected 0 CF client calls, got %d", stage, dsFactoryCalls)
+		}
+		var gotDS v1alpha1.DeviceSettings
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(ds), &gotDS); err != nil {
+			t.Fatal(err)
+		}
+		if rdy := conditionByType(gotDS.Status.Conditions, "Ready"); rdy == nil || rdy.Reason != "Pending" || !strings.Contains(rdy.Message, wantMsgSubstr) {
+			t.Fatalf("%s DeviceSettings: expected Ready=False(Pending) mentioning %q, got %+v", stage, wantMsgSubstr, rdy)
+		}
+	}
+
+	// (a) Unverified rotated Secret revision must route both HostnameRoute and DeviceSettings through Pending without CloudflareError.
+	assertPending("unverified-secret-revision", "is not yet verified")
+
+	// (b) Verified revision with empty/whitespace token must make 0 CF calls, record Pending (not CloudflareError), and return error.
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "cf-token"}, secret); err != nil {
+		t.Fatal(err)
+	}
+	secret.Data["token"] = []byte("   ")
+	if err := kube.Update(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, acct); err != nil {
+		t.Fatal(err)
+	}
+	acct.Status.Verified.SecretResourceVersion = secret.ResourceVersion
+	if err := kube.Status().Update(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	assertPendingError("empty-token-key", "has no non-empty")
+
+	// (c) Non-NotFound Secret read error must propagate instead of being masked as Pending.
+	injectGetErr = errors.New("injected apiserver secret get error")
+	if _, err := hrR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hr)}); !errors.Is(err, injectGetErr) {
+		t.Fatalf("expected non-NotFound Secret read error on HostnameRoute to propagate, got %v", err)
+	}
+	if _, err := dsR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)}); !errors.Is(err, injectGetErr) {
+		t.Fatalf("expected non-NotFound Secret read error on DeviceSettings to propagate, got %v", err)
+	}
+	if hrFactoryCalls != 0 || dsFactoryCalls != 0 {
+		t.Fatalf("expected 0 CF calls on Secret read error, got hr=%d ds=%d", hrFactoryCalls, dsFactoryCalls)
+	}
+	injectGetErr = nil
+
+	// (d) Missing (NotFound) Secret must make 0 CF calls, record Pending (not CloudflareError), and return error.
+	if err := kube.Delete(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	assertPendingError("missing-secret-notfound", "not found")
+
+	// (e) Revoking namespace grant while Secret is missing/unverified must still fail closed with RefNotPermitted.
+	if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, acct); err != nil {
+		t.Fatal(err)
+	}
+	acct.Spec.Grants = nil
+	if err := kube.Update(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hrR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hr)}); err != nil {
+		t.Fatal(err)
+	}
+	var deniedHR v1alpha1.HostnameRoute
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(hr), &deniedHR); err != nil {
+		t.Fatal(err)
+	}
+	if acc := conditionByType(deniedHR.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted); acc == nil || acc.Reason != authz.ReasonRefNotPermitted {
+		t.Fatalf("expected grant revocation on HostnameRoute to fail closed with RefNotPermitted, got %+v", acc)
+	}
+	if _, err := dsR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)}); err != nil {
+		t.Fatal(err)
+	}
+	var deniedDS v1alpha1.DeviceSettings
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(ds), &deniedDS); err != nil {
+		t.Fatal(err)
+	}
+	if acc := conditionByType(deniedDS.Status.Conditions, "Accepted"); acc == nil || acc.Reason != authz.ReasonRefNotPermitted {
+		t.Fatalf("expected grant revocation on DeviceSettings to fail closed with RefNotPermitted, got %+v", acc)
+	}
+}

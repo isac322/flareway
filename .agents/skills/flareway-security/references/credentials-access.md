@@ -179,6 +179,14 @@ Procedure:
    `checkPrivateListenerConvergence` (so already-converged `Forwarding` or
    `Unprotected` hosts remain active while unconverged/new hosts in the same
    domain are blocked individually).
+   `verifiedAccountAPIToken` routes unverified Secret revisions (`Secret.ResourceVersion !=
+   status.verified.secretResourceVersion`) to `privateInvalid("Pending", ...)` and
+   propagates Secret read failures (`NotFound` included) and empty-token errors with `Pending`
+   status and zero Cloudflare calls after local grant/target checks across
+   `privateNetworkClient` (`HostnameRoute`, `NetworkRoute`, `VirtualNetwork`),
+   `globalAccountToken` (Managed `DeviceSettings`, `ZeroTrustList`, `ZeroTrustOrganization`),
+   and `WARPConnectorReconciler.clientForAccount`, preventing `CloudflareError` disruption on
+   established private listeners.
    `CloudflareTunnelReconciler.reconcileDelete` and `cloudflareClient` gate
    client creation and remote cleanup on `cloudflareAccountReady` plus matching
    `Secret.ResourceVersion == status.verified.secretResourceVersion` and

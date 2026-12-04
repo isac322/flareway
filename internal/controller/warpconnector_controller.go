@@ -219,7 +219,7 @@ func (r *WARPConnectorReconciler) clientForVerifiedDeletion(ctx context.Context,
 }
 
 func (r *WARPConnectorReconciler) clientForAccount(ctx context.Context, object *flarewayv1alpha1.WARPConnector, requireGrant bool) (flarecloudflare.WARPConnectorAPI, *flarewayv1alpha1.CloudflareAccount, error) {
-	account, err := loadPrivateAccount(ctx, r.Client, object.Spec.AccountRef.Name)
+	account, err := loadPrivateAccountObject(ctx, r.Client, object.Spec.AccountRef.Name)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -231,20 +231,11 @@ func (r *WARPConnectorReconciler) clientForAccount(ctx context.Context, object *
 	if r.NewCloudflareClient == nil {
 		return nil, nil, errors.New("cloudflare WARP Connector client factory is required")
 	}
-	ref := account.Spec.Credentials.APITokenSecretRef
-	secret := new(corev1.Secret)
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
-		return nil, nil, fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	token, err := verifiedAccountAPIToken(ctx, r.Client, account)
+	if err != nil {
+		return nil, nil, err
 	}
-	key := ref.Key
-	if key == "" {
-		key = "token"
-	}
-	token := secret.Data[key]
-	if len(token) == 0 {
-		return nil, nil, fmt.Errorf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key)
-	}
-	api, err := r.NewCloudflareClient(string(token), account.Spec.AccountID)
+	api, err := r.NewCloudflareClient(token, account.Spec.AccountID)
 	if err != nil {
 		return nil, nil, err
 	}
