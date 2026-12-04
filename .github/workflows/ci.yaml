@@ -111,13 +111,17 @@ jobs:
           persist-credentials: false
       - name: Determine container build mode
         id: mode
+        shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
+          set -euo pipefail
           mode="prebuilt"
           diff_range=""
-          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+          if [[ -e Dockerfile.dockerignore ]]; then
+            mode="build"
+          elif [[ "${EVENT_NAME}" == "pull_request" ]]; then
             if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
               diff_range="HEAD^1..HEAD"
             else
@@ -134,7 +138,7 @@ jobs:
           fi
 
           if [[ "${mode}" != "build" ]]; then
-            changed="$(git diff --name-only "${diff_range}" -- Dockerfile .dockerignore hack/build-manager.sh go.mod go.sum || echo "fallback")"
+            changed="$(git diff --name-only "${diff_range}" -- Dockerfile Dockerfile.dockerignore .dockerignore hack/build-manager.sh go.mod go.sum || echo "fallback")"
             if [[ -n "${changed}" ]]; then
               mode="build"
             fi
@@ -148,14 +152,22 @@ jobs:
           restore-tools: "false"
       - name: Build manager binary incrementally
         if: steps.mode.outputs.mode == 'prebuilt'
+        shell: bash
         run: |
+          set -euo pipefail
+          for req_file in go.mod go.sum hack/build-manager.sh; do
+            [[ -f "${req_file}" ]] || { echo "missing required build input: ${req_file}" >&2; exit 1; }
+          done
+          for req_dir in cmd api internal; do
+            [[ -d "${req_dir}" ]] || { echo "missing required source directory: ${req_dir}" >&2; exit 1; }
+          done
           src_dir="${RUNNER_TEMP}/docker-src"
-          rm -rf "${src_dir}"
+          src_list="${RUNNER_TEMP}/docker-src.list"
+          rm -rf "${src_dir}" "${src_list}"
           mkdir -p "${src_dir}"
-          {
-            printf 'go.mod\0go.sum\0hack/build-manager.sh\0'
-            find cmd api internal -type f -name '*.go' ! -name '*_test.go' -print0
-          } | tar --null -T - -cf - | tar -xf - -C "${src_dir}"
+          printf 'go.mod\0go.sum\0hack/build-manager.sh\0' > "${src_list}"
+          find cmd api internal ! -name '*_test.go' -print0 >> "${src_list}"
+          tar --no-recursion --null -T "${src_list}" -cf - | tar -xf - -C "${src_dir}"
           (
             cd "${src_dir}"
             TARGETPLATFORM=linux/amd64 sh hack/build-manager.sh "${RUNNER_TEMP}/prebuilt/manager"
