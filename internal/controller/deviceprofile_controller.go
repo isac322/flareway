@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -34,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1153,12 +1155,10 @@ func (r *DeviceProfileReconciler) reconcileDelete(ctx context.Context, object *v
 		if err != nil {
 			var problem *deviceProfileProblem
 			if errors.As(err, &problem) {
-				status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, problem.reason, problem.message)
-				return r.patchStatus(ctx, object, status)
+				return r.patchDeleteConditionStatus(ctx, object, problem.reason, problem.message)
 			}
 			if privateIsValidationError(err) {
-				status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
-				return r.patchStatus(ctx, object, status)
+				return r.patchDeleteConditionStatus(ctx, object, privateErrorReason(err), privateErrorMessage(err))
 			}
 			return err
 		}
@@ -1295,6 +1295,44 @@ func (r *DeviceProfileReconciler) patchStatus(ctx context.Context, object *v1alp
 		return fmt.Errorf("patch DeviceProfile status: %w", err)
 	}
 	return nil
+}
+
+// patchDeleteConditionStatus merges Accepted=False and Ready=False into the
+// latest live DeviceProfile status for matching UID and Generation using an
+// optimistic-lock patch so a lagging informer snapshot never overwrites
+// newer applied checkpoints during termination waits.
+func (r *DeviceProfileReconciler) patchDeleteConditionStatus(ctx context.Context, object *v1alpha1.DeviceProfile, reason, message string) error {
+	key := client.ObjectKeyFromObject(object)
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := new(v1alpha1.DeviceProfile)
+		if err := reader.Get(ctx, key, current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if (object.UID != "" && current.UID != object.UID) || (object.Generation > 0 && current.Generation != object.Generation) {
+			return nil
+		}
+		forgetGate(r.Invalidator, "DeviceProfile", key)
+		before := current.DeepCopy()
+		current.Status.Conditions = statusutil.MergeConditions(current.Status.Conditions, metav1.Now(),
+			metav1.Condition{Type: v1alpha1.DeviceProfileConditionAccepted, Status: metav1.ConditionFalse, Reason: reason, Message: message, ObservedGeneration: current.Generation},
+			metav1.Condition{Type: v1alpha1.DeviceProfileConditionReady, Status: metav1.ConditionFalse, Reason: reason, Message: message, ObservedGeneration: current.Generation},
+		)
+		current.Status.ObservedGeneration = current.Generation
+		if reflect.DeepEqual(before.Status, current.Status) {
+			return nil
+		}
+		if err := r.Status().Patch(ctx, current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("patch DeviceProfile deletion status: %w", err)
+		}
+		return nil
+	})
 }
 
 func effectiveDeviceProfileManagementPolicy(policy v1alpha1.ManagementPolicy) v1alpha1.ManagementPolicy {

@@ -1625,4 +1625,64 @@ func TestDeviceProfileDeleteSurfacesInvalidAccountRefAndRecovers(t *testing.T) {
 	if acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != "InvalidAccountRef" || rdy == nil || rdy.Status != metav1.ConditionFalse || rdy.Reason != "InvalidAccountRef" {
 		t.Fatalf("empty-accountRef delete: expected Accepted/Ready=False(InvalidAccountRef), got acc=%+v rdy=%+v", acc, rdy)
 	}
+
+	// (4) Lagging informer cache on Reconcile does not overwrite newer live applied checkpoints during InvalidAccountRef deletion wait.
+	oldTime := metav1.NewTime(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	newTime := metav1.NewTime(time.Date(2026, 6, 1, 12, 5, 0, 0, time.UTC))
+	delAt := oldTime
+	liveProfile := newProfile("delete-checkpoint", "acct")
+	liveProfile.UID = "dp-uid-live"
+	liveProfile.DeletionTimestamp = &delAt
+	liveProfile.Status.AppliedHash = "hash-new"
+	liveProfile.Status.AppliedAt = &newTime
+	liveProfile.Status.AppliedInclude = []v1alpha1.DeviceProfileAppliedSplitTunnelEntry{{Entry: v1alpha1.DeviceProfileStatusSplitTunnelEntry{Address: new("10.2.0.0/16"), Description: "new"}, Provenance: []string{"test"}}}
+
+	staleProfile := liveProfile.DeepCopy()
+	staleProfile.Status.AppliedHash = "hash-old"
+	staleProfile.Status.AppliedAt = &oldTime
+	staleProfile.Status.AppliedInclude = []v1alpha1.DeviceProfileAppliedSplitTunnelEntry{{Entry: v1alpha1.DeviceProfileStatusSplitTunnelEntry{Address: new("10.1.0.0/16"), Description: "old"}, Provenance: []string{"test"}}}
+
+	liveKube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.DeviceProfile{}, &v1alpha1.CloudflareAccount{}).
+		WithObjects(nsApps, secret, liveProfile).
+		Build()
+	staleKube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.DeviceProfile{}, &v1alpha1.CloudflareAccount{}).
+		WithObjects(nsApps, secret, staleProfile).
+		Build()
+	rSplit := &DeviceProfileReconciler{
+		Client:    &splitReaderGatewayClient{Client: liveKube, reader: staleKube},
+		APIReader: liveKube,
+		Scheme:    scheme,
+		NewCloudflareClient: func(string, string) (flarecloudflare.DeviceProfileAPI, error) {
+			t.Fatal("unexpected Cloudflare client creation while account is missing")
+			return nil, nil
+		},
+	}
+	if res, err := rSplit.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(liveProfile)}); err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("stale-cache delete: expected nil error and RequeueAfter=0, got res=%+v err=%v", res, err)
+	}
+	if err := liveKube.Get(ctx, client.ObjectKeyFromObject(liveProfile), &stored); err != nil {
+		t.Fatal(err)
+	}
+	acc = conditionByType(stored.Status.Conditions, v1alpha1.DeviceProfileConditionAccepted)
+	rdy = conditionByType(stored.Status.Conditions, v1alpha1.DeviceProfileConditionReady)
+	if acc == nil || acc.Reason != "InvalidAccountRef" || rdy == nil || rdy.Reason != "InvalidAccountRef" {
+		t.Fatalf("stale-cache delete: expected InvalidAccountRef, got acc=%+v rdy=%+v", acc, rdy)
+	}
+	if stored.Status.AppliedHash != "hash-new" || stored.Status.AppliedAt == nil || !stored.Status.AppliedAt.Equal(&newTime) || len(stored.Status.AppliedInclude) != 1 || stored.Status.AppliedInclude[0].Entry.Address == nil || *stored.Status.AppliedInclude[0].Entry.Address != "10.2.0.0/16" {
+		t.Fatalf("stale-cache delete: expected newer applied checkpoint preserved, got hash=%q at=%v include=%+v", stored.Status.AppliedHash, stored.Status.AppliedAt, stored.Status.AppliedInclude)
+	}
+	// UID mismatch on replacement object aborts without overwriting live conditions.
+	mismatched := staleProfile.DeepCopy()
+	mismatched.UID = "dp-uid-other"
+	if err := rSplit.patchDeleteConditionStatus(ctx, mismatched, "Pending", "stale"); err != nil {
+		t.Fatalf("uid-mismatch delete status patch: %v", err)
+	}
+	if err := liveKube.Get(ctx, client.ObjectKeyFromObject(liveProfile), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if rdy = conditionByType(stored.Status.Conditions, v1alpha1.DeviceProfileConditionReady); rdy == nil || rdy.Reason != "InvalidAccountRef" {
+		t.Fatalf("uid-mismatch delete: expected live Ready condition unchanged, got %+v", rdy)
+	}
 }
