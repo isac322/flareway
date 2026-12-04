@@ -19,6 +19,7 @@ limitations under the License.
 package envoy_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -172,7 +173,7 @@ func TestEnvoyActivatesUpdatedTLSClusterWithoutEDSTimeout(t *testing.T) {
 		t.Fatalf("SetSnapshot v1: %v", err)
 	}
 
-	containerName := "flareway-envoy-eds-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	containerName := nextEnvoyContainerName("flareway-envoy-eds")
 	cleanupTarget := containerName
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -181,7 +182,8 @@ func TestEnvoyActivatesUpdatedTLSClusterWithoutEDSTimeout(t *testing.T) {
 	})
 	startCtx, startCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer startCancel()
-	createOut, err := exec.CommandContext(startCtx,
+	var createStdout, createStderr bytes.Buffer
+	createCmd := exec.CommandContext(startCtx,
 		"docker", "create", "--name", containerName,
 		"--dns", "127.0.0.1",
 		"--add-host", "host.docker.internal:host-gateway",
@@ -196,11 +198,13 @@ func TestEnvoyActivatesUpdatedTLSClusterWithoutEDSTimeout(t *testing.T) {
 		"--service-cluster", gwKey.String(),
 		"--concurrency", "1",
 		"--disable-hot-restart",
-	).CombinedOutput()
-	if err != nil {
-		t.Fatalf("create Envoy container: %v\n%s", err, createOut)
+	)
+	createCmd.Stdout = &createStdout
+	createCmd.Stderr = &createStderr
+	if err := createCmd.Run(); err != nil {
+		t.Fatalf("create Envoy container: %v\nstdout:\n%s\nstderr:\n%s", err, createStdout.String(), createStderr.String())
 	}
-	containerID := strings.TrimSpace(string(createOut))
+	containerID := strings.TrimSpace(createStdout.String())
 	if containerID == "" {
 		containerID = containerName
 	}
@@ -389,16 +393,19 @@ func resolveDockerHostGatewayIP(t *testing.T) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx,
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx,
 		"docker", "run", "--rm", "--add-host", "host.docker.internal:host-gateway",
 		envoyImage, "getent", "hosts", "host.docker.internal",
-	).CombinedOutput()
-	if err != nil {
-		t.Fatalf("resolve host.docker.internal IP: %v\n%s", err, out)
+	)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("resolve host.docker.internal IP: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
-	fields := strings.Fields(string(out))
+	fields := strings.Fields(stdout.String())
 	if len(fields) == 0 || net.ParseIP(fields[0]) == nil {
-		t.Fatalf("unexpected getent output %q", strings.TrimSpace(string(out)))
+		t.Fatalf("unexpected getent output %q (stderr: %q)", strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()))
 	}
 	return fields[0]
 }

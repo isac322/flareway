@@ -26,11 +26,13 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -64,6 +66,46 @@ func (b *managerCacheBarrier) release() {
 	}
 }
 
+// managerCapturingStatusClient wraps a client.Client to record the decoded
+// CloudflareTunnel object returned by the API server on a successful
+// Status().Apply call.
+type managerCapturingStatusClient struct {
+	client.Client
+	applied *v1alpha1.CloudflareTunnel
+	convErr error
+}
+
+func (c *managerCapturingStatusClient) Status() client.SubResourceWriter {
+	return &managerCapturingStatusWriter{
+		SubResourceWriter: c.Client.Status(),
+		parent:            c,
+	}
+}
+
+type managerCapturingStatusWriter struct {
+	client.SubResourceWriter
+	parent *managerCapturingStatusClient
+}
+
+func (w *managerCapturingStatusWriter) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+	err := w.SubResourceWriter.Apply(ctx, obj, opts...)
+	if err != nil {
+		return err
+	}
+	u, ok := obj.(runtime.Unstructured)
+	if !ok {
+		w.parent.convErr = runtime.NewMissingKindErr("apply response does not implement runtime.Unstructured")
+		return nil
+	}
+	var tunnel v1alpha1.CloudflareTunnel
+	if convErr := runtime.DefaultUnstructuredConverter.FromUnstructured(u.UnstructuredContent(), &tunnel); convErr != nil {
+		w.parent.convErr = convErr
+		return nil
+	}
+	w.parent.applied = &tunnel
+	return nil
+}
+
 func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 	barrier := newManagerCacheBarrier()
 	h := newManagerHarnessOpts(t, managerHarnessOpts{
@@ -71,11 +113,11 @@ func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 			&v1alpha1.CloudflareTunnel{}: {Transform: barrier.transform},
 		},
 	})
-	// Released before h.close (LIFO cleanup) so the informer can drain.
-	t.Cleanup(barrier.release)
-
 	f := h.buildFixture(t, managerFixtureSpec{dnsMode: v1alpha1.DNSModeManaged, withAccount: true})
+	// LIFO defers: release the informer barrier before deleting the fixture so any
+	// early test failure can still complete manager/finalizer teardown cleanly.
 	defer h.deleteFixture(t, f)
+	defer barrier.release()
 	h.waitConverged(t, f)
 
 	// Prove the tunnel informer is warm before arming: the cached client must
@@ -87,7 +129,25 @@ func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 			return false, nil
 		}
 		index := managerConditionIndex(cached.Status.Conditions)
-		return index[v1alpha1.CloudflareTunnelConditionConfigApplied].Status == metav1.ConditionTrue, nil
+		return index[v1alpha1.CloudflareTunnelConditionConfigApplied].Status == metav1.ConditionTrue &&
+			index[v1alpha1.CloudflareTunnelConditionReady].Status == metav1.ConditionTrue, nil
+	})
+
+	// Hold new Gateway reconciles across the demotion and stale-write interval
+	// so a delayed Pod watch event cannot promote ConfigApplied=True before the
+	// assertions read the object back; drain any already-admitted passes first.
+	releaseGatewayGate := h.trace.armGate(t, "gateway")
+	defer releaseGatewayGate()
+
+	h.waitFor(t, 15*time.Second, "admitted reconciles to settle", func() (bool, error) {
+		for _, name := range []string{"gateway", "cloudflaretunnel"} {
+			for _, entry := range h.trace.snapshot(name) {
+				if !entry.ResultSeen {
+					return false, nil
+				}
+			}
+		}
+		return true, nil
 	})
 
 	// Freeze the tunnel informer after the cache is warm: every later API
@@ -138,7 +198,8 @@ func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 	// wiring the reconciler uses. The stale snapshot computed Ready=True; the
 	// authored delta must land (its reason survives the clamp) while the
 	// status is clamped to False against the live unmet input.
-	err := patchTunnelConditions(h.ctx, h.client, h.mgr.GetAPIReader(), tunnelConditionUpdate{
+	capturingClient := &managerCapturingStatusClient{Client: h.client}
+	err := patchTunnelConditions(h.ctx, capturingClient, h.mgr.GetAPIReader(), tunnelConditionUpdate{
 		Observed: &stale,
 		Conditions: []metav1.Condition{{
 			Type:               v1alpha1.CloudflareTunnelConditionReady,
@@ -152,6 +213,23 @@ func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stale-writer conditions update: %v", err)
 	}
+	if capturingClient.convErr != nil {
+		t.Fatalf("decode Status().Apply response: %v", capturingClient.convErr)
+	}
+	if capturingClient.applied == nil {
+		t.Fatalf("expected stale-writer Status().Apply call to persist a response")
+	}
+
+	appliedIndex := managerConditionIndex(capturingClient.applied.Status.Conditions)
+	appliedReady := appliedIndex[v1alpha1.CloudflareTunnelConditionReady]
+	if appliedReady.Status != metav1.ConditionFalse || appliedReady.Reason != "StaleCompute" {
+		t.Fatalf("authored Ready delta did not land in Apply response: reason=%q status=%s",
+			appliedReady.Reason, appliedReady.Status)
+	}
+	if appliedIndex[v1alpha1.CloudflareTunnelConditionConfigApplied].Status != metav1.ConditionFalse {
+		t.Fatalf("stale observed resurrected ConfigApplied=%s in Apply response",
+			appliedIndex[v1alpha1.CloudflareTunnelConditionConfigApplied].Status)
+	}
 
 	final := h.getTunnel(t, f.tunnelKey)
 	index := managerConditionIndex(final.Status.Conditions)
@@ -159,15 +237,13 @@ func TestQA92_24_StaleObservedCannotResurrectReady(t *testing.T) {
 	if ready.Status == metav1.ConditionTrue {
 		t.Fatalf("stale observed resurrected Ready=True over live ConfigApplied=False")
 	}
-	if ready.Reason != "StaleCompute" {
-		t.Fatalf("authored Ready delta did not land: reason=%q status=%s", ready.Reason, ready.Status)
-	}
 	if index[v1alpha1.CloudflareTunnelConditionConfigApplied].Status != metav1.ConditionFalse {
 		t.Fatalf("stale observed resurrected ConfigApplied=%s",
 			index[v1alpha1.CloudflareTunnelConditionConfigApplied].Status)
 	}
 
-	// After release the informer drains and the controller reconverges the
-	// fixture on its own; teardown still asserts a clean delete path.
+	// After release the informer and gated Gateway controller drain and
+	// reconverge the fixture; teardown still asserts a clean delete path.
+	releaseGatewayGate()
 	barrier.release()
 }

@@ -19,14 +19,22 @@ limitations under the License.
 package envoy_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +59,25 @@ const (
 	envoyAdminPort    = 19000
 )
 
+type envoyImageFlight struct {
+	platform string
+	done     chan struct{}
+	err      error
+}
+
+var (
+	envoyContainerSeq atomic.Uint64
+	envoyImageState   struct {
+		mu       sync.Mutex
+		ready    map[string]bool
+		inFlight *envoyImageFlight
+	}
+)
+
+func nextEnvoyContainerName(prefix string) string {
+	return fmt.Sprintf("%s-%d-%d-%s", prefix, os.Getpid(), envoyContainerSeq.Add(1), strconv.FormatInt(time.Now().UnixNano(), 36))
+}
+
 func requireDocker(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
@@ -58,9 +85,463 @@ func requireDocker(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if output, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil {
-		t.Fatalf("Docker daemon is required for -tags envoy: %v\n%s", err, output)
+	var stdout, stderr bytes.Buffer
+	infoCmd := exec.CommandContext(ctx, "docker", "info", "--format", "{{.OSType}}/{{.Architecture}}")
+	infoCmd.WaitDelay = 5 * time.Second
+	infoCmd.Stdout = &stdout
+	infoCmd.Stderr = &stderr
+	if err := infoCmd.Run(); err != nil {
+		t.Fatalf("Docker daemon is required for -tags envoy: %v\n%s%s", err, stdout.String(), stderr.String())
 	}
+	targetPlatform := normalizeDockerPlatform(os.Getenv("DOCKER_DEFAULT_PLATFORM"))
+	if targetPlatform == "" {
+		targetPlatform = normalizeDockerPlatform(stdout.String())
+	}
+	ensureEnvoyImage(t, targetPlatform)
+}
+
+func ensureEnvoyImage(t *testing.T, platform string) {
+	t.Helper()
+	for {
+		envoyImageState.mu.Lock()
+		if envoyImageState.ready[platform] {
+			envoyImageState.mu.Unlock()
+			return
+		}
+		if flight := envoyImageState.inFlight; flight != nil {
+			envoyImageState.mu.Unlock()
+			<-flight.done
+			if flight.platform == platform {
+				if flight.err != nil {
+					t.Fatalf("pull Envoy image %s: %v", envoyImage, flight.err)
+				}
+				return
+			}
+			continue
+		}
+		flight := &envoyImageFlight{platform: platform, done: make(chan struct{})}
+		envoyImageState.inFlight = flight
+		envoyImageState.mu.Unlock()
+
+		err := pullEnvoyImageIfMissing(platform)
+		flight.err = err
+
+		envoyImageState.mu.Lock()
+		if err == nil {
+			if envoyImageState.ready == nil {
+				envoyImageState.ready = make(map[string]bool)
+			}
+			envoyImageState.ready[platform] = true
+		}
+		envoyImageState.inFlight = nil
+		envoyImageState.mu.Unlock()
+		close(flight.done)
+
+		if err != nil {
+			t.Fatalf("pull Envoy image %s: %v", envoyImage, err)
+		}
+		return
+	}
+}
+
+// normalizeDockerPlatform canonicalizes equivalent OS/arch/variant spellings
+// (such as x86_64 -> amd64 and aarch64/arm64/v8 -> arm64) matching containerd.
+func normalizeDockerPlatform(raw string) string {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	if cleaned == "" || cleaned == "/" {
+		return ""
+	}
+	parts := strings.Split(cleaned, "/")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return cleaned
+	}
+	osName, arch, variant := parts[0], parts[1], ""
+	if len(parts) >= 3 {
+		variant = parts[2]
+	}
+	switch arch {
+	case "x86_64", "amd64":
+		arch = "amd64"
+		variant = ""
+	case "i386", "386":
+		arch = "386"
+		variant = ""
+	case "aarch64", "arm64":
+		arch = "arm64"
+		if variant == "v8" {
+			variant = ""
+		}
+	case "armhf":
+		arch = "arm"
+		variant = "v7"
+	case "armel":
+		arch = "arm"
+		variant = "v6"
+	}
+	if variant != "" {
+		return osName + "/" + arch + "/" + variant
+	}
+	return osName + "/" + arch
+}
+
+func envoyImageCachedForPlatform(platform string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	runDocker := func(args ...string) ([]byte, string, error) {
+		var stdout, stderr bytes.Buffer
+		cmd := exec.CommandContext(ctx, "docker", args...)
+		cmd.WaitDelay = 5 * time.Second
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		return stdout.Bytes(), stderr.String(), err
+	}
+
+	var inspectOut []byte
+	var inspectErr error
+	if platform != "" {
+		var stderr string
+		inspectOut, stderr, inspectErr = runDocker("image", "inspect", "--platform", platform, envoyImage)
+		if inspectErr != nil && (strings.Contains(stderr, "unknown flag") || strings.Contains(stderr, "requires API version")) {
+			// Tier 2 (API 1.47-1.48 containerd multi-platform store): query the
+			// Engine's read-only /images/json?manifests=1 endpoint so we observe
+			// each variant's typed Available flag before falling back to Tier 3.
+			if available, decided := queryDockerManifestsAvailable(ctx, platform); decided {
+				return available
+			}
+			inspectOut, _, inspectErr = runDocker("image", "inspect", envoyImage)
+		}
+	} else {
+		inspectOut, _, inspectErr = runDocker("image", "inspect", envoyImage)
+	}
+	if inspectErr != nil {
+		return false
+	}
+
+	var inspected []struct {
+		Os           string `json:"Os"`
+		Architecture string `json:"Architecture"`
+		Variant      string `json:"Variant"`
+		Size         int64  `json:"Size"`
+	}
+	if err := json.Unmarshal(inspectOut, &inspected); err != nil || len(inspected) == 0 {
+		return false
+	}
+	// On containerd snapshotters, an unpulled platform entry in an index
+	// returns empty Os/Architecture and Size=0.
+	if inspected[0].Os == "" || inspected[0].Architecture == "" || inspected[0].Size == 0 {
+		return false
+	}
+	if platform == "" {
+		return true
+	}
+	raw := inspected[0].Os + "/" + inspected[0].Architecture
+	if inspected[0].Variant != "" {
+		raw += "/" + inspected[0].Variant
+	}
+	return normalizeDockerPlatform(raw) == platform
+}
+
+func resolveActiveDockerHost(ctx context.Context) string {
+	var stdout bytes.Buffer
+	cmd := exec.CommandContext(ctx, "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Stderr = io.Discard
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err == nil {
+		if resolved := strings.TrimSpace(stdout.String()); resolved != "" {
+			return resolved
+		}
+	}
+	return strings.TrimSpace(os.Getenv("DOCKER_HOST"))
+}
+
+func queryDockerManifestsAvailable(ctx context.Context, platform string) (available, decided bool) {
+	if platform == "" {
+		return false, false
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	activeHost := resolveActiveDockerHost(queryCtx)
+	reqHost, reqPath, err := dockerManifestRequest(activeHost, os.Getenv("DOCKER_API_VERSION"), envoyImage)
+	if err != nil {
+		return false, false
+	}
+	return queryDockerManifestsWithCommand(queryCtx, platform, reqHost, reqPath, "docker", "system", "dial-stdio")
+}
+
+func queryDockerManifestsWithCommand(ctx context.Context, platform, reqHost, reqPath, cmdName string, cmdArgs ...string) (available, decided bool) {
+	if platform == "" || reqPath == "" {
+		return false, false
+	}
+	if reqHost == "" {
+		reqHost = "api.moby.localhost"
+	}
+
+	var (
+		connMu     sync.Mutex
+		activeConn *dockerDialStdioConn
+		aborted    bool
+	)
+	defer func() {
+		connMu.Lock()
+		aborted = true
+		conn := activeConn
+		connMu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}()
+
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			connMu.Lock()
+			isAborted := aborted
+			connMu.Unlock()
+			if isAborted {
+				return nil, net.ErrClosed
+			}
+			conn, err := dialDockerStdioCommand(dialCtx, cmdName, cmdArgs...)
+			if err != nil {
+				return nil, err
+			}
+			connMu.Lock()
+			if aborted {
+				connMu.Unlock()
+				_ = conn.Close()
+				return nil, net.ErrClosed
+			}
+			activeConn = conn
+			connMu.Unlock()
+			return conn, nil
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+reqHost+reqPath, nil)
+	if err != nil {
+		return false, false
+	}
+	req.Close = true
+	resp, err := (&http.Client{Transport: transport}).Do(req)
+	if err != nil {
+		return false, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return false, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return false, false
+	}
+	return parseDockerManifestsAvailable(body, platform)
+}
+
+func dockerManifestRequest(rawHost, apiVersion, imageRef string) (reqHost, reqPath string, err error) {
+	filtersJSON, err := json.Marshal(map[string][]string{"reference": {imageRef}})
+	if err != nil {
+		return "", "", err
+	}
+	reqHost = "api.moby.localhost"
+	basePath := ""
+	host := strings.TrimSpace(rawHost)
+	if host != "" {
+		var u *url.URL
+		if proto, _, hasProto := strings.Cut(host, "://"); hasProto {
+			if proto == "tcp" || proto == "http" || proto == "https" {
+				u, _ = url.Parse(host)
+			}
+		} else {
+			u, _ = url.Parse("tcp://" + host)
+		}
+		if u != nil && u.Host != "" {
+			if _, _, splitErr := net.SplitHostPort(u.Host); splitErr != nil {
+				reqHost = net.JoinHostPort(strings.Trim(u.Host, "[]"), "2375")
+			} else {
+				reqHost = u.Host
+			}
+			basePath = strings.TrimRight(u.Path, "/")
+			if basePath != "" && !strings.HasPrefix(basePath, "/") {
+				basePath = "/" + basePath
+			}
+		}
+	}
+	if ver := strings.TrimPrefix(strings.TrimSpace(apiVersion), "v"); ver != "" {
+		basePath += "/v" + ver
+	}
+	return reqHost, basePath + "/images/json?manifests=1&filters=" + url.QueryEscape(string(filtersJSON)), nil
+}
+
+type dockerDialStdioAddr string
+
+func (a dockerDialStdioAddr) Network() string { return "stdio" }
+func (a dockerDialStdioAddr) String() string  { return string(a) }
+
+type dockerDialStdioConn struct {
+	stdin     io.WriteCloser
+	stdout    *io.PipeReader
+	cancel    context.CancelFunc
+	cmdDone   chan struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	closed    bool
+}
+
+func dialDockerStdioCommand(ctx context.Context, name string, args ...string) (*dockerDialStdioConn, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	dialCtx, cancel := context.WithCancel(ctx)
+	cmd := exec.CommandContext(dialCtx, name, args...)
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Stderr = io.Discard
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	stdoutR, stdoutW := io.Pipe()
+	cmd.Stdout = stdoutW
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdoutW.Close()
+		_ = stdoutR.Close()
+		cancel()
+		return nil, err
+	}
+
+	cmdDone := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		_ = stdoutW.Close()
+		close(cmdDone)
+	}()
+
+	return &dockerDialStdioConn{
+		stdin:   stdin,
+		stdout:  stdoutR,
+		cancel:  cancel,
+		cmdDone: cmdDone,
+	}, nil
+}
+
+func (c *dockerDialStdioConn) Read(b []byte) (int, error) {
+	return c.stdout.Read(b)
+}
+
+func (c *dockerDialStdioConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return 0, net.ErrClosed
+	}
+	return c.stdin.Write(b)
+}
+
+func (c *dockerDialStdioConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		_ = c.stdin.Close()
+		_ = c.stdout.Close()
+		c.cancel()
+		<-c.cmdDone
+	})
+	return nil
+}
+
+func (c *dockerDialStdioConn) LocalAddr() net.Addr  { return dockerDialStdioAddr("docker-stdio-local") }
+func (c *dockerDialStdioConn) RemoteAddr() net.Addr { return dockerDialStdioAddr("docker-stdio-remote") }
+
+func (c *dockerDialStdioConn) SetDeadline(t time.Time) error {
+	if !t.IsZero() && time.Now().After(t) {
+		_ = c.Close()
+		return errors.New("deadline exceeded")
+	}
+	return nil
+}
+
+func (c *dockerDialStdioConn) SetReadDeadline(t time.Time) error  { return c.SetDeadline(t) }
+func (c *dockerDialStdioConn) SetWriteDeadline(t time.Time) error { return c.SetDeadline(t) }
+
+type dockerManifestPlatform struct {
+	OS           string `json:"os"`
+	Architecture string `json:"architecture"`
+	Variant      string `json:"variant"`
+}
+
+func parseDockerManifestsAvailable(body []byte, platform string) (available, decided bool) {
+	if platform == "" {
+		return false, false
+	}
+	var summaries []struct {
+		Manifests []struct {
+			Kind       string `json:"Kind"`
+			Available  bool   `json:"Available"`
+			Descriptor struct {
+				Platform dockerManifestPlatform `json:"platform"`
+			} `json:"Descriptor"`
+			ImageData *struct {
+				Platform dockerManifestPlatform `json:"Platform"`
+			} `json:"ImageData"`
+		} `json:"Manifests"`
+	}
+	if err := json.Unmarshal(body, &summaries); err != nil {
+		return false, false
+	}
+	sawImageManifest := false
+	matchedPlatform := false
+	for _, summary := range summaries {
+		for _, m := range summary.Manifests {
+			if m.Kind != "" && m.Kind != "image" {
+				continue
+			}
+			p := m.Descriptor.Platform
+			if p.OS == "" && m.ImageData != nil {
+				p = m.ImageData.Platform
+			}
+			if p.OS == "" || p.Architecture == "" {
+				continue
+			}
+			sawImageManifest = true
+			raw := p.OS + "/" + p.Architecture
+			if p.Variant != "" {
+				raw += "/" + p.Variant
+			}
+			if normalizeDockerPlatform(raw) == platform {
+				matchedPlatform = true
+				if m.Available {
+					return true, true
+				}
+			}
+		}
+	}
+	if matchedPlatform || sawImageManifest {
+		return false, true
+	}
+	return false, false
+}
+
+func pullEnvoyImageIfMissing(platform string) error {
+	if envoyImageCachedForPlatform(platform) {
+		return nil
+	}
+	pullCtx, pullCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer pullCancel()
+	pullCmd := exec.CommandContext(pullCtx, "docker", "pull", envoyImage)
+	// Bound pipe EOF waits if a configured Docker credential helper stalls on stderr after timeout.
+	pullCmd.WaitDelay = 5 * time.Second
+	if output, err := pullCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w\n%s", err, output)
+	}
+	return nil
 }
 
 func staticBootstrap(snapshot *cachev3.Snapshot) (*bootstrapv3.Bootstrap, error) {
@@ -250,7 +731,7 @@ func startEnvoy(t *testing.T, configPath string, listenerPort int, extraPorts ..
 			t.Fatalf("invalid Envoy listener port %d", port)
 		}
 	}
-	name := "flareway-envoy-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	name := nextEnvoyContainerName("flareway-envoy")
 	mount := configPath + ":/etc/envoy/envoy.json:ro"
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
@@ -390,4 +871,207 @@ func waitForHTTP(ctx context.Context, interval time.Duration, request func() (in
 		case <-ticker.C:
 		}
 	}
+}
+
+func TestNormalizeDockerPlatform(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "", want: ""},
+		{raw: "/", want: ""},
+		{raw: "linux/amd64", want: "linux/amd64"},
+		{raw: "linux/x86_64", want: "linux/amd64"},
+		{raw: "LINUX/X86_64", want: "linux/amd64"},
+		{raw: "linux/aarch64", want: "linux/arm64"},
+		{raw: "linux/arm64/v8", want: "linux/arm64"},
+		{raw: "linux/i386", want: "linux/386"},
+		{raw: "linux/armhf", want: "linux/arm/v7"},
+		{raw: "linux/armel", want: "linux/arm/v6"},
+	}
+	for _, tc := range cases {
+		if got := normalizeDockerPlatform(tc.raw); got != tc.want {
+			t.Errorf("normalizeDockerPlatform(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestParseDockerManifestsAvailable(t *testing.T) {
+	t.Parallel()
+	const multiArchJSON = `[
+		{
+			"Manifests": [
+				{
+					"Kind": "image",
+					"Available": false,
+					"Descriptor": {"platform": {"os": "linux", "architecture": "amd64"}}
+				},
+				{
+					"Kind": "image",
+					"Available": true,
+					"Descriptor": {"platform": {"os": "linux", "architecture": "arm64"}}
+				},
+				{
+					"Kind": "attestation",
+					"Available": false,
+					"Descriptor": {"platform": {"os": "unknown", "architecture": "unknown"}}
+				}
+			]
+		}
+	]`
+	const classicEngineJSON = `[{"Id": "sha256:abc", "RepoTags": ["envoyproxy/envoy:v1.40.0"]}]`
+	cases := []struct {
+		name        string
+		body        string
+		platform    string
+		wantAvail   bool
+		wantDecided bool
+	}{
+		{name: "available variant", body: multiArchJSON, platform: "linux/arm64", wantAvail: true, wantDecided: true},
+		{name: "unavailable or downloading variant", body: multiArchJSON, platform: "linux/amd64", wantAvail: false, wantDecided: true},
+		{name: "alias resolves to unavailable variant", body: multiArchJSON, platform: "linux/x86_64", wantAvail: false, wantDecided: true},
+		{name: "missing variant in populated manifests", body: multiArchJSON, platform: "linux/s390x", wantAvail: false, wantDecided: true},
+		{name: "classic engine omitting Manifests is undecided", body: classicEngineJSON, platform: "linux/amd64", wantAvail: false, wantDecided: false},
+		{name: "empty platform is undecided", body: multiArchJSON, platform: "", wantAvail: false, wantDecided: false},
+	}
+	for _, tc := range cases {
+		gotAvail, gotDecided := parseDockerManifestsAvailable([]byte(tc.body), tc.platform)
+		if gotAvail != tc.wantAvail || gotDecided != tc.wantDecided {
+			t.Errorf("%s: got (%v, %v), want (%v, %v)", tc.name, gotAvail, gotDecided, tc.wantAvail, tc.wantDecided)
+		}
+	}
+}
+
+func TestDockerManifestRequest(t *testing.T) {
+	t.Parallel()
+	const wantSuffix = "/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22envoyproxy%2Fenvoy%3Av1.40.0%22%5D%7D"
+	cases := []struct {
+		name       string
+		rawHost    string
+		apiVersion string
+		wantHost   string
+		wantPath   string
+	}{
+		{
+			name:     "default empty host and version",
+			wantHost: "api.moby.localhost",
+			wantPath: wantSuffix,
+		},
+		{
+			name:       "bare tcp host without port defaults to 2375",
+			rawHost:    "tcp://builder.example",
+			apiVersion: "1.48",
+			wantHost:   "builder.example:2375",
+			wantPath:   "/v1.48" + wantSuffix,
+		},
+		{
+			name:       "ipv6 tcp host without port defaults to 2375",
+			rawHost:    "tcp://[::1]",
+			apiVersion: "",
+			wantHost:   "[::1]:2375",
+			wantPath:   wantSuffix,
+		},
+		{
+			name:       "v-prefixed api version and unix socket use dummy host without leaking socket path",
+			rawHost:    "unix:///var/run/docker.sock",
+			apiVersion: "v1.47",
+			wantHost:   "api.moby.localhost",
+			wantPath:   "/v1.47" + wantSuffix,
+		},
+		{
+			name:       "named context tcp proxy base path and authority preserved with version",
+			rawHost:    "tcp://proxy.example:2376/docker/",
+			apiVersion: "1.48",
+			wantHost:   "proxy.example:2376",
+			wantPath:   "/docker/v1.48" + wantSuffix,
+		},
+		{
+			name:       "schemeless tcp host with path preserves authority and path",
+			rawHost:    "builder.example:2376/engine",
+			apiVersion: "",
+			wantHost:   "builder.example:2376",
+			wantPath:   "/engine" + wantSuffix,
+		},
+	}
+	for _, tc := range cases {
+		gotHost, gotPath, err := dockerManifestRequest(tc.rawHost, tc.apiVersion, envoyImage)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if gotHost != tc.wantHost || gotPath != tc.wantPath {
+			t.Errorf("%s: got (%q, %q), want (%q, %q)", tc.name, gotHost, gotPath, tc.wantHost, tc.wantPath)
+		}
+	}
+}
+
+func TestQueryDockerManifestsViaStdio(t *testing.T) {
+	t.Run("chunked 200 JSON decodes available and unavailable platforms", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		const testHost = "proxy.example:2376"
+		const testPath = "/docker/v1.48/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22envoyproxy%2Fenvoy%3Av1.40.0%22%5D%7D"
+		script := `
+req_line=""
+seen_host=0
+seen_close=0
+cr=$(printf '\r')
+while IFS= read -r line; do
+  line=${line%$cr}
+  [ -z "$line" ] && break
+  if [ -z "$req_line" ]; then
+    req_line=$line
+  elif [ "$line" = "Host: proxy.example:2376" ]; then
+    seen_host=1
+  elif [ "$line" = "Connection: close" ]; then
+    seen_close=1
+  fi
+done
+expected_req="GET /docker/v1.48/images/json?manifests=1&filters=%7B%22reference%22%3A%5B%22envoyproxy%2Fenvoy%3Av1.40.0%22%5D%7D HTTP/1.1"
+if [ "$req_line" != "$expected_req" ] || [ "$seen_host" -ne 1 ] || [ "$seen_close" -ne 1 ]; then
+  printf 'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+  exit 0
+fi
+body='[{"Manifests":[{"Kind":"image","Available":true,"Descriptor":{"platform":{"os":"linux","architecture":"arm64"}}},{"Kind":"image","Available":false,"Descriptor":{"platform":{"os":"linux","architecture":"amd64"}}}]}]'
+hex=$(printf '%x' ${#body})
+printf 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n%s\r\n%s\r\n0\r\n\r\n' "$hex" "$body"
+`
+		avail, decided := queryDockerManifestsWithCommand(ctx, "linux/arm64", testHost, testPath, "sh", "-c", script)
+		if !avail || !decided {
+			t.Fatalf("linux/arm64: got (%v, %v), want (true, true)", avail, decided)
+		}
+		avail, decided = queryDockerManifestsWithCommand(ctx, "linux/amd64", testHost, testPath, "sh", "-c", script)
+		if avail || !decided {
+			t.Fatalf("linux/amd64: got (%v, %v), want (false, true)", avail, decided)
+		}
+	})
+
+	t.Run("non-200 status falls back as undecided", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		script := `
+while IFS= read -r line; do
+  line=${line%$(printf '\r')}
+  [ -z "$line" ] && break
+done
+printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+`
+		avail, decided := queryDockerManifestsWithCommand(ctx, "linux/amd64", "api.moby.localhost", "/images/json?manifests=1", "sh", "-c", script)
+		if avail || decided {
+			t.Fatalf("404 response: got (%v, %v), want (false, false)", avail, decided)
+		}
+	})
+
+	t.Run("immediate process exit falls back promptly without blocking", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		avail, decided := queryDockerManifestsWithCommand(ctx, "linux/amd64", "api.moby.localhost", "/images/json?manifests=1", "sh", "-c", "exit 1")
+		if avail || decided {
+			t.Fatalf("exit 1: got (%v, %v), want (false, false)", avail, decided)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("exit 1 took %v, expected prompt fallback", elapsed)
+		}
+	})
 }
