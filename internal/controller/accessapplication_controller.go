@@ -69,6 +69,11 @@ const (
 	accessApplicationHandoffOwnerIndex    = "flareway.accessApplication.handoffOwner"
 	accessApplicationAUDNamespace         = "flareway-system"
 	accessApplicationRevocationAnnotation = gatewayapi.AccessRevocationAnnotation
+	// accessApplicationCheckpointCleanupAnnotation durably marks a verified
+	// ProxyEndpoint checkpoint Secret awaiting post-status deletion so retries
+	// after a transient Secret delete failure still finish cleanup without
+	// deleting uncleaned checkpoints on unrelated unprogrammed passes.
+	accessApplicationCheckpointCleanupAnnotation = "flareway.bhyoo.com/proxy-checkpoint-cleanup"
 	// accessApplicationRemoteAttemptAnnotation is stamped before the first
 	// Cloudflare write for a Managed application. With status evidence it tells
 	// deletion whether a remote object may exist even if status never recorded
@@ -254,6 +259,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		return handleDependencyError(pendingDependencyErr)
 	}
 
+	if err := r.completeProxyEndpointCheckpointCleanup(ctx, application); err != nil {
+		return ctrl.Result{}, err
+	}
 	if rawLatch, latched := application.Annotations[accessApplicationRevocationAnnotation]; latched {
 		if _, validLatch := gatewayapi.ParseAccessRevocationLatch(rawLatch); !validLatch {
 			if len(application.Status.DataPlanes) > 0 || applicationProgrammed(application) || application.Status.ApplicationID != "" {
@@ -496,6 +504,9 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 				return ctrl.Result{}, err
 			}
 		}
+		if err := r.completeProxyEndpointCheckpointCleanup(ctx, application); err != nil {
+			return ctrl.Result{}, err
+		}
 		if len(application.Status.DataPlanes) == 0 {
 			if err := r.clearRevocationLatch(ctx, application); err != nil {
 				return ctrl.Result{}, err
@@ -593,6 +604,9 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		if err := r.deleteBypassOrphanLedger(ctx, application); err != nil {
 			return ctrl.Result{}, err
 		}
+		if err := r.markProxyEndpointCheckpointCleanup(ctx, application); err != nil {
+			return ctrl.Result{}, err
+		}
 		status.ApplicationID = ""
 		status.BypassApplications = nil
 		status.Type = ""
@@ -606,10 +620,8 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		if err := r.patchStatus(ctx, application, status); err != nil {
 			return ctrl.Result{}, err
 		}
-		if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
-			if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
-				return ctrl.Result{}, err
-			}
+		if err := r.completeProxyEndpointCheckpointCleanup(ctx, application); err != nil {
+			return ctrl.Result{}, err
 		}
 		if err := r.clearRevocationLatch(ctx, application); err != nil {
 			return ctrl.Result{}, err
@@ -1217,6 +1229,47 @@ func (r *AccessApplicationReconciler) setBypassOrphanLedger(ctx context.Context,
 
 func (r *AccessApplicationReconciler) deleteBypassOrphanLedger(ctx context.Context, application *v1alpha1.AccessApplication) error {
 	return r.setBypassOrphanLedger(ctx, application, nil)
+}
+
+func (r *AccessApplicationReconciler) markProxyEndpointCheckpointCleanup(ctx context.Context, application *v1alpha1.AccessApplication) error {
+	if application.Spec.Type != v1alpha1.AccessApplicationTypeProxyEndpoint || application.UID == "" || r.Client == nil {
+		return nil
+	}
+	if application.Annotations[accessApplicationCheckpointCleanupAnnotation] == "true" {
+		return nil
+	}
+	var secret corev1.Secret
+	err := r.Get(ctx, types.NamespacedName{Namespace: application.Namespace, Name: proxyEndpointCheckpointName(application.UID)}, &secret)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check ProxyEndpoint identity checkpoint Secret before cleanup marker: %w", err)
+	}
+	before := application.DeepCopy()
+	if application.Annotations == nil {
+		application.Annotations = make(map[string]string)
+	}
+	application.Annotations[accessApplicationCheckpointCleanupAnnotation] = "true"
+	if err := r.Patch(ctx, application, client.MergeFrom(before)); err != nil {
+		return fmt.Errorf("mark ProxyEndpoint checkpoint cleanup pending: %w", err)
+	}
+	return nil
+}
+
+func (r *AccessApplicationReconciler) completeProxyEndpointCheckpointCleanup(ctx context.Context, application *v1alpha1.AccessApplication) error {
+	if application.Annotations[accessApplicationCheckpointCleanupAnnotation] != "true" {
+		return nil
+	}
+	if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
+		return err
+	}
+	before := application.DeepCopy()
+	delete(application.Annotations, accessApplicationCheckpointCleanupAnnotation)
+	if err := r.Patch(ctx, application, client.MergeFrom(before)); err != nil {
+		return fmt.Errorf("clear ProxyEndpoint checkpoint cleanup marker: %w", err)
+	}
+	return nil
 }
 
 func (r *AccessApplicationReconciler) trimOrphanedBypassStatus(ctx context.Context, application *v1alpha1.AccessApplication, orphanedIDs map[string]struct{}) error {

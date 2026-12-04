@@ -2321,11 +2321,71 @@ func TestProxyEndpointAccountScopedInvalidationRetainsCheckpointUntilStatusCommi
 			t.Fatalf("expected checkpoint Secret deleted after status commit retry, got err=%v", err)
 		}
 	})
+
+	t.Run("retriesCheckpointDeleteAfterStatusCleared", func(t *testing.T) {
+		w := newProxyFullWorld(t, "", func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = ""
+			a.Status.ApplicationID = "acct-app"
+			a.Status.OwnershipVerified = true
+		})
+		w.putParent("", "acct-app")
+		w.signCheckpoint(t, "acct-app", "")
+
+		var failCheckpointDelete atomic.Bool
+		failCheckpointDelete.Store(true)
+		baseClient := w.kube
+		wrappedClient := clientWithInterceptor{
+			Client: baseClient,
+			deleteObj: func(ctx context.Context, c client.Client, obj client.Object, opts ...client.DeleteOption) error {
+				if secret, ok := obj.(*corev1.Secret); ok && secret.Name == proxyEndpointCheckpointName(w.application.UID) && failCheckpointDelete.Load() {
+					return http.ErrHandlerTimeout
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}
+		w.reconciler.Client = wrappedClient
+		w.reconciler.APIReader = wrappedClient
+
+		if _, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost); err == nil {
+			t.Fatal("expected checkpoint delete failure after status commit, got nil")
+		}
+		if w.stored(t).Status.ApplicationID != "" {
+			t.Fatalf("expected status.applicationId cleared before checkpoint delete, got %q", w.stored(t).Status.ApplicationID)
+		}
+		var cpSecret corev1.Secret
+		if err := baseClient.Get(ctx, types.NamespacedName{Namespace: w.application.Namespace, Name: proxyEndpointCheckpointName(w.application.UID)}, &cpSecret); err != nil {
+			t.Fatalf("expected checkpoint Secret still present on failed delete: %v", err)
+		}
+		if w.stored(t).Annotations[accessApplicationCheckpointCleanupAnnotation] != "true" {
+			t.Fatalf("expected cleanup marker annotation set while checkpoint delete is pending")
+		}
+
+		failCheckpointDelete.Store(false)
+		accountUnavailable := gatewayapi.AccessApplicationCompilation{Accepted: false, Reason: "AccountUnavailable", Message: "account unready"}
+		if _, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), accountUnavailable); err != nil {
+			t.Fatalf("retry reconcileInvalidation after status cleared failed: %v", err)
+		}
+		if err := baseClient.Get(ctx, types.NamespacedName{Namespace: w.application.Namespace, Name: proxyEndpointCheckpointName(w.application.UID)}, &cpSecret); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected stranded checkpoint Secret deleted on retry, got err=%v", err)
+		}
+		stored := w.stored(t)
+		if stored.Annotations[accessApplicationCheckpointCleanupAnnotation] != "" || stored.Annotations[accessApplicationRevocationAnnotation] != "" {
+			t.Fatalf("expected cleanup and revocation annotations cleared after retry, got %+v", stored.Annotations)
+		}
+	})
 }
 
 type clientWithInterceptor struct {
 	client.Client
 	statusPatch func(context.Context, client.SubResourceWriter, client.Object, client.Patch, ...client.SubResourcePatchOption) error
+	deleteObj   func(context.Context, client.Client, client.Object, ...client.DeleteOption) error
+}
+
+func (c clientWithInterceptor) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if c.deleteObj != nil {
+		return c.deleteObj(ctx, c.Client, obj, opts...)
+	}
+	return c.Client.Delete(ctx, obj, opts...)
 }
 
 func (c clientWithInterceptor) Status() client.SubResourceWriter {
