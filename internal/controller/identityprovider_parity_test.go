@@ -2847,7 +2847,7 @@ func TestIdentityProviderReconcilerSCIMPreparedNonCreationErrorsRollBack(t *test
 				), nil
 			},
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(provider)}); !errors.Is(err, flarecloudflare.ErrRateLimitWait) {
 			t.Fatalf("expected ErrRateLimitWait on ListIdentityProviders, got %v", err)

@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2146,10 +2148,13 @@ func (a *serviceTokenErrCallbackAPI) CreateServiceToken(ctx context.Context, sco
 func TestServiceTokenErrRateLimitWaitTightDeadlineAndCanceledContext(t *testing.T) {
 	t.Run("expired_deadline_still_rolls_back", func(t *testing.T) {
 		clock := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
-		// Deadline expires right as CreateServiceToken returns ErrRateLimitWait,
-		// so rollback sees ctx.Err() == context.DeadlineExceeded.
-		ctx, cancelDeadline := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		defer cancelDeadline()
+		// Deterministically expire the caller deadline inside CreateServiceToken
+		// so rollback sees ctx.Err() == context.DeadlineExceeded without timer races.
+		ctx := &manualDeadlineContext{
+			parent:   context.Background(),
+			deadline: time.Now().Add(time.Minute),
+			done:     make(chan struct{}),
+		}
 
 		baseAPI := &serviceTokenFakeAPI{
 			now:       func() time.Time { return clock },
@@ -2160,7 +2165,7 @@ func TestServiceTokenErrRateLimitWaitTightDeadlineAndCanceledContext(t *testing.
 		api := &serviceTokenErrCallbackAPI{
 			serviceTokenFakeAPI: baseAPI,
 			onCreate: func() {
-				<-ctx.Done()
+				ctx.expire()
 			},
 		}
 		world := newServiceTokenWorld(t, baseAPI, clock)
@@ -2173,6 +2178,9 @@ func TestServiceTokenErrRateLimitWaitTightDeadlineAndCanceledContext(t *testing.
 		res, err := world.reconciler.Reconcile(ctx, world.request)
 		if err != nil {
 			t.Fatalf("reconcile failed when deadline expired after ErrRateLimitWait: %v", err)
+		}
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("expected manualDeadlineContext to be DeadlineExceeded after CreateServiceToken, got %v", ctx.Err())
 		}
 		if res.RequeueAfter != serviceTokenCreateBackoffBase {
 			t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, serviceTokenCreateBackoffBase)
@@ -2221,6 +2229,28 @@ func TestServiceTokenErrRateLimitWaitTightDeadlineAndCanceledContext(t *testing.
 			t.Fatalf("expected context.Canceled not swallowed on shutdown, got %v", err)
 		}
 	})
+}
+
+type manualDeadlineContext struct {
+	parent   context.Context
+	deadline time.Time
+	done     chan struct{}
+	expired  atomic.Bool
+	once     sync.Once
+}
+
+func (c *manualDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *manualDeadlineContext) Done() <-chan struct{}       { return c.done }
+func (c *manualDeadlineContext) Err() error {
+	if c.expired.Load() {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+func (c *manualDeadlineContext) Value(key any) any { return c.parent.Value(key) }
+func (c *manualDeadlineContext) expire() {
+	c.expired.Store(true)
+	c.once.Do(func() { close(c.done) })
 }
 
 type contextCheckingClient struct {
