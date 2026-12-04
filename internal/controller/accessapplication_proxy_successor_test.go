@@ -105,12 +105,6 @@ func newLostProxyEndpointFixture(t *testing.T, fault *checkpointWriteFault) lost
 				}
 				return c.Patch(ctx, obj, patch, opts...)
 			},
-			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-				if err := fault.fail("Update", obj); err != nil {
-					return err
-				}
-				return c.Update(ctx, obj, opts...)
-			},
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 				if err := fault.fail("Delete", obj); err != nil {
 					return err
@@ -171,20 +165,17 @@ func (f lostProxyEndpointFixture) commitStatus(ctx context.Context, t *testing.T
 }
 
 func TestProxyEndpointReplacesLostApplicationAfterTransientCheckpointWriteFailure(t *testing.T) {
-	for _, verb := range []string{"Create", "Patch", "Update", "Delete"} {
+	for _, verb := range []string{"Create", "Patch", "Delete"} {
 		t.Run(verb, func(t *testing.T) {
 			ctx := context.Background()
 			fault := &checkpointWriteFault{verb: verb}
 			fixture := newLostProxyEndpointFixture(t, fault)
 			fault.armed.Store(true)
 
-			observed, err := fixture.reconcile(ctx)
-			if fault.fired.Load() {
-				if err == nil {
-					t.Fatalf("pass with an injected %s failure succeeded: %#v", verb, observed)
-				}
-				observed, err = fixture.reconcile(ctx)
+			if _, err := fixture.reconcile(ctx); err == nil || !fault.fired.Load() {
+				t.Fatalf("pass with an injected checkpoint %s failure: fired=%t, err=%v", verb, fault.fired.Load(), err)
 			}
+			observed, err := fixture.reconcile(ctx)
 			if err != nil {
 				t.Fatalf("retry after transient checkpoint %s failure: %v", verb, err)
 			}
