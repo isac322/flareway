@@ -361,6 +361,73 @@ func TestGatewayAdmissionPatchPreservesLiveProgrammedAndAddresses(t *testing.T) 
 	}
 }
 
+func TestGatewayFullStatusPatchAbortsOnUIDAndGenerationMismatch(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	if err := gatewayv1.Install(scheme); err != nil {
+		t.Fatalf("install gatewayv1 scheme: %v", err)
+	}
+	now := metav1.NewTime(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	addrType := gatewayv1.HostnameAddressType
+
+	replacement := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "apps", UID: "gw-uid-new", Generation: 1},
+		Status: gatewayv1.GatewayStatus{
+			Conditions: []metav1.Condition{
+				{Type: string(gatewayv1.GatewayConditionAccepted), Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1, LastTransitionTime: now},
+				{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionUnknown, Reason: "Pending", Message: "replacement pending", ObservedGeneration: 1, LastTransitionTime: now},
+			},
+		},
+	}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&gatewayv1.Gateway{}).WithObjects(replacement).Build()
+	r := &GatewayReconciler{Client: kube, APIReader: kube, Now: func() time.Time { return now.Time }}
+
+	// Old deleted Gateway with same name/namespace/generation=1 must not write its Programmed=True and Addresses onto replacement.
+	oldEvaluated := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "apps", UID: "gw-uid-old", Generation: 1},
+	}
+	oldDesired := gatewayv1.GatewayStatus{
+		Addresses: []gatewayv1.GatewayStatusAddress{{Type: &addrType, Value: "stale.example.com"}},
+		Conditions: []metav1.Condition{
+			{Type: string(gatewayv1.GatewayConditionAccepted), Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1, LastTransitionTime: now},
+			{Type: string(gatewayv1.GatewayConditionProgrammed), Status: metav1.ConditionTrue, Reason: "Programmed", Message: "stale programmed", ObservedGeneration: 1, LastTransitionTime: now},
+		},
+	}
+	if stale, err := r.patchGatewayStatusChecked(ctx, oldEvaluated, oldDesired); err != nil || !stale {
+		t.Fatalf("expected stale=true on UID mismatch for full patch, got stale=%t err=%v", stale, err)
+	}
+	var got gatewayv1.Gateway
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(replacement), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Status.Addresses) != 0 {
+		t.Fatalf("expected replacement Addresses untouched, got %#v", got.Status.Addresses)
+	}
+	if prog := meta.FindStatusCondition(got.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed)); prog == nil || prog.Status != metav1.ConditionUnknown || prog.Message != "replacement pending" {
+		t.Fatalf("expected replacement Programmed untouched, got %#v", prog)
+	}
+
+	// Generation mismatch also aborts full patch on matching UID.
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(replacement), &got); err != nil {
+		t.Fatal(err)
+	}
+	got.Generation = 2
+	if err := kube.Update(ctx, &got); err != nil {
+		t.Fatal(err)
+	}
+	staleGen1 := got.DeepCopy()
+	staleGen1.Generation = 1
+	if stale, err := r.patchGatewayStatusChecked(ctx, staleGen1, oldDesired); err != nil || !stale {
+		t.Fatalf("expected stale=true on Generation mismatch for full patch, got stale=%t err=%v", stale, err)
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(replacement), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Status.Addresses) != 0 {
+		t.Fatalf("expected replacement Addresses untouched on generation mismatch, got %#v", got.Status.Addresses)
+	}
+}
+
 type splitReaderGatewayClient struct {
 	client.Client
 	reader client.Reader

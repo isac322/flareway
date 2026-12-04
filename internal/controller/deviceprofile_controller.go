@@ -1065,11 +1065,13 @@ func (r *DeviceProfileReconciler) eligibleManagedWriter(ctx context.Context, can
 	accepted := statusutil.FindCondition(candidate.Status.Conditions, v1alpha1.DeviceProfileConditionAccepted)
 	if accepted != nil && accepted.ObservedGeneration == candidate.Generation && accepted.Status == metav1.ConditionFalse {
 		writerConflict := accepted.Reason == "Conflict" && len(candidate.Status.Conflicts) > 0
-		// Restoring a namespace label or account grant reauthorizes the peer
-		// without changing candidate.Generation; count the peer before its own
-		// reconcile refreshes status, while keeping target-reference denials excluded.
+		// Restoring a namespace label, account grant, or recreated CloudflareAccount
+		// alias can reauthorize the peer without changing candidate.Generation; count
+		// the peer before its own reconcile refreshes status, while keeping
+		// target-reference denials and empty accountRef.name errors excluded.
 		staleAccountGrantDenial := accepted.Reason == authz.ReasonRefNotPermitted && !isDeviceProfileTargetRefDenial(accepted.Message)
-		if accepted.Reason != "Pending" && !writerConflict && !staleAccountGrantDenial {
+		staleMissingAccountRef := accepted.Reason == "InvalidAccountRef" && strings.HasPrefix(accepted.Message, "the CloudflareAccount ")
+		if accepted.Reason != "Pending" && !writerConflict && !staleAccountGrantDenial && !staleMissingAccountRef {
 			return false, nil
 		}
 	}

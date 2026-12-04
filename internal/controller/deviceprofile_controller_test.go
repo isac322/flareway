@@ -1401,7 +1401,7 @@ func TestDeviceProfileWriterConflictsAfterGrantRestoration(t *testing.T) {
 		t.Fatal("expected remote custom profile preserved when reauthorized peer has stale account-grant RefNotPermitted")
 	}
 
-	// (2) Recreate owner; peer carrying a target-reference RefNotPermitted (NetworkRoute) is excluded so delete proceeds.
+	// (2) Missing CloudflareAccount recovery: recreated & verified alias with stale InvalidAccountRef on peer still protects remote profile.
 	owner2 := owner.DeepCopy()
 	owner2.ResourceVersion = ""
 	owner2.DeletionTimestamp = nil
@@ -1413,7 +1413,8 @@ func TestDeviceProfileWriterConflictsAfterGrantRestoration(t *testing.T) {
 	if err := kube.Get(ctx, client.ObjectKeyFromObject(reauthorizedPeer), reauthorizedPeer); err != nil {
 		t.Fatal(err)
 	}
-	reauthorizedPeer.Status.Conditions[0].Message = `the NetworkRoute apps/nr does not allow namespace "apps"`
+	reauthorizedPeer.Status.Conditions[0].Reason = "InvalidAccountRef"
+	reauthorizedPeer.Status.Conditions[0].Message = `the CloudflareAccount "acct" was not found`
 	if err := kube.Status().Update(ctx, reauthorizedPeer); err != nil {
 		t.Fatal(err)
 	}
@@ -1421,6 +1422,33 @@ func TestDeviceProfileWriterConflictsAfterGrantRestoration(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(owner2)}); err != nil {
+		t.Fatalf("delete with recovered-account peer: %v", err)
+	}
+	if _, exists := remote.custom["custom-1"]; !exists {
+		t.Fatal("expected remote custom profile preserved when peer has stale missing-CloudflareAccount InvalidAccountRef")
+	}
+
+	// (3) Recreate owner; peer carrying a target-reference RefNotPermitted (NetworkRoute) is excluded so delete proceeds.
+	owner3 := owner.DeepCopy()
+	owner3.ResourceVersion = ""
+	owner3.DeletionTimestamp = nil
+	owner3.Name = "owner-3"
+	owner3.UID = "owner-uid-3"
+	if err := kube.Create(ctx, owner3); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(reauthorizedPeer), reauthorizedPeer); err != nil {
+		t.Fatal(err)
+	}
+	reauthorizedPeer.Status.Conditions[0].Reason = "RefNotPermitted"
+	reauthorizedPeer.Status.Conditions[0].Message = `the NetworkRoute apps/nr does not allow namespace "apps"`
+	if err := kube.Status().Update(ctx, reauthorizedPeer); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Delete(ctx, owner3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(owner3)}); err != nil {
 		t.Fatalf("delete with route-denied peer: %v", err)
 	}
 	if _, exists := remote.custom["custom-1"]; exists {

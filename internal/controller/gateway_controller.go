@@ -419,8 +419,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.patchGatewayStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
+		if stale, err := r.patchGatewayStatusChecked(ctx, &gateway, statuses.Gateway); err != nil {
 			return ctrl.Result{}, err
+		} else if stale {
+			return ctrl.Result{}, nil
 		}
 		if err := r.patchHTTPRouteStatuses(ctx, routes, statuses.HTTPRoutes, req.NamespacedName); err != nil {
 			return ctrl.Result{}, err
@@ -513,7 +515,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := reconcileGatewayOwnedObject(ctx, r.Client, r.Scheme, &gateway, object); err != nil {
 			reconcileErr := fmt.Errorf("reconcile %T %s/%s: %w", object, object.GetNamespace(), object.GetName(), err)
 			if isDataplaneRejection(err) {
-				return ctrl.Result{}, r.reportDataplaneRejection(ctx, req.NamespacedName, &gateway, &statuses, object, reconcileErr)
+				return ctrl.Result{}, r.reportDataplaneRejection(ctx, &gateway, &statuses, object, reconcileErr)
 			}
 			return ctrl.Result{}, reconcileErr
 		}
@@ -615,8 +617,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{}, err
 			}
 			r.setCloudflareProgrammedStatus(&statuses.Gateway, &gateway, false, message, nil)
-			if err := r.patchGatewayStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
+			if stale, err := r.patchGatewayStatusChecked(ctx, &gateway, statuses.Gateway); err != nil {
 				return ctrl.Result{}, err
+			} else if stale {
+				return ctrl.Result{}, nil
 			}
 			if err := r.patchHTTPRouteStatuses(ctx, routes, statuses.HTTPRoutes, req.NamespacedName); err != nil {
 				return ctrl.Result{}, err
@@ -809,8 +813,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		observability.Default.SetConfigVersions(req.String(), config.Desired, config.Applied)
 	}
 
-	if err := r.patchGatewayStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
+	if stale, err := r.patchGatewayStatusChecked(ctx, &gateway, statuses.Gateway); err != nil {
 		return ctrl.Result{}, err
+	} else if stale {
+		return ctrl.Result{}, nil
 	}
 	if compiled.ConformanceMode {
 		observability.Default.SetConfigVersions(req.String(), 0, 0)
@@ -907,7 +913,8 @@ func (r *GatewayReconciler) rejectGatewayAdmission(
 		Message:            programmedMessage,
 		LastTransitionTime: now,
 	})
-	return r.patchGatewayStatus(ctx, client.ObjectKeyFromObject(gateway), desired)
+	_, err := r.patchGatewayStatusChecked(ctx, gateway, desired)
+	return err
 }
 
 // invalidGatewayClassConfigError marks a GatewayClass parametersRef that can
@@ -1694,8 +1701,10 @@ func (r *GatewayReconciler) reportCloudflareUnprogrammed(
 			return err
 		}
 	}
-	if err := r.patchGatewayStatus(ctx, key, statuses.Gateway); err != nil {
+	if stale, err := r.patchGatewayStatusChecked(ctx, gateway, statuses.Gateway); err != nil {
 		return err
+	} else if stale {
+		return nil
 	}
 	if err := r.patchHTTPRouteStatuses(ctx, routes, statuses.HTTPRoutes, key); err != nil {
 		return err
@@ -1792,8 +1801,10 @@ func (r *GatewayReconciler) handleGatewayCompileFailure(
 			LastTransitionTime: now,
 		})
 	}
-	if err := r.patchGatewayStatus(ctx, key, statuses.Gateway); err != nil {
+	if stale, err := r.patchGatewayStatusChecked(ctx, gateway, statuses.Gateway); err != nil {
 		return errors.Join(buildErr, err)
+	} else if stale {
+		return nil
 	}
 	if err := r.patchHTTPRouteStatuses(ctx, routes, statuses.HTTPRoutes, key); err != nil {
 		return errors.Join(buildErr, err)
@@ -1816,7 +1827,6 @@ func (r *GatewayReconciler) handleGatewayCompileFailure(
 // status persistence failure is joined onto it.
 func (r *GatewayReconciler) reportDataplaneRejection(
 	ctx context.Context,
-	key types.NamespacedName,
 	gateway *gatewayv1.Gateway,
 	statuses *gatewayapi.Statuses,
 	object client.Object,
@@ -1869,8 +1879,10 @@ func (r *GatewayReconciler) reportDataplaneRejection(
 		})
 	}
 
-	if err := r.patchGatewayStatus(ctx, key, statuses.Gateway); err != nil {
+	if stale, err := r.patchGatewayStatusChecked(ctx, gateway, statuses.Gateway); err != nil {
 		return errors.Join(rejection, err)
+	} else if stale {
+		return nil
 	}
 
 	after := meta.FindStatusCondition(statuses.Gateway.Conditions, string(gatewayv1.GatewayConditionProgrammed))
@@ -2045,6 +2057,13 @@ func (r *GatewayReconciler) patchGatewayAdmissionStatus(ctx context.Context, eva
 		meta.RemoveStatusCondition(&admission.Listeners[index].Conditions, string(gatewayv1.ListenerConditionProgrammed))
 	}
 	return r.patchGatewayStatusForRevision(ctx, client.ObjectKeyFromObject(evaluated), evaluated.UID, evaluated.Generation, admission)
+}
+
+func (r *GatewayReconciler) patchGatewayStatusChecked(ctx context.Context, evaluated *gatewayv1.Gateway, desired gatewayv1.GatewayStatus) (bool, error) {
+	if evaluated == nil {
+		return true, nil
+	}
+	return r.patchGatewayStatusForRevision(ctx, client.ObjectKeyFromObject(evaluated), evaluated.UID, evaluated.Generation, desired)
 }
 
 func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.NamespacedName, desired gatewayv1.GatewayStatus) error {
