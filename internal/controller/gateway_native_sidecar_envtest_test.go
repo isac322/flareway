@@ -44,31 +44,27 @@ import (
 )
 
 var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
-	var namespaceName, configName, className string
+	var namespaceName, className string
 	var gatewayKey, deploymentKey types.NamespacedName
 
 	ginkgo.BeforeEach(func() {
 		fixtureID := fixtureCounter.Add(1)
 		namespaceName = fmt.Sprintf("gateway-native-sidecar-%d", fixtureID)
-		configName = fmt.Sprintf("native-sidecar-%d", fixtureID)
-		className = fmt.Sprintf("native-sidecar-%d", fixtureID)
+		className = fmt.Sprintf("native-sidecar-unmanaged-%d", fixtureID)
 		gatewayKey = types.NamespacedName{Namespace: namespaceName, Name: "gateway"}
-		deploymentKey = types.NamespacedName{Namespace: namespaceName, Name: "flareway-gw-gateway"}
+		deploymentKey = types.NamespacedName{Namespace: namespaceName, Name: "dataplane-ssa"}
 		gomega.Expect(client.IgnoreAlreadyExists(testClient.Create(testContext, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dataplane.DefaultOperatorNamespace}}))).To(gomega.Succeed())
 		gomega.Expect(testClient.Create(testContext, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}})).To(gomega.Succeed())
 	})
 
 	ginkgo.AfterEach(func() {
 		gomega.Expect(client.IgnoreNotFound(testClient.Delete(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}}))).To(gomega.Succeed())
-		gomega.Expect(client.IgnoreNotFound(testClient.Delete(context.Background(), &gatewayv1.GatewayClass{ObjectMeta: metav1.ObjectMeta{Name: className}}))).To(gomega.Succeed())
-		gomega.Expect(client.IgnoreNotFound(testClient.Delete(context.Background(), &v1alpha1.GatewayClassConfig{ObjectMeta: metav1.ObjectMeta{Name: configName}}))).To(gomega.Succeed())
 	})
 
 	ginkgo.It("migrates a legacy sibling-container Deployment to native sidecars via SSA and prunes dns when private listeners are removed", func() {
-		// Create Gateway and legacy pre-Option-A Deployment via Create/Update field owner.
-		config := conformanceConfig(configName, corev1.ServiceTypeClusterIP)
-		gomega.Expect(testClient.Create(testContext, config)).To(gomega.Succeed())
-		gomega.Expect(testClient.Create(testContext, gatewayClass(className, configName))).To(gomega.Succeed())
+		// Use a dedicated fixture object name ("dataplane-ssa") distinct from
+		// dataplane.ResourceName so the background GatewayReconciler's retraction
+		// path never touches this test's Deployment or NetworkPolicy.
 		gateway := httpGateway(gatewayKey, className)
 		gomega.Expect(testClient.Create(testContext, gateway)).To(gomega.Succeed())
 
@@ -81,6 +77,7 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 			}},
 		}
 		desiredPriv := dataplane.BuildDeployment(privIR, nil, "boot", "hash-priv")
+		desiredPriv.SetName(deploymentKey.Name)
 		// Simulate pre-Option-A Deployment with sibling containers and 90s grace period.
 		legacy := desiredPriv.DeepCopy()
 		legacy.Spec.Template.Spec.Containers = append([]corev1.Container{}, desiredPriv.Spec.Template.Spec.Containers...)
@@ -94,8 +91,14 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 		gomega.Expect(testClient.Create(testContext, legacy, client.FieldOwner(gatewayFieldManager))).To(gomega.Succeed())
 
 		// Reconcile private Deployment via SSA: moves [dns, envoy] into InitContainers.
-		gomega.Expect(reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, desiredPriv)).To(gomega.Succeed())
-		gomega.Expect(reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, dataplane.BuildNetworkPolicy(privIR, nil, dataplane.DefaultOperatorNamespace))).To(gomega.Succeed())
+		gomega.Eventually(func() error {
+			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, desiredPriv.DeepCopy())
+		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+		privNP := dataplane.BuildNetworkPolicy(privIR, nil, dataplane.DefaultOperatorNamespace)
+		privNP.SetName(deploymentKey.Name)
+		gomega.Eventually(func() error {
+			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, privNP.DeepCopy())
+		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
 
 		var upgraded appsv1.Deployment
 		gomega.Expect(testAPIReader.Get(testContext, deploymentKey, &upgraded)).To(gomega.Succeed())
@@ -124,8 +127,15 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 			}},
 		}
 		desiredPub := dataplane.BuildDeployment(pubIR, nil, "boot", "hash-pub")
-		gomega.Expect(reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, desiredPub)).To(gomega.Succeed())
-		gomega.Expect(reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, dataplane.BuildNetworkPolicy(pubIR, nil, dataplane.DefaultOperatorNamespace))).To(gomega.Succeed())
+		desiredPub.SetName(deploymentKey.Name)
+		gomega.Eventually(func() error {
+			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, desiredPub.DeepCopy())
+		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+		pubNP := dataplane.BuildNetworkPolicy(pubIR, nil, dataplane.DefaultOperatorNamespace)
+		pubNP.SetName(deploymentKey.Name)
+		gomega.Eventually(func() error {
+			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, pubNP.DeepCopy())
+		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
 
 		var pruned appsv1.Deployment
 		gomega.Expect(testAPIReader.Get(testContext, deploymentKey, &pruned)).To(gomega.Succeed())
