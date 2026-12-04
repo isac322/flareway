@@ -873,6 +873,31 @@ func TestProxyEndpointGrantedFinalizerKeepsOneDeletionTarget(t *testing.T) {
 	}
 }
 
+func TestProxyEndpointStatusOnlyCleanupRetriesAfterGrantRevoked(t *testing.T) {
+	// Status alone names the application (no checkpoint, as on v0.6.1). A
+	// granted delete that fails at Cloudflare must leave a binding that
+	// grant-exempt cleanup can finish after the grant is revoked.
+	ctx := context.Background()
+	fixture := newProxyFixture(t)
+	fixture.putRemote(proxyZoneA, "owned")
+	fixture.setStatus("owned", proxyZoneA)
+	fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneA}
+	fixture.remote.in(proxyZoneA).Fail("Delete:owned", &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable})
+	if err := fixture.deleteGranted(ctx); err == nil {
+		t.Fatal("granted delete with a failing remote delete succeeded")
+	}
+	fixture.remote.in(proxyZoneA).ClearFailure("Delete:owned")
+	if checkpoint := fixture.checkpoint(t); checkpoint == nil || !checkpoint.authenticated || checkpoint.ApplicationID != "owned" || checkpoint.ZoneID != proxyZoneA {
+		t.Fatalf("verified status-only binding was not kept: %#v", checkpoint)
+	}
+	if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, fixture.accountID, fixture.scope, fixture.application, false); err != nil {
+		t.Fatalf("grant-exempt retry: %v", err)
+	}
+	if fixture.remote.in(proxyZoneA).Has("owned") {
+		t.Fatalf("grant-exempt retry left the application behind: %#v", fixture.remote.in(proxyZoneA).Calls())
+	}
+}
+
 func TestProxyEndpointGrantExemptCleanupTrustsSignedCheckpointOnly(t *testing.T) {
 	ctx := context.Background()
 	t.Run("signed checkpoint in its own zone", func(t *testing.T) {

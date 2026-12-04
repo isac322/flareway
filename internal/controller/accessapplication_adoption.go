@@ -1005,6 +1005,7 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 		return r.verifiedBoundProxyEndpointApplicationID(ctx, remote, accountID, application, *checkpoint, allowStatusFallback, cleanupCheckpoint)
 	}
 	status := application.Status.ApplicationID
+	fromStatus := false
 	switch {
 	case checkpoint == nil:
 		if status == "" {
@@ -1013,13 +1014,14 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 		if !allowStatusFallback {
 			return "", scope, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lacks a controller-owned checkpoint Secret", status)
 		}
-		// Status alone names the application; locate it below before acting,
-		// and write no checkpoint for a zone that has not been verified.
+		// Status alone names the application; locate it below and write the
+		// checkpoint only for the zone where it was verified.
 		recovered := proxyEndpointCheckpointFromStatus(application, accountID)
 		if recovered.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
 			return "", scope, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type)
 		}
 		checkpoint = &recovered
+		fromStatus = true
 	case status == "":
 		return "", scope, fmt.Errorf("ownership conflict: unsigned ProxyEndpoint checkpoint cannot be verified while status.applicationId is empty; delete Secret %s/%s to release it",
 			application.Namespace, proxyEndpointCheckpointName(application.UID))
@@ -1041,6 +1043,14 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 	}
 	if err := verifyProxyEndpointType(observed, checkpoint.ApplicationID); err != nil {
 		return "", scope, err
+	}
+	if fromStatus {
+		// Keep the verified binding so a retry after a failed delete or
+		// finalizer patch can finish grant-exempt against the same target.
+		checkpoint.ZoneID = zone
+		if err := r.persistProxyEndpointCheckpoint(ctx, application, *checkpoint); err != nil {
+			return "", scope, err
+		}
 	}
 	return checkpoint.ApplicationID, scope, nil
 }
