@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -27,12 +28,14 @@ import (
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -2528,5 +2531,181 @@ func TestSixthReviewFinding2AccountGenerationBumpOnSecretKeyEditWaitsForVerifica
 	}
 	if len(listAppAUDSecrets(t, h.kube)) != 0 {
 		t.Fatal("revoked namespace grant must fail closed even while account key generation awaits verification")
+	}
+}
+
+func TestSeventhReviewFinding1TunnelDeleteWaitsOnUnverifiedOrMissingSecretWithoutBackoff(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	now := metav1.NewTime(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+
+	acct := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 2},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID:   "0123456789abcdef0123456789abcdef",
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Name: "cf-token", Namespace: "apps", Key: "token"}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 2, LastTransitionTime: now},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 2, LastTransitionTime: now},
+			},
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+				AccountID:             "0123456789abcdef0123456789abcdef",
+				SecretResourceVersion: "1",
+			},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "cf-token", Namespace: "apps", ResourceVersion: "2",
+		},
+		Data: map[string][]byte{"token": []byte("rotated-unverified-tok")},
+	}
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "edge", Namespace: "apps", UID: "t-uid", Generation: 1,
+			Annotations:       map[string]string{v1alpha1.CloudflareTunnelTeardownAnnotation: "true"},
+			Finalizers:        []string{v1alpha1.CloudflareTunnelFinalizer},
+			DeletionTimestamp: &now,
+		},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: "acct"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			Configuration:    v1alpha1.CloudflareTunnelConfiguration{Mode: v1alpha1.CloudflareTunnelConfigurationModeDirect},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "tid", AccountID: acct.Spec.AccountID, OwnershipVerified: true,
+		},
+	}
+
+	var injectGetErr error
+	kube := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.CloudflareTunnel{}, &v1alpha1.CloudflareAccount{}).
+		WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}},
+			secret, acct, tunnel,
+		).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if injectGetErr != nil {
+					if _, isSecret := obj.(*corev1.Secret); isSecret && key == (types.NamespacedName{Namespace: "apps", Name: "cf-token"}) {
+						return injectGetErr
+					}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	remote := newFakeTunnelCloudflareFactory()
+	remote.PutTunnel(RemoteTunnel{
+		ID:           "tid",
+		AccountTag:   acct.Spec.AccountID,
+		Name:         "edge",
+		Type:         flarecloudflare.TunnelTypeCloudflared,
+		ConfigSource: flarecloudflare.TunnelConfigSourceCloudflare,
+	})
+	clientCalls := 0
+	r := &CloudflareTunnelReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		NewCloudflareClient: func(token, accountID string) (TunnelCloudflareClient, error) {
+			clientCalls++
+			return remote.Client(token, accountID)
+		},
+		Now:         func() time.Time { return now.Time },
+		Invalidator: freshness.NewLatch(),
+	}
+
+	assertCleanupBlockedWatchWait := func(stage string) {
+		t.Helper()
+		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "edge"}})
+		if err != nil {
+			t.Fatalf("%s: expected watch-driven nil error (no backoff), got %v", stage, err)
+		}
+		if res.RequeueAfter != 0 {
+			t.Fatalf("%s: expected RequeueAfter=0, got %v", stage, res.RequeueAfter)
+		}
+		if clientCalls != 0 {
+			t.Fatalf("%s: expected 0 Cloudflare client constructions, got %d", stage, clientCalls)
+		}
+		var stored v1alpha1.CloudflareTunnel
+		if err := kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &stored); err != nil {
+			t.Fatalf("%s: get tunnel: %v", stage, err)
+		}
+		if len(stored.Finalizers) == 0 {
+			t.Fatalf("%s: expected tunnel finalizer preserved while credential wait is active", stage)
+		}
+		if blocked := meta.FindStatusCondition(stored.Status.Conditions, v1alpha1.CloudflareTunnelConditionCleanupBlocked); blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "CredentialsUnavailable" {
+			t.Fatalf("%s: expected CleanupBlocked=True(CredentialsUnavailable), got %+v", stage, blocked)
+		}
+	}
+
+	// (a) In-place rotated Secret revision != Verified.SecretResourceVersion must block with 0 backoff even when account conditions match current generation.
+	assertCleanupBlockedWatchWait("unverified-secret-revision")
+
+	// (b) Verified matching revision with empty/whitespace token must return typed wait without backoff.
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "cf-token"}, secret); err != nil {
+		t.Fatal(err)
+	}
+	secret.Data["token"] = []byte("   ")
+	if err := kube.Update(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, acct); err != nil {
+		t.Fatal(err)
+	}
+	acct.Status.Verified.SecretResourceVersion = secret.ResourceVersion
+	if err := kube.Status().Update(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	assertCleanupBlockedWatchWait("empty-token-key")
+
+	// (c) Non-NotFound Secret read error must propagate so transient apiserver errors retry.
+	injectGetErr = errors.New("injected apiserver get timeout")
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "edge"}}); !errors.Is(err, injectGetErr) {
+		t.Fatalf("expected non-NotFound Secret read error to propagate, got %v", err)
+	}
+	if clientCalls != 0 {
+		t.Fatalf("expected 0 Cloudflare client constructions on Secret read error, got %d", clientCalls)
+	}
+	injectGetErr = nil
+
+	// (d) Deleted (NotFound) Secret must also return typed watch wait without backoff.
+	if err := kube.Delete(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	assertCleanupBlockedWatchWait("missing-secret-notfound")
+
+	// (e) Recreated Secret whose ResourceVersion matches Verified.SecretResourceVersion restores remote cleanup.
+	restoredSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: "apps"},
+		Data:       map[string][]byte{"token": []byte("verified-restored-tok")},
+	}
+	if err := kube.Create(ctx, restoredSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, acct); err != nil {
+		t.Fatal(err)
+	}
+	acct.Status.Verified.SecretResourceVersion = restoredSecret.ResourceVersion
+	if err := kube.Status().Update(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "edge"}})
+	if err != nil {
+		t.Fatalf("verified-secret-cleanup: expected nil error after verified Secret restored, got %v", err)
+	}
+	if res.RequeueAfter != 0 {
+		t.Fatalf("verified-secret-cleanup: expected RequeueAfter=0 after cleanup completes, got %v", res.RequeueAfter)
+	}
+	if clientCalls == 0 {
+		t.Fatalf("verified-secret-cleanup: expected remote cleanup to construct Cloudflare client once Secret revision is verified")
+	}
+	var after v1alpha1.CloudflareTunnel
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &after); !apierrors.IsNotFound(err) {
+		t.Fatalf("verified-secret-cleanup: expected tunnel deletion to complete once verified Secret is restored, got err=%v", err)
 	}
 }

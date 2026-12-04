@@ -179,8 +179,12 @@ Procedure:
    `checkPrivateListenerConvergence` (so already-converged `Forwarding` or
    `Unprotected` hosts remain active while unconverged/new hosts in the same
    domain are blocked individually).
-   `CloudflareTunnelReconciler.reconcileDelete` gates remote cleanup on
-   `cloudflareAccountReady` (`CredentialsUnavailable`). Per-account drift
+   `CloudflareTunnelReconciler.reconcileDelete` and `cloudflareClient` gate
+   client creation and remote cleanup on `cloudflareAccountReady` plus matching
+   `Secret.ResourceVersion == status.verified.secretResourceVersion` and
+   non-empty Secret token presence (`CredentialsUnavailable` / `errCloudflareAccountUnavailable`
+   watch wait without error backoff, while propagating non-NotFound Secret read errors).
+   Per-account drift
    sweepers stop and refuse restarts when a rotated Secret `resourceVersion` or
    changed `AccountID` has not yet been verified on `CloudflareAccount.status.verified`.
 

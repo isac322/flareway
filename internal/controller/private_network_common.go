@@ -135,7 +135,7 @@ func loadPrivateAccountObject(ctx context.Context, kube client.Client, accountNa
 }
 
 func requirePrivateAccountReady(account *v1alpha1.CloudflareAccount) error {
-	if account == nil || !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) || !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
+	if !cloudflareAccountReady(account) {
 		name := ""
 		if account != nil {
 			name = account.Name

@@ -340,8 +340,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 		status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
 		return ctrl.Result{}, r.patchOwnedStatus(ctx, tunnel, status, clearIntent)
 	}
-	if !gatewaystatus.ConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
-		!gatewaystatus.ConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
+	if !cloudflareAccountReady(&account) {
 		message := fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", account.Name)
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionAccepted, metav1.ConditionFalse, "InvalidAccountRef", message, tunnel.Generation, now))
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "Pending", message, tunnel.Generation, now))
@@ -401,6 +400,9 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 		status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
 		if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
 			return ctrl.Result{}, patchErr
+		}
+		if errors.Is(err, errCloudflareAccountSecretUnverified) {
+			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -1687,7 +1689,16 @@ func removeDNSRecords(
 	return remaining, strings.Join(conflicts, "; "), nil
 }
 
+var errCloudflareAccountSecretUnverified = fmt.Errorf("%w: credential secret revision is not yet verified", errCloudflareAccountUnavailable)
+
 func (r *CloudflareTunnelReconciler) cloudflareClient(ctx context.Context, account *v1alpha1.CloudflareAccount) (TunnelCloudflareClient, error) {
+	if !cloudflareAccountReady(account) {
+		accountName := "<nil>"
+		if account != nil {
+			accountName = account.Name
+		}
+		return nil, fmt.Errorf("%w: CloudflareAccount %q is not accepted with valid credentials", errCloudflareAccountUnavailable, accountName)
+	}
 	if r.NewCloudflareClient == nil {
 		return nil, errors.New("the CloudflareTunnel reconciler requires NewCloudflareClient")
 	}
@@ -1696,15 +1707,22 @@ func (r *CloudflareTunnelReconciler) cloudflareClient(ctx context.Context, accou
 	if key == "" {
 		key = "token"
 	}
+	secretKey := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
 	var secret corev1.Secret
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, &secret); err != nil {
-		return nil, fmt.Errorf("get Cloudflare API token Secret: %w", err)
+	if err := r.Get(ctx, secretKey, &secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: get Cloudflare API token Secret %s: %v", errCloudflareAccountUnavailable, secretKey, err)
+		}
+		return nil, fmt.Errorf("get Cloudflare API token Secret %s: %w", secretKey, err)
 	}
-	token := secret.Data[key]
-	if len(token) == 0 {
-		return nil, fmt.Errorf("cloudflare API token Secret %s/%s has no %q key", ref.Namespace, ref.Name, key)
+	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
+		return nil, fmt.Errorf("%w: Cloudflare API token Secret %s revision %q", errCloudflareAccountSecretUnverified, secretKey, secret.ResourceVersion)
 	}
-	cf, err := r.NewCloudflareClient(string(token), account.Spec.AccountID)
+	token := strings.TrimSpace(string(secret.Data[key]))
+	if token == "" {
+		return nil, fmt.Errorf("%w: cloudflare API token Secret %s has no %q key", errCloudflareAccountUnavailable, secretKey, key)
+	}
+	cf, err := r.NewCloudflareClient(token, account.Spec.AccountID)
 	if err != nil {
 		return nil, fmt.Errorf("construct Cloudflare client: %w", err)
 	}
