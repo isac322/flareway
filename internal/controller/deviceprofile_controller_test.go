@@ -35,10 +35,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	statusutil "github.com/isac322/flareway/internal/gatewayapi/status"
 )
@@ -1014,5 +1017,261 @@ func applyFakeProfileInput(profile *flarecloudflare.DeviceProfile, input flarecl
 	}
 	if input.DNSSearchSuffixes != nil {
 		profile.DNSSearchSuffixes = slices.Clone(*input.DNSSearchSuffixes)
+	}
+}
+
+func TestDeviceProfileCredentialRevisionAndGrantGating(t *testing.T) {
+	ctx := context.Background()
+	scheme := deviceProfileAggregateScheme(t)
+	acctID := "0123456789abcdef0123456789abcdef"
+
+	grant := v1alpha1.CloudflareAccountGrant{
+		NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+		PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+	}
+	acct := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: acctID,
+			Credentials: v1alpha1.CloudflareAccountCredentials{
+				APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "apps", Name: "cf-token", Key: "token"},
+			},
+			Grants: []v1alpha1.CloudflareAccountGrant{grant},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 1},
+			},
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+				AccountID:             acctID,
+				SecretResourceVersion: "1",
+			},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: "apps", ResourceVersion: "2"},
+		Data:       map[string][]byte{"token": []byte("rotated-unverified-tok")},
+	}
+	nsApps := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"tenant": "true"}}}
+	profile := &v1alpha1.DeviceProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "custom-prof", Namespace: "apps", Generation: 1,
+			Finalizers: []string{v1alpha1.DeviceProfileFinalizer},
+		},
+		Spec: v1alpha1.DeviceProfileSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: "acct"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			Profile: v1alpha1.DeviceProfileTarget{
+				Kind:       v1alpha1.DeviceProfileKindCustom,
+				Match:      new(`identity.email == "user@example.com"`),
+				Precedence: new(int64(100)),
+				Fields:     &v1alpha1.DeviceProfileFields{Name: new("custom-prof"), Enabled: new(true)},
+			},
+			SplitTunnel: v1alpha1.DeviceProfileSplitTunnel{Mode: v1alpha1.DeviceProfileSplitTunnelModeInclude},
+		},
+		Status: v1alpha1.DeviceProfileStatus{
+			ProfileID:          "custom-1",
+			OwnershipVerified:  true,
+			ObservedGeneration: 1,
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.DeviceProfileConditionAccepted, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+				{Type: v1alpha1.DeviceProfileConditionReady, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+			},
+		},
+	}
+
+	var injectGetErr error
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.DeviceProfile{}, &v1alpha1.CloudflareAccount{}).
+		WithIndex(&v1alpha1.DeviceProfile{}, deviceProfileAccountIndex, func(object client.Object) []string {
+			return []string{object.(*v1alpha1.DeviceProfile).Spec.AccountRef.Name}
+		}).
+		WithIndex(&v1alpha1.CloudflareAccount{}, deviceProfileCloudflareAccountIDIndex, func(object client.Object) []string {
+			accountID := object.(*v1alpha1.CloudflareAccount).Spec.AccountID
+			if accountID == "" {
+				return nil
+			}
+			return []string{accountID}
+		}).
+		WithIndex(&v1alpha1.CloudflareAccount{}, deviceProfileAccountCredentialIndex, func(object client.Object) []string {
+			ref := object.(*v1alpha1.CloudflareAccount).Spec.Credentials.APITokenSecretRef
+			if ref.Namespace == "" || ref.Name == "" {
+				return nil
+			}
+			return []string{ref.Namespace + "/" + ref.Name}
+		}).
+		WithObjects(nsApps, secret, acct, profile).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if injectGetErr != nil {
+					if _, isSecret := obj.(*corev1.Secret); isSecret && key == (types.NamespacedName{Namespace: "apps", Name: "cf-token"}) {
+						return injectGetErr
+					}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	remote := newFakeDeviceProfileCloudflare()
+	remote.custom["custom-1"] = flarecloudflare.DeviceProfile{PolicyID: "custom-1", Name: "custom-prof"}
+	factoryCalls := 0
+	r := &DeviceProfileReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		NewCloudflareClient: func(token, accountID string) (flarecloudflare.DeviceProfileAPI, error) {
+			factoryCalls++
+			return remote.Client(token, accountID)
+		},
+	}
+
+	assertCondition := func(stage string, wantStatus metav1.ConditionStatus, wantReason string) {
+		t.Helper()
+		var stored v1alpha1.DeviceProfile
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(profile), &stored); err != nil {
+			t.Fatalf("%s: get profile: %v", stage, err)
+		}
+		acc := conditionByType(stored.Status.Conditions, v1alpha1.DeviceProfileConditionAccepted)
+		rdy := conditionByType(stored.Status.Conditions, v1alpha1.DeviceProfileConditionReady)
+		if acc == nil || acc.Status != wantStatus || acc.Reason != wantReason || rdy == nil || rdy.Status != wantStatus || rdy.Reason != wantReason {
+			t.Fatalf("%s: expected Accepted/Ready=%s(%s), got acc=%+v rdy=%+v", stage, wantStatus, wantReason, acc, rdy)
+		}
+	}
+
+	// (1) Unverified Secret revision ("2" != "1") waits with Pending and zero CF calls without error backoff.
+	if res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("unverified-secret-revision: expected nil error and RequeueAfter=0, got res=%+v err=%v", res, err)
+	}
+	if factoryCalls != 0 {
+		t.Fatalf("unverified-secret-revision: expected 0 CF calls, got %d", factoryCalls)
+	}
+	assertCondition("unverified-secret-revision", metav1.ConditionFalse, "Pending")
+
+	// (2) Stale CloudflareAccount condition ObservedGeneration after Generation bump waits with Pending and zero CF calls.
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "cf-token"}, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, acct); err != nil {
+		t.Fatal(err)
+	}
+	acct.Generation = 2
+	if err := kube.Update(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	acct.Status.Verified.SecretResourceVersion = secret.ResourceVersion
+	if err := kube.Status().Update(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("stale-account-generation: expected nil error and RequeueAfter=0, got res=%+v err=%v", res, err)
+	}
+	if factoryCalls != 0 {
+		t.Fatalf("stale-account-generation: expected 0 CF calls, got %d", factoryCalls)
+	}
+	assertCondition("stale-account-generation", metav1.ConditionFalse, "Pending")
+
+	// Restore generation match for credential read checks.
+	acct.Status.Conditions[0].ObservedGeneration = 2
+	acct.Status.Conditions[1].ObservedGeneration = 2
+	if err := kube.Status().Update(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+
+	// (3a) Non-NotFound Secret read error propagates with 0 CF calls.
+	injectGetErr = errors.New("injected apiserver secret get error")
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); !errors.Is(err, injectGetErr) {
+		t.Fatalf("secret-get-error: expected error to propagate, got %v", err)
+	}
+	injectGetErr = nil
+	if factoryCalls != 0 {
+		t.Fatalf("secret-get-error: expected 0 CF calls, got %d", factoryCalls)
+	}
+
+	// (3b) Empty token key returns an error with 0 CF calls and Pending condition.
+	secret.Data["token"] = []byte("  ")
+	if err := kube.Update(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	acct.Status.Verified.SecretResourceVersion = secret.ResourceVersion
+	if err := kube.Status().Update(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err == nil {
+		t.Fatal("empty-token: expected error, got nil")
+	}
+	if factoryCalls != 0 {
+		t.Fatalf("empty-token: expected 0 CF calls, got %d", factoryCalls)
+	}
+	assertCondition("empty-token", metav1.ConditionFalse, "Pending")
+
+	// (3c) Missing (NotFound) Secret returns an error with 0 CF calls and Pending condition.
+	if err := kube.Delete(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); !apierrors.IsNotFound(err) {
+		t.Fatalf("missing-secret: expected NotFound error, got %v", err)
+	}
+	if factoryCalls != 0 {
+		t.Fatalf("missing-secret: expected 0 CF calls, got %d", factoryCalls)
+	}
+	assertCondition("missing-secret", metav1.ConditionFalse, "Pending")
+
+	// (4) Revoking PlatformObjects grant while account/Secret is unverified must fail closed with RefNotPermitted instead of Pending.
+	acct.Spec.Grants = nil
+	if err := kube.Update(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil {
+		t.Fatalf("revoked-grant: expected validation patch without backoff error, got %v", err)
+	}
+	if factoryCalls != 0 {
+		t.Fatalf("revoked-grant: expected 0 CF calls, got %d", factoryCalls)
+	}
+	assertCondition("revoked-grant", metav1.ConditionFalse, authz.ReasonRefNotPermitted)
+
+	// (5) Verified deletion of Custom DeviceProfile waits with Pending (no backoff) while Secret revision is unverified, then deletes once verified.
+	restoredSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: "apps"},
+		Data:       map[string][]byte{"token": []byte("verified-delete-tok")},
+	}
+	if err := kube.Create(ctx, restoredSecret); err != nil {
+		t.Fatal(err)
+	}
+	// Mark profile as Deleting while account.Verified.SecretResourceVersion != restoredSecret.ResourceVersion.
+	if err := kube.Delete(ctx, profile); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("delete-unverified-secret: expected nil error and RequeueAfter=0, got res=%+v err=%v", res, err)
+	}
+	if factoryCalls != 0 {
+		t.Fatalf("delete-unverified-secret: expected 0 CF calls while Secret revision is unverified, got %d", factoryCalls)
+	}
+	var pendingDelete v1alpha1.DeviceProfile
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(profile), &pendingDelete); err != nil {
+		t.Fatalf("delete-unverified-secret: expected profile retained with finalizer, got %v", err)
+	}
+	assertCondition("delete-unverified-secret", metav1.ConditionFalse, "Pending")
+
+	// Verify Secret revision matches -> deletion proceeds remotely and removes finalizer.
+	if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, acct); err != nil {
+		t.Fatal(err)
+	}
+	acct.Status.Verified.SecretResourceVersion = restoredSecret.ResourceVersion
+	if err := kube.Status().Update(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil {
+		t.Fatalf("delete-verified-secret: unexpected error: %v", err)
+	}
+	if factoryCalls == 0 {
+		t.Fatal("delete-verified-secret: expected Cloudflare delete call after Secret revision verified")
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(profile), &pendingDelete); !apierrors.IsNotFound(err) {
+		t.Fatalf("delete-verified-secret: expected profile deleted after finalizer removal, got %v", err)
+	}
+	if _, exists := remote.custom["custom-1"]; exists {
+		t.Fatal("delete-verified-secret: expected remote custom DeviceProfile deleted")
 	}
 }
