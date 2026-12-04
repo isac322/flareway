@@ -196,7 +196,7 @@ func TestGatewayAdmissionPatchPreservesLiveProgrammedAndAddresses(t *testing.T) 
 
 	// Live API server object already converged to Programmed=True with Addresses.
 	liveGateway := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "apps", Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "apps", UID: "gw-uid-1", Generation: 1},
 		Status: gatewayv1.GatewayStatus{
 			Addresses: []gatewayv1.GatewayStatusAddress{{Type: &addrType, Value: "tunnel.cfargotunnel.com"}},
 			Conditions: []metav1.Condition{
@@ -235,17 +235,32 @@ func TestGatewayAdmissionPatchPreservesLiveProgrammedAndAddresses(t *testing.T) 
 		APIReader: liveClient,
 		Now:       func() time.Time { return now.Time },
 	}
-	// Simulate admission-only patch prepared from a lagging informer snapshot while live APIReader holds Programmed=True.
+	// Simulate admission-only patch prepared from a lagging informer snapshot while live APIReader holds Programmed=True,
+	// mutating an admission field so patchGatewayStatus actually writes rather than short-circuiting on DeepEqual.
 	desired := *staleCacheGateway.Status.DeepCopy()
+	meta.SetStatusCondition(&desired.Conditions, metav1.Condition{
+		Type: string(gatewayv1.GatewayConditionAccepted), Status: metav1.ConditionTrue, Reason: "Accepted",
+		Message: "Gateway accepted (reconciled admission)", ObservedGeneration: 1, LastTransitionTime: now,
+	})
+	meta.SetStatusCondition(&desired.Listeners[0].Conditions, metav1.Condition{
+		Type: string(gatewayv1.ListenerConditionAccepted), Status: metav1.ConditionTrue, Reason: "Accepted",
+		Message: "Listener accepted (reconciled admission)", ObservedGeneration: 1, LastTransitionTime: now,
+	})
 	r.prepareGatewayStatus(&desired, staleCacheGateway)
 	r.Client = &splitReaderGatewayClient{Client: liveClient, reader: staleCacheClient}
-	if err := r.patchGatewayAdmissionStatus(ctx, client.ObjectKeyFromObject(liveGateway), desired); err != nil {
-		t.Fatalf("patchGatewayAdmissionStatus: %v", err)
+	if stale, err := r.patchGatewayAdmissionStatus(ctx, staleCacheGateway, desired); err != nil || stale {
+		t.Fatalf("patchGatewayAdmissionStatus: stale=%t err=%v", stale, err)
 	}
 
 	var after gatewayv1.Gateway
 	if err := liveClient.Get(ctx, client.ObjectKeyFromObject(liveGateway), &after); err != nil {
 		t.Fatal(err)
+	}
+	if acc := meta.FindStatusCondition(after.Status.Conditions, string(gatewayv1.GatewayConditionAccepted)); acc == nil || acc.Message != "Gateway accepted (reconciled admission)" {
+		t.Fatalf("expected updated Accepted admission message to persist, got %#v", acc)
+	}
+	if lacc := meta.FindStatusCondition(after.Status.Listeners[0].Conditions, string(gatewayv1.ListenerConditionAccepted)); lacc == nil || lacc.Message != "Listener accepted (reconciled admission)" {
+		t.Fatalf("expected updated listener Accepted admission message to persist, got %#v", lacc)
 	}
 	if len(after.Status.Addresses) != 1 || after.Status.Addresses[0].Value != "tunnel.cfargotunnel.com" {
 		t.Fatalf("expected live Addresses preserved, got %#v", after.Status.Addresses)
@@ -259,7 +274,7 @@ func TestGatewayAdmissionPatchPreservesLiveProgrammedAndAddresses(t *testing.T) 
 
 	// (2) Fresh Gateway with no prior Programmed condition is initialized to Unknown/Pending.
 	freshGateway := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{Name: "fresh", Namespace: "apps", Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Name: "fresh", Namespace: "apps", UID: "fresh-uid-1", Generation: 1},
 	}
 	freshClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&gatewayv1.Gateway{}).WithObjects(freshGateway).Build()
 	rFresh := &GatewayReconciler{Client: freshClient, APIReader: freshClient, Now: func() time.Time { return now.Time }}
@@ -274,8 +289,8 @@ func TestGatewayAdmissionPatchPreservesLiveProgrammedAndAddresses(t *testing.T) 
 			},
 		}},
 	}
-	if err := rFresh.patchGatewayAdmissionStatus(ctx, client.ObjectKeyFromObject(freshGateway), freshDesired); err != nil {
-		t.Fatalf("fresh patchGatewayAdmissionStatus: %v", err)
+	if stale, err := rFresh.patchGatewayAdmissionStatus(ctx, freshGateway, freshDesired); err != nil || stale {
+		t.Fatalf("fresh patchGatewayAdmissionStatus: stale=%t err=%v", stale, err)
 	}
 	var gotFresh gatewayv1.Gateway
 	if err := freshClient.Get(ctx, client.ObjectKeyFromObject(freshGateway), &gotFresh); err != nil {
@@ -288,7 +303,7 @@ func TestGatewayAdmissionPatchPreservesLiveProgrammedAndAddresses(t *testing.T) 
 		t.Fatalf("expected fresh Listener Programmed=Unknown(Pending), got %#v", lprog)
 	}
 
-	// (3) Generation bump transitions live Programmed=True(ObservedGeneration=1) to Unknown/Pending at Generation=2.
+	// (3) Generation bump evaluated at gen 2 transitions leftover gen-1 Programmed=True to Unknown/Pending at Generation=2.
 	if err := liveClient.Get(ctx, client.ObjectKeyFromObject(liveGateway), &after); err != nil {
 		t.Fatal(err)
 	}
@@ -297,14 +312,52 @@ func TestGatewayAdmissionPatchPreservesLiveProgrammedAndAddresses(t *testing.T) 
 		t.Fatal(err)
 	}
 	rGen2 := &GatewayReconciler{Client: liveClient, APIReader: liveClient, Now: func() time.Time { return now.Time }}
-	if err := rGen2.patchGatewayAdmissionStatus(ctx, client.ObjectKeyFromObject(liveGateway), freshDesired); err != nil {
-		t.Fatalf("gen2 patchGatewayAdmissionStatus: %v", err)
+	if stale, err := rGen2.patchGatewayAdmissionStatus(ctx, &after, freshDesired); err != nil || stale {
+		t.Fatalf("gen2 patchGatewayAdmissionStatus: stale=%t err=%v", stale, err)
 	}
 	if err := liveClient.Get(ctx, client.ObjectKeyFromObject(liveGateway), &after); err != nil {
 		t.Fatal(err)
 	}
 	if prog := meta.FindStatusCondition(after.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed)); prog == nil || prog.Status != metav1.ConditionUnknown || prog.ObservedGeneration != 2 {
 		t.Fatalf("expected generation bump to transition Programmed to Unknown at gen 2, got %#v", prog)
+	}
+
+	// (4) Stale evaluated revision (Generation=2 while live moved to Generation=3) aborts without stamping gen-3 onto old DNSConflict.
+	gen2Evaluated := after.DeepCopy()
+	after.Generation = 3
+	if err := liveClient.Update(ctx, &after); err != nil {
+		t.Fatal(err)
+	}
+	meta.SetStatusCondition(&after.Status.Listeners[0].Conditions, metav1.Condition{
+		Type: string(gatewayv1.ListenerConditionProgrammed), Status: metav1.ConditionFalse,
+		Reason: "DNSConflict", Message: "old hostname conflict", ObservedGeneration: 2, LastTransitionTime: now,
+	})
+	if err := liveClient.Status().Update(ctx, &after); err != nil {
+		t.Fatal(err)
+	}
+	staleDesired := freshDesired.DeepCopy()
+	meta.SetStatusCondition(&staleDesired.Conditions, metav1.Condition{
+		Type: string(gatewayv1.GatewayConditionAccepted), Status: metav1.ConditionTrue, Reason: "Accepted",
+		Message: "stale gen 2 admission", ObservedGeneration: 2, LastTransitionTime: now,
+	})
+	if stale, err := rGen2.patchGatewayAdmissionStatus(ctx, gen2Evaluated, *staleDesired); err != nil || !stale {
+		t.Fatalf("expected stale=true for gen2 pass against live gen3, got stale=%t err=%v", stale, err)
+	}
+	if err := liveClient.Get(ctx, client.ObjectKeyFromObject(liveGateway), &after); err != nil {
+		t.Fatal(err)
+	}
+	if acc := meta.FindStatusCondition(after.Status.Conditions, string(gatewayv1.GatewayConditionAccepted)); acc == nil || acc.Message == "stale gen 2 admission" {
+		t.Fatalf("expected live gen 3 Accepted condition untouched by stale gen 2 pass, got %#v", acc)
+	}
+	if lprog := meta.FindStatusCondition(after.Status.Listeners[0].Conditions, string(gatewayv1.ListenerConditionProgrammed)); lprog == nil || lprog.ObservedGeneration != 2 || lprog.Reason != "DNSConflict" {
+		t.Fatalf("expected stale pass not to stamp ObservedGeneration=3 onto old DNSConflict, got %#v", lprog)
+	}
+
+	// (5) UID mismatch (recreated Gateway at same Generation) aborts without patching the new object.
+	recreatedEvaluated := after.DeepCopy()
+	recreatedEvaluated.UID = "gw-uid-old"
+	if stale, err := rGen2.patchGatewayAdmissionStatus(ctx, recreatedEvaluated, *staleDesired); err != nil || !stale {
+		t.Fatalf("expected stale=true on UID mismatch, got stale=%t err=%v", stale, err)
 	}
 }
 

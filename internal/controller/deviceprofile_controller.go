@@ -1065,11 +1065,22 @@ func (r *DeviceProfileReconciler) eligibleManagedWriter(ctx context.Context, can
 	accepted := statusutil.FindCondition(candidate.Status.Conditions, v1alpha1.DeviceProfileConditionAccepted)
 	if accepted != nil && accepted.ObservedGeneration == candidate.Generation && accepted.Status == metav1.ConditionFalse {
 		writerConflict := accepted.Reason == "Conflict" && len(candidate.Status.Conflicts) > 0
-		if accepted.Reason != "Pending" && !writerConflict {
+		// Restoring a namespace label or account grant reauthorizes the peer
+		// without changing candidate.Generation; count the peer before its own
+		// reconcile refreshes status, while keeping target-reference denials excluded.
+		staleAccountGrantDenial := accepted.Reason == authz.ReasonRefNotPermitted && !isDeviceProfileTargetRefDenial(accepted.Message)
+		if accepted.Reason != "Pending" && !writerConflict && !staleAccountGrantDenial {
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+func isDeviceProfileTargetRefDenial(message string) bool {
+	return strings.HasPrefix(message, "the NetworkRoute ") ||
+		strings.HasPrefix(message, "the HostnameRoute ") ||
+		strings.HasPrefix(message, "the AccessApplication ") ||
+		strings.HasPrefix(message, "the VirtualNetwork ")
 }
 
 func declaredDeviceProfileID(profile *v1alpha1.DeviceProfile) string {

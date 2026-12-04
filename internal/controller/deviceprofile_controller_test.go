@@ -1275,3 +1275,155 @@ func TestDeviceProfileCredentialRevisionAndGrantGating(t *testing.T) {
 		t.Fatal("delete-verified-secret: expected remote custom DeviceProfile deleted")
 	}
 }
+
+func TestDeviceProfileWriterConflictsAfterGrantRestoration(t *testing.T) {
+	ctx := context.Background()
+	scheme := deviceProfileAggregateScheme(t)
+	acctID := "0123456789abcdef0123456789abcdef"
+
+	acct := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: acctID,
+			Credentials: v1alpha1.CloudflareAccountCredentials{
+				APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "apps", Name: "cf-token", Key: "token"},
+			},
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 1},
+			},
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+				AccountID:             acctID,
+				SecretResourceVersion: "1",
+			},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: "apps", ResourceVersion: "1"},
+		Data:       map[string][]byte{"token": []byte("tok")},
+	}
+	// Namespace label was just restored, but peer has not re-reconciled yet.
+	nsApps := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"tenant": "true"}}}
+	owner := &v1alpha1.DeviceProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "owner", Namespace: "apps", UID: "owner-uid", Generation: 1,
+			Finalizers: []string{v1alpha1.DeviceProfileFinalizer},
+		},
+		Spec: v1alpha1.DeviceProfileSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: "acct"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			Profile: v1alpha1.DeviceProfileTarget{
+				Kind:       v1alpha1.DeviceProfileKindCustom,
+				Match:      new(`identity.email == "user@example.com"`),
+				Precedence: new(int64(100)),
+				Fields:     &v1alpha1.DeviceProfileFields{Name: new("custom-prof"), Enabled: new(true)},
+			},
+			SplitTunnel: v1alpha1.DeviceProfileSplitTunnel{Mode: v1alpha1.DeviceProfileSplitTunnelModeInclude},
+		},
+		Status: v1alpha1.DeviceProfileStatus{
+			ProfileID:          "custom-1",
+			OwnershipVerified:  true,
+			ObservedGeneration: 1,
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.DeviceProfileConditionAccepted, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+				{Type: v1alpha1.DeviceProfileConditionReady, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+			},
+		},
+	}
+	reauthorizedPeer := &v1alpha1.DeviceProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "peer-reauthorized", Namespace: "apps", UID: "peer-uid-1", Generation: 1},
+		Spec: v1alpha1.DeviceProfileSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: "acct"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			ExternalRef:      &v1alpha1.DeviceProfileExternalReference{ProfileID: "custom-1"},
+			Profile:          v1alpha1.DeviceProfileTarget{Kind: v1alpha1.DeviceProfileKindCustom},
+			SplitTunnel:      v1alpha1.DeviceProfileSplitTunnel{Mode: v1alpha1.DeviceProfileSplitTunnelModeInclude},
+		},
+		Status: v1alpha1.DeviceProfileStatus{
+			ProfileID:          "custom-1",
+			ObservedGeneration: 1,
+			Conditions: []metav1.Condition{
+				{
+					Type:               v1alpha1.DeviceProfileConditionAccepted,
+					Status:             metav1.ConditionFalse,
+					Reason:             "RefNotPermitted",
+					Message:            `namespace "apps" is not granted by CloudflareAccount "acct"`,
+					ObservedGeneration: 1,
+				},
+			},
+		},
+	}
+
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.DeviceProfile{}, &v1alpha1.CloudflareAccount{}).
+		WithIndex(&v1alpha1.DeviceProfile{}, deviceProfileAccountIndex, func(object client.Object) []string {
+			return []string{object.(*v1alpha1.DeviceProfile).Spec.AccountRef.Name}
+		}).
+		WithIndex(&v1alpha1.CloudflareAccount{}, deviceProfileCloudflareAccountIDIndex, func(object client.Object) []string {
+			accountID := object.(*v1alpha1.CloudflareAccount).Spec.AccountID
+			if accountID == "" {
+				return nil
+			}
+			return []string{accountID}
+		}).
+		WithIndex(&v1alpha1.CloudflareAccount{}, deviceProfileAccountCredentialIndex, func(object client.Object) []string {
+			ref := object.(*v1alpha1.CloudflareAccount).Spec.Credentials.APITokenSecretRef
+			if ref.Namespace == "" || ref.Name == "" {
+				return nil
+			}
+			return []string{ref.Namespace + "/" + ref.Name}
+		}).
+		WithObjects(nsApps, secret, acct, owner, reauthorizedPeer).
+		Build()
+
+	remote := newFakeDeviceProfileCloudflare()
+	remote.custom["custom-1"] = flarecloudflare.DeviceProfile{PolicyID: "custom-1", Name: "custom-prof"}
+	r := &DeviceProfileReconciler{
+		Client: kube, APIReader: kube, Scheme: scheme,
+		NewCloudflareClient: remote.Client,
+	}
+
+	// (1) Reauthorized peer with stale account-grant RefNotPermitted protects remote custom profile on owner delete.
+	if err := kube.Delete(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(owner)}); err != nil {
+		t.Fatalf("delete with reauthorized peer: %v", err)
+	}
+	if _, exists := remote.custom["custom-1"]; !exists {
+		t.Fatal("expected remote custom profile preserved when reauthorized peer has stale account-grant RefNotPermitted")
+	}
+
+	// (2) Recreate owner; peer carrying a target-reference RefNotPermitted (NetworkRoute) is excluded so delete proceeds.
+	owner2 := owner.DeepCopy()
+	owner2.ResourceVersion = ""
+	owner2.DeletionTimestamp = nil
+	owner2.Name = "owner-2"
+	owner2.UID = "owner-uid-2"
+	if err := kube.Create(ctx, owner2); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(reauthorizedPeer), reauthorizedPeer); err != nil {
+		t.Fatal(err)
+	}
+	reauthorizedPeer.Status.Conditions[0].Message = `the NetworkRoute apps/nr does not allow namespace "apps"`
+	if err := kube.Status().Update(ctx, reauthorizedPeer); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Delete(ctx, owner2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(owner2)}); err != nil {
+		t.Fatalf("delete with route-denied peer: %v", err)
+	}
+	if _, exists := remote.custom["custom-1"]; exists {
+		t.Fatal("expected remote custom profile deleted when peer is excluded by target-reference RefNotPermitted")
+	}
+}
