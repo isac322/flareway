@@ -18,17 +18,26 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 )
 
@@ -188,6 +197,385 @@ func TestAccessGroupErrorPreservesRecordedZoneID(t *testing.T) {
 				if ready == nil || ready.Reason != tc.wantReason {
 					t.Fatalf("Ready = %#v, want reason %q", ready, tc.wantReason)
 				}
+			}
+		})
+	}
+}
+
+type zonedAccessGroupCloudflare struct {
+	flarecloudflare.AccessAPI
+	mu        sync.Mutex
+	zones     map[string]map[string]flarecloudflare.AccessGroup
+	nextID    int
+	deletes   []string
+	updateErr error
+}
+
+func (f *zonedAccessGroupCloudflare) ensureZone(zoneID string) map[string]flarecloudflare.AccessGroup {
+	if f.zones == nil {
+		f.zones = map[string]map[string]flarecloudflare.AccessGroup{}
+	}
+	if f.zones[zoneID] == nil {
+		f.zones[zoneID] = map[string]flarecloudflare.AccessGroup{}
+	}
+	return f.zones[zoneID]
+}
+
+func (f *zonedAccessGroupCloudflare) CreateAccessGroup(_ context.Context, scope flarecloudflare.AccessScope, input flarecloudflare.AccessGroupInput) (flarecloudflare.AccessGroup, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	id := "grp-" + string(rune('0'+f.nextID))
+	isDef := input.IsDefault
+	grp := flarecloudflare.AccessGroup{ID: id, Name: input.Name, Include: input.Include, Require: input.Require, Exclude: input.Exclude, IsDefault: &isDef}
+	f.ensureZone(scope.ZoneID)[id] = grp
+	return grp, nil
+}
+
+func (f *zonedAccessGroupCloudflare) GetAccessGroup(_ context.Context, scope flarecloudflare.AccessScope, id string) (flarecloudflare.AccessGroup, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	grp, ok := f.ensureZone(scope.ZoneID)[id]
+	if !ok {
+		return flarecloudflare.AccessGroup{}, &cloudflaresdk.Error{
+			StatusCode: http.StatusNotFound,
+			Request:    httptest.NewRequest(http.MethodGet, "https://api.cloudflare.test/client/v4", nil),
+			Response:   &http.Response{StatusCode: http.StatusNotFound},
+		}
+	}
+	return grp, nil
+}
+
+func (f *zonedAccessGroupCloudflare) ListAccessGroups(_ context.Context, opts flarecloudflare.AccessGroupListOptions) ([]flarecloudflare.AccessGroup, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]flarecloudflare.AccessGroup, 0, len(f.ensureZone(opts.Scope.ZoneID)))
+	for _, grp := range f.ensureZone(opts.Scope.ZoneID) {
+		out = append(out, grp)
+	}
+	return out, nil
+}
+
+func (f *zonedAccessGroupCloudflare) UpdateAccessGroup(_ context.Context, scope flarecloudflare.AccessScope, id string, input flarecloudflare.AccessGroupInput) (flarecloudflare.AccessGroup, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.updateErr != nil {
+		return flarecloudflare.AccessGroup{}, f.updateErr
+	}
+	if _, ok := f.ensureZone(scope.ZoneID)[id]; !ok {
+		return flarecloudflare.AccessGroup{}, &cloudflaresdk.Error{StatusCode: http.StatusNotFound}
+	}
+	isDef := input.IsDefault
+	grp := flarecloudflare.AccessGroup{ID: id, Name: input.Name, Include: input.Include, Require: input.Require, Exclude: input.Exclude, IsDefault: &isDef}
+	f.ensureZone(scope.ZoneID)[id] = grp
+	return grp, nil
+}
+
+func (f *zonedAccessGroupCloudflare) DeleteAccessGroup(_ context.Context, scope flarecloudflare.AccessScope, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletes = append(f.deletes, scope.ZoneID+"/"+id)
+	if _, ok := f.ensureZone(scope.ZoneID)[id]; !ok {
+		return &cloudflaresdk.Error{
+			StatusCode: http.StatusNotFound,
+			Request:    httptest.NewRequest(http.MethodDelete, "https://api.cloudflare.test/client/v4", nil),
+			Response:   &http.Response{StatusCode: http.StatusNotFound},
+		}
+	}
+	delete(f.ensureZone(scope.ZoneID), id)
+	return nil
+}
+
+func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clock := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	newAccount := func(perm v1alpha1.GrantPermission) *v1alpha1.CloudflareAccount {
+		return &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "account"},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID: "0123456789abcdef0123456789abcdef",
+				Credentials: v1alpha1.CloudflareAccountCredentials{
+					APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "tenant", Name: "api-token", Key: "token"},
+				},
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+					PlatformObjects:   perm,
+					// Deliberately omit a.example.com / b.example.com to verify AccessGroup keeps PlatformObject-only authz.
+					Zones: []string{"unrelated.example.com"},
+				}},
+			},
+			Status: v1alpha1.CloudflareAccountStatus{
+				Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+					AccountID: "0123456789abcdef0123456789abcdef",
+					Zones: []v1alpha1.CloudflareVerifiedZone{
+						{ID: "zone-a", Name: "a.example.com"},
+						{ID: "zone-b", Name: "b.example.com"},
+					},
+				},
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", LastTransitionTime: metav1.NewTime(clock)},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", LastTransitionTime: metav1.NewTime(clock)},
+				},
+			},
+		}
+	}
+
+	newGroup := func(zone string) *v1alpha1.AccessGroup {
+		return &v1alpha1.AccessGroup{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "grp", UID: types.UID("grp-uid"), Generation: 1},
+			Spec: v1alpha1.AccessGroupSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: "account"},
+				Zone:             zone,
+				Name:             "grp",
+				Include:          []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		initialZone string
+		nextZone    string
+		wantScopeID string
+	}{
+		{name: "healthy_control_zone_a_unchanged", initialZone: "a.example.com", nextZone: "a.example.com", wantScopeID: "zone-a"},
+		{name: "healthy_control_account_unchanged", initialZone: "", nextZone: "", wantScopeID: ""},
+		{name: "zone_a_to_zone_b", initialZone: "a.example.com", nextZone: "b.example.com", wantScopeID: "zone-a"},
+		{name: "zone_a_to_account", initialZone: "a.example.com", nextZone: "", wantScopeID: "zone-a"},
+		{name: "zone_a_to_unverified", initialZone: "a.example.com", nextZone: "unverified.example.com", wantScopeID: "zone-a"},
+		{name: "account_to_zone_b", initialZone: "", nextZone: "b.example.com", wantScopeID: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cf := &zonedAccessGroupCloudflare{}
+			kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&v1alpha1.AccessGroup{}).
+				WithObjects(
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+					newAccount(v1alpha1.GrantPermissionAllowed),
+					newGroup(tc.initialZone),
+				).Build()
+			r := &AccessGroupReconciler{
+				Client:              kube,
+				APIReader:           kube,
+				Scheme:              scheme,
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf, nil },
+				Now:                 func() time.Time { return clock },
+			}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "grp"}}
+			for range 2 {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("converge reconcile: %v", err)
+				}
+			}
+			var cur v1alpha1.AccessGroup
+			if err := kube.Get(ctx, req.NamespacedName, &cur); err != nil {
+				t.Fatal(err)
+			}
+			if cur.Status.ZoneID != tc.wantScopeID || !cur.Status.OwnershipVerified {
+				t.Fatalf("unexpected converged status: %+v", cur.Status)
+			}
+			cf.ensureZone("zone-b")["other-grp"] = flarecloudflare.AccessGroup{ID: "other-grp", Name: "other"}
+
+			if tc.nextZone != tc.initialZone {
+				cur.Spec.Zone = tc.nextZone
+				cur.Generation++
+				if err := kube.Update(ctx, &cur); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := kube.Delete(ctx, &cur); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("delete reconcile failed: %v", err)
+			}
+			var gone v1alpha1.AccessGroup
+			if err := kube.Get(ctx, req.NamespacedName, &gone); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected CR deleted, got err=%v finalizers=%v", err, gone.Finalizers)
+			}
+			if len(cf.zones[tc.wantScopeID]) != 0 {
+				t.Fatalf("remote group orphaned in recorded scope %q: %+v", tc.wantScopeID, cf.zones[tc.wantScopeID])
+			}
+			if _, ok := cf.zones["zone-b"]["other-grp"]; !ok {
+				t.Fatal("unrelated group in zone-b was unexpectedly deleted")
+			}
+			wantDelete := tc.wantScopeID + "/" + cur.Status.GroupID
+			if len(cf.deletes) != 1 || cf.deletes[0] != wantDelete {
+				t.Fatalf("deletes = %v, want [%s]", cf.deletes, wantDelete)
+			}
+		})
+	}
+
+	t.Run("update_error_preserves_recorded_zone_id", func(t *testing.T) {
+		t.Parallel()
+		cf := &zonedAccessGroupCloudflare{updateErr: errors.New("update failed")}
+		// Seed a group ID in zone-b too so ensureManaged gets to UpdateAccessGroup while Status.ZoneID is zone-a.
+		cf.ensureZone("zone-b")["remote-grp-a"] = flarecloudflare.AccessGroup{ID: "remote-grp-a", Name: "old-name"}
+		grp := &v1alpha1.AccessGroup{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "grp", UID: types.UID("grp-uid"), Generation: 2, Finalizers: []string{v1alpha1.AccessGroupFinalizer}},
+			Spec: v1alpha1.AccessGroupSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: "account"},
+				Zone:             "b.example.com",
+				Name:             "grp",
+				Include:          []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			},
+			Status: v1alpha1.AccessGroupStatus{
+				GroupID:           "remote-grp-a",
+				ZoneID:            "zone-a",
+				OwnershipVerified: true,
+			},
+		}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AccessGroup{}).
+			WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+				newAccount(v1alpha1.GrantPermissionAllowed),
+				grp,
+			).Build()
+		r := &AccessGroupReconciler{
+			Client:              kube,
+			APIReader:           kube,
+			Scheme:              scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf, nil },
+			Now:                 func() time.Time { return clock },
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "grp"}}
+		if _, err := r.Reconcile(ctx, req); err == nil {
+			t.Fatal("expected UpdateAccessGroup error")
+		}
+		var updated v1alpha1.AccessGroup
+		if err := kube.Get(ctx, req.NamespacedName, &updated); err != nil {
+			t.Fatal(err)
+		}
+		if updated.Status.ZoneID != "zone-a" {
+			t.Fatalf("Status.ZoneID = %q after failed UpdateAccessGroup, want preserved zone-a", updated.Status.ZoneID)
+		}
+	})
+
+	t.Run("platform_objects_denied_blocks_delete_before_client", func(t *testing.T) {
+		t.Parallel()
+		cf := &zonedAccessGroupCloudflare{}
+		cf.ensureZone("zone-a")["grp-1"] = flarecloudflare.AccessGroup{ID: "grp-1", Name: "grp"}
+		clientCalls := 0
+		grp := newGroup("b.example.com")
+		grp.Finalizers = []string{v1alpha1.AccessGroupFinalizer}
+		grp.Status = v1alpha1.AccessGroupStatus{GroupID: "grp-1", ZoneID: "zone-a", OwnershipVerified: true}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AccessGroup{}).
+			WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+				newAccount(v1alpha1.GrantPermissionDenied),
+				grp,
+			).Build()
+		r := &AccessGroupReconciler{
+			Client:    kube,
+			APIReader: kube,
+			Scheme:    scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+				clientCalls++
+				return cf, nil
+			},
+			Now: func() time.Time { return clock },
+		}
+		req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(grp)}
+		if err := kube.Delete(ctx, grp); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(ctx, req); err == nil || clientCalls != 0 {
+			t.Fatalf("expected denial with 0 client calls, err=%v clientCalls=%d", err, clientCalls)
+		} else if reason := privateErrorReason(err); reason != authz.ReasonRefNotPermitted {
+			t.Fatalf("denial reason = %q, want %q", reason, authz.ReasonRefNotPermitted)
+		}
+		var retained v1alpha1.AccessGroup
+		if err := kube.Get(ctx, req.NamespacedName, &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessGroupFinalizer) {
+			t.Fatalf("expected finalizer kept on denied delete, err=%v finalizers=%v", err, retained.Finalizers)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		mutate   func(*v1alpha1.AccessGroup)
+		verified bool
+	}{
+		{
+			name: "observe_only",
+			mutate: func(g *v1alpha1.AccessGroup) {
+				g.Spec.ManagementPolicy = v1alpha1.ManagementPolicyObserveOnly
+				g.Spec.ExternalRef = &v1alpha1.AccessGroupExternalReference{GroupID: "grp-1"}
+				g.Spec.Zone = "b.example.com"
+			},
+			verified: true,
+		},
+		{
+			name: "deletion_policy_orphan",
+			mutate: func(g *v1alpha1.AccessGroup) {
+				g.Spec.DeletionPolicy = v1alpha1.DeletionPolicyOrphan
+				g.Spec.Zone = "b.example.com"
+			},
+			verified: true,
+		},
+		{
+			name: "ownership_unverified",
+			mutate: func(g *v1alpha1.AccessGroup) {
+				g.Spec.Zone = "b.example.com"
+			},
+			verified: false,
+		},
+	} {
+		t.Run("skips_remote_delete_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			cf := &zonedAccessGroupCloudflare{}
+			cf.ensureZone("zone-a")["grp-1"] = flarecloudflare.AccessGroup{ID: "grp-1", Name: "grp"}
+			grp := newGroup("a.example.com")
+			grp.Finalizers = []string{v1alpha1.AccessGroupFinalizer}
+			grp.Status = v1alpha1.AccessGroupStatus{GroupID: "grp-1", ZoneID: "zone-a", OwnershipVerified: tc.verified}
+			tc.mutate(grp)
+			kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&v1alpha1.AccessGroup{}).
+				WithObjects(
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+					newAccount(v1alpha1.GrantPermissionAllowed),
+					grp,
+				).Build()
+			r := &AccessGroupReconciler{
+				Client:              kube,
+				APIReader:           kube,
+				Scheme:              scheme,
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf, nil },
+				Now:                 func() time.Time { return clock },
+			}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(grp)}
+			if err := kube.Delete(ctx, grp); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("delete reconcile failed: %v", err)
+			}
+			if len(cf.deletes) != 0 {
+				t.Fatalf("expected 0 remote deletes, got %v", cf.deletes)
+			}
+			if _, ok := cf.zones["zone-a"]["grp-1"]; !ok {
+				t.Fatal("expected remote group preserved in zone-a")
 			}
 		})
 	}

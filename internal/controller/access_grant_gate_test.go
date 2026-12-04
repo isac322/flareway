@@ -23,12 +23,15 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
@@ -284,4 +287,384 @@ func TestServiceTokenMissingAccountReportsPending(t *testing.T) {
 	if accepted.Reason != "Pending" {
 		t.Errorf("missing-account condition reason = %q, want %q: infrastructure failures must stay Pending, not be reclassified as authorization denials", accepted.Reason, "Pending")
 	}
+}
+
+type secretReadCountingClient struct {
+	client.Client
+	secretReads int
+}
+
+func (c *secretReadCountingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok && key.Name == "api-token" {
+		c.secretReads++
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestRecordedZoneCleanupAuthorizationPrecedence(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	clock := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	buildObjects := func(grants []v1alpha1.CloudflareAccountGrant, verifiedZones []v1alpha1.CloudflareVerifiedZone, credValid metav1.ConditionStatus) []client.Object {
+		account := &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "account", Generation: 1},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID: "0123456789abcdef0123456789abcdef",
+				Credentials: v1alpha1.CloudflareAccountCredentials{
+					APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "tenant", Name: "api-token", Key: "token"},
+				},
+				Grants: grants,
+			},
+			Status: v1alpha1.CloudflareAccountStatus{
+				Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+					AccountID: "0123456789abcdef0123456789abcdef",
+					Zones:     verifiedZones,
+				},
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1, LastTransitionTime: metav1.NewTime(clock)},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: credValid, Reason: "Valid", ObservedGeneration: 1, LastTransitionTime: metav1.NewTime(clock)},
+				},
+			},
+		}
+		tok := &v1alpha1.ServiceToken{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:  "tenant",
+				Name:       "tok",
+				UID:        types.UID("tok-uid"),
+				Generation: 2,
+				Finalizers: []string{v1alpha1.ServiceTokenFinalizer},
+			},
+			Spec: v1alpha1.ServiceTokenSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: "account"},
+				Zone:             "b.example.com",
+				Name:             "tok",
+				Enabled:          true,
+				Duration:         "8760h",
+				SecretRef:        corev1.LocalObjectReference{Name: "tok-cred"},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			},
+			Status: v1alpha1.ServiceTokenStatus{
+				TokenID:           "tok-1",
+				ZoneID:            "zone-a",
+				OwnershipVerified: true,
+			},
+		}
+		app := &v1alpha1.AccessStandaloneApplication{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:  "tenant",
+				Name:       "bm",
+				UID:        types.UID("bm-uid"),
+				Generation: 2,
+				Finalizers: []string{v1alpha1.AccessStandaloneApplicationFinalizer},
+			},
+			Spec: v1alpha1.AccessStandaloneApplicationSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: "account"},
+				Zone:             "b.example.com",
+				Type:             v1alpha1.AccessStandaloneApplicationTypeBookmark,
+				Application:      v1alpha1.AccessApplicationSettings{Name: "bm"},
+				Bookmark:         &v1alpha1.AccessBookmarkApplicationSpec{URL: "https://bm.example.com"},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			},
+			Status: v1alpha1.AccessStandaloneApplicationStatus{
+				ApplicationID:     "app-1",
+				ZoneID:            "zone-a",
+				OwnershipVerified: true,
+			},
+		}
+		return []client.Object{
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+			account, tok, app,
+		}
+	}
+
+	verifiedAB := []v1alpha1.CloudflareVerifiedZone{
+		{ID: "zone-a", Name: "a.example.com"},
+		{ID: "zone-b", Name: "b.example.com"},
+	}
+
+	// 1. Revoked recorded-zone grant (while new spec.zone b.example.com IS granted) denies both kinds with 0 Secret reads & 0 client calls.
+	//    Also covers split grants across two entries (grant 0: PlatformObjects+zone-b, grant 1: zone-a only) and unready account precedence.
+	for _, tc := range []struct {
+		name      string
+		grants    []v1alpha1.CloudflareAccountGrant
+		verified  []v1alpha1.CloudflareVerifiedZone
+		credValid metav1.ConditionStatus
+		wantCode  string // ServiceToken CleanupBlocked reason
+	}{
+		{
+			name: "recorded_zone_revoked_while_new_zone_granted",
+			grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				Zones:             []string{"b.example.com"},
+			}},
+			verified:  verifiedAB,
+			credValid: metav1.ConditionTrue,
+			wantCode:  authz.ReasonUnsupportedValue,
+		},
+		{
+			name: "split_grants_must_deny",
+			grants: []v1alpha1.CloudflareAccountGrant{
+				{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+					PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+					Zones:             []string{"b.example.com"},
+				},
+				{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+					PlatformObjects:   v1alpha1.GrantPermissionDenied,
+					Zones:             []string{"a.example.com"},
+				},
+			},
+			verified:  verifiedAB,
+			credValid: metav1.ConditionTrue,
+			wantCode:  authz.ReasonRefNotPermitted,
+		},
+		{
+			name: "grant_denial_beats_unready_account_when_verified_zones_absent",
+			grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+				PlatformObjects:   v1alpha1.GrantPermissionDenied,
+				Zones:             []string{"*"},
+			}},
+			verified:  nil,
+			credValid: metav1.ConditionFalse,
+			wantCode:  authz.ReasonRefNotPermitted,
+		},
+		{
+			name: "unready_account_with_cleared_zones_reports_account_unavailable_not_invalid",
+			grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				Zones:             []string{"*"},
+			}},
+			verified:  nil,
+			credValid: metav1.ConditionFalse,
+			wantCode:  "AccountUnavailable",
+		},
+		{
+			name: "ready_account_missing_recorded_zone_fails_closed_invalid",
+			grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				Zones:             []string{"*"},
+			}},
+			verified:  []v1alpha1.CloudflareVerifiedZone{{ID: "zone-b", Name: "b.example.com"}},
+			credValid: metav1.ConditionTrue,
+			wantCode:  "Invalid",
+		},
+		{
+			name: "ready_account_empty_zone_name_fails_closed_invalid",
+			grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				Zones:             []string{"a.example.com"},
+			}},
+			verified:  []v1alpha1.CloudflareVerifiedZone{{ID: "zone-a", Name: ""}},
+			credValid: metav1.ConditionTrue,
+			wantCode:  "Invalid",
+		},
+		{
+			name: "ready_account_conflicting_duplicate_zone_id_fails_closed_invalid",
+			grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				Zones:             []string{"a.example.com"},
+			}},
+			verified: []v1alpha1.CloudflareVerifiedZone{
+				{ID: "zone-a", Name: "a.example.com"},
+				{ID: "zone-a", Name: "other.example.com"},
+			},
+			credValid: metav1.ConditionTrue,
+			wantCode:  "Invalid",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			baseKube := fakeclient.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&v1alpha1.ServiceToken{}, &v1alpha1.AccessStandaloneApplication{}).
+				WithObjects(buildObjects(tc.grants, tc.verified, tc.credValid)...).Build()
+			kube := &secretReadCountingClient{Client: baseKube}
+
+			var tok v1alpha1.ServiceToken
+			if err := kube.Get(ctx, types.NamespacedName{Namespace: "tenant", Name: "tok"}, &tok); err != nil {
+				t.Fatal(err)
+			}
+			if err := kube.Delete(ctx, &tok); err != nil {
+				t.Fatal(err)
+			}
+			var app v1alpha1.AccessStandaloneApplication
+			if err := kube.Get(ctx, types.NamespacedName{Namespace: "tenant", Name: "bm"}, &app); err != nil {
+				t.Fatal(err)
+			}
+			if err := kube.Delete(ctx, &app); err != nil {
+				t.Fatal(err)
+			}
+
+			clientCalls := 0
+			stAPI := &serviceTokenFakeAPI{now: func() time.Time { return clock }, tokens: map[string]flarecloudflare.ServiceToken{
+				"zone:zone-a/tok-1": {ID: "tok-1", Name: "tok"},
+			}}
+			stReconciler := &ServiceTokenReconciler{
+				Client: kube, APIReader: kube, Scheme: scheme,
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+					clientCalls++
+					return stAPI, nil
+				},
+				Now: func() time.Time { return clock },
+			}
+			if _, err := stReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&tok)}); err == nil {
+				t.Fatal("expected ServiceToken delete to fail closed")
+			}
+
+			saAPI := &zonedStandaloneCloudflare{}
+			saAPI.ensureZone("zone-a")["app-1"] = flarecloudflare.AccessApplication{ID: "app-1", Name: "bm"}
+			saReconciler := &AccessStandaloneApplicationReconciler{
+				Client: kube, Scheme: scheme,
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+					clientCalls++
+					return saAPI, nil
+				},
+				Now: func() time.Time { return clock },
+			}
+			if _, err := saReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&app)}); err == nil {
+				t.Fatal("expected AccessStandaloneApplication delete to fail closed")
+			}
+
+			if kube.secretReads != 0 {
+				t.Fatalf("expected 0 API-token Secret reads, got %d", kube.secretReads)
+			}
+			if clientCalls != 0 {
+				t.Fatalf("expected 0 NewCloudflareClient calls, got %d", clientCalls)
+			}
+			if _, ok := stAPI.tokens["zone:zone-a/tok-1"]; !ok {
+				t.Fatal("remote ServiceToken in zone-a was unexpectedly mutated")
+			}
+			if _, ok := saAPI.zones["zone-a"]["app-1"]; !ok {
+				t.Fatal("remote AccessStandaloneApplication in zone-a was unexpectedly mutated")
+			}
+
+			var retainedTok v1alpha1.ServiceToken
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(&tok), &retainedTok); err != nil || !controllerutil.ContainsFinalizer(&retainedTok, v1alpha1.ServiceTokenFinalizer) {
+				t.Fatalf("expected ServiceToken finalizer retained, err=%v", err)
+			}
+			blocked := meta.FindStatusCondition(retainedTok.Status.Conditions, "CleanupBlocked")
+			if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != tc.wantCode {
+				t.Fatalf("ServiceToken CleanupBlocked = %#v, want True with reason %q", blocked, tc.wantCode)
+			}
+			var retainedApp v1alpha1.AccessStandaloneApplication
+			if err := kube.Get(ctx, client.ObjectKeyFromObject(&app), &retainedApp); err != nil || !controllerutil.ContainsFinalizer(&retainedApp, v1alpha1.AccessStandaloneApplicationFinalizer) {
+				t.Fatalf("expected AccessStandaloneApplication finalizer retained, err=%v", err)
+			}
+		})
+	}
+
+	// 2. Recorded zone (a.example.com) IS granted while edited spec.zone (b.example.com) is ungranted -> deletes cleanly in zone-a.
+	t.Run("granted_recorded_zone_with_ungranted_spec_zone_deletes_recorded_zone", func(t *testing.T) {
+		t.Parallel()
+		grants := []v1alpha1.CloudflareAccountGrant{{
+			NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+			PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+			Zones:             []string{"a.example.com"},
+		}}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.ServiceToken{}, &v1alpha1.AccessStandaloneApplication{}).
+			WithObjects(buildObjects(grants, verifiedAB, metav1.ConditionTrue)...).Build()
+
+		var tok v1alpha1.ServiceToken
+		if err := kube.Get(ctx, types.NamespacedName{Namespace: "tenant", Name: "tok"}, &tok); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Delete(ctx, &tok); err != nil {
+			t.Fatal(err)
+		}
+		var app v1alpha1.AccessStandaloneApplication
+		if err := kube.Get(ctx, types.NamespacedName{Namespace: "tenant", Name: "bm"}, &app); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Delete(ctx, &app); err != nil {
+			t.Fatal(err)
+		}
+
+		stAPI := &serviceTokenFakeAPI{now: func() time.Time { return clock }, tokens: map[string]flarecloudflare.ServiceToken{
+			"zone:zone-a/tok-1": {ID: "tok-1", Name: "tok"},
+		}}
+		stReconciler := &ServiceTokenReconciler{
+			Client: kube, APIReader: kube, Scheme: scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return stAPI, nil },
+			Now:                 func() time.Time { return clock },
+		}
+		if _, err := stReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&tok)}); err != nil {
+			t.Fatalf("expected ServiceToken delete in granted recorded zone to succeed: %v", err)
+		}
+		if _, ok := stAPI.tokens["zone:zone-a/tok-1"]; ok {
+			t.Fatal("ServiceToken in zone-a was not deleted")
+		}
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(&tok), &v1alpha1.ServiceToken{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected ServiceToken CR deleted, got err=%v", err)
+		}
+
+		saAPI := &zonedStandaloneCloudflare{}
+		saAPI.ensureZone("zone-a")["app-1"] = flarecloudflare.AccessApplication{ID: "app-1", Name: "bm"}
+		saReconciler := &AccessStandaloneApplicationReconciler{
+			Client: kube, Scheme: scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return saAPI, nil },
+			Now:                 func() time.Time { return clock },
+		}
+		if _, err := saReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&app)}); err != nil {
+			t.Fatalf("expected AccessStandaloneApplication delete in granted recorded zone to succeed: %v", err)
+		}
+		if _, ok := saAPI.zones["zone-a"]["app-1"]; ok {
+			t.Fatal("AccessStandaloneApplication in zone-a was not deleted")
+		}
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(&app), &v1alpha1.AccessStandaloneApplication{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected AccessStandaloneApplication CR deleted, got err=%v", err)
+		}
+	})
+
+	// 3. AccessStandaloneApplication with missing AccountRef keeps finalizer and makes 0 remote calls.
+	t.Run("standalone_missing_account_ref_keeps_finalizer", func(t *testing.T) {
+		t.Parallel()
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AccessStandaloneApplication{}).
+			WithObjects(buildObjects(nil, nil, metav1.ConditionTrue)...).Build()
+		var app v1alpha1.AccessStandaloneApplication
+		if err := kube.Get(ctx, types.NamespacedName{Namespace: "tenant", Name: "bm"}, &app); err != nil {
+			t.Fatal(err)
+		}
+		app.Spec.AccountRef.Name = ""
+		if err := kube.Update(ctx, &app); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Delete(ctx, &app); err != nil {
+			t.Fatal(err)
+		}
+		clientCalls := 0
+		saReconciler := &AccessStandaloneApplicationReconciler{
+			Client: kube, Scheme: scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+				clientCalls++
+				return &zonedStandaloneCloudflare{}, nil
+			},
+			Now: func() time.Time { return clock },
+		}
+		if _, err := saReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&app)}); err == nil || clientCalls != 0 {
+			t.Fatalf("expected fail-closed error with 0 client calls, err=%v clientCalls=%d", err, clientCalls)
+		}
+		var retained v1alpha1.AccessStandaloneApplication
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(&app), &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessStandaloneApplicationFinalizer) {
+			t.Fatalf("expected finalizer retained, err=%v", err)
+		}
+	})
 }

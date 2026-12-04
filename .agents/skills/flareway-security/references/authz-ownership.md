@@ -33,10 +33,13 @@ Procedure:
    namespace" as authorization.
 4. Denials must surface as status/condition reasons (`RefNotPermitted` and
    friends), not panics, retries, or silent skips.
-5. Grant-gated cleanup and deletion paths — for example `ServiceToken` teardown,
-   which builds its client through `accessClientForAccount` — still evaluate the
-   namespace grant, with an empty `authz.Request{}` when no operation-specific
-   gate applies, before reading credentials. `Evaluate` always requires a
+5. Grant-gated cleanup and deletion paths — for example `ServiceToken` and
+   `AccessStandaloneApplication` teardown, which build their client through
+   `accessClientForRecordedZone` (delegating to `accessClientForAccount` when
+   `recordedZoneID` is empty) — still evaluate the namespace grant, with the
+   verified zone matching `status.zoneId` when zone-scoped or an empty
+   `authz.Request{}` when no operation-specific gate applies, before reading
+   credentials. `Evaluate` always requires a
    namespace-matching grant, so an empty request is not a bypass. Do not add a
    "deletion mode" that skips the call for unverified resources.
    Already-verified cleanup and revocation are the narrow exceptions aligned with

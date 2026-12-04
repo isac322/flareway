@@ -104,7 +104,7 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 	if err != nil {
 		var pendingErr accessReferencePendingError
 		if errors.As(err, &pendingErr) {
-			if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), scope, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, "Pending", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+			if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, "Pending", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
 			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
@@ -197,6 +197,9 @@ func accessStandaloneScope(account *v1alpha1.CloudflareAccount, zoneName string)
 	wanted := strings.ToLower(strings.TrimSuffix(zoneName, "."))
 	for _, zone := range account.Status.Verified.Zones {
 		if strings.ToLower(strings.TrimSuffix(zone.Name, ".")) == wanted {
+			if zone.ID == "" {
+				return flarecloudflare.AccessScope{}, fmt.Errorf("zone %q has no verified ID in CloudflareAccount %q status.verified.zones", zoneName, account.Name)
+			}
 			return flarecloudflare.AccessScope{ZoneID: zone.ID}, nil
 		}
 	}
@@ -906,14 +909,11 @@ func (r *AccessStandaloneApplicationReconciler) reconcileDelete(ctx context.Cont
 		return nil
 	}
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly && effectiveStandaloneDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.ApplicationID != "" && object.Status.OwnershipVerified {
-		api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{Zone: object.Spec.Zone, PlatformObject: true}, r.NewCloudflareClient)
+		api, _, err := accessClientForRecordedZone(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
 			return err
 		}
-		scope, err := accessStandaloneScope(account, object.Spec.Zone)
-		if err != nil {
-			return err
-		}
+		scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
 		if err := ignoreRemoteNotFound(api.RevokeAccessApplicationTokens(ctx, scope, object.Status.ApplicationID)); err != nil {
 			return err
 		}

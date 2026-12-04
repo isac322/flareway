@@ -96,9 +96,38 @@ func AccessClientFromFactory(factory flarecloudflare.ClientFactory) NewAccessClo
 	}
 }
 
+var errRecordedZoneNotVerified = errors.New("recorded zone ID is not verified")
+
+func verifiedZoneNameForID(account *v1alpha1.CloudflareAccount, zoneID string) (string, error) {
+	if zoneID == "" {
+		return "", nil
+	}
+	foundName := ""
+	foundNorm := ""
+	for _, zone := range account.Status.Verified.Zones {
+		if zone.ID == "" || zone.ID != zoneID {
+			continue
+		}
+		trimmed := strings.TrimSpace(zone.Name)
+		norm := strings.TrimSuffix(strings.ToLower(trimmed), ".")
+		if norm == "" {
+			return "", fmt.Errorf("%w: zone ID %q has an empty verified name on CloudflareAccount %q", errRecordedZoneNotVerified, zoneID, account.Name)
+		}
+		if foundNorm != "" && norm != foundNorm {
+			return "", fmt.Errorf("%w: zone ID %q has conflicting verified names on CloudflareAccount %q", errRecordedZoneNotVerified, zoneID, account.Name)
+		}
+		foundName = trimmed
+		foundNorm = norm
+	}
+	if foundName == "" {
+		return "", fmt.Errorf("%w: zone ID %q is not present in CloudflareAccount %q status.verified.zones", errRecordedZoneNotVerified, zoneID, account.Name)
+	}
+	return foundName, nil
+}
+
 func accessClientForAccount(
 	ctx context.Context,
-	kube client.Client,
+	reader client.Reader,
 	namespaceName string,
 	accountName string,
 	operation authz.Request,
@@ -107,22 +136,66 @@ func accessClientForAccount(
 	if namespaceName == "" {
 		return nil, nil, errors.New("request namespace is required")
 	}
-	return accessAccountAndClient(ctx, kube, accountName, factory, func(account *v1alpha1.CloudflareAccount) error {
-		namespace := new(corev1.Namespace)
-		if err := kube.Get(ctx, types.NamespacedName{Name: namespaceName}, namespace); err != nil {
-			return fmt.Errorf("get request Namespace %q: %w", namespaceName, err)
+	return accessAccountAndClient(ctx, reader, accountName, factory, func(account *v1alpha1.CloudflareAccount) error {
+		return authorizeAccessAccountNamespace(ctx, reader, account, namespaceName, operation)
+	}, nil)
+}
+
+func accessClientForRecordedZone(
+	ctx context.Context,
+	reader client.Reader,
+	namespaceName string,
+	accountName string,
+	recordedZoneID string,
+	operation authz.Request,
+	factory NewAccessCloudflareClient,
+) (flarecloudflare.AccessAPI, *v1alpha1.CloudflareAccount, error) {
+	if namespaceName == "" {
+		return nil, nil, errors.New("request namespace is required")
+	}
+	if recordedZoneID == "" {
+		operation.Zone = ""
+		return accessClientForAccount(ctx, reader, namespaceName, accountName, operation, factory)
+	}
+	var pendingZoneErr error
+	return accessAccountAndClient(ctx, reader, accountName, factory, func(account *v1alpha1.CloudflareAccount) error {
+		zoneName, zoneErr := verifiedZoneNameForID(account, recordedZoneID)
+		req := operation
+		if zoneErr == nil {
+			req.Zone = zoneName
+		} else {
+			// Evaluate non-zone gates (namespace match, platformObjects) before account readiness
+			// so grant denials still beat AccountUnavailable when verified.zones is empty.
+			req.Zone = ""
+			pendingZoneErr = zoneErr
 		}
-		decision := authz.Evaluate(account, namespace, operation)
-		if !decision.Allowed {
-			return privateInvalid(decision.Reason, "%s: %s", decision.Reason, decision.Message)
-		}
-		return nil
+		return authorizeAccessAccountNamespace(ctx, reader, account, namespaceName, req)
+	}, func(_ *v1alpha1.CloudflareAccount) error {
+		return pendingZoneErr
 	})
+}
+
+func authorizeAccessAccountNamespace(
+	ctx context.Context,
+	reader client.Reader,
+	account *v1alpha1.CloudflareAccount,
+	namespaceName string,
+	operation authz.Request,
+) error {
+	namespace := new(corev1.Namespace)
+	if err := reader.Get(ctx, types.NamespacedName{Name: namespaceName}, namespace); err != nil {
+		return fmt.Errorf("get request Namespace %q: %w", namespaceName, err)
+	}
+	decision := authz.Evaluate(account, namespace, operation)
+	if !decision.Allowed {
+		return privateInvalid(decision.Reason, "%s: %s", decision.Reason, decision.Message)
+	}
+	return nil
 }
 
 func accessClientForVerifiedCleanup(
 	ctx context.Context,
-	kube client.Client,
+	reader client.Reader,
 	accountName string,
 	ownershipVerified bool,
 	factory NewAccessCloudflareClient,
@@ -130,15 +203,16 @@ func accessClientForVerifiedCleanup(
 	if !ownershipVerified {
 		return nil, nil, privateInvalid(authz.ReasonRefNotPermitted, "ownership is not verified for grant-exempt cleanup")
 	}
-	return accessAccountAndClient(ctx, kube, accountName, factory, nil)
+	return accessAccountAndClient(ctx, reader, accountName, factory, nil, nil)
 }
 
 func accessAccountAndClient(
 	ctx context.Context,
-	kube client.Client,
+	reader client.Reader,
 	accountName string,
 	factory NewAccessCloudflareClient,
 	authorize func(account *v1alpha1.CloudflareAccount) error,
+	postReady func(account *v1alpha1.CloudflareAccount) error,
 ) (flarecloudflare.AccessAPI, *v1alpha1.CloudflareAccount, error) {
 	if accountName == "" {
 		return nil, nil, errors.New("accountRef.name is required")
@@ -147,7 +221,7 @@ func accessAccountAndClient(
 		return nil, nil, errors.New("cloudflare Access client factory is required")
 	}
 	account := new(v1alpha1.CloudflareAccount)
-	if err := kube.Get(ctx, types.NamespacedName{Name: accountName}, account); err != nil {
+	if err := reader.Get(ctx, types.NamespacedName{Name: accountName}, account); err != nil {
 		return nil, nil, fmt.Errorf("get CloudflareAccount %q: %w", accountName, err)
 	}
 	if authorize != nil {
@@ -158,10 +232,15 @@ func accessAccountAndClient(
 	if err := requireCloudflareAccountReady(account); err != nil {
 		return nil, nil, err
 	}
+	if postReady != nil {
+		if err := postReady(account); err != nil {
+			return nil, nil, err
+		}
+	}
 
 	ref := account.Spec.Credentials.APITokenSecretRef
 	secret := new(corev1.Secret)
-	if err := kube.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil, &cloudflareAccountNotReadyError{
 				account: account.Name,

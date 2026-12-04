@@ -180,7 +180,11 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	remote, owned, conflict, ensureErr := r.ensureManaged(ctx, api, scope, object, input)
 	if ensureErr != nil {
 		reason := accessGroupErrorReason(ensureErr)
-		if patchErr := r.patchStatus(ctx, object, "", scope, remote, owned, metav1.ConditionFalse, reason, ensureErr.Error()); patchErr != nil {
+		patchScope := scope
+		if object.Status.GroupID != "" {
+			patchScope = recordedScope
+		}
+		if patchErr := r.patchStatus(ctx, object, "", patchScope, remote, owned, metav1.ConditionFalse, reason, ensureErr.Error()); patchErr != nil {
 			return ctrl.Result{}, patchErr
 		}
 		if reason == "Unsupported" {
@@ -342,14 +346,11 @@ func (r *AccessGroupReconciler) reconcileDelete(ctx context.Context, object *v1a
 		return nil
 	}
 	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete && object.Status.GroupID != "" && object.Status.OwnershipVerified {
-		api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		api, _, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
 			return err
 		}
-		scope, err := accessGroupScope(object.Spec.Zone, account.Status.Verified.Zones)
-		if err != nil {
-			return err
-		}
+		scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
 		if err = ignoreRemoteNotFound(api.DeleteAccessGroup(ctx, scope, object.Status.GroupID)); err != nil {
 			return err
 		}

@@ -398,6 +398,9 @@ func serviceTokenScope(zoneName string, zones []v1alpha1.CloudflareVerifiedZone)
 	wanted := strings.ToLower(strings.TrimSuffix(zoneName, "."))
 	for _, zone := range zones {
 		if strings.ToLower(strings.TrimSuffix(zone.Name, ".")) == wanted {
+			if zone.ID == "" {
+				return flarecloudflare.AccessScope{}, fmt.Errorf("zone %q has no verified ID in CloudflareAccount status.verified.zones", zoneName)
+			}
 			return flarecloudflare.AccessScope{ZoneID: zone.ID}, nil
 		}
 	}
@@ -600,28 +603,22 @@ func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1
 	}
 	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete {
 		if object.Status.TokenID != "" && object.Status.OwnershipVerified {
-			api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{Zone: object.Spec.Zone, PlatformObject: true}, r.NewCloudflareClient)
+			api, _, err := accessClientForRecordedZone(ctx, r.apiReader(), object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 			if err != nil {
-				return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
+				return r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
 			}
-			scope, scopeErr := serviceTokenScope(object.Spec.Zone, account.Status.Verified.Zones)
-			if scopeErr != nil {
-				if object.Status.ZoneID == "" {
-					return r.patchCleanupBlocked(ctx, object, "Invalid", scopeErr)
-				}
-				scope.ZoneID = object.Status.ZoneID
-			}
+			scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
 			if err = ignoreRemoteNotFound(api.DeleteServiceToken(ctx, scope, object.Status.TokenID)); err != nil {
 				return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
 			}
 		}
-		if journal != nil {
+		if journal != nil && object.Status.TokenID == "" {
 			if err := r.cleanupPendingServiceTokenJournal(ctx, object, journal); err != nil {
 				return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
 			}
 		} else if object.Status.TokenID == "" && attemptMarked {
 			if err := r.cleanupUntrackedServiceTokenAttempts(ctx, object); err != nil {
-				return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
+				return r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
 			}
 		}
 	}
@@ -742,6 +739,19 @@ func (r *ServiceTokenReconciler) finishRemoteErrorForAttempt(ctx context.Context
 		return errors.Join(err, patchErr)
 	}
 	return err
+}
+
+func serviceTokenCleanupErrorReason(err error) string {
+	if errors.Is(err, errRecordedZoneNotVerified) {
+		return "Invalid"
+	}
+	if _, notReady := cloudflareAccountNotReady(err); notReady {
+		return "AccountUnavailable"
+	}
+	if privateIsValidationError(err) {
+		return privateErrorReason(err)
+	}
+	return "RemoteError"
 }
 
 func (r *ServiceTokenReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.ServiceToken, reason string, cause error) error {
