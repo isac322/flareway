@@ -452,8 +452,10 @@ func TestProxyEndpointReconcileRateLimitWaitLifecycle(t *testing.T) {
 		if err := direct.Get(ctx, key, &liveApp); err != nil {
 			t.Fatal(err)
 		}
-		if liveApp.Annotations[accessApplicationRemoteAttemptAnnotation] != "true" {
-			t.Fatalf("expected markRemoteAttempt annotation preserved, got %#v", liveApp.Annotations)
+		attempt, verified, err := reconciler.parseVerifiedRemoteAttempt(ctx, &liveApp, accountID)
+		if err != nil || !verified || attempt.ZoneID == nil || *attempt.ZoneID != "" {
+			t.Fatalf("expected signed markRemoteAttempt annotation preserved for account scope, got attempt=%#v verified=%v err=%v annotations=%#v",
+				attempt, verified, err, liveApp.Annotations)
 		}
 		if err := direct.Get(ctx, types.NamespacedName{Namespace: ns, Name: proxyEndpointCheckpointName(liveApp.UID)}, new(corev1.Secret)); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected pending Secret deleted on ErrRateLimitWait, got err=%v", err)

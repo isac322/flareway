@@ -1694,9 +1694,14 @@ func TestSelfHostedActiveRevocationUsesResolvedScopeBeforeStatusZoneUpdates(t *t
 		a.Status.ZoneID = proxyZoneA
 		a.Status.ApplicationID = "new-app-zone-b"
 	})
+	ownerTag, _, err := w.reconciler.accessIdentity(ctx, w.application)
+	if err != nil {
+		t.Fatalf("accessIdentity: %v", err)
+	}
 	w.remote.in(proxyZoneB).Put(flarecloudflare.AccessApplication{
 		ID: "new-app-zone-b", Type: flarecloudflare.AccessApplicationTypeSelfHosted,
 		Name: "tenant/proxy", Domain: "proxy.zone-a.example",
+		Tags: []string{accessManagedTag, ownerTag},
 	})
 
 	if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err != nil {
@@ -1705,8 +1710,12 @@ func TestSelfHostedActiveRevocationUsesResolvedScopeBeforeStatusZoneUpdates(t *t
 	if !containsAccessCall(w.remote.in(proxyZoneB).Calls(), "Revoke:new-app-zone-b") {
 		t.Fatalf("zone-b calls = %v, want Revoke:new-app-zone-b", w.remote.in(proxyZoneB).Calls())
 	}
-	if len(w.remote.in(proxyZoneA).Calls()) != 0 {
-		t.Fatalf("zone-a unexpectedly called: %v", w.remote.in(proxyZoneA).Calls())
+	// Recorded Status.ZoneID triggers a read-only List to verify no live app remains
+	// in proxyZoneA, but proxyZoneA must receive no revocation or mutation calls.
+	for _, call := range w.remote.in(proxyZoneA).Calls() {
+		if call != "List" {
+			t.Fatalf("zone-a unexpectedly received non-List call %q: %v", call, w.remote.in(proxyZoneA).Calls())
+		}
 	}
 	if w.stored(t).Annotations[accessApplicationRevocationAnnotation] != "" {
 		t.Fatalf("revocation latch not cleared: %q", w.stored(t).Annotations[accessApplicationRevocationAnnotation])

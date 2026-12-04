@@ -218,7 +218,8 @@ func newAccountWaitWorld(t *testing.T, deleting bool, mutate func(*v1alpha1.Acce
 		mutate(application, account)
 	}
 	remote := newFakeAccessApplicationCloudflare()
-	remote.Put(flarecloudflare.AccessApplication{ID: "remote-id", Name: "tenant/preview", Type: flarecloudflare.AccessApplicationTypeSelfHosted})
+	ownerTag := accessDigestTag(accessOwnerTagPrefix, flarecloudflare.OwnerTag("cluster-uid", "tenant", "preview", "app-uid"))
+	remote.Put(flarecloudflare.AccessApplication{ID: "remote-id", Name: "tenant/preview", Type: flarecloudflare.AccessApplicationTypeSelfHosted, Tags: []string{accessManagedTag, ownerTag}})
 	kube := accessApplicationTestClientBuilder(scheme).
 		WithStatusSubresource(application, account, tunnel).
 		WithObjects(
@@ -368,6 +369,7 @@ func TestAccessApplicationAccountWaitBoundaries(t *testing.T) {
 		w := newAccountWaitWorld(t, false, func(_ *v1alpha1.AccessApplication, account *v1alpha1.CloudflareAccount) {
 			account.Spec.Grants[0].NamespaceSelector = metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "other"}}
 		})
+		w.remote.Put(flarecloudflare.AccessApplication{ID: "remote-id", Name: "tenant/preview", Type: flarecloudflare.AccessApplicationTypeSelfHosted})
 		result, err := w.reconciler.reconcileInvalidation(ctx, w.application, invalid)
 		stored := w.assertWaitingForAccount(t, result, err)
 

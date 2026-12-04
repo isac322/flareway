@@ -105,6 +105,7 @@ An `AccessApplication` is checked against more than its own listed entry:
 
 - Application listings embed each attached policy in full, so a policy deleted out of band shows up as changed content.
 - Its bypass children are applications in the same listing. Each one must still match its desired content, and no other application may carry the parent's bypass marker.
+- Both the parent application and every recorded `Bypass` child must appear in the scope matching `spec.zone`. The sweep only classifies an object when every required scope (`spec.zone` and any distinct checkpointed `status.zoneId`) completed listing — an incomplete pass skips classification and withholds confirmation. A missing parent is reported before inspecting children, and when the parent matches in `spec.zone`, any recorded `Bypass` child listed in a different scope reports a `mismatch` and withholds confirmation.
 - When any `AccessApplication` whose target and prior checkpointed scopes completed listing references identity providers or custom pages, the same pass also lists them. A referenced one missing from that listing is drift. If either reference listing fails, the pass aborts and confirms nothing.
 
 Local state an `AccessApplication` depends on, such as its Gateways, data planes, and the tunnel's forwarding status, is part of the gate's desired hash. A change there runs the full pass without waiting for the sweep.

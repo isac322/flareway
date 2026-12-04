@@ -919,7 +919,9 @@ func accessApplicationRequestValues(input AccessApplicationInput) (map[string]an
 	setAccessString(values, "custom_deny_url", input.CustomDenyURL)
 	setAccessString(values, "custom_non_identity_deny_url", input.CustomNonIdentityDenyURL)
 	setAccessSlice(values, "custom_pages", input.CustomPages)
-	setAccessSlice(values, "tags", input.Tags)
+	if input.Tags != nil {
+		values["tags"] = input.Tags
+	}
 	setAccessString(values, "logo_url", input.LogoURL)
 	setAccessSlice(values, "self_hosted_domains", input.SelfHostedDomains)
 	setAccessOptionalBool(values, "use_clientless_isolation_app_launcher_url", input.UseClientlessIsolationAppLauncherURL)
@@ -1460,6 +1462,11 @@ func AccessApplicationMatchesInput(observed AccessApplication, input AccessAppli
 	normalizeAccessApplicationWireMap(actual)
 	normalizeAccessApplicationSetValues(expectedValues)
 	normalizeAccessApplicationSetValues(actual)
+	if expectedTags, hasTags := expectedValues["tags"].([]string); hasTags && len(expectedTags) == 0 {
+		if _, actualHasTags := actual["tags"]; !actualHasTags {
+			actual["tags"] = []string{}
+		}
+	}
 	return accessSubsetEqual(expectedValues, actual)
 }
 

@@ -411,6 +411,53 @@ func TestAccessApplicationClientRoutesScopesCapturesSaaSSecretAndRevokes(t *test
 	}
 }
 
+func TestAccessApplicationEmptyTagsSerializesClearArrayAndDetectsDrift(t *testing.T) {
+	server := cfstub.New(t)
+	client := New("top-secret", "account-1", logr.Discard(), WithBaseURL(server.URL), WithLimiter(rate.NewLimiter(rate.Inf, 0)))
+	ctx := context.Background()
+
+	if _, err := client.CreateAccessTag(ctx, "flareway-managed"); err != nil {
+		t.Fatal(err)
+	}
+	created, err := client.CreateAccessApplication(ctx, AccessScope{ZoneID: "zone-1"}, AccessApplicationInput{
+		Type: AccessApplicationTypeSelfHosted, Name: "tagged-app", Domain: "app.example.test",
+		Tags: []string{"flareway-managed"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clearTagsInput := AccessApplicationInput{
+		Type: AccessApplicationTypeSelfHosted, Name: "tagged-app", Domain: "app.example.test",
+		Tags: []string{},
+	}
+	if AccessApplicationMatchesInput(created.Application, clearTagsInput) {
+		t.Fatal("AccessApplicationMatchesInput returned true before clearing remote tags")
+	}
+
+	updated, err := client.UpdateAccessApplication(ctx, AccessScope{ZoneID: "zone-1"}, created.Application.ID, clearTagsInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := server.State.AccessApplications("zones/zone-1")
+	if len(stored) != 1 {
+		t.Fatalf("stored applications = %#v, want 1", stored)
+	}
+	rawTags, found := stored[0]["tags"]
+	if !found {
+		t.Fatalf("explicit empty Tags must serialize \"tags\": [] in PUT payload, got %#v", stored[0])
+	}
+	if tagsSlice, ok := rawTags.([]any); !ok || len(tagsSlice) != 0 {
+		t.Fatalf("stored wire tags = %#v, want empty []", rawTags)
+	}
+	if len(updated.Tags) != 0 {
+		t.Fatalf("updated Tags = %#v, want empty", updated.Tags)
+	}
+	if !AccessApplicationMatchesInput(updated, clearTagsInput) {
+		t.Fatal("AccessApplicationMatchesInput returned false after clearing remote tags")
+	}
+}
+
 func TestAccessTagClientListsStoredTags(t *testing.T) {
 	server := cfstub.New(t)
 	client := New("top-secret", "account-1", logr.Discard(), WithBaseURL(server.URL), WithLimiter(rate.NewLimiter(rate.Inf, 0)))

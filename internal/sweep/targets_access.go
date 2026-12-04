@@ -138,6 +138,11 @@ func accessGroupScopeUnverified(group *v1alpha1.AccessGroup) bool {
 	return false
 }
 
+type scopedAccessApplication struct {
+	scope string
+	app   flarecloudflare.AccessApplication
+}
+
 // sweepAccessApplications covers AccessApplication CRs. Remote ownership
 // is proven by the managed tag plus an owner tag (HMAC or legacy).
 func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftItem, error) {
@@ -146,7 +151,17 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 	if err != nil {
 		return nil, err
 	}
-	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait, api.ListAccessApplications)
+	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait, func(ctx context.Context, scope flarecloudflare.AccessScope) ([]scopedAccessApplication, error) {
+		items, err := api.ListAccessApplications(ctx, scope)
+		if err != nil {
+			return nil, err
+		}
+		wrapped := make([]scopedAccessApplication, 0, len(items))
+		for _, item := range items {
+			wrapped = append(wrapped, scopedAccessApplication{scope: scope.ZoneID, app: item})
+		}
+		return wrapped, nil
+	})
 	if listed == nil {
 		return nil, scopedErr
 	}
@@ -169,6 +184,7 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 	scopePredicate := accessScopeListed(listed, partial)
 	var refs []localRef
 	markers := make(map[types.NamespacedName][]string)
+	bypassIDsByKey := make(map[types.NamespacedName][]string)
 	needProviders, needPages := false, false
 	for i := range list.Items {
 		app := &list.Items[i]
@@ -194,6 +210,11 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 		}
 		refs = append(refs, ref)
 		markers[ref.key] = accessOwnerMarkers(key, clusterID, app.Namespace, app.Name, app.UID)
+		for _, child := range app.Status.BypassApplications {
+			if child.ApplicationID != "" {
+				bypassIDsByKey[ref.key] = append(bypassIDsByKey[ref.key], child.ApplicationID)
+			}
+		}
 	}
 
 	// References an application's content check resolves against: its
@@ -201,8 +222,10 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 	// providers and custom pages it names by ID. Those listings belong to this
 	// pass, so a failure abandons the pass and nothing is confirmed.
 	listing := flarecloudflare.AccessApplicationListing{Applications: make(map[string]flarecloudflare.AccessApplication, len(remotes))}
+	scopeByID := make(map[string]string, len(remotes))
 	for _, remote := range remotes {
-		listing.Applications[remote.ID] = remote
+		listing.Applications[remote.app.ID] = remote.app
+		scopeByID[remote.app.ID] = remote.scope
 	}
 	if needProviders {
 		if err := wait(ctx); err != nil {
@@ -230,41 +253,49 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 			listing.CustomPages[page.ID] = page
 		}
 	}
-	content := contentCheckWith(ctx, as, func(remote flarecloudflare.AccessApplication) any {
+	content := contentCheckWith(ctx, as, func(remote scopedAccessApplication) any {
 		observed := listing
-		observed.Application = remote
+		observed.Application = remote.app
 		return observed
 	})
 
-	return classify(refs, remotes, classifyOptions[flarecloudflare.AccessApplication]{
+	return classify(refs, remotes, classifyOptions[scopedAccessApplication]{
 		kind:    "AccessApplication",
 		content: content,
-		idOf:    func(a flarecloudflare.AccessApplication) string { return a.ID },
+		idOf:    func(a scopedAccessApplication) string { return a.app.ID },
 		listed:  scopePredicate,
-		nameOf:  func(a flarecloudflare.AccessApplication) string { return a.Name },
-		extra: func(ref localRef, remote flarecloudflare.AccessApplication) string {
+		nameOf:  func(a scopedAccessApplication) string { return a.app.Name },
+		extra: func(ref localRef, remote scopedAccessApplication) string {
+			if remote.scope != ref.scope {
+				return fmt.Sprintf("remote application lives in zone %q, want %q", remote.scope, ref.scope)
+			}
+			for _, childID := range bypassIDsByKey[ref.key] {
+				if childScope, found := scopeByID[childID]; found && childScope != ref.scope {
+					return fmt.Sprintf("remote bypass application %q lives in zone %q, want %q", childID, childScope, ref.scope)
+				}
+			}
 			mine := markers[ref.key]
-			if !hasAnyTag(remote.Tags, []string{accessManagedTag}) {
+			if !hasAnyTag(remote.app.Tags, []string{accessManagedTag}) {
 				return "remote application lost the flareway-managed tag"
 			}
-			if !hasAnyTag(remote.Tags, mine) {
+			if !hasAnyTag(remote.app.Tags, mine) {
 				return "remote application lost this object's owner tag"
 			}
-			if foreign := foreignOwnerTags(remote.Tags, mine); len(foreign) > 0 {
+			if foreign := foreignOwnerTags(remote.app.Tags, mine); len(foreign) > 0 {
 				return fmt.Sprintf("remote application carries foreign owner tags %v", foreign)
 			}
 			return ""
 		},
-		orphan: func(remote flarecloudflare.AccessApplication, _ map[string]bool) (types.NamespacedName, bool) {
-			if !hasAnyTag(remote.Tags, []string{accessManagedTag}) || hasBypassTag(remote.Tags) {
+		orphan: func(remote scopedAccessApplication, _ map[string]bool) (types.NamespacedName, bool) {
+			if !hasAnyTag(remote.app.Tags, []string{accessManagedTag}) || hasBypassTag(remote.app.Tags) {
 				return types.NamespacedName{}, false
 			}
 			for _, ref := range refs {
-				if hasAnyTag(remote.Tags, markers[ref.key]) {
+				if hasAnyTag(remote.app.Tags, markers[ref.key]) {
 					// The owner tag matches a live CR: orphan only when the
 					// CR's recorded remote ID points elsewhere (the remote
 					// was replaced out-of-band).
-					if ref.remoteID != remote.ID {
+					if ref.remoteID != remote.app.ID {
 						return ref.key, true
 					}
 					return types.NamespacedName{}, false

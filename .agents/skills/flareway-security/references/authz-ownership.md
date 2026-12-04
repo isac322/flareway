@@ -141,6 +141,17 @@ Procedure:
 1. Ownership proof is per-resource, not a universal tag:
    - Tag-capable Access applications carry the managed tag plus the
      per-resource owner tag derived from cluster ID, namespace, name, and UID.
+     Parent `status.zoneId` (plus `status.type` / `status.ownershipVerified` for
+     account scope, and the HMAC-signed `access-remote-attempt` scope annotation
+     bound to cluster key, object UID, and Cloudflare account before first
+     status persistence, during OOB-deleted cross-zone replacement, or on
+     legacy cleanup recovery) binds both parent and `Bypass` children to their
+     recorded scope: a `spec.zone` change while any owned parent or `Bypass`
+     child remains live there reports an ownership conflict (including
+     `AdoptById` and `ProxyEndpoint` with live `Bypass` children even before
+     `status.bypassApplications` is persisted), and active revocation/deletion
+     target the recorded scope (only revoking owned IDs during `AdoptById`
+     transitions).
    - ProxyEndpoint applications cannot carry tags; ownership is the checkpoint
      Secret (`access-proxy-identity-<uid>`) recording the application ID plus
      the type/domain/destinations identity and the pre-create ID baseline.

@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 
@@ -968,6 +969,163 @@ func TestListAccessScopedClassification(t *testing.T) {
 			if errors.As(err, &scoped) || errors.Is(err, errIncompleteListing) {
 				t.Fatalf("err=%v was wrapped as partial: %v", injectErr, err)
 			}
+		}
+	})
+}
+
+func TestAccessApplicationCrossZoneDriftMismatchAndNeverConfirms(t *testing.T) {
+	t.Parallel()
+
+	t.Run("parent_in_wrong_zone_emits_mismatch_and_never_confirms", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		stub := cfstub.New(t)
+		stub.State.AddZone(cfstub.Zone{ID: "zone-a", Name: "a.example.com", AccountID: "account-1"})
+		stub.State.AddZone(cfstub.Zone{ID: "zone-b", Name: "b.example.com", AccountID: "account-1"})
+		api := flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(stub.URL)).Client("token", "account-1")
+
+		key := types.NamespacedName{Namespace: "tenant", Name: "app"}
+		const uid = "app-uid"
+		markers := accessOwnerMarkers(probeOwnershipKey, probeClusterID, key.Namespace, key.Name, uid)
+		for _, tagName := range []string{accessManagedTag, markers[0]} {
+			if _, err := api.CreateAccessTag(ctx, tagName); err != nil {
+				t.Fatalf("create tag %q: %v", tagName, err)
+			}
+		}
+		created, err := api.CreateAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: "zone-a"}, flarecloudflare.AccessApplicationInput{
+			Type:   flarecloudflare.AccessApplicationTypeSelfHosted,
+			Name:   "tenant/app",
+			Domain: "app.a.example.com",
+			Tags:   []string{accessManagedTag, markers[0]},
+		})
+		if err != nil {
+			t.Fatalf("seed zone-a application: %v", err)
+		}
+
+		application := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: uid},
+			Spec: v1alpha1.AccessApplicationSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: probeAccountName},
+				Zone:             "b.example.com",
+				Type:             v1alpha1.AccessApplicationTypeSelfHosted,
+				Application:      v1alpha1.AccessApplicationSettings{Name: "tenant/app"},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			},
+			Status: v1alpha1.AccessApplicationStatus{
+				ApplicationID: created.Application.ID,
+				ZoneID:        "zone-a",
+			},
+		}
+		fixture := newDNSProbeFixture(t, dnsProbeConfig{objects: []client.Object{application, probeAccount([]string{"*"})}})
+		latch := freshness.NewLatch()
+		latch.SetBaseline("AccessApplication", key, "h1", func(any) bool { return true })
+		sweeper := NewAccountSweeper(AccountSweeperOptions{
+			AccountName:       probeAccountName,
+			AccountID:         "account-1",
+			Token:             "token",
+			Factory:           flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(stub.URL)),
+			Client:            fixture.kube,
+			APIReader:         fixture.kube,
+			Invalidator:       latch,
+			OperatorNamespace: probeOperatorNamespace,
+			RateLimit:         1e9,
+			RateBurst:         1,
+			Logger:            logr.Discard(),
+		})
+
+		items, result, err := sweeper.RunTargetOnce(ctx, accessApplicationTarget())
+		if err != nil || result != observability.SweepResultOK {
+			t.Fatalf("RunTargetOnce = (%q, %v), want ok/nil", result, err)
+		}
+		if _, confirmed := latch.ConfirmedAt("AccessApplication", key, "h1"); confirmed {
+			t.Fatal("cross-zone AccessApplication must not confirm the freshness gate")
+		}
+		if len(items) != 1 || items[0].Case != DriftCaseMismatch || !strings.Contains(items[0].Reason, `lives in zone "zone-a", want "zone-b"`) {
+			t.Fatalf("drift items = %#v, want single mismatch naming zone-a vs zone-b", items)
+		}
+	})
+
+	t.Run("bypass_child_in_wrong_zone_emits_mismatch_and_never_confirms", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		stub := cfstub.New(t)
+		stub.State.AddZone(cfstub.Zone{ID: "zone-a", Name: "a.example.com", AccountID: "account-1"})
+		stub.State.AddZone(cfstub.Zone{ID: "zone-b", Name: "b.example.com", AccountID: "account-1"})
+		api := flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(stub.URL)).Client("token", "account-1")
+
+		key := types.NamespacedName{Namespace: "tenant", Name: "app"}
+		const uid = "app-uid"
+		markers := accessOwnerMarkers(probeOwnershipKey, probeClusterID, key.Namespace, key.Name, uid)
+		bypassTag := "flareway-bypass-test"
+		for _, tagName := range []string{accessManagedTag, markers[0], bypassTag} {
+			if _, err := api.CreateAccessTag(ctx, tagName); err != nil {
+				t.Fatalf("create tag %q: %v", tagName, err)
+			}
+		}
+		parent, err := api.CreateAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: "zone-b"}, flarecloudflare.AccessApplicationInput{
+			Type:   flarecloudflare.AccessApplicationTypeSelfHosted,
+			Name:   "tenant/app",
+			Domain: "app.b.example.com",
+			Tags:   []string{accessManagedTag, markers[0]},
+		})
+		if err != nil {
+			t.Fatalf("seed zone-b parent: %v", err)
+		}
+		child, err := api.CreateAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: "zone-a"}, flarecloudflare.AccessApplicationInput{
+			Type:   flarecloudflare.AccessApplicationTypeSelfHosted,
+			Name:   "tenant/app/bypass/public",
+			Domain: "app.a.example.com/public",
+			Tags:   []string{accessManagedTag, markers[0], bypassTag},
+		})
+		if err != nil {
+			t.Fatalf("seed zone-a bypass child: %v", err)
+		}
+
+		application := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: uid},
+			Spec: v1alpha1.AccessApplicationSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: probeAccountName},
+				Zone:             "b.example.com",
+				Type:             v1alpha1.AccessApplicationTypeSelfHosted,
+				Application:      v1alpha1.AccessApplicationSettings{Name: "tenant/app"},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			},
+			Status: v1alpha1.AccessApplicationStatus{
+				ApplicationID: parent.Application.ID,
+				ZoneID:        "zone-b",
+				BypassApplications: []v1alpha1.AccessBypassApplicationStatus{{
+					Hostname:      "app.example.com",
+					Path:          "/public",
+					ApplicationID: child.Application.ID,
+				}},
+			},
+		}
+		fixture := newDNSProbeFixture(t, dnsProbeConfig{objects: []client.Object{application, probeAccount([]string{"*"})}})
+		latch := freshness.NewLatch()
+		latch.SetBaseline("AccessApplication", key, "h1", func(any) bool { return true })
+		sweeper := NewAccountSweeper(AccountSweeperOptions{
+			AccountName:       probeAccountName,
+			AccountID:         "account-1",
+			Token:             "token",
+			Factory:           flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(stub.URL)),
+			Client:            fixture.kube,
+			APIReader:         fixture.kube,
+			Invalidator:       latch,
+			OperatorNamespace: probeOperatorNamespace,
+			RateLimit:         1e9,
+			RateBurst:         1,
+			Logger:            logr.Discard(),
+		})
+
+		items, result, err := sweeper.RunTargetOnce(ctx, accessApplicationTarget())
+		if err != nil || result != observability.SweepResultOK {
+			t.Fatalf("RunTargetOnce = (%q, %v), want ok/nil", result, err)
+		}
+		if _, confirmed := latch.ConfirmedAt("AccessApplication", key, "h1"); confirmed {
+			t.Fatal("cross-zone bypass child must prevent freshness gate confirmation")
+		}
+		if len(items) != 1 || items[0].Case != DriftCaseMismatch || !strings.Contains(items[0].Reason, `lives in zone "zone-a", want "zone-b"`) {
+			t.Fatalf("drift items = %#v, want single bypass mismatch naming zone-a vs zone-b", items)
 		}
 	})
 }
