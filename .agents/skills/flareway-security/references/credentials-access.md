@@ -159,15 +159,21 @@ Procedure:
    `status.verified.accountId != spec.accountId` or legacy stale
    `Accepted.observedGeneration` even for `OriginJWTModeDisabled`, and
    `accessHandoffMatchesAccount` enforces non-empty AUD handoff and tunnel
-   `AccountID` agreement during outage (plus target `allowedNamespaces`,
-   `privateRoutes` grants, and active non-deleting `CloudflareTunnel`/
-   `privateRouteTargetActiveAndAllowed` (and route-level
-   `validatePrivateTunnelTargetLocal` / `resolvePrivateTunnel`) for Pending
-   private routes, including rechecking target `PlatformObjects` grants for
-   `WARPConnector` and `Direct`-mode `CloudflareTunnel` targets and rejecting
-   hard target denials (`RefNotPermitted`, `Conflict`, `Invalid`, `InvalidAccountRef`)
-   without masking them as `Pending` while preserving LKG fallback for authorized
-   credential-waiting connectors). `GatewayReconciler` preserves `DriftDetected`, forces Envoy
+   `AccountID` agreement during outage, while `privateRouteTargetActiveAndAllowed`
+   (and route-level `validatePrivateTunnelTargetLocal` / `resolvePrivateTunnel`)
+   evaluates Pending private routes against target `allowedNamespaces`,
+   `privateRoutes` grants, active non-deleting `CloudflareTunnel`/`WARPConnector`
+   state, and target `PlatformObjects` grants for `WARPConnector` and `Direct`-mode
+   `CloudflareTunnel` targets. For `WARPConnector` targets, any hard rejection
+   (`Accepted=False` with a reason other than `Pending` or `AccountUnavailable`,
+   such as `RefNotPermitted`, `Conflict`, `Invalid`, or `InvalidAccountRef`) fails
+   closed without being masked as `Pending`, while authorized credential-waiting
+   connectors (`Pending` or `AccountUnavailable`) preserve applied-route LKG
+   fallback. For `CloudflareTunnel` targets, `RefNotPermitted`, `Conflict`,
+   `Invalid`, and `TargetNotFound` fail closed, whereas transient unready-account
+   waits (`Pending`, `AccountUnavailable`, and `CloudflareTunnel` `InvalidAccountRef`
+   when the account is temporarily unready) can still retain previously applied
+   routes during outage. `GatewayReconciler` preserves `DriftDetected`, forces Envoy
    `403` `Blocked` locally on teardown tunnels during outage (0 CF calls,
    updating `status.hostnames` on Pod ACK), otherwise preserves the last Envoy
    snapshot and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero
