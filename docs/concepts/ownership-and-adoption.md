@@ -25,6 +25,8 @@ Flareway records ownership on the Cloudflare side as well as in Kubernetes:
 
 A foreign or ambiguous marker produces `Accepted=False` with reason `Conflict`, and Flareway leaves the remote object untouched. A managed DNS record, for example, is never overwritten when its comment names another owner.
 
+`ProxyEndpoint` Access applications cannot carry tags. Flareway records their ownership in a controller-owned Secret, `access-proxy-identity-<uid>`, in the application's namespace. The record names the Cloudflare account, zone, and application ID, and it is signed with the cluster ownership key (the `flareway-ownership-key` Secret in the operator namespace) and bound to the object's UID. Editing or copying the record voids the signature, and restoring an older signed copy is refused because the record must agree with `status.applicationId`. An unsigned record, as written by v0.6.1 and earlier, is trusted only when `status.applicationId` names the same application, and Flareway signs it on the next reconcile. An unsigned record with an empty `status.applicationId` reports an ownership conflict and deletion leaves Cloudflare untouched; delete the Secret to let Flareway start over. Without the ownership key, Flareway cannot sign the record, so it does not create, replace, or update a `ProxyEndpoint` application until the key is readable again.
+
 When a `Conflict` persists, compare:
 
 - the Kubernetes object's UID and the remote ID in its status;

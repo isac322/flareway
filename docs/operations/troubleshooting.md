@@ -168,6 +168,8 @@ If admission reports that a variant is missing or mismatched, change the discrim
 
 An empty `spec.zone` uses the account-scoped Access endpoint. A non-empty zone is resolved by exact DNS name from `CloudflareAccount.status.verified.zones`. If the zone is absent there, fix account token permissions or the zone name; do not copy a zone ID into the DNS-name field.
 
+A `ProxyEndpoint` application whose `spec.accountRef` now names a different Cloudflare account reports `Programmed=False` with reason `Pending` and a message containing `ProxyEndpoint checkpoint binds Access application ... in Cloudflare account ...`. Restore the previous `accountRef`, then delete the object or move it deliberately. A `ProxyEndpoint` application that reports `ownership key unavailable` cannot read or create the `flareway-ownership-key` Secret in the operator namespace; check the controller's access to it.
+
 `RefNotPermitted` can also mean the matching account grant denies `accessPolicyRefs`, `accessCustomPageRefs`, `devicePostureIntegrationRefs`, `accessStandaloneApplicationRefs`, `platformObjects`, or the selected `privateRoutes`. On a `NetworkRoute` or `HostnameRoute`, it means the route's `allowedNamespaces` does not admit the referenced tunnel's namespace, or the account grant for that namespace denies the route. On a `DeviceProfile`, it means a route's `allowedNamespaces` does not admit the profile's namespace. On an `AccessApplication`, the route is read from the application's namespace; the account grant and the route's `allowedNamespaces` must both admit that namespace.
 
 ## Secret recovery
