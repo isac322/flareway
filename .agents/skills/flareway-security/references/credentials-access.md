@@ -286,9 +286,10 @@ Procedure:
    non-creation failures — definite non-creation `4xx` create responses
    (`IsDefiniteNonCreationClientError`, excluding `408`, `409`, and `429`) and
    client-side `ErrRateLimitWait` before sending — persist journal phase
-   `rejected` (retrying transient Kubernetes API errors briefly with a
-   deadline-detached local rollback context while preserving explicit
-   cancellation, before falling back to `dispatched`), record per-CR
+   `rejected` (retrying transient Kubernetes API errors briefly with a local
+   rollback context that detaches any caller deadline for up to 5s via
+   `WithoutCancel`, while untimed manager callers preserve parent cancellation
+   directly, before falling back to `dispatched`), record per-CR
    exponential backoff (reset when CR generation, `CloudflareAccount` RV, or
    resolved remote name changes) before cleanup, validate `rejected` has
    neither `issuedID` nor `retiringID`, remove any empty reserved destination
