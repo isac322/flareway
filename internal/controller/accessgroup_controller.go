@@ -346,12 +346,31 @@ func (r *AccessGroupReconciler) reconcileDelete(ctx context.Context, object *v1a
 		return nil
 	}
 	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete && object.Status.GroupID != "" && object.Status.OwnershipVerified {
-		api, _, err := accessClientForRecordedZoneAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, object.Status.AppliedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		recordedAccountID := object.Status.AppliedAccountID
+		api, account, err := accessClientForRecordedZoneAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, recordedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
 			return err
 		}
 		scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
-		if err = ignoreRecordedScopeDeleteNotFound(api.DeleteAccessGroup(ctx, scope, object.Status.GroupID), object.Status.ZoneID, object.Status.AppliedAccountID, object.Spec.Zone); err != nil {
+		if object.Status.ZoneID == "" && recordedAccountID == "" && object.Spec.Zone != "" {
+			remote, getErr := api.GetAccessGroup(ctx, scope, object.Status.GroupID)
+			if getErr != nil {
+				return ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
+			}
+			if remote.ID != "" && remote.ID != object.Status.GroupID {
+				return fmt.Errorf("%w: remote Access group ID %q does not match status.groupId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.GroupID)
+			}
+			if account.Spec.AccountID == "" {
+				return errors.New("selected CloudflareAccount spec.accountId is empty")
+			}
+			statusBase := client.MergeFrom(object.DeepCopy())
+			object.Status.AppliedAccountID = account.Spec.AccountID
+			if err := r.Status().Patch(ctx, object, statusBase); err != nil {
+				return err
+			}
+			recordedAccountID = object.Status.AppliedAccountID
+		}
+		if err = ignoreRecordedScopeDeleteNotFound(api.DeleteAccessGroup(ctx, scope, object.Status.GroupID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
 			return err
 		}
 	}

@@ -113,7 +113,7 @@ func ignoreRecordedScopeDeleteNotFound(err error, recordedZoneID, recordedAccoun
 	if err == nil {
 		return nil
 	}
-	if flarecloudflare.IsNotFound(err) && recordedZoneID == "" && recordedAccountID == "" && strings.TrimSpace(specZone) != "" {
+	if flarecloudflare.IsNotFound(err) && recordedZoneID == "" && recordedAccountID == "" && specZone != "" {
 		return fmt.Errorf("%w (spec.zone=%q): %w", errAmbiguousAccountScoped404, specZone, err)
 	}
 	return ignoreRemoteNotFound(err)

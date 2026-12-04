@@ -35,6 +35,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -675,18 +676,28 @@ func TestServiceTokenRecordedZoneDelete(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		clearAppliedAcctID bool
+		nextZone           string
 		wantErr            error
 		wantCalls          int
 	}{
 		{
 			name:               "account_scoped_account_ref_and_zone_edited_blocks_mismatch",
 			clearAppliedAcctID: false,
+			nextZone:           "unverified.example.com",
 			wantErr:            errRecordedAccountMismatch,
 			wantCalls:          0,
 		},
 		{
 			name:               "account_scoped_legacy_unrecorded_account_and_zone_edited_preserves_finalizer_on_404",
 			clearAppliedAcctID: true,
+			nextZone:           "unverified.example.com",
+			wantErr:            errAmbiguousAccountScoped404,
+			wantCalls:          1,
+		},
+		{
+			name:               "account_scoped_legacy_unrecorded_account_and_whitespace_zone_preserves_finalizer_on_404",
+			clearAppliedAcctID: true,
+			nextZone:           " ",
 			wantErr:            errAmbiguousAccountScoped404,
 			wantCalls:          1,
 		},
@@ -719,7 +730,7 @@ func TestServiceTokenRecordedZoneDelete(t *testing.T) {
 			}
 
 			issued.Spec.AccountRef = corev1.LocalObjectReference{Name: "other-account"}
-			issued.Spec.Zone = "unverified.example.com"
+			issued.Spec.Zone = tc.nextZone
 			issued.Generation++
 			if err := world.kube.Update(ctx, &issued); err != nil {
 				t.Fatal(err)
@@ -754,4 +765,57 @@ func TestServiceTokenRecordedZoneDelete(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("account_scoped_legacy_delete_persists_account_and_retries_after_finalizer_patch_failure", func(t *testing.T) {
+		t.Parallel()
+		world := setupWorld(t, "")
+		issued := world.issueToken(ctx, t)
+		remoteID := issued.Status.TokenID
+		issued.Status.AppliedAccountID = ""
+		if err := world.kube.Status().Update(ctx, &issued); err != nil {
+			t.Fatal(err)
+		}
+		issued.Spec.Zone = "b.example.com"
+		issued.Generation++
+		if err := world.kube.Update(ctx, &issued); err != nil {
+			t.Fatal(err)
+		}
+		if err := world.kube.Delete(ctx, &issued); err != nil {
+			t.Fatal(err)
+		}
+
+		withWatch, ok := world.kube.(client.WithWatch)
+		if !ok {
+			t.Fatal("world.kube does not implement client.WithWatch")
+		}
+		failFinalizerPatch := true
+		wrappedClient := interceptor.NewClient(withWatch, interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if _, isToken := obj.(*v1alpha1.ServiceToken); isToken && len(obj.GetFinalizers()) == 0 && failFinalizerPatch {
+					failFinalizerPatch = false
+					return errors.New("transient finalizer patch error")
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		})
+		world.reconciler.Client = wrappedClient
+		world.reconciler.APIReader = wrappedClient
+
+		if _, err := world.reconciler.Reconcile(ctx, world.request); err == nil || !strings.Contains(err.Error(), "transient finalizer patch error") {
+			t.Fatalf("expected transient finalizer patch error, got %v", err)
+		}
+		if _, ok := world.api.tokens[remoteID]; ok {
+			t.Fatal("expected remote token deleted before finalizer patch failure")
+		}
+		var persisted v1alpha1.ServiceToken
+		if err := world.kube.Get(ctx, world.request.NamespacedName, &persisted); err != nil || persisted.Status.AppliedAccountID != world.account.Spec.AccountID || !controllerutil.ContainsFinalizer(&persisted, v1alpha1.ServiceTokenFinalizer) {
+			t.Fatalf("expected AppliedAccountID persisted and finalizer retained, err=%v status=%+v finalizers=%v", err, persisted.Status, persisted.Finalizers)
+		}
+		if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+			t.Fatalf("expected retry after remote delete to succeed, got %v", err)
+		}
+		if err := world.kube.Get(ctx, world.request.NamespacedName, &v1alpha1.ServiceToken{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected ServiceToken deleted on retry, got err=%v", err)
+		}
+	})
 }

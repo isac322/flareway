@@ -603,12 +603,36 @@ func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1
 	}
 	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete {
 		if object.Status.TokenID != "" && object.Status.OwnershipVerified {
-			api, _, err := accessClientForRecordedZone(ctx, r.apiReader(), object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, object.Status.AppliedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+			recordedAccountID := object.Status.AppliedAccountID
+			api, account, err := accessClientForRecordedZone(ctx, r.apiReader(), object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, recordedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 			if err != nil {
 				return r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
 			}
 			scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
-			if err = ignoreRecordedScopeDeleteNotFound(api.DeleteServiceToken(ctx, scope, object.Status.TokenID), object.Status.ZoneID, object.Status.AppliedAccountID, object.Spec.Zone); err != nil {
+			if object.Status.ZoneID == "" && recordedAccountID == "" && object.Spec.Zone != "" {
+				remote, getErr := api.GetServiceToken(ctx, scope, object.Status.TokenID)
+				if getErr != nil {
+					err = ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
+					if err == nil {
+						err = errAmbiguousAccountScoped404
+					}
+					return r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
+				}
+				if remote.ID != "" && remote.ID != object.Status.TokenID {
+					mismatchErr := fmt.Errorf("%w: remote service token ID %q does not match status.tokenId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.TokenID)
+					return r.patchCleanupBlocked(ctx, object, "Conflict", mismatchErr)
+				}
+				if account.Spec.AccountID == "" {
+					return r.patchCleanupBlocked(ctx, object, "Invalid", errors.New("selected CloudflareAccount spec.accountId is empty"))
+				}
+				statusBase := client.MergeFrom(object.DeepCopy())
+				object.Status.AppliedAccountID = account.Spec.AccountID
+				if err := r.Status().Patch(ctx, object, statusBase); err != nil {
+					return err
+				}
+				recordedAccountID = object.Status.AppliedAccountID
+			}
+			if err = ignoreRecordedScopeDeleteNotFound(api.DeleteServiceToken(ctx, scope, object.Status.TokenID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
 				return r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
 			}
 		}

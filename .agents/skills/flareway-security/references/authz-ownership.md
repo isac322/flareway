@@ -35,16 +35,18 @@ Procedure:
    friends), not panics, retries, or silent skips.
 5. Grant-gated cleanup and deletion paths — for example `ServiceToken` and
    `AccessStandaloneApplication` teardown via `accessClientForRecordedZone`
-   (delegating to `accessClientForAccount` when `recordedZoneID` is empty),
    and `AccessGroup` teardown via `accessClientForRecordedZoneAccount` — still
    evaluate the namespace grant and verify any recorded `status.appliedAccountId`
    before reading credentials (`AccessStandaloneApplication`
    and `ServiceToken` include the verified zone matching `status.zoneId`;
    `AccessGroup` evaluates `PlatformObject: true` and verifies that a
    non-empty `status.zoneId` belongs to the selected `CloudflareAccount.status.verified.zones`,
-   or an empty `authz.Request{}` when no operation-specific gate applies), and
-   retain the finalizer on an ambiguous account-scoped `404` when `spec.zone` is
-   non-empty and no original account ID is recorded. `Evaluate` always requires a
+   or an empty `authz.Request{}` when no operation-specific gate applies). When an
+   account-scoped resource (`status.zoneId` empty) has no recorded account binding
+   and `spec.zone` is non-empty (including whitespace), teardown verifies and
+   persists the account binding for the exact remote ID via an authorized lookup
+   before mutating Cloudflare and retains the finalizer on an ambiguous `404`.
+   `Evaluate` always requires a
    namespace-matching grant, so an empty request is not a bypass. Do not add a
    "deletion mode" that skips the call for unverified resources.
    Already-verified cleanup and revocation are the narrow exceptions aligned with

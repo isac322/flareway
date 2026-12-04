@@ -34,6 +34,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -654,18 +655,28 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		clearAppliedAcctID bool
+		nextZone           string
 		wantErr            error
 		wantCalls          int
 	}{
 		{
 			name:               "account_scoped_account_ref_and_zone_edited_blocks_mismatch",
 			clearAppliedAcctID: false,
+			nextZone:           "unverified.example.com",
 			wantErr:            errRecordedAccountMismatch,
 			wantCalls:          0,
 		},
 		{
 			name:               "account_scoped_legacy_unrecorded_account_and_zone_edited_preserves_finalizer_on_404",
 			clearAppliedAcctID: true,
+			nextZone:           "unverified.example.com",
+			wantErr:            errAmbiguousAccountScoped404,
+			wantCalls:          1,
+		},
+		{
+			name:               "account_scoped_legacy_unrecorded_account_and_whitespace_zone_preserves_finalizer_on_404",
+			clearAppliedAcctID: true,
+			nextZone:           " ",
 			wantErr:            errAmbiguousAccountScoped404,
 			wantCalls:          1,
 		},
@@ -724,7 +735,7 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 			}
 
 			cur.Spec.AccountRef = corev1.LocalObjectReference{Name: "other-account"}
-			cur.Spec.Zone = "unverified.example.com"
+			cur.Spec.Zone = tc.nextZone
 			cur.Generation++
 			if err := kube.Update(ctx, &cur); err != nil {
 				t.Fatal(err)
@@ -751,4 +762,74 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("account_scoped_legacy_delete_persists_account_and_retries_after_finalizer_patch_failure", func(t *testing.T) {
+		t.Parallel()
+		cf := &zonedAccessGroupCloudflare{}
+		failFinalizerPatch := true
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AccessGroup{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, isGroup := obj.(*v1alpha1.AccessGroup); isGroup && len(obj.GetFinalizers()) == 0 && failFinalizerPatch {
+						failFinalizerPatch = false
+						return errors.New("transient finalizer patch error")
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}).
+			WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+				newAccount(v1alpha1.GrantPermissionAllowed),
+				newGroup(""),
+			).Build()
+		r := &AccessGroupReconciler{
+			Client:              kube,
+			APIReader:           kube,
+			Scheme:              scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf, nil },
+			Now:                 func() time.Time { return clock },
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "grp"}}
+		for range 2 {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("converge reconcile: %v", err)
+			}
+		}
+		var cur v1alpha1.AccessGroup
+		if err := kube.Get(ctx, req.NamespacedName, &cur); err != nil {
+			t.Fatal(err)
+		}
+		remoteID := cur.Status.GroupID
+		cur.Status.AppliedAccountID = ""
+		if err := kube.Status().Update(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		cur.Spec.Zone = "b.example.com"
+		cur.Generation++
+		if err := kube.Update(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Delete(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(ctx, req); err == nil || err.Error() != "transient finalizer patch error" {
+			t.Fatalf("expected transient finalizer patch error, got %v", err)
+		}
+		if _, ok := cf.zones[""][remoteID]; ok {
+			t.Fatal("expected remote group deleted before finalizer patch failure")
+		}
+		var persisted v1alpha1.AccessGroup
+		if err := kube.Get(ctx, req.NamespacedName, &persisted); err != nil || persisted.Status.AppliedAccountID != "0123456789abcdef0123456789abcdef" || !controllerutil.ContainsFinalizer(&persisted, v1alpha1.AccessGroupFinalizer) {
+			t.Fatalf("expected AppliedAccountID persisted and finalizer retained, err=%v status=%+v finalizers=%v", err, persisted.Status, persisted.Finalizers)
+		}
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("expected retry after remote delete to succeed, got %v", err)
+		}
+		if err := kube.Get(ctx, req.NamespacedName, &v1alpha1.AccessGroup{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected CR deleted on retry, got err=%v", err)
+		}
+	})
 }

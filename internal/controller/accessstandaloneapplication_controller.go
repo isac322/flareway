@@ -45,10 +45,11 @@ import (
 )
 
 const (
-	accessStandaloneApplicationAccountIndex = accessAccountIndex + ".standaloneApplication"
-	accessStandaloneApplicationPolicyIndex  = ".spec.policies.standaloneApplication"
-	accessStandaloneApplicationSecretID     = "flareway.bhyoo.com/access-standalone-application-id"
-	accessStandaloneApplicationRequeue      = 2 * time.Second
+	accessStandaloneApplicationAccountIndex            = accessAccountIndex + ".standaloneApplication"
+	accessStandaloneApplicationPolicyIndex             = ".spec.policies.standaloneApplication"
+	accessStandaloneApplicationSecretID                = "flareway.bhyoo.com/access-standalone-application-id"
+	accessStandaloneApplicationDeleteAccountAnnotation = "flareway.bhyoo.com/delete-account-binding"
+	accessStandaloneApplicationRequeue                 = 2 * time.Second
 )
 
 // AccessStandaloneApplicationReconciler manages non-Gateway Cloudflare Access applications.
@@ -904,20 +905,53 @@ func (r *AccessStandaloneApplicationReconciler) recoverApplicationID(ctx context
 	return secret.Annotations[accessStandaloneApplicationSecretID], nil
 }
 
+func accessStandaloneRecordedAccountID(object *v1alpha1.AccessStandaloneApplication) string {
+	if object.Status.ApplicationID == "" {
+		return ""
+	}
+	accountID, appID, ok := strings.Cut(object.Annotations[accessStandaloneApplicationDeleteAccountAnnotation], "/")
+	if !ok || accountID == "" || appID != object.Status.ApplicationID {
+		return ""
+	}
+	return accountID
+}
+
 func (r *AccessStandaloneApplicationReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.AccessStandaloneApplication) error {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessStandaloneApplicationFinalizer) {
 		return nil
 	}
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly && effectiveStandaloneDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.ApplicationID != "" && object.Status.OwnershipVerified {
-		api, _, err := accessClientForRecordedZone(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, "", authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		recordedAccountID := accessStandaloneRecordedAccountID(object)
+		api, account, err := accessClientForRecordedZone(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, recordedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
 			return err
 		}
 		scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
-		if err := ignoreRecordedScopeDeleteNotFound(api.RevokeAccessApplicationTokens(ctx, scope, object.Status.ApplicationID), object.Status.ZoneID, "", object.Spec.Zone); err != nil {
+		if object.Status.ZoneID == "" && recordedAccountID == "" && object.Spec.Zone != "" {
+			remote, getErr := api.GetAccessApplication(ctx, scope, object.Status.ApplicationID)
+			if getErr != nil {
+				return ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
+			}
+			if remote.ID != "" && remote.ID != object.Status.ApplicationID {
+				return fmt.Errorf("%w: remote Access application ID %q does not match status.applicationId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.ApplicationID)
+			}
+			if account.Spec.AccountID == "" {
+				return errors.New("selected CloudflareAccount spec.accountId is empty")
+			}
+			base := client.MergeFrom(object.DeepCopy())
+			if object.Annotations == nil {
+				object.Annotations = map[string]string{}
+			}
+			object.Annotations[accessStandaloneApplicationDeleteAccountAnnotation] = account.Spec.AccountID + "/" + object.Status.ApplicationID
+			if err := r.Patch(ctx, object, base); err != nil {
+				return err
+			}
+			recordedAccountID = account.Spec.AccountID
+		}
+		if err := ignoreRecordedScopeDeleteNotFound(api.RevokeAccessApplicationTokens(ctx, scope, object.Status.ApplicationID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
 			return err
 		}
-		if err := ignoreRecordedScopeDeleteNotFound(api.DeleteAccessApplication(ctx, scope, object.Status.ApplicationID), object.Status.ZoneID, "", object.Spec.Zone); err != nil {
+		if err := ignoreRecordedScopeDeleteNotFound(api.DeleteAccessApplication(ctx, scope, object.Status.ApplicationID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
 			return err
 		}
 	}
