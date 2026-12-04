@@ -1282,12 +1282,15 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationIDWithChec
 			return "", scope, err
 		}
 	}
-	if fromStatus && (found || !cleanupCheckpoint) {
+	if (fromStatus || !checkpoint.authenticated) && (found || !cleanupCheckpoint) {
 		// Keep the binding in the zone it was verified in (live, or confirmed
 		// absent while finalizing) so a retry after a failed delete or
 		// finalizer patch can finish grant-exempt against the same target.
-		checkpoint.ZoneID = zone
-		if err := r.persistProxyEndpointCheckpoint(ctx, application, *checkpoint); err != nil {
+		signed := *checkpoint
+		signed.AccountID = accountID
+		signed.ZoneID = zone
+		signed.ExistingIDs = nil
+		if err := r.persistProxyEndpointCheckpoint(ctx, application, signed); err != nil {
 			return "", scope, err
 		}
 	}

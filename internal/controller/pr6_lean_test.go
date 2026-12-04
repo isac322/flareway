@@ -525,7 +525,8 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 				Type: corev1.SecretTypeOpaque,
 				Data: map[string][]byte{accessApplicationProxyIdentityKey: payload},
 			}
-			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), app, checkpoint)
+			account := pr6RevokedAccount(now)
+			objs := append(pr6BaseClusterObjects(), account, app, checkpoint)
 			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.AccessApplication{}).WithObjects(objs...).Build()
 			reconciler := &AccessApplicationReconciler{
 				Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now },
@@ -533,7 +534,7 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			}
 
 			// First pass: delete the remote app and keep the checkpoint Secret so a subsequent retry still has provenance.
-			if err := reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, app, false); err != nil {
+			if err := reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, remote, account.Spec.AccountID, flarecloudflare.AccessScope{}, app, false); err != nil {
 				t.Fatalf("first ProxyEndpoint cleanup failed: %v", err)
 			}
 			if !slices.Contains(remote.Calls(), "Delete:proxy-1") {
