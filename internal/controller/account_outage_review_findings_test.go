@@ -1890,3 +1890,209 @@ func TestThirdReviewFinding7AccessStandalonePendingRequeue(t *testing.T) {
 		t.Fatalf("expected RequeueAfter=%v on Pending AccessStandaloneApplication dependency, got %v", accessApplicationRequeue, res.RequeueAfter)
 	}
 }
+
+func TestFourthReviewFinding1WildcardPrivateListenerOutageConvergence(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	account := privatePrerequisiteAccount("tenant", true)
+	account.Generation = 1
+	account.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+	account.Spec.Grants[0].PrivateRoutes = &v1alpha1.CloudflarePrivateRouteGrant{
+		HostnameRouteSelector: &metav1.LabelSelector{},
+		NetworkRouteSelector:  &metav1.LabelSelector{},
+	}
+	account.Status.Verified.AccountID = account.Spec.AccountID
+	account.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+	}
+
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "tunnel", Namespace: "tenant"},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef: corev1.LocalObjectReference{Name: account.Name}, ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			Listeners: []v1alpha1.CloudflareTunnelListener{{Name: "private", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "prod"}}},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "tunnel-id", AccountID: account.Spec.AccountID, OwnershipVerified: true,
+			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Desired: 1, Applied: 1},
+			Listeners:     []v1alpha1.CloudflareTunnelListenerStatus{{Name: "private", Exposure: v1alpha1.ExposurePrivate}},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{
+				{Hostname: "*.example.com", ProtectionDomain: "private-blocked", Guard: v1alpha1.HostnameGuardBlocked, AppliedVersion: 1},
+				{Hostname: "api.example.com", ProtectionDomain: "private-app-b", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1},
+				{Hostname: "b.example.com", ProtectionDomain: "private-app-b", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1},
+			},
+		},
+	}
+	enabled := true
+	ds := &v1alpha1.DeviceSettings{
+		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.DeviceSettingsSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
+		Status: v1alpha1.DeviceSettingsStatus{
+			ObservedGeneration: 1, AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID,
+			Observed:   v1alpha1.DeviceSettingsValues{GatewayProxyEnabled: &enabled, GatewayUDPProxyEnabled: &enabled},
+			Conditions: []metav1.Condition{{Type: v1alpha1.DeviceSettingsConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}
+	vnets := []v1alpha1.VirtualNetwork{{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
+		Status: v1alpha1.VirtualNetworkStatus{
+			VirtualNetworkID: "vnet-prod", ObservedGeneration: 1, AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID,
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}}
+	routes := []v1alpha1.HostnameRoute{{
+		ObjectMeta: metav1.ObjectMeta{Name: "priv-wildcard", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.HostnameRouteSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, Hostname: "*.example.com", TunnelRef: v1alpha1.TunnelReference{Name: "tunnel"}},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID: "hr-1", ObservedGeneration: 1,
+			Applied:    v1alpha1.HostnameRouteAppliedStatus{ObservedGeneration: 1, AccountID: account.Spec.AccountID, Hostname: "*.example.com", TunnelID: "tunnel-id"},
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}}
+	apps := []v1alpha1.AccessApplication{
+		{ObjectMeta: metav1.ObjectMeta{Name: "app-b", Namespace: "tenant"}, Spec: v1alpha1.AccessApplicationSpec{OriginJWT: v1alpha1.AccessOriginJWTSpec{AssumeGatewayTLSDecryption: true}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "app-c", Namespace: "tenant"}, Spec: v1alpha1.AccessApplicationSpec{OriginJWT: v1alpha1.AccessOriginJWTSpec{AssumeGatewayTLSDecryption: true}}},
+	}
+	namespaces := []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&namespaces[0], ds).Build()
+	r := &GatewayReconciler{Client: kube, Scheme: scheme, CloudflareFactory: gatewayCloudflareFactory{api: &privatePrerequisiteAPI{}}}
+
+	gw := &ir.Gateway{
+		Key: types.NamespacedName{Namespace: "tenant", Name: "gateway"},
+		UID: "gw-uid",
+		Listeners: []ir.Listener{{
+			Name: "private", Hostname: "*.example.com", Port: 443, EnvoyPort: 443, Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback,
+		}},
+		Domains: []ir.ProtectionDomain{
+			{
+				Name: "private-blocked", ListenerName: "private", EnvoyPort: 443, Protected: false, Guard: ir.GuardBlocked,
+				VirtualHosts: []ir.VirtualHost{{Hostname: "*.example.com"}},
+			},
+			{
+				Name: "private-app-b", ListenerName: "private", EnvoyPort: 443, Protected: true, AccessApplication: "tenant/app-b", Guard: ir.GuardForwarding,
+				VirtualHosts: []ir.VirtualHost{{Hostname: "api.example.com"}, {Hostname: "b.example.com"}},
+			},
+			{
+				Name: "private-app-c", ListenerName: "private", EnvoyPort: 443, Protected: true, AccessApplication: "tenant/app-c", Guard: ir.GuardForwarding,
+				VirtualHosts: []ir.VirtualHost{{Hostname: "c.example.com"}},
+			},
+		},
+	}
+
+	state, err := r.reconcilePrivatePrerequisites(ctx, gw, tunnel, account, privateInputsView(namespaces, vnets, nil, routes, apps))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gw.Domains[0].Guard != ir.GuardBlocked {
+		t.Fatalf("expected catch-all domain to remain Blocked, got %v", gw.Domains[0].Guard)
+	}
+	if gw.Domains[1].Guard != ir.GuardForwarding {
+		t.Fatalf("expected converged wildcard concrete hosts (app-b) to stay Forwarding during outage, got guard=%v reason=%q", gw.Domains[1].Guard, gw.Domains[1].BlockReason)
+	}
+	if gw.Domains[2].Guard != ir.GuardBlocked || state.Pending == "" {
+		t.Fatalf("expected unconverged wildcard domain (app-c) to block fail-closed while keeping pending notice, got guard=%v pending=%q", gw.Domains[2].Guard, state.Pending)
+	}
+}
+
+func TestFourthReviewFinding2SCIMAndServiceTokenSecretWatchWakesApp(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+
+	basicSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "scim-basic", Namespace: "apps"}}
+	bearerSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "scim-bearer", Namespace: "apps"}}
+	oauthSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "scim-oauth", Namespace: "apps"}}
+	svcTokenSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "svc-tok-cred", Namespace: "tokens"}}
+	svcToken := &v1alpha1.ServiceToken{
+		ObjectMeta: metav1.ObjectMeta{Name: "tok-1", Namespace: "tokens"},
+		Spec:       v1alpha1.ServiceTokenSpec{SecretRef: corev1.LocalObjectReference{Name: "svc-tok-cred"}},
+	}
+	app := &v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-scim", Namespace: "apps"},
+		Spec: v1alpha1.AccessApplicationSpec{
+			Application: v1alpha1.AccessApplicationSettings{
+				SCIMConfig: &v1alpha1.AccessApplicationSCIMConfig{
+					IDPRef:    v1alpha1.AccessIdentityProviderReference{Name: "idp"},
+					RemoteURI: "https://idp.example.com/scim",
+					Authentication: &v1alpha1.AccessSCIMAuthentication{
+						Multiple: []v1alpha1.AccessSCIMAuthenticationMethod{
+							{HTTPBasic: &v1alpha1.AccessSCIMHTTPBasicAuthentication{User: "u", PasswordSecretRef: v1alpha1.AccessApplicationSecretKeyReference{Name: "scim-basic", Key: "pw"}}},
+							{OAuthBearerToken: &v1alpha1.AccessSCIMOAuthBearerTokenAuthentication{TokenSecretRef: v1alpha1.AccessApplicationSecretKeyReference{Name: "scim-bearer", Key: "tok"}}},
+							{OAuth2: &v1alpha1.AccessSCIMOAuth2Authentication{AuthorizationURL: "https://a", TokenURL: "https://t", ClientID: "c", ClientSecretRef: v1alpha1.AccessApplicationSecretKeyReference{Name: "scim-oauth", Key: "sec"}}},
+							{AccessServiceToken: &v1alpha1.AccessSCIMAccessServiceTokenAuthentication{ServiceTokenRef: v1alpha1.NamespacedLocalObjectReference{Namespace: "tokens", Name: "tok-1"}}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	kube := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(basicSecret, bearerSecret, oauthSecret, svcTokenSecret, svcToken, app).
+		Build()
+	r := &AccessApplicationReconciler{Client: kube, Scheme: scheme}
+	want := types.NamespacedName{Namespace: "apps", Name: "app-scim"}
+	for _, secret := range []*corev1.Secret{basicSecret, bearerSecret, oauthSecret, svcTokenSecret} {
+		reqs := r.mapHandoffSecretToApplications(ctx, secret)
+		if len(reqs) != 1 || reqs[0].NamespacedName != want {
+			t.Fatalf("Secret %s/%s failed to wake %s: got %v", secret.Namespace, secret.Name, want, reqs)
+		}
+	}
+}
+
+func TestFourthReviewFinding3CloudflareClientMissingTokenAndAccountRevisionRace(t *testing.T) {
+	ctx := context.Background()
+
+	// (a) Deleting the API token Secret between resolveApplication and r.cloudflareClient
+	// must route through reconcileAccountOutage (freeze LKG + requeue without AUD revocation).
+	h := newAccountOutageHarness(t)
+	h.convergeHealthy(t)
+	secretDeleted := false
+	h.appR.Client = &accountGetRaceClient{
+		Client: h.kube,
+		onAccount: func(*v1alpha1.CloudflareAccount) {
+			if !secretDeleted {
+				secretDeleted = true
+				_ = h.kube.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: "apps"}})
+			}
+		},
+	}
+	res, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}})
+	if err != nil || res.RequeueAfter != accessApplicationRequeue {
+		t.Fatalf("expected clean AccountUnavailable freeze + RequeueAfter=%v on missing token Secret race, got res=%+v err=%v", accessApplicationRequeue, res, err)
+	}
+	if len(listAppAUDSecrets(t, h.kube)) != 1 {
+		t.Fatal("missing token Secret race inside r.cloudflareClient must not revoke AUD handoff Secret")
+	}
+	var app v1alpha1.AccessApplication
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "app"}, &app); err != nil {
+		t.Fatal(err)
+	}
+	if acc := conditionByType(app.Status.Conditions, accessApplicationConditionAccepted); acc == nil || acc.Reason != "AccountUnavailable" {
+		t.Fatalf("expected Accepted=False(AccountUnavailable), got %+v", acc)
+	}
+
+	// (b) Changing CloudflareAccount Spec.AccountID / ResourceVersion between resolveApplication
+	// and r.cloudflareClient must fail the client check and requeue without mutation or revocation.
+	h2 := newAccountOutageHarness(t)
+	h2.convergeHealthy(t)
+	gets := 0
+	h2.appR.Client = &accountGetRaceClient{
+		Client: h2.kube,
+		onAccount: func(acct *v1alpha1.CloudflareAccount) {
+			gets++
+			if gets >= 2 {
+				acct.ResourceVersion = "999999"
+				acct.Spec.AccountID = "ffffffffffffffffffffffffffffffff"
+			}
+		},
+	}
+	res2, err2 := h2.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}})
+	if err2 != nil || res2.RequeueAfter != accessApplicationRequeue {
+		t.Fatalf("expected RequeueAfter=%v on account revision mismatch race, got res=%+v err=%v", accessApplicationRequeue, res2, err2)
+	}
+	if len(listAppAUDSecrets(t, h2.kube)) != 1 {
+		t.Fatal("account revision mismatch race must not revoke AUD handoff Secret")
+	}
+}

@@ -186,40 +186,15 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 
 	var referenceChecks remoteReferenceChecks
 	if !resolved.accountReady {
-		if _, err := r.resolvePolicies(ctx, application, resolved.account, nil, &referenceChecks); err != nil {
-			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
-		}
-		if _, err := r.resolveIdentityProviders(ctx, application, resolved.account, nil, &referenceChecks); err != nil {
-			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
-		}
-		if _, err := r.resolveCustomPages(ctx, application, resolved.account, nil, &referenceChecks); err != nil {
-			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
-		}
-		if _, err := r.resolveApplicationSCIMConfig(ctx, application, resolved.account, nil, &referenceChecks); err != nil {
-			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
-		}
-		if err := r.validateLocalBypassPolicyReferences(ctx, application, resolved.account, false); err != nil {
-			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
-		}
-		handoffReady, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if canFreezeAccessApplicationOnAccountOutage(application, resolved, handoffReady) {
-			forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
-			frozen := resolved.compilation
-			frozen.Accepted = false
-			frozen.Reason = "AccountUnavailable"
-			frozen.Message = fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials; preserving last-known-good Access enforcement", resolved.account.Name)
-			status := r.desiredStatus(application, frozen, application.Status.ApplicationID, application.Status.BypassApplications, false)
-			return ctrl.Result{}, r.patchStatus(ctx, application, status)
-		}
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "AccountUnavailable", fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", resolved.account.Name)))
+		return r.reconcileAccountOutage(ctx, application, resolved, &referenceChecks, false)
 	}
 	remote, err := r.cloudflareClient(ctx, application.Namespace, resolved.account)
 	if err != nil {
-		if _, notReady := cloudflareAccountNotReady(err); notReady {
+		if errors.Is(err, errCloudflareAccountRevisionChanged) {
 			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+		}
+		if _, notReady := cloudflareAccountNotReady(err); notReady {
+			return r.reconcileAccountOutage(ctx, application, resolved, &referenceChecks, true)
 		}
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "RefNotPermitted", "Cloudflare Access client is unavailable: "+err.Error()))
 	}
@@ -1476,13 +1451,64 @@ func (r *AccessApplicationReconciler) loadAUDSecrets(ctx context.Context, applic
 	return verifiedAUDSecrets(secrets, applications, &gateway), nil
 }
 
+var errCloudflareAccountRevisionChanged = errors.New("the CloudflareAccount revision changed during reconciliation")
+
+func (r *AccessApplicationReconciler) reconcileAccountOutage(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	resolved accessApplicationContext,
+	checks *remoteReferenceChecks,
+	requeue bool,
+) (ctrl.Result, error) {
+	if _, err := r.resolvePolicies(ctx, application, resolved.account, nil, checks); err != nil {
+		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+	}
+	if _, err := r.resolveIdentityProviders(ctx, application, resolved.account, nil, checks); err != nil {
+		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+	}
+	if _, err := r.resolveCustomPages(ctx, application, resolved.account, nil, checks); err != nil {
+		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+	}
+	if _, err := r.resolveApplicationSCIMConfig(ctx, application, resolved.account, nil, checks); err != nil {
+		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+	}
+	if err := r.validateLocalBypassPolicyReferences(ctx, application, resolved.account, false); err != nil {
+		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+	}
+	handoffReady, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if canFreezeAccessApplicationOnAccountOutage(application, resolved, handoffReady) {
+		forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+		frozen := resolved.compilation
+		frozen.Accepted = false
+		frozen.Reason = "AccountUnavailable"
+		frozen.Message = fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials; preserving last-known-good Access enforcement", resolved.account.Name)
+		status := r.desiredStatus(application, frozen, application.Status.ApplicationID, application.Status.BypassApplications, false)
+		if err := r.patchStatus(ctx, application, status); err != nil {
+			return ctrl.Result{}, err
+		}
+		if requeue {
+			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+		}
+		return ctrl.Result{}, nil
+	}
+	return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "AccountUnavailable", fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", resolved.account.Name)))
+}
+
 func (r *AccessApplicationReconciler) cloudflareClient(ctx context.Context, namespace string, account *v1alpha1.CloudflareAccount) (AccessApplicationCloudflareClient, error) {
 	if account == nil {
 		return nil, errors.New("the AccessApplication has no resolved CloudflareAccount")
 	}
-	remote, _, err := accessClientForAccount(ctx, r.Client, namespace, account.Name, authz.Request{}, r.NewCloudflareClient)
+	remote, current, err := accessClientForAccount(ctx, r.Client, namespace, account.Name, authz.Request{}, r.NewCloudflareClient)
 	if err != nil {
 		return nil, err
+	}
+	if current.ResourceVersion != account.ResourceVersion ||
+		current.Spec.AccountID != account.Spec.AccountID ||
+		current.Generation != account.Generation {
+		return nil, errCloudflareAccountRevisionChanged
 	}
 	return remote, nil
 }
@@ -3561,17 +3587,78 @@ func (r *AccessApplicationReconciler) mapNamespaceToApplications(ctx context.Con
 // mapHandoffSecretToApplications enqueues every AccessApplication key a
 // handoff Secret was recorded for, whether or not that application still
 // exists, so that Reconcile can collect Secrets left by a vanished incarnation.
-func (r *AccessApplicationReconciler) mapHandoffSecretToApplications(_ context.Context, object client.Object) []reconcile.Request {
+func (r *AccessApplicationReconciler) mapHandoffSecretToApplications(ctx context.Context, object client.Object) []reconcile.Request {
 	secret, _ := object.(*corev1.Secret)
-	owner, found := accessHandoffOwnerOf(secret, r.operatorNamespace())
-	if !found {
-		return nil
+	var requests []reconcile.Request
+	if owner, found := accessHandoffOwnerOf(secret, r.operatorNamespace()); found {
+		requests = make([]reconcile.Request, len(owner.candidates))
+		for index, candidate := range owner.candidates {
+			requests[index] = reconcile.Request{NamespacedName: candidate}
+		}
 	}
-	requests := make([]reconcile.Request, len(owner.candidates))
-	for index, candidate := range owner.candidates {
-		requests[index] = reconcile.Request{NamespacedName: candidate}
+	if secret != nil && r.Client != nil {
+		var applications v1alpha1.AccessApplicationList
+		if err := r.List(ctx, &applications); err == nil {
+			tokenCache := make(map[types.NamespacedName]*v1alpha1.ServiceToken)
+			secretKey := client.ObjectKeyFromObject(secret)
+			for i := range applications.Items {
+				app := &applications.Items[i]
+				if r.applicationSCIMReferencesSecret(ctx, app, secretKey, tokenCache) {
+					requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(app)})
+				}
+			}
+		}
 	}
-	return requests
+	return compactReconcileRequests(requests)
+}
+
+func (r *AccessApplicationReconciler) applicationSCIMReferencesSecret(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	secretKey types.NamespacedName,
+	tokenCache map[types.NamespacedName]*v1alpha1.ServiceToken,
+) bool {
+	config := application.Spec.Application.SCIMConfig
+	if config == nil || config.Authentication == nil {
+		return false
+	}
+	auth := config.Authentication
+	methods := make([]v1alpha1.AccessSCIMAuthenticationMethod, 0, len(auth.Multiple)+1)
+	methods = append(methods, v1alpha1.AccessSCIMAuthenticationMethod{
+		HTTPBasic:          auth.HTTPBasic,
+		OAuthBearerToken:   auth.OAuthBearerToken,
+		OAuth2:             auth.OAuth2,
+		AccessServiceToken: auth.AccessServiceToken,
+	})
+	methods = append(methods, auth.Multiple...)
+	for _, method := range methods {
+		if application.Namespace == secretKey.Namespace {
+			if (method.HTTPBasic != nil && method.HTTPBasic.PasswordSecretRef.Name == secretKey.Name) ||
+				(method.OAuthBearerToken != nil && method.OAuthBearerToken.TokenSecretRef.Name == secretKey.Name) ||
+				(method.OAuth2 != nil && method.OAuth2.ClientSecretRef.Name == secretKey.Name) {
+				return true
+			}
+		}
+		if method.AccessServiceToken != nil {
+			tokenNS := method.AccessServiceToken.ServiceTokenRef.Namespace
+			if tokenNS == "" {
+				tokenNS = application.Namespace
+			}
+			tokenKey := types.NamespacedName{Namespace: tokenNS, Name: method.AccessServiceToken.ServiceTokenRef.Name}
+			token, cached := tokenCache[tokenKey]
+			if !cached {
+				var fetched v1alpha1.ServiceToken
+				if err := r.Get(ctx, tokenKey, &fetched); err == nil {
+					token = &fetched
+				}
+				tokenCache[tokenKey] = token
+			}
+			if token != nil && token.Namespace == secretKey.Namespace && token.Spec.SecretRef.Name == secretKey.Name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func accessApplicationRequests(applications []v1alpha1.AccessApplication) []reconcile.Request {

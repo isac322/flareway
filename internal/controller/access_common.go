@@ -45,9 +45,13 @@ const accessAccountIndex = ".spec.accountRef.name"
 // CloudflareAccount watches requeue dependents when the account recovers.
 type cloudflareAccountNotReadyError struct {
 	account string
+	detail  string
 }
 
 func (e *cloudflareAccountNotReadyError) Error() string {
+	if e.detail != "" {
+		return e.detail
+	}
 	return fmt.Sprintf("the CloudflareAccount %q is not ready", e.account)
 }
 
@@ -157,6 +161,12 @@ func accessAccountAndClient(
 	ref := account.Spec.Credentials.APITokenSecretRef
 	secret := new(corev1.Secret)
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, &cloudflareAccountNotReadyError{
+				account: account.Name,
+				detail:  fmt.Sprintf("get Cloudflare API token Secret %s/%s: %v", ref.Namespace, ref.Name, err),
+			}
+		}
 		return nil, nil, fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
 	}
 	key := ref.Key
@@ -165,7 +175,10 @@ func accessAccountAndClient(
 	}
 	token := secret.Data[key]
 	if len(token) == 0 {
-		return nil, nil, fmt.Errorf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key)
+		return nil, nil, &cloudflareAccountNotReadyError{
+			account: account.Name,
+			detail:  fmt.Sprintf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key),
+		}
 	}
 	api, err := factory(string(token), account.Spec.AccountID)
 	if err != nil {

@@ -133,9 +133,32 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 			continue
 		}
 		message := ""
+		blockedUnconverged := false
 		switch {
-		case !cloudflareAccountReady(account) && !privateListenerHasConvergenceProof(gateway, listener, tunnel, account.Spec.AccountID):
-			message = fmt.Sprintf("Private listener %q has no converged tunnel state while CloudflareAccount %q is not ready", listener.Name, account.Name)
+		case !cloudflareAccountReady(account):
+			hasConverged, partialBlock := enforcePrivateListenerOutageConvergence(gateway, listener, tunnel, account.Spec.AccountID)
+			blockedUnconverged = partialBlock
+			if !hasConverged {
+				message = fmt.Sprintf("Private listener %q has no converged tunnel state while CloudflareAccount %q is not ready", listener.Name, account.Name)
+				break
+			}
+			if !r.privateListenerHasReadyVNetForInputs(listener.Name, tunnel, account, inputs) {
+				message = fmt.Sprintf("Private listener %q requires a ready VirtualNetwork in the same account", listener.Name)
+				break
+			}
+			ready, created, err := r.ensurePrivateHostnameRoute(ctx, gateway.UID, listener, tunnel, account, inputs)
+			if err != nil {
+				return privatePrerequisiteResult{}, err
+			}
+			if created {
+				state.RouteMutated = true
+			}
+			if !ready {
+				message = fmt.Sprintf("Private listener %q requires a ready HostnameRoute targeting this tunnel", listener.Name)
+				if created {
+					message = fmt.Sprintf("Waiting for the platform HostnameRoute for private listener %q", listener.Name)
+				}
+			}
 		case !r.privateListenerHasReadyVNetForInputs(listener.Name, tunnel, account, inputs):
 			message = fmt.Sprintf("Private listener %q requires a ready VirtualNetwork in the same account", listener.Name)
 		default:
@@ -165,6 +188,13 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 			}
 			state.Pending += message
 			blockPrivateListenerDomains(gateway, listener.Name)
+		} else if blockedUnconverged {
+			pendingMessage := fmt.Sprintf("Private listener %q has unconverged hostnames while CloudflareAccount %q is not ready", listener.Name, account.Name)
+			state.Listeners[listener.Name] = pendingMessage
+			if state.Pending != "" {
+				state.Pending += "; "
+			}
+			state.Pending += pendingMessage
 		}
 	}
 	state.Degraded = privateActiveUsesPodIPBinding(gateway, state.Listeners)
@@ -363,10 +393,24 @@ func privateHostnameGuardConverged(guard v1alpha1.HostnameGuard) bool {
 	return guard == v1alpha1.HostnameGuardForwarding || guard == v1alpha1.HostnameGuardUnprotected
 }
 
+type convergedHostnameKey struct {
+	domain string
+	host   string
+}
+
+func enforcePrivateListenerOutageConvergence(gateway *ir.Gateway, listener ir.Listener, tunnel *v1alpha1.CloudflareTunnel, accountID string) (hasConverged, blockedUnconverged bool) {
+	return checkPrivateListenerConvergence(gateway, listener, tunnel, accountID, true)
+}
+
 func privateListenerHasConvergenceProof(gateway *ir.Gateway, listener ir.Listener, tunnel *v1alpha1.CloudflareTunnel, accountID string) bool {
+	hasConverged, blockedUnconverged := checkPrivateListenerConvergence(gateway, listener, tunnel, accountID, false)
+	return hasConverged && !blockedUnconverged
+}
+
+func checkPrivateListenerConvergence(gateway *ir.Gateway, listener ir.Listener, tunnel *v1alpha1.CloudflareTunnel, accountID string, blockUnconverged bool) (hasConverged, blockedUnconverged bool) {
 	if tunnel == nil || tunnel.Status.DeletedAt != nil || !tunnel.Status.OwnershipVerified ||
 		accountID == "" || tunnel.Status.AccountID != accountID || tunnel.Status.ConfigVersion.Applied <= 0 {
-		return false
+		return false, false
 	}
 	hasListener := false
 	for _, statusListener := range tunnel.Status.Listeners {
@@ -376,34 +420,55 @@ func privateListenerHasConvergenceProof(gateway *ir.Gateway, listener ir.Listene
 		}
 	}
 	if !hasListener {
-		return false
+		return false, false
 	}
-	normalized := normalizePrivateName(listener.Hostname)
-	if gateway != nil {
-		domainNames := make(map[string]struct{})
-		for _, domain := range gateway.Domains {
-			if domain.ListenerName == listener.Name {
-				domainNames[domain.Name] = struct{}{}
-			}
+	converged := make(map[convergedHostnameKey]struct{}, len(tunnel.Status.Hostnames))
+	convergedByHost := make(map[string]struct{}, len(tunnel.Status.Hostnames))
+	for _, hostname := range tunnel.Status.Hostnames {
+		if !privateHostnameGuardConverged(hostname.Guard) || hostname.AppliedVersion <= 0 {
+			continue
 		}
-		if len(domainNames) > 0 {
-			for _, hostname := range tunnel.Status.Hostnames {
-				if _, match := domainNames[hostname.ProtectionDomain]; match &&
-					normalizePrivateName(hostname.Hostname) == normalized &&
-					privateHostnameGuardConverged(hostname.Guard) && hostname.AppliedVersion > 0 {
-					return true
+		normalizedHost := normalizePrivateName(hostname.Hostname)
+		converged[convergedHostnameKey{domain: hostname.ProtectionDomain, host: normalizedHost}] = struct{}{}
+		convergedByHost[normalizedHost] = struct{}{}
+	}
+	listenerHost := normalizePrivateName(listener.Hostname)
+	if gateway != nil {
+		servingDomains := 0
+		convergedDomains := 0
+		for index := range gateway.Domains {
+			domain := &gateway.Domains[index]
+			if domain.ListenerName != listener.Name || domain.Guard == ir.GuardBlocked {
+				continue
+			}
+			servingDomains++
+			domainConverged := false
+			if len(domain.VirtualHosts) > 0 {
+				domainConverged = true
+				for _, vh := range domain.VirtualHosts {
+					if _, ok := converged[convergedHostnameKey{domain: domain.Name, host: normalizePrivateName(vh.Hostname)}]; !ok {
+						domainConverged = false
+						break
+					}
+				}
+			} else if listenerHost != "" {
+				_, domainConverged = converged[convergedHostnameKey{domain: domain.Name, host: listenerHost}]
+			}
+			if domainConverged {
+				convergedDomains++
+			} else {
+				blockedUnconverged = true
+				if blockUnconverged {
+					blockDomain(domain, ir.BlockReasonPrivatePrerequisite)
 				}
 			}
-			return false
+		}
+		if servingDomains > 0 {
+			return convergedDomains > 0, blockedUnconverged
 		}
 	}
-	for _, hostname := range tunnel.Status.Hostnames {
-		if normalizePrivateName(hostname.Hostname) == normalized &&
-			privateHostnameGuardConverged(hostname.Guard) && hostname.AppliedVersion > 0 {
-			return true
-		}
-	}
-	return false
+	_, ok := convergedByHost[listenerHost]
+	return ok, false
 }
 
 func (r *GatewayReconciler) ensurePrivateHostnameRoute(

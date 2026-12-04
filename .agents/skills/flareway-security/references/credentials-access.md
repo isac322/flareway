@@ -135,7 +135,8 @@ Procedure:
    before `requirePrivateAccountReady`.
    During outage or dependency recovery, `AccessApplicationReconciler` evaluates
    grants, scope, targets, SCIM Secret credentials (hard-failing missing or
-   mismatched credentials before propagating `Pending`), nested local rule
+   mismatched credentials before propagating `Pending`, and watching both
+   direct SCIM Secrets and referenced `ServiceToken` Secrets), nested local rule
    dependencies (`AccessGroup` recursively, `IdentityProvider`,
    `DevicePostureRule` plus `DevicePostureIntegration`, `ServiceToken`,
    `ZeroTrustList`) at matching `Accepted` generation with watches across direct
@@ -146,8 +147,10 @@ Procedure:
    (`Accepted=False`/`Programmed=False` reason `AccountUnavailable`, or
    `Pending` with requeue during dependency recovery) without revoking AUD
    Secrets or latching revocation, requeues on transient `r.cloudflareClient`
-   `cloudflareAccountNotReadyError` races, and blocks unprovisioned applications
-   with `403`. `gatewayapi.Translate` rejects mismatched
+   `errCloudflareAccountRevisionChanged` races or routes transient
+   `cloudflareAccountNotReadyError` races (including unready account or
+   missing/empty `APITokenSecretRef` Secret/key) through `reconcileAccountOutage`,
+   and blocks unprovisioned applications with `403`. `gatewayapi.Translate` rejects mismatched
    `status.verified.accountId != spec.accountId` or legacy stale
    `Accepted.observedGeneration` even for `OriginJWTModeDisabled`, and
    `accessHandoffMatchesAccount` enforces non-empty AUD handoff and tunnel
@@ -162,11 +165,10 @@ Procedure:
    `GetDeviceSettings`), while converged private `DeviceSettings`/`VirtualNetwork`/
    `HostnameRoute`/`NetworkRoute` (`Pending` at converged `appliedGeneration` and
    `appliedAccountId`, including `VirtualNetwork.status.isDefault == spec.isDefault`
-   and source + target namespace grants) keep forwarding whenever every live
-   private listener (`Forwarding` or `Unprotected`, across both Managed
-   `DeviceSettings` and cached or tunnel-persisted
-   `CloudflareTunnel.status.observedDeviceSettings`) matches normalized listener
-   hostname convergence proof on `tunnel.Status`.
+   and source + target namespace grants) keep forwarding whenever serving
+   domains (`Forwarding` or `Unprotected` virtual hosts, including wildcard
+   listeners) have converged `(ProtectionDomain, Hostname)` proof on
+   `tunnel.Status` while blocking unconverged/new domains individually.
    `CloudflareTunnelReconciler.reconcileDelete` gates remote cleanup on
    `cloudflareAccountReady` (`CredentialsUnavailable`). Per-account drift
    sweepers stop and refuse restarts when a rotated Secret `resourceVersion` or
