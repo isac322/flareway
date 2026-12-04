@@ -24,6 +24,8 @@ import (
 	"time"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	"github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +41,7 @@ import (
 	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/ir"
+	"github.com/isac322/flareway/internal/xds/translator"
 )
 
 func TestReviewFinding1AccessDependencyRecoveryRace(t *testing.T) {
@@ -2094,5 +2097,256 @@ func TestFourthReviewFinding3CloudflareClientMissingTokenAndAccountRevisionRace(
 	}
 	if len(listAppAUDSecrets(t, h2.kube)) != 1 {
 		t.Fatal("account revision mismatch race must not revoke AUD handoff Secret")
+	}
+}
+
+func TestFifthReviewFinding1MixedSameDomainWildcardPrivateHTTPSAndPodIPFallback(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	account := privatePrerequisiteAccount("tenant", true)
+	account.Generation = 1
+	account.Spec.Grants[0].Hostnames = []string{"*.example.com"}
+	account.Spec.Grants[0].PrivateRoutes = &v1alpha1.CloudflarePrivateRouteGrant{
+		HostnameRouteSelector: &metav1.LabelSelector{},
+		NetworkRouteSelector:  &metav1.LabelSelector{},
+	}
+	account.Status.Verified.AccountID = account.Spec.AccountID
+	account.Status.Verified.TeamName = "team"
+	account.Status.Verified.AuthDomain = "team.cloudflareaccess.com"
+	account.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+		{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+	}
+
+	protectedDomain := ir.ProtectionDomain{
+		Name:              "private-app-b",
+		ListenerName:      "private",
+		EnvoyPort:         443,
+		Protected:         true,
+		AccessApplication: "tenant/app-b",
+		Access: &ir.AccessGuard{
+			AUDs:       []string{"aud-b"},
+			TeamName:   "team",
+			AuthDomain: "team.cloudflareaccess.com",
+		},
+		Guard: ir.GuardForwarding,
+		VirtualHosts: []ir.VirtualHost{
+			{
+				Name: "vh-api", Hostname: "api.example.com",
+				Routes: []ir.Route{{Name: "r-api", Match: ir.PathMatch{Type: "PathPrefix", Value: "/"}, Backends: []ir.BackendRef{{ClusterName: "c-api", Port: 80, Weight: 1}}}},
+			},
+			{
+				Name: "vh-new", Hostname: "new.example.com",
+				Routes: []ir.Route{{Name: "r-new", Match: ir.PathMatch{Type: "PathPrefix", Value: "/"}, Backends: []ir.BackendRef{{ClusterName: "c-new", Port: 80, Weight: 1}}}},
+			},
+		},
+	}
+	expectedBinding := accessBindingDigest(protectedDomain)
+	if expectedBinding == "" {
+		t.Fatal("expected non-empty accessBindingDigest for protectedDomain")
+	}
+
+	unprotectedDomain := ir.ProtectionDomain{
+		Name:         "private-unprotected",
+		ListenerName: "private",
+		EnvoyPort:    443,
+		Protected:    false,
+		Guard:        ir.GuardUnprotected,
+		VirtualHosts: []ir.VirtualHost{
+			{
+				Name: "vh-pub", Hostname: "pub.example.com",
+				Routes: []ir.Route{{Name: "r-pub", Match: ir.PathMatch{Type: "PathPrefix", Value: "/"}, Backends: []ir.BackendRef{{ClusterName: "c-pub", Port: 80, Weight: 1}}}},
+			},
+			{
+				Name: "vh-new-pub", Hostname: "new-pub.example.com",
+				Routes: []ir.Route{{Name: "r-new-pub", Match: ir.PathMatch{Type: "PathPrefix", Value: "/"}, Backends: []ir.BackendRef{{ClusterName: "c-new-pub", Port: 80, Weight: 1}}}},
+			},
+		},
+	}
+
+	gw := &ir.Gateway{
+		Key:        types.NamespacedName{Namespace: "tenant", Name: "gateway"},
+		UID:        "gw-uid",
+		Cloudflare: &ir.Cloudflare{AccountID: account.Spec.AccountID, TunnelName: "tunnel"},
+		Listeners: []ir.Listener{{
+			Name: "private", Hostname: "*.example.com", Port: 443, EnvoyPort: 443, Protocol: "HTTPS",
+			Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingPodIP,
+			TLS: &ir.TLSRef{Secret: "listener-cert"},
+		}},
+		Secrets: []ir.TLSSecret{{Name: "listener-cert", Certificate: []byte("cert"), PrivateKey: []byte("key")}},
+		Domains: []ir.ProtectionDomain{
+			{
+				Name: "private-blocked", ListenerName: "private", EnvoyPort: 443, Protected: false, Guard: ir.GuardBlocked,
+				VirtualHosts: []ir.VirtualHost{{Name: "vh-wildcard", Hostname: "*.example.com"}},
+			},
+			protectedDomain,
+			unprotectedDomain,
+		},
+		Clusters: []ir.Cluster{
+			{Name: "c-api", Endpoints: []ir.Endpoint{{Address: "10.0.0.1", Port: 80}}},
+			{Name: "c-new", Endpoints: []ir.Endpoint{{Address: "10.0.0.2", Port: 80}}},
+			{Name: "c-pub", Endpoints: []ir.Endpoint{{Address: "10.0.0.3", Port: 80}}},
+			{Name: "c-new-pub", Endpoints: []ir.Endpoint{{Address: "10.0.0.4", Port: 80}}},
+		},
+	}
+
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "tunnel", Namespace: "tenant"},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef: corev1.LocalObjectReference{Name: account.Name}, ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			Listeners: []v1alpha1.CloudflareTunnelListener{{Name: "private", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "prod"}}},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "tunnel-id", AccountID: account.Spec.AccountID, OwnershipVerified: true,
+			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Desired: 1, Applied: 1},
+			Listeners:     []v1alpha1.CloudflareTunnelListenerStatus{{Name: "private", Exposure: v1alpha1.ExposurePrivate}},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{
+				{Hostname: "*.example.com", ProtectionDomain: "private-blocked", Guard: v1alpha1.HostnameGuardBlocked, AppliedVersion: 1},
+				{Hostname: "api.example.com", ProtectionDomain: "private-app-b", AccessApplication: "tenant/app-b", AccessBinding: expectedBinding, Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1},
+				{Hostname: "pub.example.com", ProtectionDomain: "private-unprotected", Guard: v1alpha1.HostnameGuardUnprotected, AppliedVersion: 1},
+			},
+		},
+	}
+
+	// Step 1: accessBlockFirstGateway splits only the newly claimed protected virtual host (new.example.com)
+	// out into Blocked(AccessTransition), leaving api.example.com Forwarding.
+	gw, blockFirstChanged, err := accessBlockFirstGateway(gw, tunnel)
+	if err != nil || !blockFirstChanged {
+		t.Fatalf("expected accessBlockFirstGateway to split mixed Private TLS domain, got changed=%t err=%v", blockFirstChanged, err)
+	}
+
+	enabled := true
+	ds := &v1alpha1.DeviceSettings{
+		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.DeviceSettingsSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
+		Status: v1alpha1.DeviceSettingsStatus{
+			ObservedGeneration: 1, AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID,
+			Observed:   v1alpha1.DeviceSettingsValues{GatewayProxyEnabled: &enabled, GatewayUDPProxyEnabled: &enabled},
+			Conditions: []metav1.Condition{{Type: v1alpha1.DeviceSettingsConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}
+	vnets := []v1alpha1.VirtualNetwork{{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
+		Status: v1alpha1.VirtualNetworkStatus{
+			VirtualNetworkID: "vnet-prod", ObservedGeneration: 1, AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID,
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}}
+	routes := []v1alpha1.HostnameRoute{{
+		ObjectMeta: metav1.ObjectMeta{Name: "priv-wildcard", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.HostnameRouteSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, Hostname: "*.example.com", TunnelRef: v1alpha1.TunnelReference{Name: "tunnel"}},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID: "hr-1", ObservedGeneration: 1,
+			Applied:    v1alpha1.HostnameRouteAppliedStatus{ObservedGeneration: 1, AccountID: account.Spec.AccountID, Hostname: "*.example.com", TunnelID: "tunnel-id"},
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}}
+	apps := []v1alpha1.AccessApplication{
+		{ObjectMeta: metav1.ObjectMeta{Name: "app-b", Namespace: "tenant"}, Spec: v1alpha1.AccessApplicationSpec{OriginJWT: v1alpha1.AccessOriginJWTSpec{AssumeGatewayTLSDecryption: true}}},
+	}
+	namespaces := []corev1.Namespace{{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&namespaces[0], ds).Build()
+	r := &GatewayReconciler{Client: kube, Scheme: scheme, CloudflareFactory: gatewayCloudflareFactory{api: &privatePrerequisiteAPI{}}}
+
+	// Step 2: reconcilePrivatePrerequisites during outage splits the mixed unprotected domain too,
+	// preserves api.example.com (Forwarding) + pub.example.com (Unprotected), blocks new hosts, and keeps PodIPFallback.
+	state, err := r.reconcilePrivatePrerequisites(ctx, gw, tunnel, account, privateInputsView(namespaces, vnets, nil, routes, apps))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.Degraded {
+		t.Fatal("expected partial-outage PodIP private listener with forwarding hosts to retain Degraded=true (PodIPFallback)")
+	}
+	cond := privateListenerCondition(gw, state, metav1.Now())
+	if cond.Status != metav1.ConditionTrue || cond.Reason != "PodIPFallback" {
+		t.Fatalf("expected PrivateListenerDegraded=True(PodIPFallback), got %+v", cond)
+	}
+
+	// Step 3: Verify xDS translation succeeds and each concrete virtual host gets the exact guard.
+	snap, err := translator.Build(gw, nil)
+	if err != nil {
+		t.Fatalf("translator.Build failed on split wildcard private TLS domains: %v", err)
+	}
+	hostRouteAction := make(map[string]bool)
+	hostDirectBlock := make(map[string]bool)
+	for _, msg := range snap.GetResources(resource.RouteType) {
+		rc, ok := msg.(*routev3.RouteConfiguration)
+		if !ok {
+			continue
+		}
+		for _, vh := range rc.VirtualHosts {
+			for _, host := range vh.Domains {
+				if len(vh.Routes) == 0 {
+					continue
+				}
+				if vh.Routes[0].GetRoute() != nil {
+					hostRouteAction[host] = true
+				}
+				if dr := vh.Routes[0].GetDirectResponse(); dr != nil && dr.Status == 403 {
+					hostDirectBlock[host] = true
+				}
+			}
+		}
+	}
+	if !hostRouteAction["api.example.com"] || !hostRouteAction["pub.example.com"] {
+		t.Fatalf("expected converged api.example.com and pub.example.com to remain forwarding in xDS, got route=%v block=%v", hostRouteAction, hostDirectBlock)
+	}
+	if !hostDirectBlock["new.example.com"] || !hostDirectBlock["new-pub.example.com"] || !hostDirectBlock["*.example.com"] {
+		t.Fatalf("expected unconverged/catch-all hosts to return 403 in xDS, got route=%v block=%v", hostRouteAction, hostDirectBlock)
+	}
+}
+
+func TestFifthReviewFinding2UnverifiedTokenSecretRotationBlocked(t *testing.T) {
+	ctx := context.Background()
+	h := newAccountOutageHarness(t)
+	h.convergeHealthy(t)
+
+	// Confirm SecretResourceVersion was recorded on CloudflareAccount.Status.Verified,
+	// then rotate APITokenSecretRef Secret in-place to a new nonempty value without reconciling CloudflareAccount.
+	var acct v1alpha1.CloudflareAccount
+	if err := h.kube.Get(ctx, types.NamespacedName{Name: "acct"}, &acct); err != nil {
+		t.Fatal(err)
+	}
+	if acct.Status.Verified.SecretResourceVersion == "" {
+		t.Fatal("expected convergeHealthy to populate CloudflareAccount.Status.Verified.SecretResourceVersion")
+	}
+	var secret corev1.Secret
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "cf-token"}, &secret); err != nil {
+		t.Fatal(err)
+	}
+	secret.Data["token"] = []byte("rotated-unverified-token")
+	if err := h.kube.Update(ctx, &secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "cf-token"}, &secret); err != nil {
+		t.Fatal(err)
+	}
+	if secret.ResourceVersion == acct.Status.Verified.SecretResourceVersion {
+		t.Fatal("expected in-place Secret update to advance ResourceVersion past verified revision")
+	}
+
+	h.appCF.mu.Lock()
+	callsBefore := len(h.appCF.calls)
+	h.appCF.mu.Unlock()
+	res, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}})
+	if err != nil || res.RequeueAfter != accessApplicationRequeue {
+		t.Fatalf("expected unverified token Secret rotation to freeze LKG + RequeueAfter=%v, got res=%+v err=%v", accessApplicationRequeue, res, err)
+	}
+	h.appCF.mu.Lock()
+	callsAfter := len(h.appCF.calls)
+	h.appCF.mu.Unlock()
+	if callsAfter != callsBefore {
+		t.Fatalf("expected 0 Cloudflare calls using unverified rotated token, got %d new calls", callsAfter-callsBefore)
+	}
+	if len(listAppAUDSecrets(t, h.kube)) != 1 {
+		t.Fatal("unverified token Secret rotation must not revoke AUD handoff Secret")
+	}
+	var app v1alpha1.AccessApplication
+	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "app"}, &app); err != nil {
+		t.Fatal(err)
+	}
+	if acc := conditionByType(app.Status.Conditions, accessApplicationConditionAccepted); acc == nil || acc.Reason != "AccountUnavailable" {
+		t.Fatalf("expected Accepted=False(AccountUnavailable), got %+v", acc)
 	}
 }

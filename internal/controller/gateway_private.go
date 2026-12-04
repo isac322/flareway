@@ -436,22 +436,87 @@ func checkPrivateListenerConvergence(gateway *ir.Gateway, listener ir.Listener, 
 	if gateway != nil {
 		servingDomains := 0
 		convergedDomains := 0
+		splitDomains := make([]ir.ProtectionDomain, 0, len(gateway.Domains))
+		mutated := false
+		// Cleartext listeners share one Envoy route table across fragments of the same
+		// protection domain, so any unconverged fragment must block all siblings of that name.
+		unconvergedCleartextDomains := make(map[string]bool)
+		if listener.TLS == nil {
+			for index := range gateway.Domains {
+				domain := &gateway.Domains[index]
+				if domain.ListenerName != listener.Name || domain.Guard == ir.GuardBlocked {
+					continue
+				}
+				if len(domain.VirtualHosts) > 0 {
+					for _, vh := range domain.VirtualHosts {
+						if _, ok := converged[convergedHostnameKey{domain: domain.Name, host: normalizePrivateName(vh.Hostname)}]; !ok {
+							unconvergedCleartextDomains[domain.Name] = true
+							break
+						}
+					}
+				} else if listenerHost == "" {
+					unconvergedCleartextDomains[domain.Name] = true
+				} else if _, ok := converged[convergedHostnameKey{domain: domain.Name, host: listenerHost}]; !ok {
+					unconvergedCleartextDomains[domain.Name] = true
+				}
+			}
+		}
 		for index := range gateway.Domains {
-			domain := &gateway.Domains[index]
+			domain := gateway.Domains[index]
 			if domain.ListenerName != listener.Name || domain.Guard == ir.GuardBlocked {
+				splitDomains = append(splitDomains, domain)
 				continue
 			}
 			servingDomains++
-			domainConverged := false
+			if listener.TLS == nil && unconvergedCleartextDomains[domain.Name] {
+				blockedUnconverged = true
+				if blockUnconverged {
+					blockDomain(&domain, ir.BlockReasonPrivatePrerequisite)
+					mutated = true
+				}
+				splitDomains = append(splitDomains, domain)
+				continue
+			}
 			if len(domain.VirtualHosts) > 0 {
-				domainConverged = true
+				convergedVHosts := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
+				unconvergedVHosts := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
 				for _, vh := range domain.VirtualHosts {
-					if _, ok := converged[convergedHostnameKey{domain: domain.Name, host: normalizePrivateName(vh.Hostname)}]; !ok {
-						domainConverged = false
-						break
+					if _, ok := converged[convergedHostnameKey{domain: domain.Name, host: normalizePrivateName(vh.Hostname)}]; ok {
+						convergedVHosts = append(convergedVHosts, vh)
+					} else {
+						unconvergedVHosts = append(unconvergedVHosts, vh)
 					}
 				}
-			} else if listenerHost != "" {
+				switch {
+				case len(unconvergedVHosts) == 0:
+					convergedDomains++
+					splitDomains = append(splitDomains, domain)
+				case len(convergedVHosts) > 0 && listener.TLS != nil:
+					convergedDomains++
+					blockedUnconverged = true
+					if blockUnconverged {
+						mutated = true
+						kept := domain
+						kept.VirtualHosts = append([]ir.VirtualHost(nil), convergedVHosts...)
+						blockedDom := domain
+						blockedDom.VirtualHosts = append([]ir.VirtualHost(nil), unconvergedVHosts...)
+						blockDomain(&blockedDom, ir.BlockReasonPrivatePrerequisite)
+						splitDomains = append(splitDomains, kept, blockedDom)
+					} else {
+						splitDomains = append(splitDomains, domain)
+					}
+				default:
+					blockedUnconverged = true
+					if blockUnconverged {
+						blockDomain(&domain, ir.BlockReasonPrivatePrerequisite)
+						mutated = true
+					}
+					splitDomains = append(splitDomains, domain)
+				}
+				continue
+			}
+			domainConverged := listenerHost != ""
+			if domainConverged {
 				_, domainConverged = converged[convergedHostnameKey{domain: domain.Name, host: listenerHost}]
 			}
 			if domainConverged {
@@ -459,9 +524,14 @@ func checkPrivateListenerConvergence(gateway *ir.Gateway, listener ir.Listener, 
 			} else {
 				blockedUnconverged = true
 				if blockUnconverged {
-					blockDomain(domain, ir.BlockReasonPrivatePrerequisite)
+					blockDomain(&domain, ir.BlockReasonPrivatePrerequisite)
+					mutated = true
 				}
 			}
+			splitDomains = append(splitDomains, domain)
+		}
+		if blockUnconverged && mutated {
+			gateway.Domains = splitDomains
 		}
 		if servingDomains > 0 {
 			return convergedDomains > 0, blockedUnconverged
@@ -750,10 +820,28 @@ func blockPrivateListenerDomains(gateway *ir.Gateway, listener string) {
 
 func privateActiveUsesPodIPBinding(gateway *ir.Gateway, pendingListeners map[string]string) bool {
 	for _, listener := range gateway.Listeners {
-		if listener.Exposure == ir.ExposurePrivate &&
-			!listener.RevocationTombstone &&
-			listener.Binding == ir.ListenerBindingPodIP &&
-			pendingListeners[listener.Name] == "" {
+		if listener.Exposure != ir.ExposurePrivate || listener.RevocationTombstone || listener.Binding != ir.ListenerBindingPodIP {
+			continue
+		}
+		hasDomains := false
+		hasServing := false
+		for _, domain := range gateway.Domains {
+			if domain.ListenerName != listener.Name {
+				continue
+			}
+			hasDomains = true
+			if domain.Guard != ir.GuardBlocked {
+				hasServing = true
+				break
+			}
+		}
+		if hasDomains {
+			if hasServing {
+				return true
+			}
+			continue
+		}
+		if pendingListeners[listener.Name] == "" {
 			return true
 		}
 	}

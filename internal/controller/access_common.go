@@ -169,6 +169,12 @@ func accessAccountAndClient(
 		}
 		return nil, nil, fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
 	}
+	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
+		return nil, nil, &cloudflareAccountNotReadyError{
+			account: account.Name,
+			detail:  fmt.Sprintf("cloudflare API token Secret %s/%s revision %q is not yet verified", ref.Namespace, ref.Name, secret.ResourceVersion),
+		}
+	}
 	key := ref.Key
 	if key == "" {
 		key = "token"

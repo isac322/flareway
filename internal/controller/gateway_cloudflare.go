@@ -108,14 +108,25 @@ func accessBlockFirstGateway(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTun
 	if gateway == nil || tunnel == nil || gateway.Cloudflare == nil {
 		return gateway, false, nil
 	}
+	privateTLSListeners := make(map[string]bool, len(gateway.Listeners))
+	for _, listener := range gateway.Listeners {
+		if listener.Exposure == ir.ExposurePrivate && listener.TLS != nil {
+			privateTLSListeners[listener.Name] = true
+		}
+	}
 	currentGuards := make(map[string]v1alpha1.CloudflareTunnelHostnameStatus, len(tunnel.Status.Hostnames))
 	for _, hostname := range tunnel.Status.Hostnames {
 		host := strings.ToLower(hostname.Hostname)
 		currentGuards[strings.Join([]string{host, hostname.ProtectionDomain, hostname.AccessApplication}, "\x00")] = hostname
 	}
-	changedDomains := make(map[string]bool)
+	// Non-Private-TLS listeners share one Envoy route table and guard per (listener, protectionDomain),
+	// so every fragment with that key must transition together across gateway.Domains.
+	changedSharedDomains := make(map[string]bool)
 	for _, domain := range gateway.Domains {
 		if !domain.Protected || domain.Guard != ir.GuardForwarding {
+			continue
+		}
+		if privateTLSListeners[domain.ListenerName] && len(domain.VirtualHosts) > 0 {
 			continue
 		}
 		binding := accessBindingDigest(domain)
@@ -124,25 +135,64 @@ func accessBlockFirstGateway(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTun
 			status, found := currentGuards[strings.Join([]string{host, domain.Name, domain.AccessApplication}, "\x00")]
 			if !found || binding == "" || status.AccessBinding != binding ||
 				(status.Guard != v1alpha1.HostnameGuardForwarding && status.Guard != v1alpha1.HostnameGuardBlocked) {
-				changedDomains[domain.ListenerName+"\x00"+domain.Name] = true
+				changedSharedDomains[domain.ListenerName+"\x00"+domain.Name] = true
 				break
 			}
 		}
 	}
-	if len(changedDomains) == 0 {
+	newDomains := make([]ir.ProtectionDomain, 0, len(gateway.Domains))
+	anyChanged := false
+	for _, domain := range gateway.Domains {
+		if !domain.Protected || domain.Guard != ir.GuardForwarding {
+			newDomains = append(newDomains, domain)
+			continue
+		}
+		if !privateTLSListeners[domain.ListenerName] || len(domain.VirtualHosts) == 0 {
+			if changedSharedDomains[domain.ListenerName+"\x00"+domain.Name] {
+				anyChanged = true
+				blockDomain(&domain, ir.BlockReasonAccessTransition)
+			}
+			newDomains = append(newDomains, domain)
+			continue
+		}
+		binding := accessBindingDigest(domain)
+		unchangedHosts := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
+		changedHosts := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
+		for _, virtualHost := range domain.VirtualHosts {
+			host := strings.ToLower(virtualHost.Hostname)
+			status, found := currentGuards[strings.Join([]string{host, domain.Name, domain.AccessApplication}, "\x00")]
+			if !found || binding == "" || status.AccessBinding != binding ||
+				(status.Guard != v1alpha1.HostnameGuardForwarding && status.Guard != v1alpha1.HostnameGuardBlocked) {
+				changedHosts = append(changedHosts, virtualHost)
+			} else {
+				unchangedHosts = append(unchangedHosts, virtualHost)
+			}
+		}
+		if len(changedHosts) == 0 {
+			newDomains = append(newDomains, domain)
+			continue
+		}
+		anyChanged = true
+		if len(unchangedHosts) > 0 {
+			// Private TLS listeners share one filter chain and Envoy route table, so
+			// already-converged hosts keep forwarding while only newly claimed or
+			// rebound hosts enter block-first transition.
+			kept := domain
+			kept.VirtualHosts = append([]ir.VirtualHost(nil), unchangedHosts...)
+			blockedDom := domain
+			blockedDom.VirtualHosts = append([]ir.VirtualHost(nil), changedHosts...)
+			blockDomain(&blockedDom, ir.BlockReasonAccessTransition)
+			newDomains = append(newDomains, kept, blockedDom)
+			continue
+		}
+		blockDomain(&domain, ir.BlockReasonAccessTransition)
+		newDomains = append(newDomains, domain)
+	}
+	if !anyChanged {
 		return gateway, false, nil
 	}
 	blocked := *gateway
-	blocked.Domains = append([]ir.ProtectionDomain(nil), gateway.Domains...)
-	for index := range blocked.Domains {
-		domain := &blocked.Domains[index]
-		if domain.Protected && changedDomains[domain.ListenerName+"\x00"+domain.Name] {
-			// A domain shares one Envoy route table and guard across its hosts.
-			// Keep that table intact during the binding handshake.
-			blockDomain(domain, ir.BlockReasonAccessTransition)
-		}
-	}
-
+	blocked.Domains = newDomains
 	return &blocked, true, nil
 }
 
@@ -895,6 +945,9 @@ func (r *GatewayReconciler) cloudflareClient(ctx context.Context, account *v1alp
 	var secret corev1.Secret
 	if err := r.Get(ctx, key, &secret); err != nil {
 		return nil, fmt.Errorf("get Cloudflare API token Secret %s: %w", key, err)
+	}
+	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
+		return nil, fmt.Errorf("%w: Cloudflare API token Secret %s revision %q is not yet verified", errCloudflareAccountUnavailable, key, secret.ResourceVersion)
 	}
 	if ref.Key == "" {
 		ref.Key = "token"

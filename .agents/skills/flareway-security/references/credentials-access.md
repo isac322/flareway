@@ -148,9 +148,12 @@ Procedure:
    `Pending` with requeue during dependency recovery) without revoking AUD
    Secrets or latching revocation, requeues on transient `r.cloudflareClient`
    `errCloudflareAccountRevisionChanged` races or routes transient
-   `cloudflareAccountNotReadyError` races (including unready account or
-   missing/empty `APITokenSecretRef` Secret/key) through `reconcileAccountOutage`,
-   and blocks unprovisioned applications with `403`. `gatewayapi.Translate` rejects mismatched
+   `cloudflareAccountNotReadyError` races (including unready account,
+   missing/empty `APITokenSecretRef` Secret/key, or `Secret.ResourceVersion !=
+   status.verified.secretResourceVersion` on unverified in-place rotations in
+   both `accessAccountAndClient` and `GatewayReconciler.cloudflareClient`)
+   through `reconcileAccountOutage`, and blocks unprovisioned applications with
+   `403`. `gatewayapi.Translate` rejects mismatched
    `status.verified.accountId != spec.accountId` or legacy stale
    `Accepted.observedGeneration` even for `OriginJWTModeDisabled`, and
    `accessHandoffMatchesAccount` enforces non-empty AUD handoff and tunnel
@@ -162,13 +165,17 @@ Procedure:
    updating `status.hostnames` on Pod ACK), otherwise preserves the last Envoy
    snapshot and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero
    Cloudflare API calls (`cloudflareAccountReady` gates client construction and
-   `GetDeviceSettings`), while converged private `DeviceSettings`/`VirtualNetwork`/
-   `HostnameRoute`/`NetworkRoute` (`Pending` at converged `appliedGeneration` and
-   `appliedAccountId`, including `VirtualNetwork.status.isDefault == spec.isDefault`
-   and source + target namespace grants) keep forwarding whenever serving
-   domains (`Forwarding` or `Unprotected` virtual hosts, including wildcard
-   listeners) have converged `(ProtectionDomain, Hostname)` proof on
-   `tunnel.Status` while blocking unconverged/new domains individually.
+   `GetDeviceSettings`), keeps `PrivateListenerDegraded=True` (`PodIPFallback`)
+   via `privateActiveUsesPodIPBinding` whenever a PodIP private listener still
+   has non-`Blocked` serving domains, and keeps converged private
+   `DeviceSettings`/`VirtualNetwork`/`HostnameRoute`/`NetworkRoute` (`Pending` at
+   converged `appliedGeneration` and `appliedAccountId`, including
+   `VirtualNetwork.status.isDefault == spec.isDefault` and source + target
+   namespace grants) forwarding by splitting Private TLS (`listener.TLS != nil`)
+   mixed domains per `VirtualHost` in both `accessBlockFirstGateway` and
+   `checkPrivateListenerConvergence` (so already-converged `Forwarding` or
+   `Unprotected` hosts remain active while unconverged/new hosts in the same
+   domain are blocked individually).
    `CloudflareTunnelReconciler.reconcileDelete` gates remote cleanup on
    `cloudflareAccountReady` (`CredentialsUnavailable`). Per-account drift
    sweepers stop and refuse restarts when a rotated Secret `resourceVersion` or
