@@ -1033,6 +1033,20 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 		return "", scope, err
 	}
 	scope = flarecloudflare.AccessScope{ZoneID: zone}
+	if found {
+		if err := verifyProxyEndpointType(observed, checkpoint.ApplicationID); err != nil {
+			return "", scope, err
+		}
+	}
+	if fromStatus && (found || !cleanupCheckpoint) {
+		// Keep the binding in the zone it was verified in (live, or confirmed
+		// absent while finalizing) so a retry after a failed delete or
+		// finalizer patch can finish grant-exempt against the same target.
+		checkpoint.ZoneID = zone
+		if err := r.persistProxyEndpointCheckpoint(ctx, application, *checkpoint); err != nil {
+			return "", scope, err
+		}
+	}
 	if !found {
 		if cleanupCheckpoint {
 			if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
@@ -1040,17 +1054,6 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 			}
 		}
 		return "", scope, nil
-	}
-	if err := verifyProxyEndpointType(observed, checkpoint.ApplicationID); err != nil {
-		return "", scope, err
-	}
-	if fromStatus {
-		// Keep the verified binding so a retry after a failed delete or
-		// finalizer patch can finish grant-exempt against the same target.
-		checkpoint.ZoneID = zone
-		if err := r.persistProxyEndpointCheckpoint(ctx, application, *checkpoint); err != nil {
-			return "", scope, err
-		}
 	}
 	return checkpoint.ApplicationID, scope, nil
 }

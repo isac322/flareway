@@ -898,6 +898,27 @@ func TestProxyEndpointStatusOnlyCleanupRetriesAfterGrantRevoked(t *testing.T) {
 	}
 }
 
+func TestProxyEndpointStatusOnlyFinalizerKeepsConfirmedAbsence(t *testing.T) {
+	// Status alone names an application already gone from its recorded zone.
+	// While finalizing, the granted pass must keep that binding so a retry
+	// after a failed finalizer patch and a revoked grant still completes.
+	ctx := context.Background()
+	fixture := newProxyFixture(t)
+	fixture.setStatus("gone", proxyZoneA)
+	fixture.scope = flarecloudflare.AccessScope{ZoneID: proxyZoneA}
+	now := metav1.Now()
+	fixture.application.DeletionTimestamp = &now
+	if err := fixture.deleteGranted(ctx); err != nil {
+		t.Fatalf("granted delete of an absent application: %v", err)
+	}
+	if checkpoint := fixture.checkpoint(t); checkpoint == nil || !checkpoint.authenticated || checkpoint.ApplicationID != "gone" || checkpoint.ZoneID != proxyZoneA {
+		t.Fatalf("confirmed absence left no binding: %#v", checkpoint)
+	}
+	if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, fixture.accountID, fixture.scope, fixture.application, false); err != nil {
+		t.Fatalf("grant-exempt retry: %v", err)
+	}
+}
+
 func TestProxyEndpointGrantExemptCleanupTrustsSignedCheckpointOnly(t *testing.T) {
 	ctx := context.Background()
 	t.Run("signed checkpoint in its own zone", func(t *testing.T) {
