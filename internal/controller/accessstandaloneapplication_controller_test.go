@@ -17,7 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -48,6 +50,7 @@ import (
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	statusutil "github.com/isac322/flareway/internal/gatewayapi/status"
+	"github.com/isac322/flareway/internal/ownership"
 	"github.com/isac322/flareway/test/cfstub"
 )
 
@@ -1624,6 +1627,7 @@ func TestAccessStandaloneApplicationRecordedZoneDeleteAndStatus(t *testing.T) {
 		}
 	})
 
+	testOwnershipKey := bytes.Repeat([]byte{0x42}, ownership.KeyLengthBytes)
 	for _, tc := range []struct {
 		name  string
 		value func(remoteID string) string
@@ -1633,8 +1637,17 @@ func TestAccessStandaloneApplicationRecordedZoneDeleteAndStatus(t *testing.T) {
 			value: func(remoteID string) string { return "fedcba9876543210fedcba9876543210/" + remoteID },
 		},
 		{
-			name:  "invalid_hmac_binding",
-			value: func(remoteID string) string { return "fedcba9876543210fedcba9876543210/" + remoteID + "/deadbeef" },
+			name: "invalid_hmac_binding",
+			value: func(remoteID string) string {
+				return "fedcba9876543210fedcba9876543210/" + remoteID + "/" + hex.EncodeToString(bytes.Repeat([]byte{0xab}, 32))
+			},
+		},
+		{
+			name: "cross_uid_hmac_binding",
+			value: func(remoteID string) string {
+				otherUIDSig := accessStandaloneDeleteBindingMAC(testOwnershipKey, types.UID("other-uid"), "fedcba9876543210fedcba9876543210", remoteID)
+				return "fedcba9876543210fedcba9876543210/" + remoteID + "/" + hex.EncodeToString(otherUIDSig)
+			},
 		},
 	} {
 		t.Run("account_scoped_forged_annotation_rejected_"+tc.name, func(t *testing.T) {
@@ -1653,6 +1666,7 @@ func TestAccessStandaloneApplicationRecordedZoneDeleteAndStatus(t *testing.T) {
 					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
 					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
 					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "custom-op", Name: ownership.SecretName}, Data: map[string][]byte{ownership.SecretKey: testOwnershipKey}},
 					newAccount([]string{"*"}),
 					otherAccount,
 					newApp(""),
@@ -1661,6 +1675,7 @@ func TestAccessStandaloneApplicationRecordedZoneDeleteAndStatus(t *testing.T) {
 			r := &AccessStandaloneApplicationReconciler{
 				Client:              kube,
 				Scheme:              scheme,
+				OperatorNamespace:   "custom-op",
 				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return activeCF, nil },
 				Now:                 func() time.Time { return clock },
 			}
@@ -1702,6 +1717,67 @@ func TestAccessStandaloneApplicationRecordedZoneDeleteAndStatus(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("account_scoped_ownership_key_read_error_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		cf := &zonedStandaloneCloudflare{}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AccessStandaloneApplication{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, isSecret := obj.(*corev1.Secret); isSecret && key.Namespace == "custom-op" && key.Name == ownership.SecretName {
+						return errors.New("apiserver ownership key timeout")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).
+			WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+				newAccount([]string{"*"}),
+				newApp(""),
+			).Build()
+		clientCalls := 0
+		r := &AccessStandaloneApplicationReconciler{
+			Client:            kube,
+			Scheme:            scheme,
+			OperatorNamespace: "custom-op",
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+				clientCalls++
+				return cf, nil
+			},
+			Now: func() time.Time { return clock },
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "bm"}}
+		for range 2 {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("converge reconcile: %v", err)
+			}
+		}
+		var cur v1alpha1.AccessStandaloneApplication
+		if err := kube.Get(ctx, req.NamespacedName, &cur); err != nil {
+			t.Fatal(err)
+		}
+		sigHex := hex.EncodeToString(accessStandaloneDeleteBindingMAC(testOwnershipKey, cur.UID, "0123456789abcdef0123456789abcdef", cur.Status.ApplicationID))
+		cur.Annotations = map[string]string{
+			accessStandaloneApplicationDeleteAccountAnnotation: "0123456789abcdef0123456789abcdef/" + cur.Status.ApplicationID + "/" + sigHex,
+		}
+		if err := kube.Update(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Delete(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		clientCalls = 0
+		if _, err := r.Reconcile(ctx, req); err == nil || clientCalls != 0 {
+			t.Fatalf("expected fail-closed ownership key error with 0 client calls, err=%v clientCalls=%d", err, clientCalls)
+		}
+		var retained v1alpha1.AccessStandaloneApplication
+		if err := kube.Get(ctx, req.NamespacedName, &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessStandaloneApplicationFinalizer) {
+			t.Fatalf("expected finalizer retained on ownership key error, err=%v", err)
+		}
+	})
 
 	t.Run("account_scoped_preflight_empty_remote_id_rejected", func(t *testing.T) {
 		t.Parallel()
