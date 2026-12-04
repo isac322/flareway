@@ -357,13 +357,13 @@ func (r *AccessGroupReconciler) reconcileDelete(ctx context.Context, object *v1a
 			if getErr != nil {
 				return ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
 			}
-			if remote.ID != "" && remote.ID != object.Status.GroupID {
+			if remote.ID != object.Status.GroupID {
 				return fmt.Errorf("%w: remote Access group ID %q does not match status.groupId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.GroupID)
 			}
 			if account.Spec.AccountID == "" {
 				return errors.New("selected CloudflareAccount spec.accountId is empty")
 			}
-			statusBase := client.MergeFrom(object.DeepCopy())
+			statusBase := client.MergeFromWithOptions(object.DeepCopy(), client.MergeFromWithOptimisticLock{})
 			object.Status.AppliedAccountID = account.Spec.AccountID
 			if err := r.Status().Patch(ctx, object, statusBase); err != nil {
 				return err

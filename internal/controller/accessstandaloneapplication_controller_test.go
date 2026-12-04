@@ -1096,6 +1096,7 @@ type zonedStandaloneCloudflare struct {
 	deletes    []string
 	failUpdate error
 	failGet    error
+	onGet      func()
 }
 
 func (f *zonedStandaloneCloudflare) ensureZone(zoneID string) map[string]flarecloudflare.AccessApplication {
@@ -1119,6 +1120,9 @@ func (f *zonedStandaloneCloudflare) CreateAccessApplication(_ context.Context, s
 }
 
 func (f *zonedStandaloneCloudflare) GetAccessApplication(_ context.Context, scope flarecloudflare.AccessScope, id string) (flarecloudflare.AccessApplication, error) {
+	if f.onGet != nil {
+		f.onGet()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failGet != nil {
@@ -1605,14 +1609,220 @@ func TestAccessStandaloneApplicationRecordedZoneDeleteAndStatus(t *testing.T) {
 			t.Fatal("expected remote app deleted before finalizer patch failure")
 		}
 		var persisted v1alpha1.AccessStandaloneApplication
-		if err := kube.Get(ctx, req.NamespacedName, &persisted); err != nil || accessStandaloneRecordedAccountID(&persisted) != "0123456789abcdef0123456789abcdef" || !controllerutil.ContainsFinalizer(&persisted, v1alpha1.AccessStandaloneApplicationFinalizer) {
-			t.Fatalf("expected delete account binding persisted and finalizer retained, err=%v annotations=%+v finalizers=%v", err, persisted.Annotations, persisted.Finalizers)
+		if err := kube.Get(ctx, req.NamespacedName, &persisted); err != nil {
+			t.Fatal(err)
+		}
+		gotBinding, bindErr := r.accessStandaloneRecordedAccountID(ctx, &persisted)
+		if bindErr != nil || gotBinding != "0123456789abcdef0123456789abcdef" || !controllerutil.ContainsFinalizer(&persisted, v1alpha1.AccessStandaloneApplicationFinalizer) {
+			t.Fatalf("expected authenticated delete account binding persisted and finalizer retained, bindErr=%v got=%q annotations=%+v finalizers=%v", bindErr, gotBinding, persisted.Annotations, persisted.Finalizers)
 		}
 		if _, err := r.Reconcile(ctx, req); err != nil {
 			t.Fatalf("expected retry after remote delete to succeed, got %v", err)
 		}
 		if err := kube.Get(ctx, req.NamespacedName, &v1alpha1.AccessStandaloneApplication{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected AccessStandaloneApplication deleted on retry, got err=%v", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		value func(remoteID string) string
+	}{
+		{
+			name:  "unsigned_binding",
+			value: func(remoteID string) string { return "fedcba9876543210fedcba9876543210/" + remoteID },
+		},
+		{
+			name:  "invalid_hmac_binding",
+			value: func(remoteID string) string { return "fedcba9876543210fedcba9876543210/" + remoteID + "/deadbeef" },
+		},
+	} {
+		t.Run("account_scoped_forged_annotation_rejected_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			cf := &zonedStandaloneCloudflare{}
+			otherCF := &zonedStandaloneCloudflare{}
+			otherAccount := newAccount([]string{"other.example.com"})
+			otherAccount.Name = "other-account"
+			otherAccount.Spec.AccountID = "fedcba9876543210fedcba9876543210"
+			otherAccount.Status.Verified.AccountID = otherAccount.Spec.AccountID
+			otherAccount.Status.Verified.Zones = []v1alpha1.CloudflareVerifiedZone{{ID: "zone-other", Name: "other.example.com"}}
+
+			kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&v1alpha1.AccessStandaloneApplication{}).
+				WithObjects(
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+					newAccount([]string{"*"}),
+					otherAccount,
+					newApp(""),
+				).Build()
+			activeCF := flarecloudflare.AccessAPI(cf)
+			r := &AccessStandaloneApplicationReconciler{
+				Client:              kube,
+				Scheme:              scheme,
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return activeCF, nil },
+				Now:                 func() time.Time { return clock },
+			}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "bm"}}
+			for range 2 {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("converge reconcile: %v", err)
+				}
+			}
+			var cur v1alpha1.AccessStandaloneApplication
+			if err := kube.Get(ctx, req.NamespacedName, &cur); err != nil {
+				t.Fatal(err)
+			}
+			remoteID := cur.Status.ApplicationID
+			if cur.Annotations == nil {
+				cur.Annotations = map[string]string{}
+			}
+			cur.Annotations[accessStandaloneApplicationDeleteAccountAnnotation] = tc.value(remoteID)
+			cur.Spec.AccountRef = corev1.LocalObjectReference{Name: "other-account"}
+			cur.Spec.Zone = "unverified.example.com"
+			cur.Generation++
+			if err := kube.Update(ctx, &cur); err != nil {
+				t.Fatal(err)
+			}
+			if err := kube.Delete(ctx, &cur); err != nil {
+				t.Fatal(err)
+			}
+
+			activeCF = otherCF
+			if _, err := r.Reconcile(ctx, req); !errors.Is(err, errAmbiguousAccountScoped404) {
+				t.Fatalf("expected errAmbiguousAccountScoped404 when forged annotation is rejected, got %v", err)
+			}
+			if _, ok := cf.zones[""][remoteID]; !ok {
+				t.Fatal("remote app in original account was unexpectedly deleted")
+			}
+			var retained v1alpha1.AccessStandaloneApplication
+			if err := kube.Get(ctx, req.NamespacedName, &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessStandaloneApplicationFinalizer) {
+				t.Fatalf("expected finalizer retained, err=%v finalizers=%v", err, retained.Finalizers)
+			}
+		})
+	}
+
+	t.Run("account_scoped_preflight_empty_remote_id_rejected", func(t *testing.T) {
+		t.Parallel()
+		cf := &zonedStandaloneCloudflare{}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AccessStandaloneApplication{}).
+			WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+				newAccount([]string{"*"}),
+				newApp(""),
+			).Build()
+		r := &AccessStandaloneApplicationReconciler{
+			Client:              kube,
+			Scheme:              scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf, nil },
+			Now:                 func() time.Time { return clock },
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "bm"}}
+		for range 2 {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("converge reconcile: %v", err)
+			}
+		}
+		var cur v1alpha1.AccessStandaloneApplication
+		if err := kube.Get(ctx, req.NamespacedName, &cur); err != nil {
+			t.Fatal(err)
+		}
+		remoteID := cur.Status.ApplicationID
+		cf.zones[""][remoteID] = flarecloudflare.AccessApplication{Name: "bm"} // empty ID
+		cur.Spec.Zone = "b.example.com"
+		cur.Generation++
+		if err := kube.Update(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Delete(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(ctx, req); !errors.Is(err, errAmbiguousAccountScoped404) {
+			t.Fatalf("expected errAmbiguousAccountScoped404 on empty remote ID, got %v", err)
+		}
+		if len(cf.revokes) != 0 || len(cf.deletes) != 0 {
+			t.Fatalf("expected 0 remote mutations, revokes=%v deletes=%v", cf.revokes, cf.deletes)
+		}
+		var retained v1alpha1.AccessStandaloneApplication
+		if err := kube.Get(ctx, req.NamespacedName, &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessStandaloneApplicationFinalizer) {
+			t.Fatalf("expected finalizer retained, err=%v", err)
+		}
+		if retained.Annotations[accessStandaloneApplicationDeleteAccountAnnotation] != "" {
+			t.Fatalf("expected no binding annotation persisted on empty remote ID, got %q", retained.Annotations[accessStandaloneApplicationDeleteAccountAnnotation])
+		}
+	})
+
+	t.Run("account_scoped_concurrent_orphan_edit_aborts_before_delete", func(t *testing.T) {
+		t.Parallel()
+		cf := &zonedStandaloneCloudflare{}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AccessStandaloneApplication{}).
+			WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+				newAccount([]string{"*"}),
+				newApp(""),
+			).Build()
+		r := &AccessStandaloneApplicationReconciler{
+			Client:              kube,
+			Scheme:              scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf, nil },
+			Now:                 func() time.Time { return clock },
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "bm"}}
+		for range 2 {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("converge reconcile: %v", err)
+			}
+		}
+		var cur v1alpha1.AccessStandaloneApplication
+		if err := kube.Get(ctx, req.NamespacedName, &cur); err != nil {
+			t.Fatal(err)
+		}
+		remoteID := cur.Status.ApplicationID
+		cur.Spec.Zone = "b.example.com"
+		cur.Generation++
+		if err := kube.Update(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Delete(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		cf.onGet = func() {
+			var latest v1alpha1.AccessStandaloneApplication
+			if err := kube.Get(ctx, req.NamespacedName, &latest); err != nil {
+				t.Fatal(err)
+			}
+			latest.Spec.DeletionPolicy = v1alpha1.DeletionPolicyOrphan
+			latest.Generation++
+			if err := kube.Update(ctx, &latest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := r.Reconcile(ctx, req)
+		if !apierrors.IsConflict(err) {
+			t.Fatalf("expected optimistic-lock Conflict error on concurrent Orphan edit, got %v", err)
+		}
+		if len(cf.revokes) != 0 || len(cf.deletes) != 0 {
+			t.Fatalf("expected 0 remote mutations after optimistic-lock conflict, revokes=%v deletes=%v", cf.revokes, cf.deletes)
+		}
+		if _, ok := cf.zones[""][remoteID]; !ok {
+			t.Fatal("remote app was unexpectedly deleted")
+		}
+		cf.onGet = nil
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("expected follow-up Orphan reconcile to finish, got %v", err)
+		}
+		if len(cf.revokes) != 0 || len(cf.deletes) != 0 {
+			t.Fatalf("expected 0 remote mutations under Orphan, revokes=%v deletes=%v", cf.revokes, cf.deletes)
+		}
+		if err := kube.Get(ctx, req.NamespacedName, &v1alpha1.AccessStandaloneApplication{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected CR finalized cleanly under Orphan, got err=%v", err)
 		}
 	})
 

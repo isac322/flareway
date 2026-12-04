@@ -65,6 +65,7 @@ type serviceTokenFakeAPI struct {
 	deletes     int
 
 	getErr    error
+	onGet     func()
 	updateErr error
 	deleteErr error
 	createErr error
@@ -143,6 +144,9 @@ func (f *serviceTokenFakeAPI) CreateServiceToken(_ context.Context, scope flarec
 
 func (f *serviceTokenFakeAPI) GetServiceToken(_ context.Context, scope flarecloudflare.AccessScope, id string) (flarecloudflare.ServiceToken, error) {
 	f.calls = append(f.calls, "get:"+id)
+	if f.onGet != nil {
+		f.onGet()
+	}
 	if f.getErr != nil {
 		return flarecloudflare.ServiceToken{}, f.getErr
 	}
@@ -816,6 +820,90 @@ func TestServiceTokenRecordedZoneDelete(t *testing.T) {
 		}
 		if err := world.kube.Get(ctx, world.request.NamespacedName, &v1alpha1.ServiceToken{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected ServiceToken deleted on retry, got err=%v", err)
+		}
+	})
+
+	t.Run("account_scoped_legacy_preflight_empty_remote_id_rejected", func(t *testing.T) {
+		t.Parallel()
+		world := setupWorld(t, "")
+		issued := world.issueToken(ctx, t)
+		remoteID := issued.Status.TokenID
+		world.api.tokens[remoteID] = flarecloudflare.ServiceToken{Name: issued.Spec.Name} // empty ID
+		issued.Status.AppliedAccountID = ""
+		if err := world.kube.Status().Update(ctx, &issued); err != nil {
+			t.Fatal(err)
+		}
+		issued.Spec.Zone = "b.example.com"
+		issued.Generation++
+		if err := world.kube.Update(ctx, &issued); err != nil {
+			t.Fatal(err)
+		}
+		if err := world.kube.Delete(ctx, &issued); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := world.reconciler.Reconcile(ctx, world.request); !errors.Is(err, errAmbiguousAccountScoped404) {
+			t.Fatalf("expected errAmbiguousAccountScoped404 on empty remote ID, got %v", err)
+		}
+		if world.api.deletes != 0 {
+			t.Fatalf("expected 0 deletes, got %d", world.api.deletes)
+		}
+		var retained v1alpha1.ServiceToken
+		if err := world.kube.Get(ctx, world.request.NamespacedName, &retained); err != nil || retained.Status.AppliedAccountID != "" || !controllerutil.ContainsFinalizer(&retained, v1alpha1.ServiceTokenFinalizer) {
+			t.Fatalf("expected empty AppliedAccountID and finalizer retained, err=%v status=%+v", err, retained.Status)
+		}
+		blocked := serviceTokenCondition(retained.Status.Conditions, "CleanupBlocked")
+		if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" {
+			t.Fatalf("CleanupBlocked = %#v, want True/Conflict", blocked)
+		}
+	})
+
+	t.Run("account_scoped_legacy_concurrent_orphan_edit_aborts_before_delete", func(t *testing.T) {
+		t.Parallel()
+		world := setupWorld(t, "")
+		issued := world.issueToken(ctx, t)
+		remoteID := issued.Status.TokenID
+		issued.Status.AppliedAccountID = ""
+		if err := world.kube.Status().Update(ctx, &issued); err != nil {
+			t.Fatal(err)
+		}
+		issued.Spec.Zone = "b.example.com"
+		issued.Generation++
+		if err := world.kube.Update(ctx, &issued); err != nil {
+			t.Fatal(err)
+		}
+		if err := world.kube.Delete(ctx, &issued); err != nil {
+			t.Fatal(err)
+		}
+		world.api.onGet = func() {
+			var latest v1alpha1.ServiceToken
+			if err := world.kube.Get(ctx, world.request.NamespacedName, &latest); err != nil {
+				t.Fatal(err)
+			}
+			latest.Spec.DeletionPolicy = v1alpha1.DeletionPolicyOrphan
+			latest.Generation++
+			if err := world.kube.Update(ctx, &latest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := world.reconciler.Reconcile(ctx, world.request)
+		if !apierrors.IsConflict(err) {
+			t.Fatalf("expected optimistic-lock Conflict error on concurrent Orphan edit, got %v", err)
+		}
+		if world.api.deletes != 0 {
+			t.Fatalf("expected 0 deletes after conflict, got %d", world.api.deletes)
+		}
+		if _, ok := world.api.tokens[remoteID]; !ok {
+			t.Fatal("remote token was unexpectedly deleted")
+		}
+		world.api.onGet = nil
+		if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+			t.Fatalf("expected follow-up Orphan reconcile to finish, got %v", err)
+		}
+		if world.api.deletes != 0 {
+			t.Fatalf("expected 0 deletes under Orphan, got %d", world.api.deletes)
+		}
+		if err := world.kube.Get(ctx, world.request.NamespacedName, &v1alpha1.ServiceToken{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected ServiceToken finalized cleanly under Orphan, got err=%v", err)
 		}
 	})
 }

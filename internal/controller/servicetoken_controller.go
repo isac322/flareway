@@ -618,14 +618,14 @@ func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1
 					}
 					return r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
 				}
-				if remote.ID != "" && remote.ID != object.Status.TokenID {
+				if remote.ID != object.Status.TokenID {
 					mismatchErr := fmt.Errorf("%w: remote service token ID %q does not match status.tokenId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.TokenID)
 					return r.patchCleanupBlocked(ctx, object, "Conflict", mismatchErr)
 				}
 				if account.Spec.AccountID == "" {
 					return r.patchCleanupBlocked(ctx, object, "Invalid", errors.New("selected CloudflareAccount spec.accountId is empty"))
 				}
-				statusBase := client.MergeFrom(object.DeepCopy())
+				statusBase := client.MergeFromWithOptions(object.DeepCopy(), client.MergeFromWithOptimisticLock{})
 				object.Status.AppliedAccountID = account.Spec.AccountID
 				if err := r.Status().Patch(ctx, object, statusBase); err != nil {
 					return err

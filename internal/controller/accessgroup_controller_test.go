@@ -210,6 +210,7 @@ type zonedAccessGroupCloudflare struct {
 	nextID    int
 	deletes   []string
 	updateErr error
+	onGet     func()
 }
 
 func (f *zonedAccessGroupCloudflare) ensureZone(zoneID string) map[string]flarecloudflare.AccessGroup {
@@ -234,6 +235,9 @@ func (f *zonedAccessGroupCloudflare) CreateAccessGroup(_ context.Context, scope 
 }
 
 func (f *zonedAccessGroupCloudflare) GetAccessGroup(_ context.Context, scope flarecloudflare.AccessScope, id string) (flarecloudflare.AccessGroup, error) {
+	if f.onGet != nil {
+		f.onGet()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	grp, ok := f.ensureZone(scope.ZoneID)[id]
@@ -830,6 +834,136 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 		}
 		if err := kube.Get(ctx, req.NamespacedName, &v1alpha1.AccessGroup{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("expected CR deleted on retry, got err=%v", err)
+		}
+	})
+
+	t.Run("account_scoped_legacy_preflight_empty_remote_id_rejected", func(t *testing.T) {
+		t.Parallel()
+		cf := &zonedAccessGroupCloudflare{}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AccessGroup{}).
+			WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+				newAccount(v1alpha1.GrantPermissionAllowed),
+				newGroup(""),
+			).Build()
+		r := &AccessGroupReconciler{
+			Client:              kube,
+			APIReader:           kube,
+			Scheme:              scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf, nil },
+			Now:                 func() time.Time { return clock },
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "grp"}}
+		for range 2 {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("converge reconcile: %v", err)
+			}
+		}
+		var cur v1alpha1.AccessGroup
+		if err := kube.Get(ctx, req.NamespacedName, &cur); err != nil {
+			t.Fatal(err)
+		}
+		remoteID := cur.Status.GroupID
+		cf.zones[""][remoteID] = flarecloudflare.AccessGroup{Name: "grp"} // empty ID
+		cur.Status.AppliedAccountID = ""
+		if err := kube.Status().Update(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		cur.Spec.Zone = "b.example.com"
+		cur.Generation++
+		if err := kube.Update(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Delete(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(ctx, req); !errors.Is(err, errAmbiguousAccountScoped404) {
+			t.Fatalf("expected errAmbiguousAccountScoped404 on empty remote ID, got %v", err)
+		}
+		if len(cf.deletes) != 0 {
+			t.Fatalf("expected 0 deletes, got %v", cf.deletes)
+		}
+		var retained v1alpha1.AccessGroup
+		if err := kube.Get(ctx, req.NamespacedName, &retained); err != nil || retained.Status.AppliedAccountID != "" || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessGroupFinalizer) {
+			t.Fatalf("expected empty AppliedAccountID and finalizer retained, err=%v status=%+v", err, retained.Status)
+		}
+	})
+
+	t.Run("account_scoped_legacy_concurrent_orphan_edit_aborts_before_delete", func(t *testing.T) {
+		t.Parallel()
+		cf := &zonedAccessGroupCloudflare{}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AccessGroup{}).
+			WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+				newAccount(v1alpha1.GrantPermissionAllowed),
+				newGroup(""),
+			).Build()
+		r := &AccessGroupReconciler{
+			Client:              kube,
+			APIReader:           kube,
+			Scheme:              scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf, nil },
+			Now:                 func() time.Time { return clock },
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "grp"}}
+		for range 2 {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("converge reconcile: %v", err)
+			}
+		}
+		var cur v1alpha1.AccessGroup
+		if err := kube.Get(ctx, req.NamespacedName, &cur); err != nil {
+			t.Fatal(err)
+		}
+		remoteID := cur.Status.GroupID
+		cur.Status.AppliedAccountID = ""
+		if err := kube.Status().Update(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		cur.Spec.Zone = "b.example.com"
+		cur.Generation++
+		if err := kube.Update(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Delete(ctx, &cur); err != nil {
+			t.Fatal(err)
+		}
+		cf.onGet = func() {
+			var latest v1alpha1.AccessGroup
+			if err := kube.Get(ctx, req.NamespacedName, &latest); err != nil {
+				t.Fatal(err)
+			}
+			latest.Spec.DeletionPolicy = v1alpha1.DeletionPolicyOrphan
+			latest.Generation++
+			if err := kube.Update(ctx, &latest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err := r.Reconcile(ctx, req)
+		if !apierrors.IsConflict(err) {
+			t.Fatalf("expected optimistic-lock Conflict error on concurrent Orphan edit, got %v", err)
+		}
+		if len(cf.deletes) != 0 {
+			t.Fatalf("expected 0 deletes after conflict, got %v", cf.deletes)
+		}
+		if _, ok := cf.zones[""][remoteID]; !ok {
+			t.Fatal("remote group was unexpectedly deleted")
+		}
+		cf.onGet = nil
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("expected follow-up Orphan reconcile to finish, got %v", err)
+		}
+		if len(cf.deletes) != 0 {
+			t.Fatalf("expected 0 deletes under Orphan, got %v", cf.deletes)
+		}
+		if err := kube.Get(ctx, req.NamespacedName, &v1alpha1.AccessGroup{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected CR finalized cleanly under Orphan, got err=%v", err)
 		}
 	})
 }

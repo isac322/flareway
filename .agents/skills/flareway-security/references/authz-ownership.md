@@ -43,9 +43,12 @@ Procedure:
    non-empty `status.zoneId` belongs to the selected `CloudflareAccount.status.verified.zones`,
    or an empty `authz.Request{}` when no operation-specific gate applies). When an
    account-scoped resource (`status.zoneId` empty) has no recorded account binding
-   and `spec.zone` is non-empty (including whitespace), teardown verifies and
-   persists the account binding for the exact remote ID via an authorized lookup
-   before mutating Cloudflare and retains the finalizer on an ambiguous `404`.
+   and `spec.zone` is non-empty (including whitespace), teardown verifies an exact
+   remote-ID match via an authorized lookup and persists the account binding with
+   an optimistic lock (`status.appliedAccountId` for `AccessGroup`/`ServiceToken`,
+   or a `flareway-ownership-key` HMAC-signed delete binding on
+   `AccessStandaloneApplication`) before mutating Cloudflare, rejecting forged
+   bindings and empty remote IDs and retaining the finalizer on an ambiguous `404`.
    `Evaluate` always requires a
    namespace-matching grant, so an empty request is not a bypass. Do not add a
    "deletion mode" that skips the call for unverified resources.
