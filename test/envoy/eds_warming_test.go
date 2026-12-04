@@ -173,45 +173,41 @@ func TestEnvoyActivatesUpdatedTLSClusterWithoutEDSTimeout(t *testing.T) {
 		t.Fatalf("SetSnapshot v1: %v", err)
 	}
 
-	containerName := nextEnvoyContainerName("flareway-envoy-eds")
-	cleanupTarget := containerName
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cleanupCancel()
-		_ = exec.CommandContext(cleanupCtx, "docker", "rm", "-f", cleanupTarget).Run()
+	containerID := startEnvoyContainerWithPublishedPorts(t, []int{envoyListenerPort, envoyAdminPort}, func(portArgs []string) (string, string, error) {
+		containerName := nextEnvoyContainerName("flareway-envoy-eds")
+		startCtx, startCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer startCancel()
+		var createStdout, createStderr bytes.Buffer
+		args := []string{
+			"create", "--name", containerName,
+			"--dns", "127.0.0.1",
+			"--add-host", "host.docker.internal:host-gateway",
+			"--add-host", "flareway-xds.flareway-system.svc.cluster.local:host-gateway",
+		}
+		args = append(args, portArgs...)
+		args = append(args,
+			"-v", xdsDir+":/etc/flareway/xds:ro",
+			envoyImage,
+			"envoy",
+			"-c", "/etc/flareway/xds/bootstrap.yaml",
+			"--service-node", podID,
+			"--service-cluster", gwKey.String(),
+			"--concurrency", "1",
+			"--disable-hot-restart",
+		)
+		createCmd := exec.CommandContext(startCtx, "docker", args...)
+		createCmd.Stdout = &createStdout
+		createCmd.Stderr = &createStderr
+		if err := createCmd.Run(); err != nil {
+			return containerName, fmt.Sprintf("stdout:\n%s\nstderr:\n%s", createStdout.String(), createStderr.String()), err
+		}
+		createdID := strings.TrimSpace(createStdout.String())
+		if createdID == "" {
+			createdID = containerName
+		}
+		startOut, err := exec.CommandContext(startCtx, "docker", "start", createdID).CombinedOutput()
+		return createdID, string(startOut), err
 	})
-	startCtx, startCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer startCancel()
-	var createStdout, createStderr bytes.Buffer
-	createCmd := exec.CommandContext(startCtx,
-		"docker", "create", "--name", containerName,
-		"--dns", "127.0.0.1",
-		"--add-host", "host.docker.internal:host-gateway",
-		"--add-host", "flareway-xds.flareway-system.svc.cluster.local:host-gateway",
-		"-p", "127.0.0.1::"+strconv.Itoa(envoyListenerPort),
-		"-p", "127.0.0.1::"+strconv.Itoa(envoyAdminPort),
-		"-v", xdsDir+":/etc/flareway/xds:ro",
-		envoyImage,
-		"envoy",
-		"-c", "/etc/flareway/xds/bootstrap.yaml",
-		"--service-node", podID,
-		"--service-cluster", gwKey.String(),
-		"--concurrency", "1",
-		"--disable-hot-restart",
-	)
-	createCmd.Stdout = &createStdout
-	createCmd.Stderr = &createStderr
-	if err := createCmd.Run(); err != nil {
-		t.Fatalf("create Envoy container: %v\nstdout:\n%s\nstderr:\n%s", err, createStdout.String(), createStderr.String())
-	}
-	containerID := strings.TrimSpace(createStdout.String())
-	if containerID == "" {
-		containerID = containerName
-	}
-	cleanupTarget = containerID
-	if startOut, err := exec.CommandContext(startCtx, "docker", "start", containerID).CombinedOutput(); err != nil {
-		t.Fatalf("start Envoy container: %v\n%s", err, startOut)
-	}
 
 	listenerAddr := dockerPort(t, containerID, envoyListenerPort)
 	adminAddr := dockerPort(t, containerID, envoyAdminPort)
