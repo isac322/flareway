@@ -36,9 +36,15 @@ contracts; do not pin those values elsewhere.
   builder image in `Dockerfile` (`ARG GO_IMAGE`), keeping Linux entries and
   normalizing arm64 variants. `PLATFORMS` overrides it for `make
   docker-buildx`; the release workflow always uses discovery.
-- The `build-image` matrix job builds each discovered platform in parallel with
-  `--provenance=mode=max`, `--sbom=true`, and BuildKit GHA caches, pushing each
-  platform's single-platform OCI index by digest (`push-by-digest=true`)
+- `hack/build-manager.sh` compiles the static `manager` binary with
+  `Dockerfile`'s exact `-tags=netgo,osusergo -ldflags="-s -w -buildid="` flags
+  for both standalone `Dockerfile` (`BINARY_STAGE=build`) builds and host
+  incremental builds (`BINARY_STAGE=prebuilt` with `--build-context prebuilt=<dir>`).
+- The `build-image` matrix job builds each discovered platform in parallel:
+  restoring the shared Go module cache (and host Go build cache on `linux/amd64`),
+  compiling the binary via `hack/build-manager.sh`, and packaging it with
+  `BINARY_STAGE=prebuilt`, `--provenance=mode=max`, `--sbom=true`, and BuildKit
+  GHA caches, pushing each platform's single-platform OCI index by digest (`push-by-digest=true`)
   containing the platform image and its SBOM and provenance attestations.
   `publish` then flattens those per-platform indexes into
   `ghcr.io/<owner>/flareway:<tag>` with `docker buildx imagetools create` and
