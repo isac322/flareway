@@ -664,7 +664,8 @@ func (client *Client) CreateAccessApplication(ctx context.Context, scope AccessS
 	}
 	params := zero_trust.AccessApplicationNewParams{Body: body}
 	applyAccessScope(client.accountID, scope, func(value string) { params.AccountID = cloudflaresdk.F(value) }, func(value string) { params.ZoneID = cloudflaresdk.F(value) })
-	result, err := client.sdk.ZeroTrust.Access.Applications.New(ctx, params, accessApplicationRequestOptions(values)...)
+	requestOptions := append(accessApplicationRequestOptions(values), option.WithMaxRetries(0))
+	result, err := client.sdk.ZeroTrust.Access.Applications.New(ctx, params, requestOptions...)
 	if err != nil {
 		return AccessApplicationCreateResult{}, fmt.Errorf("create Access application: %w", err)
 	}

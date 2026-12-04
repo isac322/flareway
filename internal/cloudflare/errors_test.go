@@ -272,3 +272,134 @@ func TestCreateIdentityProviderPreSendAndDecodeErrors(t *testing.T) {
 		t.Fatalf("CreateIdentityProvider decode error sent %d HTTP requests, want 1", got)
 	}
 }
+
+func TestCreateAccessApplicationNeverRetries(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		scope      AccessScope
+		body       string
+	}{
+		{
+			name:       "account scope 500",
+			statusCode: http.StatusInternalServerError,
+			body:       `{"success":false,"errors":[{"code":500,"message":"internal error"}],"messages":[],"result":null}`,
+		},
+		{
+			name:       "zone scope 429",
+			statusCode: http.StatusTooManyRequests,
+			scope:      AccessScope{ZoneID: "zone-1"},
+			body:       `{"success":false,"errors":[{"code":429,"message":"rate limited"}],"messages":[],"result":null}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				if tc.statusCode == http.StatusTooManyRequests {
+					w.Header().Set("Retry-After", "0")
+				}
+				w.WriteHeader(tc.statusCode)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client := New("token", "acct-1", logr.Discard(), WithBaseURL(server.URL), WithLimiter(rate.NewLimiter(rate.Inf, 0)))
+			_, err := client.CreateAccessApplication(context.Background(), tc.scope, AccessApplicationInput{
+				Type:   AccessApplicationTypeProxyEndpoint,
+				Name:   "proxy-endpoint",
+				Domain: "proxy.example.test",
+			})
+			if err == nil {
+				t.Fatalf("CreateAccessApplication unexpectedly succeeded on HTTP %d", tc.statusCode)
+			}
+			if got, ok := StatusCode(err); !ok || got != tc.statusCode {
+				t.Fatalf("StatusCode(err) = (%d, %t), want (%d, true) (err=%v)", got, ok, tc.statusCode, err)
+			}
+			if got := attempts.Load(); got != 1 {
+				t.Fatalf("CreateAccessApplication sent %d HTTP requests, want 1", got)
+			}
+		})
+	}
+
+	t.Run("attempt 0 500 with saturated limiter does not return ErrRateLimitWait", func(t *testing.T) {
+		t.Parallel()
+
+		var attempts atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"success":false,"errors":[{"code":500,"message":"internal error"}],"messages":[],"result":null}`))
+		}))
+		defer server.Close()
+
+		limiter := rate.NewLimiter(rate.Every(time.Minute), 1)
+		client := New("token", "acct-1", logr.Discard(), WithBaseURL(server.URL), WithLimiter(limiter))
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+
+		_, err := client.CreateAccessApplication(ctx, AccessScope{}, AccessApplicationInput{
+			Type:   AccessApplicationTypeProxyEndpoint,
+			Name:   "proxy-endpoint",
+			Domain: "proxy.example.test",
+		})
+		if err == nil {
+			t.Fatal("CreateAccessApplication unexpectedly succeeded on HTTP 500")
+		}
+		if errors.Is(err, ErrRateLimitWait) {
+			t.Fatalf("CreateAccessApplication retried after attempt 0 POST and returned ErrRateLimitWait: %v", err)
+		}
+		if got, ok := StatusCode(err); !ok || got != http.StatusInternalServerError {
+			t.Fatalf("StatusCode(err) = (%d, %t), want (500, true) (err=%v)", got, ok, err)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("CreateAccessApplication sent %d HTTP requests, want 1", got)
+		}
+	})
+
+	t.Run("saturated limiter before attempt 0 sends 0 POSTs and returns ErrRateLimitWait", func(t *testing.T) {
+		t.Parallel()
+
+		stub := cfstub.New(t)
+		limiter := rate.NewLimiter(rate.Every(time.Minute), 1)
+		if !limiter.Allow() {
+			t.Fatal("failed to consume initial limiter burst")
+		}
+		client := New("token", "acct-1", logr.Discard(), WithBaseURL(stub.URL), WithLimiter(limiter))
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+
+		_, err := client.CreateAccessApplication(ctx, AccessScope{}, AccessApplicationInput{
+			Type:   AccessApplicationTypeProxyEndpoint,
+			Name:   "proxy-endpoint",
+			Domain: "proxy.example.test",
+		})
+		if !errors.Is(err, ErrRateLimitWait) {
+			t.Fatalf("err = %v, want ErrRateLimitWait", err)
+		}
+		if calls := stub.Journal(); len(calls) != 0 {
+			t.Fatalf("expected 0 HTTP calls on pre-send ErrRateLimitWait, got %#v", calls)
+		}
+
+		canceledCtx, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+		_, cancelErr := client.CreateAccessApplication(canceledCtx, AccessScope{}, AccessApplicationInput{
+			Type:   AccessApplicationTypeProxyEndpoint,
+			Name:   "proxy-endpoint",
+			Domain: "proxy.example.test",
+		})
+		// cloudflare-go's Execute replaces any middleware error with ctx.Err() when ctx.Err() != nil.
+		if !errors.Is(cancelErr, context.Canceled) {
+			t.Fatalf("canceledErr = %v, want context.Canceled", cancelErr)
+		}
+		if calls := stub.Journal(); len(calls) != 0 {
+			t.Fatalf("expected 0 HTTP calls on canceled CreateAccessApplication, got %#v", calls)
+		}
+	})
+}
