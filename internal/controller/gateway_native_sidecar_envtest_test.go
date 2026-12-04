@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -91,8 +90,8 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 		legacy.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To[int64](90)
 		gomega.Expect(testClient.Create(testContext, legacy, client.FieldOwner(gatewayFieldManager))).To(gomega.Succeed())
 
-		// Reconcile private Deployment and NetworkPolicies via SSA: moves [dns, envoy] into InitContainers
-		// and isolates TCP 8181 probe ingress to a Pod-scoped private-dns-probe NetworkPolicy.
+		// Reconcile private Deployment and NetworkPolicy via SSA: moves [dns, envoy] into InitContainers
+		// without exposing TCP 8181 in NetworkPolicy.
 		gomega.Eventually(func() error {
 			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, desiredPriv.DeepCopy())
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
@@ -101,38 +100,24 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 		gomega.Eventually(func() error {
 			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, privNP.DeepCopy())
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
-		privProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(privIR, nil, "hash-priv")
-		gomega.Expect(privProbeNP).NotTo(gomega.BeNil())
-		privProbeKey := types.NamespacedName{Namespace: namespaceName, Name: privProbeNP.Name}
-		gomega.Eventually(func() error {
-			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, privProbeNP.DeepCopy())
-		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
 
 		var upgraded appsv1.Deployment
 		gomega.Expect(testAPIReader.Get(testContext, deploymentKey, &upgraded)).To(gomega.Succeed())
-		gomega.Expect(upgraded.Spec.Template.Labels).To(gomega.HaveKeyWithValue(dataplane.PrivateDNSReadyProbeLabelKey, "true"))
 		gomega.Expect(upgraded.Spec.Template.Spec.InitContainers).To(gomega.HaveLen(2))
 		gomega.Expect([]string{upgraded.Spec.Template.Spec.InitContainers[0].Name, upgraded.Spec.Template.Spec.InitContainers[1].Name}).To(gomega.Equal([]string{"dns", "envoy"}))
 		gomega.Expect(upgraded.Spec.Template.Spec.Containers).To(gomega.HaveLen(1))
 		gomega.Expect(upgraded.Spec.Template.Spec.Containers[0].Name).To(gomega.Equal("cloudflared"))
 		gomega.Expect(upgraded.Spec.Template.Spec.TerminationGracePeriodSeconds).To(gomega.Equal(ptr.To[int64](105)))
 
-		var sharedNP, scopedProbeNP networkingv1.NetworkPolicy
+		var sharedNP networkingv1.NetworkPolicy
 		gomega.Expect(testAPIReader.Get(testContext, deploymentKey, &sharedNP)).To(gomega.Succeed())
 		for _, rule := range sharedNP.Spec.Ingress {
 			for _, p := range rule.Ports {
 				if p.Port != nil && p.Port.IntVal == dataplane.PrivateDNSReadyPort {
-					ginkgo.Fail("shared NetworkPolicy must not expose port 8181")
+					ginkgo.Fail("NetworkPolicy must not expose port 8181")
 				}
 			}
 		}
-		gomega.Expect(testAPIReader.Get(testContext, privProbeKey, &scopedProbeNP)).To(gomega.Succeed())
-		gomega.Expect(scopedProbeNP.Spec.PodSelector.MatchLabels).To(gomega.HaveKeyWithValue(dataplane.PrivateDNSReadyProbeLabelKey, "true"))
-		gomega.Expect(scopedProbeNP.Spec.PodSelector.MatchExpressions).To(gomega.ContainElement(metav1.LabelSelectorRequirement{
-			Key:      dataplane.ConfigHashKey,
-			Operator: metav1.LabelSelectorOpIn,
-			Values:   []string{"hash-priv"},
-		}))
 
 		// Verify CreateDataplanePods persists InitContainerStatuses to the API server.
 		createdPods, err := envtesthelpers.CreateDataplanePods(testContext, testClient, &upgraded, 1)
@@ -167,10 +152,8 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 
 		var pruned appsv1.Deployment
 		gomega.Expect(testAPIReader.Get(testContext, deploymentKey, &pruned)).To(gomega.Succeed())
-		gomega.Expect(pruned.Spec.Template.Labels).NotTo(gomega.HaveKey(dataplane.PrivateDNSReadyProbeLabelKey))
 		gomega.Expect(pruned.Spec.Template.Spec.InitContainers).To(gomega.HaveLen(1))
 		gomega.Expect(pruned.Spec.Template.Spec.InitContainers[0].Name).To(gomega.Equal("envoy"))
-		gomega.Expect(dataplane.BuildPrivateDNSProbeNetworkPolicy(pubIR, nil)).To(gomega.BeNil())
 
 		var np networkingv1.NetworkPolicy
 		gomega.Expect(testAPIReader.Get(testContext, deploymentKey, &np)).To(gomega.Succeed())
@@ -290,134 +273,6 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 	if err := h.direct.Create(h.ctx, legacy, client.FieldOwner(gatewayFieldManager)); err != nil {
 		t.Fatal(err)
 	}
-	// Verify preserveNativeSidecarProbeConfigHashes excludes legacy sibling-container hashes
-	// (including spoofed private-dns-ready labels) and terminated Pods while retaining active
-	// native-sidecar Pods even after the Deployment template has already rolled to hash-h2.
-	privIR := &ir.Gateway{
-		Key: gwKey,
-		UID: gw.UID,
-		Listeners: []ir.Listener{{
-			Name: "priv", Hostname: "admin.internal.example", Port: 443, EnvoyPort: 443,
-			Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback,
-		}},
-	}
-	selectorLabel := dataplane.GatewayLabelValueForKey(gwKey.Namespace, gwKey.Name)
-	reconciler := &GatewayReconciler{Client: h.direct}
-
-	legacyPriv := dataplane.BuildDeployment(privIR, nil, "boot", "hash-v061")
-	for _, ic := range legacyPriv.Spec.Template.Spec.InitContainers {
-		c := *ic.DeepCopy()
-		c.RestartPolicy = nil
-		legacyPriv.Spec.Template.Spec.Containers = append(legacyPriv.Spec.Template.Spec.Containers, c)
-	}
-	legacyPriv.Spec.Template.Spec.InitContainers = nil
-	legacySpoofedPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod-legacy-spoofed",
-			Namespace: gwKey.Namespace,
-			Labels: map[string]string{
-				"app.kubernetes.io/name":               "flareway-gateway",
-				dataplane.GatewayLabelKey:              selectorLabel,
-				dataplane.PrivateDNSReadyProbeLabelKey: "true",
-				dataplane.ConfigHashKey:                "hash-v061-pod",
-			},
-		},
-		Spec: *legacyPriv.Spec.Template.Spec.DeepCopy(),
-	}
-	if err := h.direct.Create(h.ctx, legacySpoofedPod); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.IgnoreNotFound(h.direct.Delete(h.ctx, legacySpoofedPod)) })
-
-	terminatedNativeDep := dataplane.BuildDeployment(privIR, nil, "boot", "hash-terminated")
-	terminatedNativePod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod-terminated-native",
-			Namespace: gwKey.Namespace,
-			Labels: map[string]string{
-				"app.kubernetes.io/name":  "flareway-gateway",
-				dataplane.GatewayLabelKey: selectorLabel,
-				dataplane.ConfigHashKey:   "hash-terminated",
-			},
-		},
-		Spec: *terminatedNativeDep.Spec.Template.Spec.DeepCopy(),
-	}
-	if err := h.direct.Create(h.ctx, terminatedNativePod); err != nil {
-		t.Fatal(err)
-	}
-	terminatedNativePod.Status.Phase = corev1.PodSucceeded
-	if err := h.direct.Status().Update(h.ctx, terminatedNativePod); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.IgnoreNotFound(h.direct.Delete(h.ctx, terminatedNativePod)) })
-
-	oldNativeDep := dataplane.BuildDeployment(privIR, nil, "boot", "hash-h1")
-	runningNativePod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod-running-native-h1",
-			Namespace: gwKey.Namespace,
-			Labels: map[string]string{
-				"app.kubernetes.io/name":  "flareway-gateway",
-				dataplane.GatewayLabelKey: selectorLabel,
-				dataplane.ConfigHashKey:   "hash-h1",
-			},
-		},
-		Spec: *oldNativeDep.Spec.Template.Spec.DeepCopy(),
-	}
-	if err := h.direct.Create(h.ctx, runningNativePod); err != nil {
-		t.Fatal(err)
-	}
-	runningNativePod.Status.Phase = corev1.PodRunning
-	if err := h.direct.Status().Update(h.ctx, runningNativePod); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = client.IgnoreNotFound(h.direct.Delete(h.ctx, runningNativePod)) })
-
-	legacyProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(privIR, nil, "hash-h2")
-	// Even if only the running hash-h1 Pod exists alongside a legacy Deployment, hash-v061* and hash-terminated are excluded.
-	if err := reconciler.preserveNativeSidecarProbeConfigHashes(h.ctx, legacyPriv, privIR, selectorLabel, []client.Object{legacyProbeNP}); err != nil {
-		t.Fatal(err)
-	}
-	gotLegacyRollout := legacyProbeNP.Spec.PodSelector.MatchExpressions[0].Values
-	if !slices.Equal(gotLegacyRollout, []string{"hash-h1", "hash-h2"}) {
-		t.Fatalf("rollout over legacy Deployment + running native Pod = %v, want [hash-h1 hash-h2]", gotLegacyRollout)
-	}
-
-	// Simulate Deployment already updated to hash-h2 while runningNativePod (hash-h1) is still serving.
-	depAlreadyH2 := dataplane.BuildDeployment(privIR, nil, "boot", "hash-h2")
-	rolloutProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(privIR, nil, "hash-h2")
-	if err := reconciler.preserveNativeSidecarProbeConfigHashes(h.ctx, depAlreadyH2, privIR, selectorLabel, []client.Object{rolloutProbeNP}); err != nil {
-		t.Fatal(err)
-	}
-	gotExpr := rolloutProbeNP.Spec.PodSelector.MatchExpressions[0].Values
-	if !slices.Equal(gotExpr, []string{"hash-h1", "hash-h2"}) {
-		t.Fatalf("mid-rollout (dep=h2, pod=h1) hashes = %v, want [hash-h1 hash-h2]", gotExpr)
-	}
-
-	for _, pod := range []*corev1.Pod{legacySpoofedPod, terminatedNativePod, runningNativePod} {
-		if err := h.direct.Delete(h.ctx, pod); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Pre-seed an obsolete private-dns-probe NetworkPolicy owned by this public Gateway so
-	// GatewayReconciler proves it cleans up 8181 probe ingress when private listeners are absent.
-	staleProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(&ir.Gateway{
-		Key: gwKey,
-		UID: gw.UID,
-		Listeners: []ir.Listener{{
-			Name: "priv", Hostname: "admin.internal.example", Port: 443, EnvoyPort: 443,
-			Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback,
-		}},
-	}, nil)
-	if err := controllerutil.SetControllerReference(gw, staleProbeNP, h.direct.Scheme()); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.direct.Create(h.ctx, staleProbeNP, client.FieldOwner(gatewayFieldManager)); err != nil {
-		t.Fatal(err)
-	}
-	staleProbeKey := client.ObjectKeyFromObject(staleProbeNP)
-
 	// Now create the GatewayClass so GatewayReconciler reconciles the pre-seeded legacy Deployment via SSA.
 	group := gatewayv1.Group(v1alpha1.Group)
 	kind := gatewayv1.Kind("GatewayClassConfig")
@@ -431,7 +286,7 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h.waitFor(15*time.Second, "GatewayReconciler upgrades legacy Deployment to native sidecar initContainers and deletes obsolete probe NetworkPolicy", func() (bool, error) {
+	h.waitFor(15*time.Second, "GatewayReconciler upgrades legacy Deployment to native sidecar initContainers", func() (bool, error) {
 		var dep appsv1.Deployment
 		if err := h.direct.Get(h.ctx, deployKey, &dep); err != nil {
 			return false, err
@@ -445,12 +300,7 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 		if len(dep.Spec.Template.Spec.Containers) != 1 || dep.Spec.Template.Spec.Containers[0].Name != "cloudflared" {
 			return false, nil
 		}
-		if dep.Spec.Template.Spec.TerminationGracePeriodSeconds == nil || *dep.Spec.Template.Spec.TerminationGracePeriodSeconds != 105 {
-			return false, nil
-		}
-		var staleProbe networkingv1.NetworkPolicy
-		err := h.direct.Get(h.ctx, staleProbeKey, &staleProbe)
-		return err != nil && client.IgnoreNotFound(err) == nil, client.IgnoreNotFound(err)
+		return dep.Spec.Template.Spec.TerminationGracePeriodSeconds != nil && *dep.Spec.Template.Spec.TerminationGracePeriodSeconds == 105, nil
 	})
 
 	// Switching GatewayClassConfig to ConformanceMode must prune InitContainers back to empty.

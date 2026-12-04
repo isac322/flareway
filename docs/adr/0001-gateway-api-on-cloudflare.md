@@ -48,8 +48,15 @@ Tunnel and one data-plane Deployment. Its data-plane Pods run upstream
 `containers`, and a Cloudflare-mode Gateway places Envoy (plus CoreDNS when
 private listeners exist) into Kubernetes native sidecars (`initContainers` with
 `restartPolicy: Always`, requiring Kubernetes `>= 1.29`) gated by
-`startupProbe`s and `initial_fetch_timeout: 0s` so `cloudflared` cannot accept
-edge traffic before Envoy receives xDS listeners. `cloudflared`
+`startupProbe`s and `initial_fetch_timeout: 0s` on bootstrap `cds_config` and
+`lds_config`. Under unmodified upstream distroless images (`envoy` and
+`coredns`) and loopback-only `:19000`/`:53` invariants, those probes gate
+`cloudflared` when Envoy cannot reach xDS or CoreDNS has not started: Envoy
+v1.40 can still open `/healthz` (`:19001`) if it receives and NACKs an invalid
+first LDS push (while `AckTracker` holds `Gateway.Programmed=False`), and
+CoreDNS starts `/ready` (`:8181`, using local-node kubelet probe semantics
+with no `NetworkPolicy` ingress opened) in `OnStartup` before Caddy binds
+`127.0.0.1:53` and while `hosts` reads `/etc/hosts`. `cloudflared`
 carries traffic from the Cloudflare edge into the Pod and enforces origin
 JWT checks per hostname. Envoy implements `HTTPRoute`
 semantics. The controller compiles every attached `HTTPRoute` into Envoy

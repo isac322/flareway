@@ -18,7 +18,7 @@ The output contains the controller Deployment and its ServiceAccount, the RBAC o
 
 ## Prerequisites
 
-- A Kubernetes `>= 1.29` cluster where both the control plane and all eligible data-plane nodes (kubelets) run Kubernetes `>= 1.29` with native sidecars (`SidecarContainers`) enabled (`>= 1.31` for a fresh install combining Flareway's bundled CRDs and upstream Gateway API `v1.7.0` Standard CRDs), plus Gateway API CRDs.
+- A Kubernetes `>= 1.31` cluster for a fresh install that creates Flareway's bundled CRDs (`NetworkRoute` and `CloudflareTunnel` use `isCIDR()`/`cidr()` CEL helpers, which Kubernetes `1.30` rejects under its `1.29` CRD CEL compatibility environment) and upstream Gateway API `v1.7.0` Standard CRDs. Both the control plane and all eligible data-plane nodes (kubelets) must run Kubernetes `>= 1.29` with native sidecars (`SidecarContainers`) enabled; `Chart.yaml` keeps `kubeVersion: ">= 1.29.0-0"` so upgrades and `--skip-crds` installs on `1.29`/`1.30` clusters with compatible pre-installed CRDs remain permitted.
 - Helm 4.3 or a compatible Helm 3 client (pass `--kube-version 1.29.0` or your target cluster version when rendering offline previews with older Helm 3 clients whose built-in default is `1.28`).
 - A Cloudflare account and a scoped API token. [Connect a Cloudflare account](connect-cloudflare.md) lists the token capabilities.
 - A DNS zone in that account for public listeners.
@@ -34,11 +34,11 @@ The output contains the controller Deployment and its ServiceAccount, the RBAC o
 
 A Flareway controller built for Gateway API v1.7.0 remains backward-compatible with clusters running Gateway API v1.6.x Standard CRDs for all v1.6.x resources and fields. Gateway API v1.7.0 Standard CRD features such as `HTTPRoute.spec.rules[].retry` require the v1.7.0 CRDs installed on the cluster.
 
-Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` on both the API server and all eligible data-plane kubelets (`initContainers[].restartPolicy: Always` native sidecars; a `1.29` control plane paired with `1.28` nodes would block Pod startup waiting for init containers to exit), enforced on the API server by `kubeVersion: ">= 1.29.0-0"` in `Chart.yaml`. Flareway's bundled `NetworkRoute` CRD uses `isCIDR()` and `cidr()` CEL helpers (`>= 1.30`).
+Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` on both the API server and all eligible data-plane kubelets (`initContainers[].restartPolicy: Always` native sidecars; a `1.29` control plane paired with `1.28` nodes would block Pod startup waiting for init containers to exit), enforced on the API server by `kubeVersion: ">= 1.29.0-0"` in `Chart.yaml`. Fresh creation of Flareway's bundled `NetworkRoute` and `CloudflareTunnel` CRDs requires Kubernetes `>= 1.31` because both use `isCIDR()`/`cidr()` CEL helpers, whereas Kubernetes `1.30` validates new CRD CEL expressions in the `1.29` compatibility environment without the IP/CIDR library. The `>= 1.29.0-0` chart floor permits Helm upgrades and `--skip-crds` installs on `1.29`/`1.30` clusters that already have compatible CRDs installed, as well as offline `helm template --kube-version 1.29.0` previews.
 
 ## Install the Gateway API CRDs
 
-The Flareway chart does not bundle Gateway API CRDs. Upstream Gateway API `v1.7.0` `standard-install.yaml` requires Kubernetes `>= 1.30` for `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` objects and `>= 1.31` for `TLSRoute` CEL rules (upstream `v1.6.3` `standard-install.yaml` also includes `ValidatingAdmissionPolicy` objects requiring `>= 1.30`). Install the Gateway API `v1.7.0` Standard channel on clusters meeting those CRD requirements (or use pre-installed compatible Gateway API CRDs):
+The Flareway chart does not bundle Gateway API CRDs. Upstream Gateway API `v1.7.0` `standard-install.yaml` also requires Kubernetes `>= 1.31` (covering `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` objects from `>= 1.30` and `TLSRoute` CEL rules requiring `>= 1.31`; upstream `v1.6.3` `standard-install.yaml` also includes `ValidatingAdmissionPolicy` objects requiring `>= 1.30`). Install the Gateway API `v1.7.0` Standard channel on clusters running Kubernetes `>= 1.31` (or keep compatible pre-installed Gateway API CRDs):
 
 ```sh
 kubectl apply --server-side \

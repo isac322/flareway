@@ -63,7 +63,7 @@ A private listener is reached over WARP, and Envoy terminates TLS:
 
 Not verified live: a CoreDNS sidecar answers each private listener hostname with `127.0.0.1` (or the Pod IP for listeners recorded with `PodIPFallback`) so that WARP traffic passes through Envoy. That behavior is measured locally, but no live Cloudflare edge and WARP run has confirmed that the edge accepts a `127.0.0.1` answer for a private hostname.
 
-If Envoy crashes or restarts after `cloudflared` has already started while the controller's xDS server is unreachable, `cloudflared` remains connected to Cloudflare's edge until Envoy receives xDS configuration again. Native sidecar startup probes prevent premature edge registration during Pod startup and reverse-order termination drains `cloudflared` before Envoy and CoreDNS stop.
+If Envoy crashes or restarts after `cloudflared` has already started while the controller's xDS server is unreachable, `cloudflared` remains connected to Cloudflare's edge until Envoy receives xDS configuration again. On cold start under unmodified distroless images (`envoy` and `coredns`) and loopback-only `:19000`/`:53`, native sidecar `startupProbe`s gate `cloudflared` on discovery unavailability and CoreDNS process startup: Envoy v1.40 can open `:19001/healthz` if it receives and NACKs an invalid first dynamic LDS push (while `AckTracker` holds `Gateway.Programmed=False`), and CoreDNS starts `:8181/ready` (local-node kubelet probe only, not opened in `NetworkPolicy`) in `OnStartup` before Caddy binds `127.0.0.1:53` and while `hosts` reads `/etc/hosts`. Reverse-order termination drains `cloudflared` before Envoy and CoreDNS stop.
 
 [Reach private Services over Cloudflare WARP](../get-started/private-services-over-warp.md) walks through the setup.
 

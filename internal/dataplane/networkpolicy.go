@@ -46,8 +46,8 @@ func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operat
 	}
 	// Kubelet probes commonly originate from node addresses, which Kubernetes
 	// NetworkPolicy cannot select. Limit that unavoidable allowance to 19001;
-	// private CoreDNS :8181 probe ingress lives in a separate Pod-scoped policy
-	// so rolling upgrades never expose 8181 on old ReplicaSet Pods.
+	// private CoreDNS /ready on :8181 relies on local-node kubelet probe
+	// semantics without opening ingress from cluster peers.
 	ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
 		Ports: networkPorts([]int32{EnvoyHealthPort}, corev1.ProtocolTCP),
 	})
@@ -98,98 +98,6 @@ func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operat
 			Egress:      egress,
 		},
 	}
-}
-
-// PrivateDNSProbeNetworkPolicyName returns the name of the NetworkPolicy that
-// allows kubelet probe ingress on PrivateDNSReadyPort for private-DNS Pods.
-// Uses a prefix disjoint from ResourceName ("flareway-gw-") so a Gateway named
-// "<other>-private-dns-probe" cannot collide with another Gateway's probe policy.
-func PrivateDNSProbeNetworkPolicyName(gw *ir.Gateway) string {
-	return dnsLabelName("flareway-dnsprobe-", gw.Key.Name, "")
-}
-
-// BuildPrivateDNSProbeNetworkPolicy returns a dedicated NetworkPolicy allowing
-// TCP 8181 probe ingress scoped strictly to native-sidecar data-plane Pods
-// carrying PrivateDNSReadyProbeLabelKey and an allowed ConfigHashKey revision,
-// or nil when CoreDNS /ready is not active.
-func BuildPrivateDNSProbeNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, configHashes ...string) *networkingv1.NetworkPolicy {
-	if gw == nil || conformanceMode(gw, cfg) || !hasPrivateListeners(gw) {
-		return nil
-	}
-	podSelector := selectorLabels(gw)
-	podSelector[PrivateDNSReadyProbeLabelKey] = "true"
-	policy := &networkingv1.NetworkPolicy{
-		TypeMeta: metav1.TypeMeta{APIVersion: networkingv1.SchemeGroupVersion.String(), Kind: "NetworkPolicy"},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            PrivateDNSProbeNetworkPolicyName(gw),
-			Namespace:       gw.Key.Namespace,
-			Labels:          resourceLabels(gw),
-			Annotations:     map[string]string{ManagedByLabelKey: managedByValue(gw)},
-			OwnerReferences: gatewayOwnerReferences(gw),
-		},
-		Spec: networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{MatchLabels: podSelector},
-			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
-			Ingress: []networkingv1.NetworkPolicyIngressRule{{
-				Ports: networkPorts([]int32{PrivateDNSReadyPort}, corev1.ProtocolTCP),
-			}},
-		},
-	}
-	AddPrivateDNSProbeConfigHashes(policy, configHashes...)
-	return policy
-}
-
-// AddPrivateDNSProbeConfigHashes expands policy's PodSelector MatchExpressions
-// for ConfigHashKey to keep existing active native-sidecar Pod revisions
-// probeable during a rolling replacement.
-func AddPrivateDNSProbeConfigHashes(policy *networkingv1.NetworkPolicy, configHashes ...string) {
-	if policy == nil {
-		return
-	}
-	combined := make([]string, 0, len(configHashes))
-	otherExprs := make([]metav1.LabelSelectorRequirement, 0, len(policy.Spec.PodSelector.MatchExpressions))
-	for _, expr := range policy.Spec.PodSelector.MatchExpressions {
-		if expr.Key == ConfigHashKey && expr.Operator == metav1.LabelSelectorOpIn {
-			combined = append(combined, expr.Values...)
-			continue
-		}
-		otherExprs = append(otherExprs, expr)
-	}
-	combined = append(combined, configHashes...)
-	values := uniqueSortedConfigHashLabels(combined)
-	if len(values) == 0 {
-		return
-	}
-	otherExprs = append(otherExprs, metav1.LabelSelectorRequirement{
-		Key:      ConfigHashKey,
-		Operator: metav1.LabelSelectorOpIn,
-		Values:   values,
-	})
-	policy.Spec.PodSelector.MatchExpressions = otherExprs
-}
-
-func uniqueSortedConfigHashLabels(configHashes []string) []string {
-	if len(configHashes) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(configHashes))
-	values := make([]string, 0, len(configHashes))
-	for _, hash := range configHashes {
-		if hash == "" {
-			continue
-		}
-		label := configHashLabel(hash)
-		if _, ok := seen[label]; ok {
-			continue
-		}
-		seen[label] = struct{}{}
-		values = append(values, label)
-	}
-	if len(values) == 0 {
-		return nil
-	}
-	sort.Strings(values)
-	return values
 }
 
 func listenerEnvoyPorts(gw *ir.Gateway) []int32 {

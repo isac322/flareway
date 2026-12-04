@@ -520,15 +520,6 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, reconcileErr
 		}
 	}
-	if dataplane.BuildPrivateDNSProbeNetworkPolicy(compiled, cfg) == nil {
-		probePolicyKey := types.NamespacedName{
-			Namespace: gateway.Namespace,
-			Name:      dataplane.PrivateDNSProbeNetworkPolicyName(compiled),
-		}
-		if err := r.deleteGatewayOwnedObjectIfExists(ctx, &gateway, &networkingv1.NetworkPolicy{}, probePolicyKey); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
 
 	var cloudflareResult cloudflareConfigResult
 	if !compiled.ConformanceMode {
@@ -1466,9 +1457,6 @@ func (r *GatewayReconciler) desiredResources(gateway *ir.Gateway, cfg *v1alpha1.
 	pdb := dataplane.BuildPDB(gateway, cfg)
 	networkPolicy := dataplane.BuildNetworkPolicy(gateway, cfg, r.operatorNamespace())
 	resources = append(resources, pdb, networkPolicy)
-	if probePolicy := dataplane.BuildPrivateDNSProbeNetworkPolicy(gateway, cfg, hash); probePolicy != nil {
-		resources = append(resources, probePolicy)
-	}
 	if privateDNS := dataplane.BuildPrivateDNSConfigMap(gateway); privateDNS != nil {
 		resources = append(resources, privateDNS)
 	}
@@ -1501,86 +1489,11 @@ func (r *GatewayReconciler) preserveExistingDeploymentSelector(
 	}
 	preserved := existing.Spec.Selector.MatchLabels[dataplane.GatewayLabelKey]
 	defaultLabel := dataplane.GatewayLabelValueForKey(compiled.Key.Namespace, compiled.Key.Name)
-	selectorLabel := preserved
-	if selectorLabel == "" {
-		selectorLabel = defaultLabel
-	}
-	if err := r.preserveNativeSidecarProbeConfigHashes(ctx, &existing, compiled, selectorLabel, resources); err != nil {
-		return err
-	}
 	if preserved == "" || preserved == defaultLabel {
 		return nil
 	}
 	overrideGatewaySelectorLabel(resources, defaultLabel, preserved)
 	return nil
-}
-
-func (r *GatewayReconciler) preserveNativeSidecarProbeConfigHashes(
-	ctx context.Context,
-	existing *appsv1.Deployment,
-	compiled *ir.Gateway,
-	selectorLabel string,
-	resources []client.Object,
-) error {
-	if compiled == nil {
-		return nil
-	}
-	probeName := dataplane.PrivateDNSProbeNetworkPolicyName(compiled)
-	var probePolicy *networkingv1.NetworkPolicy
-	for _, object := range resources {
-		candidate, ok := object.(*networkingv1.NetworkPolicy)
-		if ok && candidate.Name == probeName {
-			probePolicy = candidate
-			break
-		}
-	}
-	if probePolicy == nil {
-		return nil
-	}
-
-	var extraHashes []string
-	if existing != nil && hasNativePrivateDNSSidecar(existing.Spec.Template.Spec.InitContainers) {
-		if existingHash := existing.Spec.Template.Labels[dataplane.ConfigHashKey]; existingHash != "" {
-			extraHashes = append(extraHashes, existingHash)
-		}
-	}
-	if r != nil && r.Client != nil && selectorLabel != "" {
-		var pods corev1.PodList
-		if err := r.List(ctx, &pods,
-			client.InNamespace(compiled.Key.Namespace),
-			client.MatchingLabels{
-				"app.kubernetes.io/name": "flareway-gateway",
-				dataplane.GatewayLabelKey: selectorLabel,
-			},
-		); err != nil {
-			return fmt.Errorf("list dataplane Pods for private-dns probe selector: %w", err)
-		}
-		for i := range pods.Items {
-			pod := &pods.Items[i]
-			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-				continue
-			}
-			if !hasNativePrivateDNSSidecar(pod.Spec.InitContainers) {
-				continue
-			}
-			if podHash := pod.Labels[dataplane.ConfigHashKey]; podHash != "" {
-				extraHashes = append(extraHashes, podHash)
-			}
-		}
-	}
-	dataplane.AddPrivateDNSProbeConfigHashes(probePolicy, extraHashes...)
-	return nil
-}
-
-func hasNativePrivateDNSSidecar(initContainers []corev1.Container) bool {
-	for _, container := range initContainers {
-		if container.Name == "dns" &&
-			container.RestartPolicy != nil &&
-			*container.RestartPolicy == corev1.ContainerRestartPolicyAlways {
-			return true
-		}
-	}
-	return false
 }
 
 func overrideGatewaySelectorLabel(resources []client.Object, defaultLabel, preserved string) {
@@ -2550,39 +2463,6 @@ func reconcileGatewayOwnedObject(
 	}
 	desired.SetResourceVersion(resourceVersion)
 	return rejectDataplaneMutation(applyObject(ctx, kube, scheme, desired, client.FieldOwner(gatewayFieldManager), client.ForceOwnership))
-}
-
-func (r *GatewayReconciler) deleteGatewayOwnedObjectIfExists(
-	ctx context.Context,
-	gateway *gatewayv1.Gateway,
-	target client.Object,
-	key types.NamespacedName,
-) error {
-	if gateway == nil || gateway.UID == "" {
-		return nil
-	}
-	if err := r.Get(ctx, key, target); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("get %T %s/%s for cleanup: %w", target, key.Namespace, key.Name, err)
-	}
-	expectedOwner := metav1.NewControllerRef(
-		gateway,
-		schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway"),
-	)
-	if !sameControllerIdentity(metav1.GetControllerOf(target), expectedOwner) {
-		return nil
-	}
-	uid := target.GetUID()
-	resourceVersion := target.GetResourceVersion()
-	if err := r.Delete(ctx, target, client.Preconditions{
-		UID:             &uid,
-		ResourceVersion: &resourceVersion,
-	}); client.IgnoreNotFound(err) != nil {
-		return fmt.Errorf("delete obsolete %T %s/%s: %w", target, key.Namespace, key.Name, rejectDataplaneMutation(err))
-	}
-	return nil
 }
 
 // migrateGatewayCreateOwnership converts the Update managedFields entry that

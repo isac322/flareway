@@ -29,16 +29,21 @@ runs as a Kubernetes native sidecar (`initContainers` with
 `restartPolicy: Always`, requiring Kubernetes `>= 1.29`):
 
 - CoreDNS and Envoy start first and must pass their `startupProbe`s before
-  `cloudflared` starts (`initial_fetch_timeout: 0s` holds Envoy until xDS
-  delivers initial configuration). During Pod termination, `cloudflared` drains
-  first while Envoy and CoreDNS stay up, then sidecars stop in reverse order.
+  `cloudflared` starts (`initial_fetch_timeout: 0s` on bootstrap `cds_config` and
+  `lds_config` holds Envoy until xDS responds on cold start; if Envoy v1.40
+  receives and NACKs an invalid first LDS push, `/healthz` opens while
+  `AckTracker` keeps `Gateway.Programmed=False`). During Pod termination,
+  `cloudflared` drains first while Envoy and CoreDNS stay up, then sidecars
+  stop in reverse order.
 - `cloudflared` opens outbound QUIC or HTTP/2 connections to Cloudflare's edge.
 - Envoy receives decrypted requests from `cloudflared` over loopback and
   applies the routing rules the controller streams to it.
 - The CoreDNS sidecar answers each private listener hostname with `127.0.0.1`
   (or `{$POD_IP}` for listeners recorded with `PodIPFallback`, unless an
   overlapping loopback listener or wildcard takes precedence) and exposes
-  `/ready` on port `8181`, so WARP traffic also passes through Envoy.
+  `/ready` on port `8181` using local-node kubelet probe semantics (`OnStartup`
+  starts `/ready` before Caddy binds `127.0.0.1:53` and while `hosts` reads
+  `/etc/hosts`), so WARP traffic also passes through Envoy.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../assets/architecture/layers-dark.svg">
