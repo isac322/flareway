@@ -520,6 +520,15 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, reconcileErr
 		}
 	}
+	if dataplane.BuildPrivateDNSProbeNetworkPolicy(compiled, cfg) == nil {
+		probePolicyKey := types.NamespacedName{
+			Namespace: gateway.Namespace,
+			Name:      dataplane.PrivateDNSProbeNetworkPolicyName(compiled),
+		}
+		if err := r.deleteGatewayOwnedObjectIfExists(ctx, &gateway, &networkingv1.NetworkPolicy{}, probePolicyKey); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 
 	var cloudflareResult cloudflareConfigResult
 	if !compiled.ConformanceMode {
@@ -1457,6 +1466,9 @@ func (r *GatewayReconciler) desiredResources(gateway *ir.Gateway, cfg *v1alpha1.
 	pdb := dataplane.BuildPDB(gateway, cfg)
 	networkPolicy := dataplane.BuildNetworkPolicy(gateway, cfg, r.operatorNamespace())
 	resources = append(resources, pdb, networkPolicy)
+	if probePolicy := dataplane.BuildPrivateDNSProbeNetworkPolicy(gateway, cfg); probePolicy != nil {
+		resources = append(resources, probePolicy)
+	}
 	if privateDNS := dataplane.BuildPrivateDNSConfigMap(gateway); privateDNS != nil {
 		resources = append(resources, privateDNS)
 	}
@@ -2463,6 +2475,34 @@ func reconcileGatewayOwnedObject(
 	}
 	desired.SetResourceVersion(resourceVersion)
 	return rejectDataplaneMutation(applyObject(ctx, kube, scheme, desired, client.FieldOwner(gatewayFieldManager), client.ForceOwnership))
+}
+
+func (r *GatewayReconciler) deleteGatewayOwnedObjectIfExists(
+	ctx context.Context,
+	gateway *gatewayv1.Gateway,
+	target client.Object,
+	key types.NamespacedName,
+) error {
+	if gateway == nil || gateway.UID == "" {
+		return nil
+	}
+	if err := r.Get(ctx, key, target); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get %T %s/%s for cleanup: %w", target, key.Namespace, key.Name, err)
+	}
+	expectedOwner := metav1.NewControllerRef(
+		gateway,
+		schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway"),
+	)
+	if !sameControllerIdentity(metav1.GetControllerOf(target), expectedOwner) {
+		return nil
+	}
+	if err := r.Delete(ctx, target); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("delete obsolete %T %s/%s: %w", target, key.Namespace, key.Name, rejectDataplaneMutation(err))
+	}
+	return nil
 }
 
 // migrateGatewayCreateOwnership converts the Update managedFields entry that

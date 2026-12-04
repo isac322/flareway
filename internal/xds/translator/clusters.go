@@ -216,8 +216,7 @@ func upstreamProtocolOptions(appProtocol string) (*anypb.Any, error) {
 
 func adsConfigSource() *corev3.ConfigSource {
 	return &corev3.ConfigSource{
-		ResourceApiVersion:  corev3.ApiVersion_V3,
-		InitialFetchTimeout: durationpb.New(0),
+		ResourceApiVersion: corev3.ApiVersion_V3,
 		ConfigSourceSpecifier: &corev3.ConfigSource_Ads{
 			Ads: &corev3.AggregatedConfigSource{},
 		},

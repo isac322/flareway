@@ -1453,7 +1453,12 @@ func TestBuildRoutesAccessDeniedReturns403BeforeInvalidRedirectAndForwarding(t *
 	}
 }
 
-func TestBuildSetsZeroInitialFetchTimeout(t *testing.T) {
+// TestBuildPreservesADSConfigSourceWithoutInitialFetchTimeout ensures EDS,
+// RDS, and SDS retain the default ConfigSource identity (omitting
+// initial_fetch_timeout) so rolling upgrades from v0.6.1 do not alter Envoy's
+// Secret/RDS provider cache keys while cold-start blocking still lives on
+// bootstrap cds_config and lds_config.
+func TestBuildPreservesADSConfigSourceWithoutInitialFetchTimeout(t *testing.T) {
 	gw := &ir.Gateway{
 		Key:             types.NamespacedName{Namespace: "default", Name: "gateway"},
 		ConformanceMode: true,
@@ -1482,8 +1487,8 @@ func TestBuildSetsZeroInitialFetchTimeout(t *testing.T) {
 	}
 	for _, res := range snap.GetResources(resourcev3.ClusterType) {
 		cluster := res.(*clusterv3.Cluster)
-		if cluster.GetEdsClusterConfig() == nil || cluster.GetEdsClusterConfig().GetEdsConfig().GetInitialFetchTimeout() == nil || cluster.GetEdsClusterConfig().GetEdsConfig().GetInitialFetchTimeout().AsDuration() != 0 {
-			t.Fatalf("cluster %s EDS ConfigSource missing 0s InitialFetchTimeout: %#v", cluster.Name, cluster.GetEdsClusterConfig())
+		if cluster.GetEdsClusterConfig() == nil || cluster.GetEdsClusterConfig().GetEdsConfig().GetInitialFetchTimeout() != nil {
+			t.Fatalf("cluster %s EDS ConfigSource unexpectedly sets InitialFetchTimeout: %#v", cluster.Name, cluster.GetEdsClusterConfig())
 		}
 	}
 	for _, res := range snap.GetResources(resourcev3.ListenerType) {
@@ -1495,8 +1500,8 @@ func TestBuildSetsZeroInitialFetchTimeout(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, sds := range tlsCtx.GetCommonTlsContext().GetTlsCertificateSdsSecretConfigs() {
-					if sds.GetSdsConfig().GetInitialFetchTimeout() == nil || sds.GetSdsConfig().GetInitialFetchTimeout().AsDuration() != 0 {
-						t.Fatalf("SDS %s ConfigSource missing 0s InitialFetchTimeout: %#v", sds.Name, sds.GetSdsConfig())
+					if sds.GetSdsConfig().GetInitialFetchTimeout() != nil {
+						t.Fatalf("SDS %s ConfigSource unexpectedly sets InitialFetchTimeout: %#v", sds.Name, sds.GetSdsConfig())
 					}
 				}
 			}
@@ -1506,8 +1511,8 @@ func TestBuildSetsZeroInitialFetchTimeout(t *testing.T) {
 					t.Fatal(err)
 				}
 				rdsCfg := hcm.GetRds().GetConfigSource()
-				if rdsCfg == nil || rdsCfg.GetInitialFetchTimeout() == nil || rdsCfg.GetInitialFetchTimeout().AsDuration() != 0 {
-					t.Fatalf("RDS ConfigSource missing 0s InitialFetchTimeout: %#v", rdsCfg)
+				if rdsCfg == nil || rdsCfg.GetInitialFetchTimeout() != nil {
+					t.Fatalf("RDS ConfigSource unexpectedly sets InitialFetchTimeout: %#v", rdsCfg)
 				}
 			}
 		}

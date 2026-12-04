@@ -72,6 +72,7 @@ You need Helm 4.3 or a compatible Helm 3 client.
 ```sh
 helm template flareway oci://ghcr.io/isac322/charts/flareway \
   --namespace flareway-system \
+  --kube-version 1.29.0 \
   --set gatewayClass.create=true \
   --set gatewayClass.config.accountRefName=example-account
 ```
@@ -85,7 +86,7 @@ install cannot silently take ownership of an existing `GatewayClass`.
 
 ## Start here
 
-You need a Kubernetes `>= 1.29` cluster (native sidecars are required for Cloudflare-mode data-plane Pods) with the Gateway API v1.7.0 Standard CRDs, Helm,
+You need a Kubernetes `>= 1.29` cluster (both the control plane and eligible data-plane kubelets must run `>= 1.29` with native sidecars enabled for Cloudflare-mode data-plane Pods) with Gateway API Standard CRDs (v1.7.0 on Kubernetes `>= 1.30`, or v1.6.x on Kubernetes `1.29`), Helm,
 a Cloudflare account with a scoped API token, and a DNS zone in that account
 for public hostnames. Then follow the guides in order:
 
@@ -103,7 +104,7 @@ for public hostnames. Then follow the guides in order:
 
 A Flareway controller built for Gateway API v1.7.0 remains backward-compatible with clusters running Gateway API v1.6.x Standard CRDs for all v1.6.x resources and fields. Gateway API v1.7.0 Standard CRD features such as `HTTPRoute.spec.rules[].retry` require the v1.7.0 CRDs installed on the cluster.
 
-Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` (`initContainers[].restartPolicy: Always` native sidecars).
+Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` on both the control plane and eligible data-plane nodes (`initContainers[].restartPolicy: Always` native sidecars). Gateway API `v1.7.0/standard-install.yaml` requires Kubernetes `>= 1.30` because it includes `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` objects; Kubernetes `1.29` clusters can install Gateway API `v1.6.x` CRDs instead.
 
 ## When it fits, and when it doesn't
 

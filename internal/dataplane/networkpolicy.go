@@ -45,14 +45,11 @@ func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operat
 		}
 	}
 	// Kubelet probes commonly originate from node addresses, which Kubernetes
-	// NetworkPolicy cannot select. Limit that unavoidable allowance to health
-	// probe ports (Envoy 19001, plus CoreDNS 8181 for private listeners).
-	probePorts := []int32{EnvoyHealthPort}
-	if !conformanceMode(gw, cfg) && hasPrivateListeners(gw) {
-		probePorts = append(probePorts, PrivateDNSReadyPort)
-	}
+	// NetworkPolicy cannot select. Limit that unavoidable allowance to 19001;
+	// private CoreDNS :8181 probe ingress lives in a separate Pod-scoped policy
+	// so rolling upgrades never expose 8181 on old ReplicaSet Pods.
 	ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
-		Ports: networkPorts(probePorts, corev1.ProtocolTCP),
+		Ports: networkPorts([]int32{EnvoyHealthPort}, corev1.ProtocolTCP),
 	})
 	if !conformanceMode(gw, cfg) {
 		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
@@ -99,6 +96,40 @@ func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operat
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
 			Ingress:     ingress,
 			Egress:      egress,
+		},
+	}
+}
+
+// PrivateDNSProbeNetworkPolicyName returns the name of the NetworkPolicy that
+// allows kubelet probe ingress on PrivateDNSReadyPort for private-DNS Pods.
+func PrivateDNSProbeNetworkPolicyName(gw *ir.Gateway) string {
+	return ResourceName(gw) + "-private-dns-probe"
+}
+
+// BuildPrivateDNSProbeNetworkPolicy returns a dedicated NetworkPolicy allowing
+// TCP 8181 probe ingress scoped strictly to new data-plane Pods carrying
+// PrivateDNSReadyProbeLabelKey, or nil when CoreDNS /ready is not active.
+func BuildPrivateDNSProbeNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) *networkingv1.NetworkPolicy {
+	if gw == nil || conformanceMode(gw, cfg) || !hasPrivateListeners(gw) {
+		return nil
+	}
+	podSelector := selectorLabels(gw)
+	podSelector[PrivateDNSReadyProbeLabelKey] = "true"
+	return &networkingv1.NetworkPolicy{
+		TypeMeta: metav1.TypeMeta{APIVersion: networkingv1.SchemeGroupVersion.String(), Kind: "NetworkPolicy"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            PrivateDNSProbeNetworkPolicyName(gw),
+			Namespace:       gw.Key.Namespace,
+			Labels:          resourceLabels(gw),
+			Annotations:     map[string]string{ManagedByLabelKey: managedByValue(gw)},
+			OwnerReferences: gatewayOwnerReferences(gw),
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: podSelector},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				Ports: networkPorts([]int32{PrivateDNSReadyPort}, corev1.ProtocolTCP),
+			}},
 		},
 	}
 }

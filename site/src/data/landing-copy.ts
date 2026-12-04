@@ -371,7 +371,7 @@ export const landingCopy: LandingCopy = {
 		ledeHtml:
 			'<code>helm template</code> renders what the chart would install, so you can read it before anything runs. Needs Helm 4.3 or a compatible Helm 3 client.',
 		command:
-			'helm template flareway oci://ghcr.io/isac322/charts/flareway \\\n  --namespace flareway-system \\\n  --set gatewayClass.create=true \\\n  --set gatewayClass.config.accountRefName=example-account',
+			'helm template flareway oci://ghcr.io/isac322/charts/flareway \\\n  --namespace flareway-system \\\n  --kube-version 1.29.0 \\\n  --set gatewayClass.create=true \\\n  --set gatewayClass.config.accountRefName=example-account',
 		commandCaption: 'Pulls the published chart. No cluster, no Cloudflare credentials.',
 		copy: 'Copy',
 		copied: 'Copied',

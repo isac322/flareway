@@ -9,6 +9,7 @@ Rendering the chart needs no cluster and no Cloudflare credentials, so you can r
 ```sh
 helm template flareway oci://ghcr.io/isac322/charts/flareway \
   --namespace flareway-system \
+  --kube-version 1.29.0 \
   --set gatewayClass.create=true \
   --set gatewayClass.config.accountRefName=example-account
 ```
@@ -17,8 +18,8 @@ The output contains the controller Deployment and its ServiceAccount, the RBAC o
 
 ## Prerequisites
 
-- A Kubernetes `>= 1.29` cluster (native sidecars are required for Cloudflare-mode data-plane Pods) supported by Gateway API v1.7.0.
-- Helm 4.3 or a compatible Helm 3 client.
+- A Kubernetes `>= 1.29` cluster where both the control plane and all eligible data-plane nodes (kubelets) run Kubernetes `>= 1.29` with native sidecars (`SidecarContainers`) enabled, plus Gateway API CRDs.
+- Helm 4.3 or a compatible Helm 3 client (pass `--kube-version 1.29.0` or your target cluster version when rendering offline previews with older Helm 3 clients whose built-in default is `1.28`).
 - A Cloudflare account and a scoped API token. [Connect a Cloudflare account](connect-cloudflare.md) lists the token capabilities.
 - A DNS zone in that account for public listeners.
 - For private listeners, the WARP prerequisites in [Reach private Services over Cloudflare WARP](private-services-over-warp.md).
@@ -33,11 +34,11 @@ The output contains the controller Deployment and its ServiceAccount, the RBAC o
 
 A Flareway controller built for Gateway API v1.7.0 remains backward-compatible with clusters running Gateway API v1.6.x Standard CRDs for all v1.6.x resources and fields. Gateway API v1.7.0 Standard CRD features such as `HTTPRoute.spec.rules[].retry` require the v1.7.0 CRDs installed on the cluster.
 
-Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` (`initContainers[].restartPolicy: Always` native sidecars), enforced by `kubeVersion: ">= 1.29.0-0"` in the Helm chart.
+Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` on both the API server and all eligible data-plane kubelets (`initContainers[].restartPolicy: Always` native sidecars; a `1.29` control plane paired with `1.28` nodes would block Pod startup waiting for init containers to exit), enforced on the API server by `kubeVersion: ">= 1.29.0-0"` in `Chart.yaml`.
 
 ## Install the Gateway API CRDs
 
-The Flareway chart does not bundle Gateway API CRDs. Install the v1.7.0 Standard channel first:
+The Flareway chart does not bundle Gateway API CRDs. For clusters running Kubernetes `>= 1.30`, install the Gateway API `v1.7.0` Standard channel (`standard-install.yaml` includes `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` objects that Kubernetes `1.29` does not serve; on Kubernetes `1.29`, install the Gateway API `v1.6.x` Standard bundle instead):
 
 ```sh
 kubectl apply --server-side \

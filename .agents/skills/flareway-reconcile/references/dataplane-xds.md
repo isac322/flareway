@@ -24,10 +24,11 @@ the per-Pod probes, and the Envoy Delta xDS ACK gate. Apply
   "namespace/name"`; `--service-node` carries the Pod identity. Admin is
   loopback-only on `127.0.0.1:19000`; a static health listener answers
   `/healthz` on `:19001` (used for `startupProbe`, `readinessProbe`, and
-  `livenessProbe`). Bootstrap `cds_config`/`lds_config` and translator
-  `adsConfigSource()` (EDS/RDS/SDS) set `initial_fetch_timeout: 0s` so Envoy
-  never opens `/healthz` with zero xDS listeners or clusters when the
-  controller is unreachable on cold start.
+  `livenessProbe`). Bootstrap `cds_config` and `lds_config` set
+  `initial_fetch_timeout: 0s` so Envoy never opens `/healthz` with zero xDS
+  listeners or clusters when the controller is unreachable on cold start,
+  while `adsConfigSource()` (`EDS`/`RDS`/`SDS`) retains the default timeout so
+  rolling upgrades from `v0.6.1` keep matching Envoy Secret/RDS provider keys.
 - **dns sidecar** (private listeners only in Cloudflare mode): pod-local CoreDNS
   answering each private listener hostname with `127.0.0.1` or `{$POD_IP}`
   according to its recorded binding (`Loopback` vs `PodIPFallback`) and
@@ -38,13 +39,15 @@ the per-Pod probes, and the Envoy Delta xDS ACK gate. Apply
   (`PortUnavailable`).
 
 `internal/dataplane/` builds the Deployment (Kubernetes `>= 1.29` native sidecars
-in Cloudflare mode: `initContainers: [dns, envoy]` or `[envoy]` with
-`restartPolicy: Always` gating `containers: [cloudflared]`, plus
-`terminationGracePeriodSeconds` = `max(90, ceil(connector.gracePeriod) + 45s)`;
-`conformanceMode` keeps `containers: [envoy]` with `90s` grace), bootstrap
-ConfigMap, Service, PDB, NetworkPolicy (allowing node probe ingress on `19001`,
-plus `8181` only when `!conformanceMode && hasPrivateListeners`), and the
-private-DNS ConfigMap. The bootstrap ConfigMap hash lands in the
+in Cloudflare mode on both control plane and data-plane kubelets:
+`initContainers: [dns, envoy]` or `[envoy]` with `restartPolicy: Always` gating
+`containers: [cloudflared]`, plus `terminationGracePeriodSeconds` =
+`max(90, ceil(connector.gracePeriod) + 45s)`; `conformanceMode` keeps
+`containers: [envoy]` with `90s` grace), bootstrap ConfigMap, Service, PDB,
+shared NetworkPolicy (allowing node probe ingress on `19001` only), an optional
+Pod-scoped `<name>-private-dns-probe` NetworkPolicy (allowing `8181` probe
+ingress only to Pods carrying `flareway.bhyoo.com/private-dns-ready: "true"`
+when `!conformanceMode && hasPrivateListeners`), and the private-DNS ConfigMap. The bootstrap ConfigMap hash lands in the
 `flareway.bhyoo.com/config-hash` label/annotation so bootstrap changes roll
 the Pods.
 

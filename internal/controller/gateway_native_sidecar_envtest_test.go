@@ -90,7 +90,8 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 		legacy.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To[int64](90)
 		gomega.Expect(testClient.Create(testContext, legacy, client.FieldOwner(gatewayFieldManager))).To(gomega.Succeed())
 
-		// Reconcile private Deployment via SSA: moves [dns, envoy] into InitContainers.
+		// Reconcile private Deployment and NetworkPolicies via SSA: moves [dns, envoy] into InitContainers
+		// and isolates TCP 8181 probe ingress to a Pod-scoped private-dns-probe NetworkPolicy.
 		gomega.Eventually(func() error {
 			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, desiredPriv.DeepCopy())
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
@@ -99,23 +100,44 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 		gomega.Eventually(func() error {
 			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, privNP.DeepCopy())
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+		privProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(privIR, nil)
+		gomega.Expect(privProbeNP).NotTo(gomega.BeNil())
+		privProbeKey := types.NamespacedName{Namespace: namespaceName, Name: privProbeNP.Name}
+		gomega.Eventually(func() error {
+			return reconcileGatewayOwnedObject(testContext, testClient, testClient.Scheme(), gateway, privProbeNP.DeepCopy())
+		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
 
 		var upgraded appsv1.Deployment
 		gomega.Expect(testAPIReader.Get(testContext, deploymentKey, &upgraded)).To(gomega.Succeed())
+		gomega.Expect(upgraded.Spec.Template.Labels).To(gomega.HaveKeyWithValue(dataplane.PrivateDNSReadyProbeLabelKey, "true"))
 		gomega.Expect(upgraded.Spec.Template.Spec.InitContainers).To(gomega.HaveLen(2))
 		gomega.Expect([]string{upgraded.Spec.Template.Spec.InitContainers[0].Name, upgraded.Spec.Template.Spec.InitContainers[1].Name}).To(gomega.Equal([]string{"dns", "envoy"}))
 		gomega.Expect(upgraded.Spec.Template.Spec.Containers).To(gomega.HaveLen(1))
 		gomega.Expect(upgraded.Spec.Template.Spec.Containers[0].Name).To(gomega.Equal("cloudflared"))
 		gomega.Expect(upgraded.Spec.Template.Spec.TerminationGracePeriodSeconds).To(gomega.Equal(ptr.To[int64](105)))
 
-		// Verify CreateDataplanePods populates InitContainerStatuses for native sidecars.
+		var sharedNP, scopedProbeNP networkingv1.NetworkPolicy
+		gomega.Expect(testAPIReader.Get(testContext, deploymentKey, &sharedNP)).To(gomega.Succeed())
+		for _, rule := range sharedNP.Spec.Ingress {
+			for _, p := range rule.Ports {
+				if p.Port != nil && p.Port.IntVal == dataplane.PrivateDNSReadyPort {
+					ginkgo.Fail("shared NetworkPolicy must not expose port 8181")
+				}
+			}
+		}
+		gomega.Expect(testAPIReader.Get(testContext, privProbeKey, &scopedProbeNP)).To(gomega.Succeed())
+		gomega.Expect(scopedProbeNP.Spec.PodSelector.MatchLabels).To(gomega.HaveKeyWithValue(dataplane.PrivateDNSReadyProbeLabelKey, "true"))
+
+		// Verify CreateDataplanePods persists InitContainerStatuses to the API server.
 		createdPods, err := envtesthelpers.CreateDataplanePods(testContext, testClient, &upgraded, 1)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(createdPods).To(gomega.HaveLen(1))
-		gomega.Expect(createdPods[0].Status.InitContainerStatuses).To(gomega.HaveLen(2))
-		gomega.Expect(createdPods[0].Status.InitContainerStatuses[0].Ready).To(gomega.BeTrue())
-		gomega.Expect(createdPods[0].Status.InitContainerStatuses[0].Started).To(gomega.Equal(ptr.To(true)))
-		gomega.Expect(createdPods[0].Status.ContainerStatuses).To(gomega.HaveLen(1))
+		var persistedPod corev1.Pod
+		gomega.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(&createdPods[0]), &persistedPod)).To(gomega.Succeed())
+		gomega.Expect(persistedPod.Status.InitContainerStatuses).To(gomega.HaveLen(2))
+		gomega.Expect(persistedPod.Status.InitContainerStatuses[0].Ready).To(gomega.BeTrue())
+		gomega.Expect(persistedPod.Status.InitContainerStatuses[0].Started).To(gomega.Equal(ptr.To(true)))
+		gomega.Expect(persistedPod.Status.ContainerStatuses).To(gomega.HaveLen(1))
 
 		// Switch to public-only IR: dns is pruned from InitContainers and 8181 from NetworkPolicy.
 		pubIR := &ir.Gateway{
@@ -139,8 +161,10 @@ var _ = ginkgo.Describe("Dataplane native sidecar SSA migration", func() {
 
 		var pruned appsv1.Deployment
 		gomega.Expect(testAPIReader.Get(testContext, deploymentKey, &pruned)).To(gomega.Succeed())
+		gomega.Expect(pruned.Spec.Template.Labels).NotTo(gomega.HaveKey(dataplane.PrivateDNSReadyProbeLabelKey))
 		gomega.Expect(pruned.Spec.Template.Spec.InitContainers).To(gomega.HaveLen(1))
 		gomega.Expect(pruned.Spec.Template.Spec.InitContainers[0].Name).To(gomega.Equal("envoy"))
+		gomega.Expect(dataplane.BuildPrivateDNSProbeNetworkPolicy(pubIR, nil)).To(gomega.BeNil())
 
 		var np networkingv1.NetworkPolicy
 		gomega.Expect(testAPIReader.Get(testContext, deploymentKey, &np)).To(gomega.Succeed())
@@ -260,6 +284,23 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 	if err := h.direct.Create(h.ctx, legacy, client.FieldOwner(gatewayFieldManager)); err != nil {
 		t.Fatal(err)
 	}
+	// Pre-seed an obsolete private-dns-probe NetworkPolicy owned by this public Gateway so
+	// GatewayReconciler proves it cleans up 8181 probe ingress when private listeners are absent.
+	staleProbeNP := dataplane.BuildPrivateDNSProbeNetworkPolicy(&ir.Gateway{
+		Key: gwKey,
+		UID: gw.UID,
+		Listeners: []ir.Listener{{
+			Name: "priv", Hostname: "admin.internal.example", Port: 443, EnvoyPort: 443,
+			Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback,
+		}},
+	}, nil)
+	if err := controllerutil.SetControllerReference(gw, staleProbeNP, h.direct.Scheme()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.direct.Create(h.ctx, staleProbeNP, client.FieldOwner(gatewayFieldManager)); err != nil {
+		t.Fatal(err)
+	}
+	staleProbeKey := client.ObjectKeyFromObject(staleProbeNP)
 
 	// Now create the GatewayClass so GatewayReconciler reconciles the pre-seeded legacy Deployment via SSA.
 	group := gatewayv1.Group(v1alpha1.Group)
@@ -274,7 +315,7 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	h.waitFor(15*time.Second, "GatewayReconciler upgrades legacy Deployment to native sidecar initContainers", func() (bool, error) {
+	h.waitFor(15*time.Second, "GatewayReconciler upgrades legacy Deployment to native sidecar initContainers and deletes obsolete probe NetworkPolicy", func() (bool, error) {
 		var dep appsv1.Deployment
 		if err := h.direct.Get(h.ctx, deployKey, &dep); err != nil {
 			return false, err
@@ -288,7 +329,12 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 		if len(dep.Spec.Template.Spec.Containers) != 1 || dep.Spec.Template.Spec.Containers[0].Name != "cloudflared" {
 			return false, nil
 		}
-		return dep.Spec.Template.Spec.TerminationGracePeriodSeconds != nil && *dep.Spec.Template.Spec.TerminationGracePeriodSeconds == 105, nil
+		if dep.Spec.Template.Spec.TerminationGracePeriodSeconds == nil || *dep.Spec.Template.Spec.TerminationGracePeriodSeconds != 105 {
+			return false, nil
+		}
+		var staleProbe networkingv1.NetworkPolicy
+		err := h.direct.Get(h.ctx, staleProbeKey, &staleProbe)
+		return err != nil && client.IgnoreNotFound(err) == nil, client.IgnoreNotFound(err)
 	})
 
 	// Switching GatewayClassConfig to ConformanceMode must prune InitContainers back to empty.

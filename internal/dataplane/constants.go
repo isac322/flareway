@@ -42,8 +42,9 @@ const (
 
 	GatewayLabelKey         = "flareway.bhyoo.com/gateway"
 	ManagedByLabelKey       = "flareway.bhyoo.com/managed-by"
-	ConfigHashKey           = "flareway.bhyoo.com/config-hash"
-	StandardGatewayLabelKey = "gateway.networking.k8s.io/gateway-name"
+	ConfigHashKey                = "flareway.bhyoo.com/config-hash"
+	PrivateDNSReadyProbeLabelKey = "flareway.bhyoo.com/private-dns-ready"
+	StandardGatewayLabelKey      = "gateway.networking.k8s.io/gateway-name"
 )
 
 // IsReservedPodInternalPort reports whether port is reserved by a pod-local

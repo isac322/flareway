@@ -72,6 +72,9 @@ func BuildDeployment(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, bootstrap
 	replicas := connectorReplicas(cfg)
 	conformance := conformanceMode(gw, cfg)
 	privateDNS := !conformance && hasPrivateListeners(gw)
+	if privateDNS {
+		podLabels[PrivateDNSReadyProbeLabelKey] = "true"
+	}
 	var initContainers []corev1.Container
 	var containers []corev1.Container
 	terminationGrace := int64(90)

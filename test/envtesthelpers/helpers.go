@@ -144,9 +144,12 @@ func CreateDataplanePods(ctx context.Context, c client.Client, deploy *appsv1.De
 		}
 		applyStatus := coreapplyv1.Pod(status.Name, status.Namespace).WithStatus(
 			coreapplyv1.PodStatus().WithPhase(status.Status.Phase).WithPodIP(status.Status.PodIP).
-				WithStartTime(startTime).WithConditions(coreapplyv1.PodCondition().
-				WithType(condition.Type).WithStatus(condition.Status).WithReason(condition.Reason).
-				WithMessage(condition.Message).WithLastTransitionTime(condition.LastTransitionTime)))
+				WithStartTime(startTime).
+				WithInitContainerStatuses(applyContainerStatuses(status.Status.InitContainerStatuses)...).
+				WithContainerStatuses(applyContainerStatuses(status.Status.ContainerStatuses)...).
+				WithConditions(coreapplyv1.PodCondition().
+					WithType(condition.Type).WithStatus(condition.Status).WithReason(condition.Reason).
+					WithMessage(condition.Message).WithLastTransitionTime(condition.LastTransitionTime)))
 		if err := c.Status().Apply(ctx, applyStatus, client.FieldOwner(fieldOwner), client.ForceOwnership); err != nil {
 			return nil, fmt.Errorf("apply ready status to Pod %s/%s: %w", pod.Namespace, pod.Name, err)
 		}
@@ -201,6 +204,29 @@ func CreateEndpointSlice(ctx context.Context, c client.Client, svc *corev1.Servi
 		return nil, fmt.Errorf("create EndpointSlice %s/%s: %w", slice.Namespace, slice.Name, err)
 	}
 	return slice, nil
+}
+
+func applyContainerStatuses(statuses []corev1.ContainerStatus) []*coreapplyv1.ContainerStatusApplyConfiguration {
+	applied := make([]*coreapplyv1.ContainerStatusApplyConfiguration, 0, len(statuses))
+	for _, s := range statuses {
+		cfg := coreapplyv1.ContainerStatus().
+			WithName(s.Name).
+			WithReady(s.Ready).
+			WithRestartCount(s.RestartCount).
+			WithImage(s.Image).
+			WithImageID(s.ImageID).
+			WithContainerID(s.ContainerID)
+		if s.Started != nil {
+			cfg = cfg.WithStarted(*s.Started)
+		}
+		if s.State.Running != nil {
+			cfg = cfg.WithState(coreapplyv1.ContainerState().WithRunning(
+				coreapplyv1.ContainerStateRunning().WithStartedAt(s.State.Running.StartedAt),
+			))
+		}
+		applied = append(applied, cfg)
+	}
+	return applied
 }
 
 func readyContainerStatuses(containers []corev1.Container, now metav1.Time, includeStarted bool) []corev1.ContainerStatus {

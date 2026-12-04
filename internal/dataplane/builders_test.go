@@ -221,6 +221,9 @@ func TestBuildPrivateDNSDataplaneIsPodLocal(t *testing.T) {
 	}
 
 	deployment := BuildDeployment(gw, cfg, BootstrapConfigMapName(gw), "hash")
+	if got := deployment.Spec.Template.Labels[PrivateDNSReadyProbeLabelKey]; got != "true" {
+		t.Fatalf("pod template label %s = %q, want %q", PrivateDNSReadyProbeLabelKey, got, "true")
+	}
 	if got := containerNames(deployment.Spec.Template.Spec.InitContainers); !slices.Equal(got, []string{"dns", "envoy"}) {
 		t.Fatalf("initContainers = %v, want [dns, envoy]", got)
 	}
@@ -259,11 +262,15 @@ func TestBuildPrivateDNSDataplaneIsPodLocal(t *testing.T) {
 		t.Fatalf("DNS capabilities = %#v", dns.SecurityContext)
 	}
 	policy := BuildNetworkPolicy(gw, cfg, "operator-system")
-	if policyHasIngressPort(policy.Spec.Ingress, 443) {
-		t.Fatalf("private listener ports escaped pod isolation: %#v", policy.Spec.Ingress)
+	if policyHasIngressPort(policy.Spec.Ingress, 443) || policyHasIngressPort(policy.Spec.Ingress, 8181) {
+		t.Fatalf("shared private NetworkPolicy exposed private/probe ports across old Pods: %#v", policy.Spec.Ingress)
 	}
-	if !policyHasIngressPort(policy.Spec.Ingress, 8181) {
-		t.Fatalf("private NetworkPolicy missing CoreDNS ready port 8181 ingress: %#v", policy.Spec.Ingress)
+	probePolicy := BuildPrivateDNSProbeNetworkPolicy(gw, cfg)
+	if probePolicy == nil || !policyHasIngressPort(probePolicy.Spec.Ingress, 8181) {
+		t.Fatalf("private-dns-probe NetworkPolicy = %#v, want port 8181 ingress", probePolicy)
+	}
+	if probePolicy.Spec.PodSelector.MatchLabels[PrivateDNSReadyProbeLabelKey] != "true" {
+		t.Fatalf("private-dns-probe selector = %#v, want %s=true", probePolicy.Spec.PodSelector.MatchLabels, PrivateDNSReadyProbeLabelKey)
 	}
 }
 
@@ -1116,6 +1123,9 @@ func TestBuildNetworkPolicyPrivateDNSProbeIngress(t *testing.T) {
 	if policyHasIngressPort(pubPolicy.Spec.Ingress, 8181) {
 		t.Fatalf("public-only NetworkPolicy exposed port 8181: %#v", pubPolicy.Spec.Ingress)
 	}
+	if probePolicy := BuildPrivateDNSProbeNetworkPolicy(pubGW, testConfig(false)); probePolicy != nil {
+		t.Fatalf("public-only Gateway built private-dns-probe NetworkPolicy: %#v", probePolicy)
+	}
 
 	confGW := testGateway(true)
 	confGW.Listeners = append(confGW.Listeners, ir.Listener{
@@ -1126,6 +1136,9 @@ func TestBuildNetworkPolicyPrivateDNSProbeIngress(t *testing.T) {
 	if policyHasIngressPort(confPolicy.Spec.Ingress, 8181) {
 		t.Fatalf("conformance NetworkPolicy exposed port 8181: %#v", confPolicy.Spec.Ingress)
 	}
+	if probePolicy := BuildPrivateDNSProbeNetworkPolicy(confGW, testConfig(true)); probePolicy != nil {
+		t.Fatalf("conformance Gateway built private-dns-probe NetworkPolicy: %#v", probePolicy)
+	}
 
 	privGW := testGateway(false)
 	privGW.Listeners = append(privGW.Listeners, ir.Listener{
@@ -1133,7 +1146,20 @@ func TestBuildNetworkPolicyPrivateDNSProbeIngress(t *testing.T) {
 		Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback,
 	})
 	privPolicy := BuildNetworkPolicy(privGW, testConfig(false), "operator-system")
-	if !policyHasIngressPort(privPolicy.Spec.Ingress, 8181) {
-		t.Fatalf("private Cloudflare NetworkPolicy missing port 8181 ingress: %#v", privPolicy.Spec.Ingress)
+	if policyHasIngressPort(privPolicy.Spec.Ingress, 8181) {
+		t.Fatalf("shared private NetworkPolicy must not expose port 8181 across old Pods: %#v", privPolicy.Spec.Ingress)
+	}
+	probePolicy := BuildPrivateDNSProbeNetworkPolicy(privGW, testConfig(false))
+	if probePolicy == nil {
+		t.Fatal("private Cloudflare Gateway missing private-dns-probe NetworkPolicy")
+	}
+	if probePolicy.Name != PrivateDNSProbeNetworkPolicyName(privGW) {
+		t.Fatalf("probePolicy.Name = %q, want %q", probePolicy.Name, PrivateDNSProbeNetworkPolicyName(privGW))
+	}
+	if got := probePolicy.Spec.PodSelector.MatchLabels[PrivateDNSReadyProbeLabelKey]; got != "true" {
+		t.Fatalf("probePolicy podSelector missing %s=true: %#v", PrivateDNSReadyProbeLabelKey, probePolicy.Spec.PodSelector.MatchLabels)
+	}
+	if !policyHasIngressPort(probePolicy.Spec.Ingress, 8181) {
+		t.Fatalf("private-dns-probe NetworkPolicy missing port 8181 ingress: %#v", probePolicy.Spec.Ingress)
 	}
 }
