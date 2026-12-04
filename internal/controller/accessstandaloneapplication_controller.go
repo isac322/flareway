@@ -909,15 +909,15 @@ func (r *AccessStandaloneApplicationReconciler) reconcileDelete(ctx context.Cont
 		return nil
 	}
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly && effectiveStandaloneDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.ApplicationID != "" && object.Status.OwnershipVerified {
-		api, _, err := accessClientForRecordedZone(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		api, _, err := accessClientForRecordedZone(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, "", authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
 			return err
 		}
 		scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
-		if err := ignoreRemoteNotFound(api.RevokeAccessApplicationTokens(ctx, scope, object.Status.ApplicationID)); err != nil {
+		if err := ignoreRecordedScopeDeleteNotFound(api.RevokeAccessApplicationTokens(ctx, scope, object.Status.ApplicationID), object.Status.ZoneID, "", object.Spec.Zone); err != nil {
 			return err
 		}
-		if err := ignoreRemoteNotFound(api.DeleteAccessApplication(ctx, scope, object.Status.ApplicationID)); err != nil {
+		if err := ignoreRecordedScopeDeleteNotFound(api.DeleteAccessApplication(ctx, scope, object.Status.ApplicationID), object.Status.ZoneID, "", object.Spec.Zone); err != nil {
 			return err
 		}
 	}

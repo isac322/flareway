@@ -823,4 +823,140 @@ func TestRecordedZoneCleanupAuthorizationPrecedence(t *testing.T) {
 			}
 		})
 	}
+
+	// 5. Account-scoped (Status.ZoneID == "") AccessGroup and ServiceToken with Status.AppliedAccountID
+	//    must reject a different CloudflareAccount before reading the API-token Secret or calling Cloudflare.
+	t.Run("account_scoped_applied_account_mismatch_blocks_before_secret_read", func(t *testing.T) {
+		t.Parallel()
+		otherAccount := &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-account", Generation: 1},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID: "fedcba9876543210fedcba9876543210",
+				Credentials: v1alpha1.CloudflareAccountCredentials{
+					APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "tenant", Name: "api-token", Key: "token"},
+				},
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+					PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+					Zones:             []string{"*"},
+				}},
+			},
+			Status: v1alpha1.CloudflareAccountStatus{
+				Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+					AccountID: "fedcba9876543210fedcba9876543210",
+					Zones:     []v1alpha1.CloudflareVerifiedZone{{ID: "zone-other", Name: "other.example.com"}},
+				},
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1, LastTransitionTime: metav1.NewTime(clock)},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 1, LastTransitionTime: metav1.NewTime(clock)},
+				},
+			},
+		}
+		tok := &v1alpha1.ServiceToken{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:  "tenant",
+				Name:       "tok-acct",
+				UID:        types.UID("tok-acct-uid"),
+				Generation: 2,
+				Finalizers: []string{v1alpha1.ServiceTokenFinalizer},
+			},
+			Spec: v1alpha1.ServiceTokenSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: "other-account"},
+				Zone:             "unverified.example.com",
+				Name:             "tok-acct",
+				Enabled:          true,
+				Duration:         "8760h",
+				SecretRef:        corev1.LocalObjectReference{Name: "tok-cred"},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			},
+			Status: v1alpha1.ServiceTokenStatus{
+				TokenID:           "tok-acct-1",
+				ZoneID:            "",
+				AppliedAccountID:  "0123456789abcdef0123456789abcdef",
+				OwnershipVerified: true,
+			},
+		}
+		grp := &v1alpha1.AccessGroup{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:  "tenant",
+				Name:       "grp-acct",
+				UID:        types.UID("grp-acct-uid"),
+				Generation: 2,
+				Finalizers: []string{v1alpha1.AccessGroupFinalizer},
+			},
+			Spec: v1alpha1.AccessGroupSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: "other-account"},
+				Zone:             "unverified.example.com",
+				Name:             "grp-acct",
+				Include:          []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			},
+			Status: v1alpha1.AccessGroupStatus{
+				GroupID:           "grp-acct-1",
+				ZoneID:            "",
+				AppliedAccountID:  "0123456789abcdef0123456789abcdef",
+				OwnershipVerified: true,
+			},
+		}
+		baseKube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.ServiceToken{}, &v1alpha1.AccessGroup{}).
+			WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+				otherAccount, tok, grp,
+			).Build()
+		kube := &secretReadCountingClient{Client: baseKube}
+		if err := kube.Delete(ctx, tok); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Delete(ctx, grp); err != nil {
+			t.Fatal(err)
+		}
+
+		clientCalls := 0
+		stReconciler := &ServiceTokenReconciler{
+			Client: kube, APIReader: kube, Scheme: scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+				clientCalls++
+				return &serviceTokenFakeAPI{now: func() time.Time { return clock }, tokens: map[string]flarecloudflare.ServiceToken{}}, nil
+			},
+			Now: func() time.Time { return clock },
+		}
+		if _, err := stReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tok)}); !errors.Is(err, errRecordedAccountMismatch) {
+			t.Fatalf("ServiceToken err = %v, want errRecordedAccountMismatch", err)
+		}
+
+		grpReconciler := &AccessGroupReconciler{
+			Client: kube, APIReader: kube, Scheme: scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+				clientCalls++
+				return &zonedAccessGroupCloudflare{}, nil
+			},
+			Now: func() time.Time { return clock },
+		}
+		if _, err := grpReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(grp)}); !errors.Is(err, errRecordedAccountMismatch) {
+			t.Fatalf("AccessGroup err = %v, want errRecordedAccountMismatch", err)
+		}
+
+		if kube.secretReads != 0 {
+			t.Fatalf("expected 0 API-token Secret reads, got %d", kube.secretReads)
+		}
+		if clientCalls != 0 {
+			t.Fatalf("expected 0 NewCloudflareClient calls, got %d", clientCalls)
+		}
+		var retainedTok v1alpha1.ServiceToken
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(tok), &retainedTok); err != nil || !controllerutil.ContainsFinalizer(&retainedTok, v1alpha1.ServiceTokenFinalizer) {
+			t.Fatalf("expected ServiceToken finalizer retained, err=%v", err)
+		}
+		blocked := meta.FindStatusCondition(retainedTok.Status.Conditions, "CleanupBlocked")
+		if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" {
+			t.Fatalf("ServiceToken CleanupBlocked = %#v, want True/Conflict", blocked)
+		}
+		var retainedGrp v1alpha1.AccessGroup
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(grp), &retainedGrp); err != nil || !controllerutil.ContainsFinalizer(&retainedGrp, v1alpha1.AccessGroupFinalizer) {
+			t.Fatalf("expected AccessGroup finalizer retained, err=%v", err)
+		}
+	})
 }

@@ -1056,7 +1056,7 @@ func (r *ServiceTokenReconciler) cleanupUntrackedServiceTokenAttempts(ctx contex
 	var scope flarecloudflare.AccessScope
 	if object.Status.ZoneID != "" {
 		var err error
-		api, _, err = accessClientForRecordedZone(ctx, r.apiReader(), object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		api, _, err = accessClientForRecordedZone(ctx, r.apiReader(), object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, object.Status.AppliedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
 			return err
 		}

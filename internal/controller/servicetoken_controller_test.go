@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -667,6 +668,89 @@ func TestServiceTokenRecordedZoneDelete(t *testing.T) {
 				if err := world.kube.Get(ctx, types.NamespacedName{Namespace: issued.Namespace, Name: serviceTokenJournalName(&issued)}, &staleJournal); !apierrors.IsNotFound(err) {
 					t.Fatalf("expected lingering reap-only journal deleted, got err=%v", err)
 				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name               string
+		clearAppliedAcctID bool
+		wantErr            error
+		wantCalls          int
+	}{
+		{
+			name:               "account_scoped_account_ref_and_zone_edited_blocks_mismatch",
+			clearAppliedAcctID: false,
+			wantErr:            errRecordedAccountMismatch,
+			wantCalls:          0,
+		},
+		{
+			name:               "account_scoped_legacy_unrecorded_account_and_zone_edited_preserves_finalizer_on_404",
+			clearAppliedAcctID: true,
+			wantErr:            errAmbiguousAccountScoped404,
+			wantCalls:          1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			world := setupWorld(t, "")
+			issued := world.issueToken(ctx, t)
+			if issued.Status.ZoneID != "" || issued.Status.AppliedAccountID != world.account.Spec.AccountID {
+				t.Fatalf("unexpected converged status: %+v", issued.Status)
+			}
+			remoteID := issued.Status.TokenID
+			if tc.clearAppliedAcctID {
+				issued.Status.AppliedAccountID = ""
+				if err := world.kube.Status().Update(ctx, &issued); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			otherAccount := world.account.DeepCopy()
+			otherAccount.ObjectMeta = metav1.ObjectMeta{Name: "other-account"}
+			otherAccount.Spec.AccountID = "fedcba9876543210fedcba9876543210"
+			otherAccount.Spec.Grants[0].Zones = []string{"other.example.com"}
+			otherAccount.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{
+				AccountID: otherAccount.Spec.AccountID,
+				Zones:     []v1alpha1.CloudflareVerifiedZone{{ID: "zone-other", Name: "other.example.com"}},
+			}
+			if err := world.kube.Create(ctx, otherAccount); err != nil {
+				t.Fatal(err)
+			}
+
+			issued.Spec.AccountRef = corev1.LocalObjectReference{Name: "other-account"}
+			issued.Spec.Zone = "unverified.example.com"
+			issued.Generation++
+			if err := world.kube.Update(ctx, &issued); err != nil {
+				t.Fatal(err)
+			}
+			if err := world.kube.Delete(ctx, &issued); err != nil {
+				t.Fatal(err)
+			}
+
+			otherAPI := &serviceTokenFakeAPI{now: func() time.Time { return clock }, tokens: map[string]flarecloudflare.ServiceToken{}}
+			clientCalls := 0
+			world.reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) {
+				clientCalls++
+				return otherAPI, nil
+			}
+			_, err := world.reconciler.Reconcile(ctx, world.request)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if clientCalls != tc.wantCalls {
+				t.Fatalf("clientCalls = %d, want %d", clientCalls, tc.wantCalls)
+			}
+			if _, ok := world.api.tokens[remoteID]; !ok {
+				t.Fatal("remote token in original account was unexpectedly deleted")
+			}
+			var retained v1alpha1.ServiceToken
+			if err := world.kube.Get(ctx, world.request.NamespacedName, &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.ServiceTokenFinalizer) {
+				t.Fatalf("expected finalizer retained, err=%v finalizers=%v", err, retained.Finalizers)
+			}
+			blocked := serviceTokenCondition(retained.Status.Conditions, "CleanupBlocked")
+			if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" {
+				t.Fatalf("CleanupBlocked = %#v, want True/Conflict", blocked)
 			}
 		})
 	}

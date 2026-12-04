@@ -650,4 +650,105 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 			}
 		})
 	}
+
+	for _, tc := range []struct {
+		name               string
+		clearAppliedAcctID bool
+		wantErr            error
+		wantCalls          int
+	}{
+		{
+			name:               "account_scoped_account_ref_and_zone_edited_blocks_mismatch",
+			clearAppliedAcctID: false,
+			wantErr:            errRecordedAccountMismatch,
+			wantCalls:          0,
+		},
+		{
+			name:               "account_scoped_legacy_unrecorded_account_and_zone_edited_preserves_finalizer_on_404",
+			clearAppliedAcctID: true,
+			wantErr:            errAmbiguousAccountScoped404,
+			wantCalls:          1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cf := &zonedAccessGroupCloudflare{}
+			otherCF := &zonedAccessGroupCloudflare{}
+			otherAccount := newAccount(v1alpha1.GrantPermissionAllowed)
+			otherAccount.Name = "other-account"
+			otherAccount.Spec.AccountID = "fedcba9876543210fedcba9876543210"
+			otherAccount.Status.Verified.AccountID = otherAccount.Spec.AccountID
+			otherAccount.Status.Verified.Zones = []v1alpha1.CloudflareVerifiedZone{{ID: "zone-other", Name: "other.example.com"}}
+
+			kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&v1alpha1.AccessGroup{}).
+				WithObjects(
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+					&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+					&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+					newAccount(v1alpha1.GrantPermissionAllowed),
+					otherAccount,
+					newGroup(""),
+				).Build()
+			clientCalls := 0
+			activeCF := flarecloudflare.AccessAPI(cf)
+			r := &AccessGroupReconciler{
+				Client:    kube,
+				APIReader: kube,
+				Scheme:    scheme,
+				NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+					clientCalls++
+					return activeCF, nil
+				},
+				Now: func() time.Time { return clock },
+			}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant", Name: "grp"}}
+			for range 2 {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("converge reconcile: %v", err)
+				}
+			}
+			var cur v1alpha1.AccessGroup
+			if err := kube.Get(ctx, req.NamespacedName, &cur); err != nil {
+				t.Fatal(err)
+			}
+			if cur.Status.ZoneID != "" || cur.Status.AppliedAccountID != "0123456789abcdef0123456789abcdef" || !cur.Status.OwnershipVerified {
+				t.Fatalf("unexpected converged status: %+v", cur.Status)
+			}
+			remoteID := cur.Status.GroupID
+			if tc.clearAppliedAcctID {
+				cur.Status.AppliedAccountID = ""
+				if err := kube.Status().Update(ctx, &cur); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			cur.Spec.AccountRef = corev1.LocalObjectReference{Name: "other-account"}
+			cur.Spec.Zone = "unverified.example.com"
+			cur.Generation++
+			if err := kube.Update(ctx, &cur); err != nil {
+				t.Fatal(err)
+			}
+			if err := kube.Delete(ctx, &cur); err != nil {
+				t.Fatal(err)
+			}
+
+			clientCalls = 0
+			activeCF = otherCF
+			_, err := r.Reconcile(ctx, req)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if clientCalls != tc.wantCalls {
+				t.Fatalf("clientCalls = %d, want %d", clientCalls, tc.wantCalls)
+			}
+			if _, ok := cf.zones[""][remoteID]; !ok {
+				t.Fatal("remote group in original account was unexpectedly deleted")
+			}
+			var retained v1alpha1.AccessGroup
+			if err := kube.Get(ctx, req.NamespacedName, &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessGroupFinalizer) {
+				t.Fatalf("expected finalizer retained, err=%v finalizers=%v", err, retained.Finalizers)
+			}
+		})
+	}
 }

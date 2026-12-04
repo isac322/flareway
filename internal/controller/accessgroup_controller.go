@@ -346,12 +346,12 @@ func (r *AccessGroupReconciler) reconcileDelete(ctx context.Context, object *v1a
 		return nil
 	}
 	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete && object.Status.GroupID != "" && object.Status.OwnershipVerified {
-		api, _, err := accessClientForRecordedZoneAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		api, _, err := accessClientForRecordedZoneAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, object.Status.AppliedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
 			return err
 		}
 		scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
-		if err = ignoreRemoteNotFound(api.DeleteAccessGroup(ctx, scope, object.Status.GroupID)); err != nil {
+		if err = ignoreRecordedScopeDeleteNotFound(api.DeleteAccessGroup(ctx, scope, object.Status.GroupID), object.Status.ZoneID, object.Status.AppliedAccountID, object.Spec.Zone); err != nil {
 			return err
 		}
 	}

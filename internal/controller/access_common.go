@@ -96,7 +96,28 @@ func AccessClientFromFactory(factory flarecloudflare.ClientFactory) NewAccessClo
 	}
 }
 
-var errRecordedZoneNotVerified = errors.New("recorded zone ID is not verified")
+var (
+	errRecordedZoneNotVerified     = errors.New("recorded zone ID is not verified")
+	errRecordedAccountMismatch     = errors.New("recorded Cloudflare account ID does not match selected CloudflareAccount")
+	errAmbiguousAccountScoped404   = errors.New("remote resource not found in selected account while spec.zone differs from recorded account scope and original account ID is unrecorded")
+)
+
+func verifyRecordedAccountID(account *v1alpha1.CloudflareAccount, recordedAccountID string) error {
+	if recordedAccountID == "" || account.Spec.AccountID == recordedAccountID {
+		return nil
+	}
+	return fmt.Errorf("%w: recorded account ID %q does not match CloudflareAccount %q (%q)", errRecordedAccountMismatch, recordedAccountID, account.Name, account.Spec.AccountID)
+}
+
+func ignoreRecordedScopeDeleteNotFound(err error, recordedZoneID, recordedAccountID, specZone string) error {
+	if err == nil {
+		return nil
+	}
+	if flarecloudflare.IsNotFound(err) && recordedZoneID == "" && recordedAccountID == "" && strings.TrimSpace(specZone) != "" {
+		return fmt.Errorf("%w (spec.zone=%q): %w", errAmbiguousAccountScoped404, specZone, err)
+	}
+	return ignoreRemoteNotFound(err)
+}
 
 func verifiedZoneNameForID(account *v1alpha1.CloudflareAccount, zoneID string) (string, error) {
 	if zoneID == "" {
@@ -147,18 +168,22 @@ func accessClientForRecordedZoneAccount(
 	namespaceName string,
 	accountName string,
 	recordedZoneID string,
+	recordedAccountID string,
 	operation authz.Request,
 	factory NewAccessCloudflareClient,
 ) (flarecloudflare.AccessAPI, *v1alpha1.CloudflareAccount, error) {
 	if namespaceName == "" {
 		return nil, nil, errors.New("request namespace is required")
 	}
-	if recordedZoneID == "" {
-		return accessClientForAccount(ctx, reader, namespaceName, accountName, operation, factory)
-	}
 	return accessAccountAndClient(ctx, reader, accountName, factory, func(account *v1alpha1.CloudflareAccount) error {
 		return authorizeAccessAccountNamespace(ctx, reader, account, namespaceName, operation)
 	}, func(account *v1alpha1.CloudflareAccount) error {
+		if err := verifyRecordedAccountID(account, recordedAccountID); err != nil {
+			return err
+		}
+		if recordedZoneID == "" {
+			return nil
+		}
 		_, err := verifiedZoneNameForID(account, recordedZoneID)
 		return err
 	})
@@ -170,30 +195,34 @@ func accessClientForRecordedZone(
 	namespaceName string,
 	accountName string,
 	recordedZoneID string,
+	recordedAccountID string,
 	operation authz.Request,
 	factory NewAccessCloudflareClient,
 ) (flarecloudflare.AccessAPI, *v1alpha1.CloudflareAccount, error) {
 	if namespaceName == "" {
 		return nil, nil, errors.New("request namespace is required")
 	}
-	if recordedZoneID == "" {
-		operation.Zone = ""
-		return accessClientForAccount(ctx, reader, namespaceName, accountName, operation, factory)
-	}
 	var pendingZoneErr error
 	return accessAccountAndClient(ctx, reader, accountName, factory, func(account *v1alpha1.CloudflareAccount) error {
-		zoneName, zoneErr := verifiedZoneNameForID(account, recordedZoneID)
 		req := operation
-		if zoneErr == nil {
-			req.Zone = zoneName
-		} else {
-			// Evaluate non-zone gates (namespace match, platformObjects) before account readiness
-			// so grant denials still beat AccountUnavailable when verified.zones is empty.
+		if recordedZoneID == "" {
 			req.Zone = ""
-			pendingZoneErr = zoneErr
+		} else {
+			zoneName, zoneErr := verifiedZoneNameForID(account, recordedZoneID)
+			if zoneErr == nil {
+				req.Zone = zoneName
+			} else {
+				// Evaluate non-zone gates (namespace match, platformObjects) before account readiness
+				// so grant denials still beat AccountUnavailable when verified.zones is empty.
+				req.Zone = ""
+				pendingZoneErr = zoneErr
+			}
 		}
 		return authorizeAccessAccountNamespace(ctx, reader, account, namespaceName, req)
-	}, func(_ *v1alpha1.CloudflareAccount) error {
+	}, func(account *v1alpha1.CloudflareAccount) error {
+		if err := verifyRecordedAccountID(account, recordedAccountID); err != nil {
+			return err
+		}
 		return pendingZoneErr
 	})
 }
