@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -418,8 +419,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 			return ctrl.Result{}, err
 		}
-		if err := r.patchGatewayStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
+		if stale, err := r.patchGatewayStatusChecked(ctx, &gateway, statuses.Gateway); err != nil {
 			return ctrl.Result{}, err
+		} else if stale {
+			return ctrl.Result{}, nil
 		}
 		if err := r.patchHTTPRouteStatuses(ctx, routes, statuses.HTTPRoutes, req.NamespacedName); err != nil {
 			return ctrl.Result{}, err
@@ -443,8 +446,15 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		return ctrl.Result{RequeueAfter: programmedRequeue}, nil
 	}
-	if err := r.patchGatewayStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
+	// Admission-only patch: patchGatewayAdmissionStatus strips programming fields
+	// on a copy so a stale reconcile-start snapshot can never overwrite live
+	// Programmed or Addresses on the API server while keeping statuses.Gateway
+	// intact for downstream programming and rejection paths, and aborts early
+	// if the live Gateway UID or Generation has moved on.
+	if stale, err := r.patchGatewayAdmissionStatus(ctx, &gateway, statuses.Gateway); err != nil {
 		return ctrl.Result{}, err
+	} else if stale {
+		return ctrl.Result{}, nil
 	}
 
 	snapshotBuilder := r.BuildSnapshot
@@ -505,7 +515,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := reconcileGatewayOwnedObject(ctx, r.Client, r.Scheme, &gateway, object); err != nil {
 			reconcileErr := fmt.Errorf("reconcile %T %s/%s: %w", object, object.GetNamespace(), object.GetName(), err)
 			if isDataplaneRejection(err) {
-				return ctrl.Result{}, r.reportDataplaneRejection(ctx, req.NamespacedName, &gateway, &statuses, object, reconcileErr)
+				return ctrl.Result{}, r.reportDataplaneRejection(ctx, &gateway, &statuses, object, reconcileErr)
 			}
 			return ctrl.Result{}, reconcileErr
 		}
@@ -607,8 +617,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{}, err
 			}
 			r.setCloudflareProgrammedStatus(&statuses.Gateway, &gateway, false, message, nil)
-			if err := r.patchGatewayStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
+			if stale, err := r.patchGatewayStatusChecked(ctx, &gateway, statuses.Gateway); err != nil {
 				return ctrl.Result{}, err
+			} else if stale {
+				return ctrl.Result{}, nil
 			}
 			if err := r.patchHTTPRouteStatuses(ctx, routes, statuses.HTTPRoutes, req.NamespacedName); err != nil {
 				return ctrl.Result{}, err
@@ -801,8 +813,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		observability.Default.SetConfigVersions(req.String(), config.Desired, config.Applied)
 	}
 
-	if err := r.patchGatewayStatus(ctx, req.NamespacedName, statuses.Gateway); err != nil {
+	if stale, err := r.patchGatewayStatusChecked(ctx, &gateway, statuses.Gateway); err != nil {
 		return ctrl.Result{}, err
+	} else if stale {
+		return ctrl.Result{}, nil
 	}
 	if compiled.ConformanceMode {
 		observability.Default.SetConfigVersions(req.String(), 0, 0)
@@ -899,7 +913,8 @@ func (r *GatewayReconciler) rejectGatewayAdmission(
 		Message:            programmedMessage,
 		LastTransitionTime: now,
 	})
-	return r.patchGatewayStatus(ctx, client.ObjectKeyFromObject(gateway), desired)
+	_, err := r.patchGatewayStatusChecked(ctx, gateway, desired)
+	return err
 }
 
 // invalidGatewayClassConfigError marks a GatewayClass parametersRef that can
@@ -1686,8 +1701,10 @@ func (r *GatewayReconciler) reportCloudflareUnprogrammed(
 			return err
 		}
 	}
-	if err := r.patchGatewayStatus(ctx, key, statuses.Gateway); err != nil {
+	if stale, err := r.patchGatewayStatusChecked(ctx, gateway, statuses.Gateway); err != nil {
 		return err
+	} else if stale {
+		return nil
 	}
 	if err := r.patchHTTPRouteStatuses(ctx, routes, statuses.HTTPRoutes, key); err != nil {
 		return err
@@ -1784,8 +1801,10 @@ func (r *GatewayReconciler) handleGatewayCompileFailure(
 			LastTransitionTime: now,
 		})
 	}
-	if err := r.patchGatewayStatus(ctx, key, statuses.Gateway); err != nil {
+	if stale, err := r.patchGatewayStatusChecked(ctx, gateway, statuses.Gateway); err != nil {
 		return errors.Join(buildErr, err)
+	} else if stale {
+		return nil
 	}
 	if err := r.patchHTTPRouteStatuses(ctx, routes, statuses.HTTPRoutes, key); err != nil {
 		return errors.Join(buildErr, err)
@@ -1808,7 +1827,6 @@ func (r *GatewayReconciler) handleGatewayCompileFailure(
 // status persistence failure is joined onto it.
 func (r *GatewayReconciler) reportDataplaneRejection(
 	ctx context.Context,
-	key types.NamespacedName,
 	gateway *gatewayv1.Gateway,
 	statuses *gatewayapi.Statuses,
 	object client.Object,
@@ -1861,8 +1879,10 @@ func (r *GatewayReconciler) reportDataplaneRejection(
 		})
 	}
 
-	if err := r.patchGatewayStatus(ctx, key, statuses.Gateway); err != nil {
+	if stale, err := r.patchGatewayStatusChecked(ctx, gateway, statuses.Gateway); err != nil {
 		return errors.Join(rejection, err)
+	} else if stale {
+		return nil
 	}
 
 	after := meta.FindStatusCondition(statuses.Gateway.Conditions, string(gatewayv1.GatewayConditionProgrammed))
@@ -2021,32 +2041,95 @@ func prepareConditions(
 	return result
 }
 
+// patchGatewayAdmissionStatus strips programming fields from a copy of desired
+// and binds the patch to evaluated's UID and Generation so an admission-only
+// update never republishes stale Programmed, listener Programmed, or Addresses,
+// and aborts early (returning stale=true) if the Gateway changed revision
+// mid-reconcile.
+func (r *GatewayReconciler) patchGatewayAdmissionStatus(ctx context.Context, evaluated *gatewayv1.Gateway, desired gatewayv1.GatewayStatus) (bool, error) {
+	if evaluated == nil {
+		return true, nil
+	}
+	admission := *desired.DeepCopy()
+	admission.Addresses = nil
+	meta.RemoveStatusCondition(&admission.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+	for index := range admission.Listeners {
+		meta.RemoveStatusCondition(&admission.Listeners[index].Conditions, string(gatewayv1.ListenerConditionProgrammed))
+	}
+	return r.patchGatewayStatusForRevision(ctx, client.ObjectKeyFromObject(evaluated), evaluated.UID, evaluated.Generation, admission)
+}
+
+func (r *GatewayReconciler) patchGatewayStatusChecked(ctx context.Context, evaluated *gatewayv1.Gateway, desired gatewayv1.GatewayStatus) (bool, error) {
+	if evaluated == nil {
+		return true, nil
+	}
+	return r.patchGatewayStatusForRevision(ctx, client.ObjectKeyFromObject(evaluated), evaluated.UID, evaluated.Generation, desired)
+}
+
 func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.NamespacedName, desired gatewayv1.GatewayStatus) error {
+	_, err := r.patchGatewayStatusForRevision(ctx, key, "", 0, desired)
+	return err
+}
+
+func (r *GatewayReconciler) patchGatewayStatusForRevision(ctx context.Context, key types.NamespacedName, expectedUID types.UID, expectedGeneration int64, desired gatewayv1.GatewayStatus) (bool, error) {
 	deleted := false
+	stale := false
 	var patched gatewayv1.GatewayStatus
+	now := metav1.Now()
+	if r.Now != nil {
+		now = metav1.NewTime(r.Now())
+	}
+	admissionOnly := meta.FindStatusCondition(desired.Conditions, string(gatewayv1.GatewayConditionProgrammed)) == nil
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var current gatewayv1.Gateway
-		if err := r.Get(ctx, key, &current); err != nil {
+		if err := r.directReader().Get(ctx, key, &current); err != nil {
 			if apierrors.IsNotFound(err) {
 				deleted = true
 				return nil
 			}
 			return err
 		}
+		if (expectedUID != "" && current.UID != expectedUID) || (expectedGeneration > 0 && current.Generation != expectedGeneration) {
+			stale = true
+			return nil
+		}
 
 		ownedGatewayConditions := map[string]struct{}{
 			string(gatewayv1.GatewayConditionAccepted):   {},
 			string(gatewayv1.GatewayConditionProgrammed): {},
 		}
+		if admissionOnly {
+			delete(ownedGatewayConditions, string(gatewayv1.GatewayConditionProgrammed))
+		}
 		merged := desired
+		if admissionOnly {
+			merged.Addresses = slices.Clone(current.Status.Addresses)
+		}
 		merged.Conditions = make([]metav1.Condition, 0, len(current.Status.Conditions)+len(desired.Conditions))
 		for _, condition := range desired.Conditions {
 			if _, owned := ownedGatewayConditions[condition.Type]; owned {
 				merged.Conditions = append(merged.Conditions, condition)
 			}
 		}
+		if admissionOnly {
+			if prev := meta.FindStatusCondition(current.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed)); prev != nil {
+				merged.Conditions = append(merged.Conditions, *prev.DeepCopy())
+			}
+			merged.Conditions = prepareConditions(
+				merged.Conditions,
+				current.Generation,
+				now,
+				map[string]struct{}{string(gatewayv1.GatewayConditionProgrammed): {}},
+				string(gatewayv1.GatewayConditionProgrammed),
+				string(gatewayv1.GatewayReasonPending),
+				"Reconciling Gateway configuration",
+			)
+		}
 		for _, condition := range current.Status.Conditions {
 			if _, owned := ownedGatewayConditions[condition.Type]; owned {
+				continue
+			}
+			if admissionOnly && condition.Type == string(gatewayv1.GatewayConditionProgrammed) {
 				continue
 			}
 			merged.Conditions = append(merged.Conditions, condition)
@@ -2058,26 +2141,51 @@ func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.Na
 				string(gatewayv1.ListenerConditionConflicted):   {},
 				string(gatewayv1.ListenerConditionProgrammed):   {},
 			}
+			if admissionOnly {
+				delete(ownedListenerConditions, string(gatewayv1.ListenerConditionProgrammed))
+			}
 			merged.Listeners = make([]gatewayv1.ListenerStatus, len(desired.Listeners))
 			for i := range desired.Listeners {
 				merged.Listeners[i] = desired.Listeners[i]
+				var currentListener *gatewayv1.ListenerStatus
+				for j := range current.Status.Listeners {
+					if current.Status.Listeners[j].Name == merged.Listeners[i].Name {
+						currentListener = &current.Status.Listeners[j]
+						break
+					}
+				}
 				merged.Listeners[i].Conditions = make([]metav1.Condition, 0, len(desired.Listeners[i].Conditions))
 				for _, condition := range desired.Listeners[i].Conditions {
 					if _, owned := ownedListenerConditions[condition.Type]; owned {
 						merged.Listeners[i].Conditions = append(merged.Listeners[i].Conditions, condition)
 					}
 				}
-				for j := range current.Status.Listeners {
-					if current.Status.Listeners[j].Name != merged.Listeners[i].Name {
-						continue
+				if currentListener != nil {
+					if admissionOnly {
+						if prev := meta.FindStatusCondition(currentListener.Conditions, string(gatewayv1.ListenerConditionProgrammed)); prev != nil {
+							merged.Listeners[i].Conditions = append(merged.Listeners[i].Conditions, *prev.DeepCopy())
+						}
 					}
-					for _, condition := range current.Status.Listeners[j].Conditions {
+					for _, condition := range currentListener.Conditions {
 						if _, owned := ownedListenerConditions[condition.Type]; owned {
+							continue
+						}
+						if admissionOnly && condition.Type == string(gatewayv1.ListenerConditionProgrammed) {
 							continue
 						}
 						merged.Listeners[i].Conditions = append(merged.Listeners[i].Conditions, condition)
 					}
-					break
+				}
+				if admissionOnly {
+					merged.Listeners[i].Conditions = prepareConditions(
+						merged.Listeners[i].Conditions,
+						current.Generation,
+						now,
+						map[string]struct{}{string(gatewayv1.ListenerConditionProgrammed): {}},
+						string(gatewayv1.ListenerConditionProgrammed),
+						string(gatewayv1.ListenerReasonPending),
+						"Reconciling listener configuration",
+					)
 				}
 			}
 		}
@@ -2097,15 +2205,18 @@ func (r *GatewayReconciler) patchGatewayStatus(ctx context.Context, key types.Na
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if deleted {
 		observability.Default.DeleteGateway(key.String())
-		return nil
+		return true, nil
+	}
+	if stale {
+		return true, nil
 	}
 	condition := meta.FindStatusCondition(patched.Conditions, string(gatewayv1.GatewayConditionProgrammed))
 	observability.Default.SetGatewayProgrammed(key.String(), condition != nil && condition.Status == metav1.ConditionTrue)
-	return nil
+	return false, nil
 }
 
 func (r *GatewayReconciler) patchHTTPRouteStatuses(

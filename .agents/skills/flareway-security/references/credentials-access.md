@@ -196,8 +196,13 @@ Procedure:
    status and zero Cloudflare calls after local grant/target checks across
    `privateNetworkClient` (`HostnameRoute`, `NetworkRoute`, `VirtualNetwork`),
    `globalAccountToken` (Managed `DeviceSettings`, `ZeroTrustList`, `ZeroTrustOrganization`),
-   and `WARPConnectorReconciler.clientForAccount`, preventing `CloudflareError` disruption on
-   established private listeners.
+   `WARPConnectorReconciler.clientForAccount`, and `DeviceProfileReconciler.clientForProfileAccess`
+   (active reconciliation evaluates the namespace `PlatformObjects` grant before
+   `verifiedAccountAPIToken` credential checks and surfaces `RefNotPermitted`; ownership-verified
+   deletion via `clientForVerifiedDeletion` uses the `ownershipVerified` grant exemption while still
+   enforcing `verifiedAccountAPIToken` credential readiness; both paths wait with `Pending` without
+   error backoff on unready accounts or unverified Secret revisions), preventing
+   `CloudflareError` disruption on established private listeners.
    `CloudflareTunnelReconciler.reconcileDelete` and `cloudflareClient` gate
    client creation and remote cleanup on `cloudflareAccountReady` plus matching
    `Secret.ResourceVersion == status.verified.secretResourceVersion` and

@@ -28,6 +28,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -117,7 +118,7 @@ func (r *DeviceProfileReconciler) Reconcile(ctx context.Context, request ctrl.Re
 
 	api, account, namespace, err := r.clientForProfile(ctx, object)
 	if err != nil {
-		return r.finishRemoteError(ctx, object, err)
+		return r.finishError(ctx, object, err)
 	}
 	desired, err := r.aggregate(ctx, object, account, namespace)
 	if err != nil {
@@ -1064,11 +1065,24 @@ func (r *DeviceProfileReconciler) eligibleManagedWriter(ctx context.Context, can
 	accepted := statusutil.FindCondition(candidate.Status.Conditions, v1alpha1.DeviceProfileConditionAccepted)
 	if accepted != nil && accepted.ObservedGeneration == candidate.Generation && accepted.Status == metav1.ConditionFalse {
 		writerConflict := accepted.Reason == "Conflict" && len(candidate.Status.Conflicts) > 0
-		if accepted.Reason != "Pending" && !writerConflict {
+		// Restoring a namespace label, account grant, or recreated CloudflareAccount
+		// alias can reauthorize the peer without changing candidate.Generation; count
+		// the peer before its own reconcile refreshes status, while keeping
+		// target-reference denials and empty accountRef.name errors excluded.
+		staleAccountGrantDenial := accepted.Reason == authz.ReasonRefNotPermitted && !isDeviceProfileTargetRefDenial(accepted.Message)
+		staleMissingAccountRef := accepted.Reason == "InvalidAccountRef" && strings.HasPrefix(accepted.Message, "the CloudflareAccount ")
+		if accepted.Reason != "Pending" && !writerConflict && !staleAccountGrantDenial && !staleMissingAccountRef {
 			return false, nil
 		}
 	}
 	return true, nil
+}
+
+func isDeviceProfileTargetRefDenial(message string) bool {
+	return strings.HasPrefix(message, "the NetworkRoute ") ||
+		strings.HasPrefix(message, "the HostnameRoute ") ||
+		strings.HasPrefix(message, "the AccessApplication ") ||
+		strings.HasPrefix(message, "the VirtualNetwork ")
 }
 
 func declaredDeviceProfileID(profile *v1alpha1.DeviceProfile) string {
@@ -1092,43 +1106,37 @@ func (r *DeviceProfileReconciler) clientForVerifiedDeletion(ctx context.Context,
 
 func (r *DeviceProfileReconciler) clientForProfileAccess(ctx context.Context, object *v1alpha1.DeviceProfile, requireGrant bool) (flarecloudflare.DeviceProfileAPI, *v1alpha1.CloudflareAccount, *corev1.Namespace, error) {
 	if object.Spec.AccountRef.Name == "" {
-		return nil, nil, nil, errors.New("accountRef.name is required")
+		return nil, nil, nil, deviceProfileInvalid("InvalidAccountRef", "accountRef.name is required")
 	}
 	if r.NewCloudflareClient == nil {
 		return nil, nil, nil, errors.New("cloudflare device profile client factory is required")
 	}
 	account := new(v1alpha1.CloudflareAccount)
 	if err := r.Get(ctx, types.NamespacedName{Name: object.Spec.AccountRef.Name}, account); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, nil, deviceProfileInvalid("InvalidAccountRef", "the CloudflareAccount %q was not found", object.Spec.AccountRef.Name)
+		}
 		return nil, nil, nil, fmt.Errorf("get CloudflareAccount %q: %w", object.Spec.AccountRef.Name, err)
-	}
-	if !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) || !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
-		return nil, nil, nil, fmt.Errorf("the CloudflareAccount %q is not ready", account.Name)
 	}
 	var namespace *corev1.Namespace
 	if requireGrant {
 		namespace = new(corev1.Namespace)
 		if err := r.Get(ctx, types.NamespacedName{Name: object.Namespace}, namespace); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil, nil, nil, deviceProfileInvalid(authz.ReasonRefNotPermitted, "the Namespace %q was not found", object.Namespace)
+			}
 			return nil, nil, nil, fmt.Errorf("get DeviceProfile namespace %q: %w", object.Namespace, err)
 		}
 		decision := authz.Evaluate(account, namespace, authz.Request{PlatformObject: true})
 		if !decision.Allowed {
-			return nil, nil, nil, fmt.Errorf("%s: %s", decision.Reason, decision.Message)
+			return nil, nil, nil, deviceProfileInvalid(decision.Reason, "%s", decision.Message)
 		}
 	}
-	ref := account.Spec.Credentials.APITokenSecretRef
-	secret := new(corev1.Secret)
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
-		return nil, nil, nil, fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	token, err := verifiedAccountAPIToken(ctx, r.Client, account)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	key := ref.Key
-	if key == "" {
-		key = "token"
-	}
-	token := secret.Data[key]
-	if len(token) == 0 {
-		return nil, nil, nil, fmt.Errorf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key)
-	}
-	api, err := r.NewCloudflareClient(string(token), account.Spec.AccountID)
+	api, err := r.NewCloudflareClient(token, account.Spec.AccountID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1143,6 +1151,10 @@ func (r *DeviceProfileReconciler) reconcileDelete(ctx context.Context, object *v
 	if shouldDelete {
 		api, account, err := r.clientForVerifiedDeletion(ctx, object)
 		if err != nil {
+			if privateIsValidationError(err) {
+				status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
+				return r.patchStatus(ctx, object, status)
+			}
 			return err
 		}
 		conflicts, err := r.writerConflicts(ctx, object, account.Spec.AccountID, object.Status.ProfileID)
@@ -1214,6 +1226,10 @@ func (r *DeviceProfileReconciler) finishError(ctx context.Context, object *v1alp
 	var problem *deviceProfileProblem
 	if errors.As(err, &problem) {
 		status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, problem.reason, problem.message)
+		return ctrl.Result{}, r.patchStatus(ctx, object, status)
+	}
+	if privateIsValidationError(err) {
+		status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
 		return ctrl.Result{}, r.patchStatus(ctx, object, status)
 	}
 	return r.finishRemoteError(ctx, object, err)
