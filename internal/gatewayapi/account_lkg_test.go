@@ -379,3 +379,186 @@ func TestTranslateMixedAndPrivateAccountOutageLKG(t *testing.T) {
 		}
 	}
 }
+
+func TestOutageLegacyV061AUDHandoffAndPrivateRouteTargetAuthz(t *testing.T) {
+	const acctID = "0123456789abcdef0123456789abcdef"
+
+	// Legacy v0.6.1 account without status.verified.accountId and AUD handoff without accountId.
+	legacyAcct := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: acctID,
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{},
+				Hostnames:         []string{"*"},
+				Zones:             []string{"*"},
+				Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+				TeamName:   "team",
+				AuthDomain: "team.cloudflareaccess.com",
+				Zones:      []v1alpha1.CloudflareVerifiedZone{{ID: "zone-1", Name: "example.com"}},
+			},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+			},
+		},
+	}
+	legacyApp := []v1alpha1.AccessApplication{{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-a", Namespace: "apps"},
+		Spec: v1alpha1.AccessApplicationSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "acct"},
+			Type:       v1alpha1.AccessApplicationTypeSelfHosted,
+			SelfHosted: &v1alpha1.AccessSelfHostedApplicationSpec{},
+			TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{Group: "gateway.networking.k8s.io", Kind: "HTTPRoute", Name: "route-a"}},
+		},
+	}}
+	in := testOutageGatewayInputs(legacyAcct, legacyApp, map[types.NamespacedName]AUDSecret{
+		{Namespace: "apps", Name: "app-a"}: {AUD: "aud-a", ApplicationID: "cf-a", AccountID: "", Ready: true},
+	})
+	guardForApp := func(gw *ir.Gateway, appKey string) string {
+		for _, d := range gw.Domains {
+			if d.AccessApplication == appKey {
+				return d.Guard
+			}
+		}
+		return ""
+	}
+	gwLegacy, _ := Translate(in)
+	if guardForApp(gwLegacy, "apps/app-a") != ir.GuardForwarding {
+		t.Fatalf("legacy v0.6.1 AUD handoff should stay Forwarding during unchanged-generation outage, got %#v", gwLegacy.Domains)
+	}
+
+	// Once status.verified.accountId is populated (v0.7.0+), empty-accountId handoff must fail closed during outage.
+	upgradedIn := in
+	upgradedAcct := legacyAcct.DeepCopy()
+	upgradedAcct.Status.Verified.AccountID = acctID
+	upgradedIn.CloudflareAccount = upgradedAcct
+	gwUpgraded, _ := Translate(upgradedIn)
+	if guardForApp(gwUpgraded, "apps/app-a") != ir.GuardBlocked {
+		t.Fatalf("empty-accountId handoff after v0.7.0 verified.accountId is recorded must fail closed, got %#v", gwUpgraded.Domains)
+	}
+
+	// Mismatched or unverified tunnel must reject empty-accountId legacy handoff during outage.
+	badTunnel := in.CloudflareTunnel.DeepCopy()
+	badTunnel.Status.OwnershipVerified = false
+	badTunnelIn := in
+	badTunnelIn.CloudflareTunnel = badTunnel
+	gwBadTunnel, _ := Translate(badTunnelIn)
+	if guardForApp(gwBadTunnel, "apps/app-a") != ir.GuardBlocked {
+		t.Fatalf("unverified tunnel must reject legacy empty-accountId handoff during outage, got %#v", gwBadTunnel.Domains)
+	}
+
+	// Stale Accepted.ObservedGeneration on legacy account must also reject legacy empty-accountId handoff.
+	staleAcct := legacyAcct.DeepCopy()
+	staleAcct.Generation = 2
+	staleIn := in
+	staleIn.CloudflareAccount = staleAcct
+	gwStaleAcct, _ := Translate(staleIn)
+	if guardForApp(gwStaleAcct, "apps/app-a") != ir.GuardBlocked {
+		t.Fatalf("legacy account with stale Accepted.ObservedGeneration must fail closed, got %#v", gwStaleAcct.Domains)
+	}
+
+	// Pending HostnameRoute/NetworkRoute target namespace grant and allowedNamespaces checks.
+	privAcct := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: acctID,
+			Grants: []v1alpha1.CloudflareAccountGrant{
+				{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"role": "source"}},
+					PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				},
+				{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"role": "target"}},
+					Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePrivate},
+					Hostnames:         []string{"db.internal.example"},
+					PrivateRoutes: &v1alpha1.CloudflarePrivateRouteGrant{
+						NetworkRouteSelector:  &metav1.LabelSelector{},
+						HostnameRouteSelector: &metav1.LabelSelector{},
+					},
+				},
+			},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{AccountID: acctID},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionFalse, Reason: "CredentialsInvalid", ObservedGeneration: 1},
+			},
+		},
+	}
+	nsSource := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "source-ns", Labels: map[string]string{"role": "source"}}}
+	nsTarget := corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "target-ns", Labels: map[string]string{"role": "target"}}}
+	nr := v1alpha1.NetworkRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "nr-cross", Namespace: "source-ns", Generation: 1},
+		Spec: v1alpha1.NetworkRouteSpec{
+			AccountRef:        corev1.LocalObjectReference{Name: "acct"},
+			Network:           "10.10.0.0/24",
+			TunnelRef:         v1alpha1.TunnelReference{Name: "edge", Namespace: "target-ns"},
+			AllowedNamespaces: v1alpha1.AllowedNamespaces{From: v1alpha1.AllowedNamespaceFromAll},
+		},
+		Status: v1alpha1.NetworkRouteStatus{
+			RouteID:            "nr-1",
+			ObservedGeneration: 1,
+			Applied: v1alpha1.NetworkRouteAppliedStatus{
+				ObservedGeneration: 1, AccountID: acctID, Network: "10.10.0.0/24", TunnelID: "tunnel", VirtualNetworkID: "vnet-prod",
+			},
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}
+	hr := v1alpha1.HostnameRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "hr-cross", Namespace: "source-ns", Generation: 1},
+		Spec: v1alpha1.HostnameRouteSpec{
+			AccountRef:        corev1.LocalObjectReference{Name: "acct"},
+			Hostname:          "db.internal.example",
+			TunnelRef:         v1alpha1.TunnelReference{Name: "edge", Namespace: "target-ns"},
+			AllowedNamespaces: v1alpha1.AllowedNamespaces{From: v1alpha1.AllowedNamespaceFromAll},
+		},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID:            "hr-1",
+			ObservedGeneration: 1,
+			Applied: v1alpha1.HostnameRouteAppliedStatus{
+				ObservedGeneration: 1, AccountID: acctID, Hostname: "db.internal.example", TunnelID: "tunnel",
+			},
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}
+	routeInputs := Inputs{
+		CloudflareAccount: privAcct,
+		Namespaces:        []corev1.Namespace{nsSource, nsTarget},
+	}
+	if !networkRouteAppliedCurrentForInputs(&nr, routeInputs, true) {
+		t.Fatal("expected Pending NetworkRoute with permitted target namespace and PrivateRoutes grant to stay LKG")
+	}
+	if !hostnameRouteAppliedCurrentForInputs(&hr, routeInputs, true) {
+		t.Fatal("expected Pending HostnameRoute with permitted target namespace and PrivateRoutes grant to stay LKG")
+	}
+
+	// Revoking target PrivateRoutes grant must fail closed for both Pending NetworkRoute and HostnameRoute.
+	noTargetGrantAcct := privAcct.DeepCopy()
+	noTargetGrantAcct.Spec.Grants[1].PrivateRoutes = nil
+	noTargetIn := routeInputs
+	noTargetIn.CloudflareAccount = noTargetGrantAcct
+	if networkRouteAppliedCurrentForInputs(&nr, noTargetIn, true) {
+		t.Fatal("expected Pending NetworkRoute to fail closed when target PrivateRoutes grant is missing")
+	}
+	if hostnameRouteAppliedCurrentForInputs(&hr, noTargetIn, true) {
+		t.Fatal("expected Pending HostnameRoute to fail closed when target PrivateRoutes grant is missing")
+	}
+
+	// Restricting AllowedNamespaces to Same excludes cross-namespace target tunnel.
+	sameNR := nr
+	sameNR.Spec.AllowedNamespaces = v1alpha1.AllowedNamespaces{From: v1alpha1.AllowedNamespaceFromSame}
+	if networkRouteAppliedCurrentForInputs(&sameNR, routeInputs, true) {
+		t.Fatal("expected Pending NetworkRoute to fail closed when allowedNamespaces excludes target namespace")
+	}
+	sameHR := hr
+	sameHR.Spec.AllowedNamespaces = v1alpha1.AllowedNamespaces{From: v1alpha1.AllowedNamespaceFromSame}
+	if hostnameRouteAppliedCurrentForInputs(&sameHR, routeInputs, true) {
+		t.Fatal("expected Pending HostnameRoute to fail closed when allowedNamespaces excludes target namespace")
+	}
+}

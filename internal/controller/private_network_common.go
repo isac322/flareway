@@ -298,24 +298,24 @@ type resolvedPrivateTunnel struct {
 	tunnelType flarecloudflare.NetworkTunnelType
 }
 
-func resolvePrivateTunnel(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, routeNamespace string, ref v1alpha1.TunnelReference, allowed v1alpha1.AllowedNamespaces, routeKind authz.PrivateRouteKind, routeLabels map[string]string, hostname string) (*resolvedPrivateTunnel, error) {
+func authorizePrivateTunnelTarget(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, routeNamespace string, ref v1alpha1.TunnelReference, allowed v1alpha1.AllowedNamespaces, routeKind authz.PrivateRouteKind, routeLabels map[string]string, hostname string) (types.NamespacedName, *corev1.Namespace, error) {
 	key := namespacedReferenceKey(routeNamespace, ref)
 	if key.Name == "" {
-		return nil, privateInvalid("TargetNotFound", "tunnelRef.name is required")
+		return types.NamespacedName{}, nil, privateInvalid("TargetNotFound", "tunnelRef.name is required")
 	}
 	namespace := new(corev1.Namespace)
 	if err := kube.Get(ctx, types.NamespacedName{Name: key.Namespace}, namespace); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, privateInvalid("TargetNotFound", "the Tunnel Namespace %q was not found", key.Namespace)
+			return types.NamespacedName{}, nil, privateInvalid("TargetNotFound", "the Tunnel Namespace %q was not found", key.Namespace)
 		}
-		return nil, err
+		return types.NamespacedName{}, nil, err
 	}
 	allowedNamespace, err := privateRouteAllowsNamespace(routeNamespace, allowed, namespace)
 	if err != nil {
-		return nil, privateInvalid("Invalid", "%v", err)
+		return types.NamespacedName{}, nil, privateInvalid("Invalid", "%v", err)
 	}
 	if !allowedNamespace {
-		return nil, privateInvalid("RefNotPermitted", "the Namespace %q is not allowed by this route", namespace.Name)
+		return types.NamespacedName{}, nil, privateInvalid("RefNotPermitted", "the Namespace %q is not allowed by this route", namespace.Name)
 	}
 	decision := authz.Evaluate(account, namespace, authz.Request{
 		Hostname:     hostname,
@@ -323,7 +323,15 @@ func resolvePrivateTunnel(ctx context.Context, kube client.Client, account *v1al
 		PrivateRoute: &authz.PrivateRouteRequest{Kind: routeKind, Labels: routeLabels},
 	})
 	if !decision.Allowed {
-		return nil, privateInvalid(decision.Reason, "%s", decision.Message)
+		return types.NamespacedName{}, nil, privateInvalid(decision.Reason, "%s", decision.Message)
+	}
+	return key, namespace, nil
+}
+
+func resolvePrivateTunnel(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, routeNamespace string, ref v1alpha1.TunnelReference, allowed v1alpha1.AllowedNamespaces, routeKind authz.PrivateRouteKind, routeLabels map[string]string, hostname string) (*resolvedPrivateTunnel, error) {
+	key, _, err := authorizePrivateTunnelTarget(ctx, kube, account, routeNamespace, ref, allowed, routeKind, routeLabels, hostname)
+	if err != nil {
+		return nil, err
 	}
 	switch effectiveTunnelReferenceKind(ref.Kind) {
 	case v1alpha1.TunnelReferenceKindCloudflareTunnel:

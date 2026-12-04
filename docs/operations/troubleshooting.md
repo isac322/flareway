@@ -59,7 +59,7 @@ listeners can still converge. Shared account and DeviceSettings failures
 deny unprovisioned and uncached private listeners; during a transient
 CloudflareAccount outage, already-converged private listeners keep
 last-known-good forwarding only when an authorized converged
-`DeviceSettings/default` object or a cached healthy `DeviceSettings`
+`DeviceSettings/default` object or a cached or tunnel-persisted (`CloudflareTunnel.status.observedDeviceSettings`) healthy `DeviceSettings`
 observation exists for the same account. Inspect each listener's `Programmed` condition
 for its prerequisite message; Tunnel `Ready` alone does not prove private
 routing availability.

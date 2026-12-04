@@ -361,6 +361,31 @@ func pendingLKGConditionForGeneration(conditions []metav1.Condition, conditionTy
 	return false
 }
 
+func privateRouteTargetAllowed(
+	account *v1alpha1.CloudflareAccount,
+	namespaces []corev1.Namespace,
+	routeNamespace string,
+	tunnelRef v1alpha1.TunnelReference,
+	allowed v1alpha1.AllowedNamespaces,
+	kind authz.PrivateRouteKind,
+	routeLabels map[string]string,
+	hostname string,
+) bool {
+	targetNSName := tunnelRef.Namespace
+	if targetNSName == "" {
+		targetNSName = routeNamespace
+	}
+	targetNS := namespaceByName(namespaces, targetNSName)
+	if targetNS == nil || !allowedNamespace(routeNamespace, targetNS, allowed) {
+		return false
+	}
+	return authz.Evaluate(account, targetNS, authz.Request{
+		Hostname:     hostname,
+		Exposure:     v1alpha1.ExposurePrivate,
+		PrivateRoute: &authz.PrivateRouteRequest{Kind: kind, Labels: routeLabels},
+	}).Allowed
+}
+
 func networkRouteAppliedCurrentForInputs(route *v1alpha1.NetworkRoute, in Inputs, allowPendingLKG bool) bool {
 	if route == nil || !route.DeletionTimestamp.IsZero() || route.Status.RouteID == "" ||
 		route.Status.ObservedGeneration != route.Generation ||
@@ -383,7 +408,10 @@ func networkRouteAppliedCurrentForInputs(route *v1alpha1.NetworkRoute, in Inputs
 		return false
 	}
 	ns := namespaceByName(in.Namespaces, route.Namespace)
-	return ns != nil && authz.Evaluate(in.CloudflareAccount, ns, authz.Request{PlatformObject: true}).Allowed
+	if ns == nil || !authz.Evaluate(in.CloudflareAccount, ns, authz.Request{PlatformObject: true}).Allowed {
+		return false
+	}
+	return privateRouteTargetAllowed(in.CloudflareAccount, in.Namespaces, route.Namespace, route.Spec.TunnelRef, route.Spec.AllowedNamespaces, authz.PrivateRouteNetwork, route.Labels, "")
 }
 
 func hostnameRouteAppliedCurrentForInputs(route *v1alpha1.HostnameRoute, in Inputs, allowPendingLKG bool) bool {
@@ -406,6 +434,7 @@ func hostnameRouteAppliedCurrentForInputs(route *v1alpha1.HostnameRoute, in Inpu
 		route.Status.Applied.AccountID != accountID {
 		return false
 	}
+	hostname := normalizePrivateHostname(route.Spec.Hostname)
 	nsName := route.Namespace
 	req := authz.Request{PlatformObject: true}
 	if route.Labels["flareway.bhyoo.com/platform-object"] == "true" {
@@ -415,14 +444,17 @@ func hostnameRouteAppliedCurrentForInputs(route *v1alpha1.HostnameRoute, in Inpu
 		}
 		nsName = sourceNS
 		req = authz.Request{
-			Hostname:       normalizePrivateHostname(route.Spec.Hostname),
+			Hostname:       hostname,
 			Exposure:       v1alpha1.ExposurePrivate,
 			PlatformObject: true,
 			PrivateRoute:   &authz.PrivateRouteRequest{Kind: authz.PrivateRouteHostname, Labels: route.Labels},
 		}
 	}
 	ns := namespaceByName(in.Namespaces, nsName)
-	return ns != nil && authz.Evaluate(in.CloudflareAccount, ns, req).Allowed
+	if ns == nil || !authz.Evaluate(in.CloudflareAccount, ns, req).Allowed {
+		return false
+	}
+	return privateRouteTargetAllowed(in.CloudflareAccount, in.Namespaces, route.Namespace, route.Spec.TunnelRef, route.Spec.AllowedNamespaces, authz.PrivateRouteHostname, route.Labels, hostname)
 }
 
 func privateRoutesRequireWARP(in Inputs) bool {

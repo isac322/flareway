@@ -1379,23 +1379,6 @@ func (r *GatewayReconciler) patchTunnelGatewayData(
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
 		return errors.New("the Gateway reconciler cannot own Direct-mode CloudflareTunnel status")
 	}
-	statusValue := v1alpha1.CloudflareTunnelStatus{
-		ConfigVersion: config,
-		Hostnames:     hostnames,
-		Listeners:     listeners,
-	}
-	statusMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&statusValue)
-	if err != nil {
-		return fmt.Errorf("convert Gateway-owned CloudflareTunnel status: %w", err)
-	}
-	// Force empty lists into the apply document so removing the last hostname or
-	// listener releases stale status instead of omitting the field.
-	if len(hostnames) == 0 {
-		statusMap["hostnames"] = []any{}
-	}
-	if len(listeners) == 0 {
-		statusMap["listeners"] = []any{}
-	}
 	key := client.ObjectKeyFromObject(tunnel)
 	validate := r.gatewayTunnelConditionGuard(ctx, gateway, tunnel)
 	var lastErr error
@@ -1414,6 +1397,30 @@ func (r *GatewayReconciler) patchTunnelGatewayData(
 		}
 		if err := validate(&live); err != nil {
 			return err
+		}
+		observedDeviceSettings := tunnel.Status.ObservedDeviceSettings.DeepCopy()
+		if observedDeviceSettings == nil && live.Status.ObservedDeviceSettings != nil &&
+			live.Status.OwnershipVerified && live.Status.AccountID != "" &&
+			live.Status.ObservedDeviceSettings.AccountID == live.Status.AccountID {
+			observedDeviceSettings = live.Status.ObservedDeviceSettings.DeepCopy()
+		}
+		statusValue := v1alpha1.CloudflareTunnelStatus{
+			ConfigVersion:          config,
+			Hostnames:              hostnames,
+			Listeners:              listeners,
+			ObservedDeviceSettings: observedDeviceSettings,
+		}
+		statusMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&statusValue)
+		if err != nil {
+			return fmt.Errorf("convert Gateway-owned CloudflareTunnel status: %w", err)
+		}
+		// Force empty lists into the apply document so removing the last hostname or
+		// listener releases stale status instead of omitting the field.
+		if len(hostnames) == 0 {
+			statusMap["hostnames"] = []any{}
+		}
+		if len(listeners) == 0 {
+			statusMap["listeners"] = []any{}
 		}
 		apply := &unstructured.Unstructured{Object: map[string]any{"status": statusMap}}
 		apply.SetAPIVersion(v1alpha1.GroupVersion.String())

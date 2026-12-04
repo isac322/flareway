@@ -4,7 +4,8 @@
 
 ### Added
 
-- Add `CloudflareAccount.status.verified.{accountId,secretResourceVersion}` to bind retained control-plane verification facts (`teamName`, `authDomain`, `zones`) to the verified Cloudflare account and API token Secret revision, plus `appliedGeneration`/`appliedAccountId` checkpoints (`status.applied.accountId` on routes) and AUD handoff Secret `accountId` binding (#219).
+- Add `CloudflareAccount.status.verified.{accountId,secretResourceVersion}` to bind retained control-plane verification facts (`teamName`, `authDomain`, `zones`) to the verified Cloudflare account and API token Secret revision, `appliedGeneration`/`appliedAccountId` checkpoints (`status.applied.accountId` on routes), `CloudflareTunnel.status.observedDeviceSettings` fallback persistence across controller restarts (for both `Forwarding` and `Unprotected` private listeners), and AUD handoff Secret `accountId` binding with `v0.6.1` legacy backfill (#219).
+- Preserve `Pending` state during dependency recovery on `AccessGroup` and `DevicePostureRule` with hard-error precedence, enforce nested `AccessGroup`/`DevicePostureIntegration`/stale-`Accepted` checks across `AccessApplication` dependency resolution, and validate `HostnameRoute`/`NetworkRoute` target `allowedNamespaces` and `privateRoutes` grants before account readiness and on `Pending` LKG (#219).
 
 ### Fixed
 

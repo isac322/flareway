@@ -165,6 +165,7 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 		missing string
 	}
 	references := make([]pageReference, 0, len(application.Spec.Application.CustomPageRefs))
+	var pendingErr error
 	for index, reference := range application.Spec.Application.CustomPageRefs {
 		if reference.ExternalID != "" {
 			references = append(references, pageReference{id: reference.ExternalID, missing: fmt.Sprintf("external Access custom page %q", reference.ExternalID)})
@@ -194,20 +195,20 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 		if object.Status.CustomPageID == "" {
 			return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is not accepted", key)}
 		}
-		accepted := metaConditionTrue(object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted) &&
-			dependencyAccountMatches(object.Status.AppliedAccountID, account.Spec.AccountID)
-		if !accepted {
-			if !isConvergedPendingDependency(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID, object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted) {
-				return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is not accepted", key)}
-			}
-			if err := authorizeAccessNamespacePlatformObject(ctx, r.Client, object.Namespace, account, authz.Request{PlatformObject: true}); err != nil {
-				return nil, err
-			}
-			if remote != nil {
-				return nil, accessDependencyPendingError{message: fmt.Sprintf("the AccessCustomPage %s is recovering after account verification", key)}
-			}
+		statusErr := r.verifyAccessDependencyStatus(
+			ctx, object.Namespace, account, authz.Request{PlatformObject: true},
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted,
+			accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is not accepted", key)},
+			accessDependencyPendingError{message: fmt.Sprintf("the AccessCustomPage %s is recovering after account verification", key)},
+			remote != nil,
+		)
+		if hardErr := capturePendingError(&pendingErr, statusErr); hardErr != nil {
+			return nil, hardErr
 		}
 		references = append(references, pageReference{id: object.Status.CustomPageID, missing: fmt.Sprintf("the AccessCustomPage %s remote page", key)})
+	}
+	if pendingErr != nil {
+		return nil, pendingErr
 	}
 	if len(references) == 0 {
 		return []string{}, nil

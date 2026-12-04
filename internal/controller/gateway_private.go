@@ -44,6 +44,7 @@ type privatePrerequisiteResult struct {
 	Listeners                  map[string]string
 	RouteMutated               bool
 	DeviceSettingsFallbackUsed bool
+	ObservedDeviceSettings     *v1alpha1.CloudflareObservedDeviceSettings
 }
 
 func pendingPrivatePrerequisites(gateway *ir.Gateway, message string) privatePrerequisiteResult {
@@ -102,15 +103,24 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 	if err != nil {
 		return privatePrerequisiteResult{}, err
 	}
+	if fallbackUsed && !fromOutageCache && message == "" && account.Spec.AccountID != "" {
+		state.ObservedDeviceSettings = &v1alpha1.CloudflareObservedDeviceSettings{
+			AccountID:              account.Spec.AccountID,
+			GatewayProxyEnabled:    settings.GatewayProxyEnabled,
+			GatewayUDPProxyEnabled: settings.GatewayUDPProxyEnabled,
+		}
+	}
 	if message != "" {
 		res := pendingPrivatePrerequisites(gateway, message)
 		res.DeviceSettingsFallbackUsed = fallbackUsed
+		res.ObservedDeviceSettings = state.ObservedDeviceSettings
 		res.RouteMutated = state.RouteMutated
 		return res, nil
 	}
 	if !settings.GatewayProxyEnabled || !settings.GatewayUDPProxyEnabled {
 		res := pendingPrivatePrerequisites(gateway, "Private listeners require DeviceSettings gatewayProxyEnabled and gatewayUdpProxyEnabled")
 		res.DeviceSettingsFallbackUsed = fallbackUsed
+		res.ObservedDeviceSettings = state.ObservedDeviceSettings
 		res.RouteMutated = state.RouteMutated
 		return res, nil
 	}
@@ -278,6 +288,15 @@ func (r *GatewayReconciler) privateDeviceSettingsForTunnel(ctx context.Context, 
 			if cached, ok := r.cachedObservedDeviceSettings(account.Name, account.Spec.AccountID); ok {
 				return cached, "", true, true, nil
 			}
+			if tunnel != nil && tunnel.Status.OwnershipVerified &&
+				tunnel.Status.AccountID == account.Spec.AccountID &&
+				tunnel.Status.ObservedDeviceSettings != nil &&
+				tunnel.Status.ObservedDeviceSettings.AccountID == account.Spec.AccountID {
+				return observedDeviceSettings{
+					GatewayProxyEnabled:    tunnel.Status.ObservedDeviceSettings.GatewayProxyEnabled,
+					GatewayUDPProxyEnabled: tunnel.Status.ObservedDeviceSettings.GatewayUDPProxyEnabled,
+				}, "", true, true, nil
+			}
 		}
 		return observedDeviceSettings{}, fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials and no converged DeviceSettings/default was found", account.Name), false, false, nil
 	}
@@ -340,6 +359,10 @@ func conditionTrueForGeneration(conditions []metav1.Condition, conditionType str
 	return false
 }
 
+func privateHostnameGuardConverged(guard v1alpha1.HostnameGuard) bool {
+	return guard == v1alpha1.HostnameGuardForwarding || guard == v1alpha1.HostnameGuardUnprotected
+}
+
 func privateListenerHasConvergenceProof(gateway *ir.Gateway, listener ir.Listener, tunnel *v1alpha1.CloudflareTunnel, accountID string) bool {
 	if tunnel == nil || tunnel.Status.DeletedAt != nil || !tunnel.Status.OwnershipVerified ||
 		accountID == "" || tunnel.Status.AccountID != accountID || tunnel.Status.ConfigVersion.Applied <= 0 {
@@ -365,7 +388,7 @@ func privateListenerHasConvergenceProof(gateway *ir.Gateway, listener ir.Listene
 		if len(domainNames) > 0 {
 			for _, hostname := range tunnel.Status.Hostnames {
 				if _, match := domainNames[hostname.ProtectionDomain]; match &&
-					hostname.Guard == v1alpha1.HostnameGuardForwarding && hostname.AppliedVersion > 0 {
+					privateHostnameGuardConverged(hostname.Guard) && hostname.AppliedVersion > 0 {
 					return true
 				}
 			}
@@ -375,7 +398,7 @@ func privateListenerHasConvergenceProof(gateway *ir.Gateway, listener ir.Listene
 	normalized := normalizePrivateName(listener.Hostname)
 	for _, hostname := range tunnel.Status.Hostnames {
 		if normalizePrivateName(hostname.Hostname) == normalized &&
-			hostname.Guard == v1alpha1.HostnameGuardForwarding && hostname.AppliedVersion > 0 {
+			privateHostnameGuardConverged(hostname.Guard) && hostname.AppliedVersion > 0 {
 			return true
 		}
 	}
@@ -911,6 +934,7 @@ func currentHostnameRouteAppliedForAccount(route *v1alpha1.HostnameRoute, accoun
 		route.Status.Applied.AccountID != accountID {
 		return false
 	}
+	hostname := normalizePrivateName(route.Spec.Hostname)
 	nsName := route.Namespace
 	req := authz.Request{PlatformObject: true}
 	if route.Namespace == operatorNamespace && route.Labels[generatedPlatformObjectLabel] == "true" {
@@ -920,12 +944,28 @@ func currentHostnameRouteAppliedForAccount(route *v1alpha1.HostnameRoute, accoun
 		}
 		nsName = sourceNS
 		req = authz.Request{
-			Hostname:       normalizePrivateName(route.Spec.Hostname),
+			Hostname:       hostname,
 			Exposure:       v1alpha1.ExposurePrivate,
 			PlatformObject: true,
 			PrivateRoute:   &authz.PrivateRouteRequest{Kind: authz.PrivateRouteHostname, Labels: route.Labels},
 		}
 	}
 	ns := namespaceMetadata(namespaces, nsName)
-	return ns != nil && authz.Evaluate(account, ns, req).Allowed
+	if ns == nil || !authz.Evaluate(account, ns, req).Allowed {
+		return false
+	}
+	targetNSName := route.Spec.TunnelRef.Namespace
+	if targetNSName == "" {
+		targetNSName = route.Namespace
+	}
+	targetNS := namespaceMetadata(namespaces, targetNSName)
+	allowedNS, err := privateRouteAllowsNamespace(route.Namespace, route.Spec.AllowedNamespaces, targetNS)
+	if err != nil || !allowedNS {
+		return false
+	}
+	return authz.Evaluate(account, targetNS, authz.Request{
+		Hostname:     hostname,
+		Exposure:     v1alpha1.ExposurePrivate,
+		PrivateRoute: &authz.PrivateRouteRequest{Kind: authz.PrivateRouteHostname, Labels: route.Labels},
+	}).Allowed
 }

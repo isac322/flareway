@@ -91,17 +91,36 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	if err != nil {
 		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "Invalid", err.Error())
 	}
+	var pendingRuleErr error
+	captureRuleErr := func(ruleErr error) error {
+		if ruleErr == nil {
+			return nil
+		}
+		if accessReferenceErrorReason(ruleErr) == "Pending" {
+			if pendingRuleErr == nil {
+				pendingRuleErr = ruleErr
+			}
+			return nil
+		}
+		return ruleErr
+	}
 	include, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Include)
-	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+	if hardErr := captureRuleErr(err); hardErr != nil {
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
 	}
 	require, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Require)
-	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+	if hardErr := captureRuleErr(err); hardErr != nil {
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
 	}
 	exclude, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Exclude)
-	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+	if hardErr := captureRuleErr(err); hardErr != nil {
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+	}
+	if pendingRuleErr != nil {
+		if patchErr := r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "Pending", pendingRuleErr.Error()); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 	}
 
 	name := object.Spec.Name

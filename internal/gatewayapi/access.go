@@ -1160,12 +1160,10 @@ func validatePrivateHTTPSAccessClaims(gateway *ir.Gateway, claims []accessClaim,
 	return nil
 }
 
-func cloudflareAccountVerifiedForAccess(account *v1alpha1.CloudflareAccount) bool {
-	if account == nil || account.Status.Verified.TeamName == "" || account.Status.Verified.AuthDomain == "" {
+func legacyVerifiedAccountUnchanged(account *v1alpha1.CloudflareAccount) bool {
+	if account == nil || account.Status.Verified.AccountID != "" ||
+		account.Status.Verified.TeamName == "" || account.Status.Verified.AuthDomain == "" {
 		return false
-	}
-	if account.Status.Verified.AccountID != "" {
-		return account.Status.Verified.AccountID == account.Spec.AccountID
 	}
 	if account.Generation > 0 {
 		for i := range account.Status.Conditions {
@@ -1176,6 +1174,16 @@ func cloudflareAccountVerifiedForAccess(account *v1alpha1.CloudflareAccount) boo
 		return false
 	}
 	return true
+}
+
+func cloudflareAccountVerifiedForAccess(account *v1alpha1.CloudflareAccount) bool {
+	if account == nil || account.Status.Verified.TeamName == "" || account.Status.Verified.AuthDomain == "" {
+		return false
+	}
+	if account.Status.Verified.AccountID != "" {
+		return account.Status.Verified.AccountID == account.Spec.AccountID
+	}
+	return legacyVerifiedAccountUnchanged(account)
 }
 
 func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
@@ -1193,7 +1201,16 @@ func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
 	accountOutage := conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
 		conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
 	if accountOutage {
-		if accountID == "" || handoff.AccountID != accountID {
+		if accountID == "" {
+			return false
+		}
+		if handoff.AccountID == "" {
+			return legacyVerifiedAccountUnchanged(in.CloudflareAccount) &&
+				in.CloudflareTunnel != nil &&
+				in.CloudflareTunnel.Status.OwnershipVerified &&
+				in.CloudflareTunnel.Status.AccountID == accountID
+		}
+		if handoff.AccountID != accountID {
 			return false
 		}
 		if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.AccountID != accountID {

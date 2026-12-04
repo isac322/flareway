@@ -39,7 +39,6 @@ import (
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/gatewayapi"
-	gatewaystatus "github.com/isac322/flareway/internal/gatewayapi/status"
 )
 
 func (r *AccessApplicationReconciler) reconcileBypassApplications(
@@ -499,15 +498,17 @@ func (r *AccessApplicationReconciler) validateLocalBypassPolicyReferences(
 	account *v1alpha1.CloudflareAccount,
 	accountReady bool,
 ) error {
+	var pendingErr error
 	for _, child := range application.Spec.Bypass.Children {
 		if child.PolicyRef == nil {
 			continue
 		}
-		if _, err := r.resolveBypassPolicyReference(ctx, application, account, accountReady, nil, *child.PolicyRef); err != nil {
-			return err
+		_, err := r.resolveBypassPolicyReference(ctx, application, account, accountReady, nil, *child.PolicyRef)
+		if hardErr := capturePendingError(&pendingErr, err); hardErr != nil {
+			return hardErr
 		}
 	}
-	return nil
+	return pendingErr
 }
 
 func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
@@ -582,25 +583,22 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	if policy.Status.PolicyID == "" || !policy.DeletionTimestamp.IsZero() {
 		return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name)}
 	}
-	accountID := ""
-	if account != nil {
-		accountID = account.Spec.AccountID
+	var pendingErr error
+	statusErr := r.verifyAccessDependencyStatus(
+		ctx, namespace, account, authz.Request{PlatformObject: true},
+		policy.Generation, policy.Status.AppliedGeneration, policy.Status.AppliedAccountID, policy.Status.Conditions, accessApplicationConditionAccepted,
+		accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name)},
+		accessDependencyPendingError{message: fmt.Sprintf("the bypass AccessPolicy %s/%s is recovering after account verification", namespace, policy.Name)},
+		accountReady,
+	)
+	if hardErr := capturePendingError(&pendingErr, statusErr); hardErr != nil {
+		return "", hardErr
 	}
-	accepted := gatewaystatus.ConditionTrue(policy.Status.Conditions, accessApplicationConditionAccepted) &&
-		dependencyAccountMatches(policy.Status.AppliedAccountID, accountID)
-	if !accepted {
-		if account == nil || !isConvergedPendingDependency(policy.Generation, policy.Status.AppliedGeneration, policy.Status.AppliedAccountID, account.Spec.AccountID, policy.Status.Conditions, accessApplicationConditionAccepted) {
-			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name)}
-		}
-		if err := authorizeAccessNamespacePlatformObject(ctx, r.Client, namespace, account, authz.Request{PlatformObject: true}); err != nil {
-			return "", err
-		}
-		if err := r.validateLocalAccessPolicyRules(ctx, namespace, account, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude); err != nil {
-			return "", err
-		}
-		if accountReady {
-			return "", accessDependencyPendingError{message: fmt.Sprintf("the bypass AccessPolicy %s/%s is recovering after account verification", namespace, policy.Name)}
-		}
+	if hardErr := capturePendingError(&pendingErr, r.validateLocalAccessPolicyRules(ctx, namespace, account, accountReady, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude)); hardErr != nil {
+		return "", hardErr
+	}
+	if pendingErr != nil {
+		return "", pendingErr
 	}
 	policyID := policy.Status.PolicyID
 	if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {

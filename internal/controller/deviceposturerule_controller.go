@@ -121,7 +121,14 @@ func (r *DevicePostureRuleReconciler) Reconcile(ctx context.Context, request ctr
 
 	connectionID, err := r.resolveIntegrationID(ctx, object, account, api)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, object.Status.RuleID, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+		reason := accessReferenceErrorReason(err)
+		if patchErr := r.patchStatus(ctx, object, "", nil, object.Status.RuleID, metav1.ConditionFalse, reason, err.Error()); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		if reason == "Pending" {
+			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+		}
+		return ctrl.Result{}, nil
 	}
 	input := flarecloudflare.DevicePostureRuleInput{Name: name, Type: object.Spec.Type, Description: description, Schedule: object.Spec.Schedule, Expiration: object.Spec.Expiration, Match: object.Spec.Match, Input: object.Spec.Input, ConnectionID: connectionID}
 

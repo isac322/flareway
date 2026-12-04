@@ -3038,7 +3038,7 @@ func hasGatewayOnlyTunnelCondition(conditions []metav1.Condition) bool {
 // zero reads or writes once cleared. AUD revocation latches (audRevocations /
 // audRevocationSequence) are deliberately untouched (G3).
 func (r *CloudflareTunnelReconciler) clearGatewayOwnedTunnelStatus(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel) error {
-	if tunnel == nil || (len(tunnel.Status.Hostnames) == 0 && len(tunnel.Status.Listeners) == 0 && !hasGatewayOnlyTunnelCondition(tunnel.Status.Conditions)) {
+	if tunnel == nil || (len(tunnel.Status.Hostnames) == 0 && len(tunnel.Status.Listeners) == 0 && tunnel.Status.ObservedDeviceSettings == nil && !hasGatewayOnlyTunnelCondition(tunnel.Status.Conditions)) {
 		return nil
 	}
 	reader := r.APIReader
@@ -3057,13 +3057,16 @@ func (r *CloudflareTunnelReconciler) clearGatewayOwnedTunnelStatus(ctx context.C
 		if err := tunnelConditionIdentityCheck(tunnel, &live); err != nil {
 			return err
 		}
-		ops := make([]map[string]any, 0, 3+2*len(live.Status.Conditions))
+		ops := make([]map[string]any, 0, 4+2*len(live.Status.Conditions))
 		ops = append(ops, map[string]any{"op": "test", "path": "/metadata/uid", "value": string(live.UID)})
 		if len(live.Status.Hostnames) > 0 {
 			ops = append(ops, map[string]any{"op": "remove", "path": "/status/hostnames"})
 		}
 		if len(live.Status.Listeners) > 0 {
 			ops = append(ops, map[string]any{"op": "remove", "path": "/status/listeners"})
+		}
+		if live.Status.ObservedDeviceSettings != nil {
+			ops = append(ops, map[string]any{"op": "remove", "path": "/status/observedDeviceSettings"})
 		}
 		// Remove Gateway-only conditions from highest index to lowest so
 		// lower indices do not shift, testing each index's type first.
@@ -3106,6 +3109,7 @@ func tunnelOwnedStatusMap(tunnel *v1alpha1.CloudflareTunnel, status v1alpha1.Clo
 	}
 	delete(statusMap, "hostnames")
 	delete(statusMap, "listeners")
+	delete(statusMap, "observedDeviceSettings")
 	// Conditions are owned exclusively by the shared flareway-tunnel-status
 	// manager; carrying them here would fight it for ownership.
 	delete(statusMap, "conditions")

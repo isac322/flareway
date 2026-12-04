@@ -87,20 +87,39 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if err != nil {
 		return r.finishAccessPolicyError(ctx, object, privateErrorReason(err), err)
 	}
+	var pendingRuleErr error
+	captureRuleErr := func(ruleErr error) error {
+		if ruleErr == nil {
+			return nil
+		}
+		if accessReferenceErrorReason(ruleErr) == "Pending" {
+			if pendingRuleErr == nil {
+				pendingRuleErr = ruleErr
+			}
+			return nil
+		}
+		return ruleErr
+	}
 	include, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Include)
-	if err != nil {
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessPolicyReferenceReason(err), err.Error())
+	if hardErr := captureRuleErr(err); hardErr != nil {
+		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
 	}
 	require, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Require)
-	if err != nil {
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessPolicyReferenceReason(err), err.Error())
+	if hardErr := captureRuleErr(err); hardErr != nil {
+		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
 	}
 	if object.Spec.Require == nil {
 		require = nil
 	}
 	exclude, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Exclude)
-	if err != nil {
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessPolicyReferenceReason(err), err.Error())
+	if hardErr := captureRuleErr(err); hardErr != nil {
+		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+	}
+	if pendingRuleErr != nil {
+		if patchErr := r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "Pending", pendingRuleErr.Error()); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 	}
 	if object.Spec.Exclude == nil {
 		exclude = nil
@@ -670,12 +689,4 @@ func (r *AccessPolicyReconciler) policiesForNamespace(ctx context.Context, objec
 		out[i] = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}}
 	}
 	return out
-}
-
-func accessPolicyReferenceReason(err error) string {
-	var pendingErr accessReferencePendingError
-	if errors.As(err, &pendingErr) {
-		return "Pending"
-	}
-	return "RefNotPermitted"
 }

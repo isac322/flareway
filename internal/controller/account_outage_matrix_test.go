@@ -524,6 +524,10 @@ func TestPrivateListenersLKGAndDeviceSettingsGateDuringAccountOutage(t *testing.
 	ctx := context.Background()
 	scheme := tunnelFreshnessScheme(t)
 	account := privatePrerequisiteAccount("tenant", true)
+	account.Spec.Grants[0].PrivateRoutes = &v1alpha1.CloudflarePrivateRouteGrant{
+		HostnameRouteSelector: &metav1.LabelSelector{},
+		NetworkRouteSelector:  &metav1.LabelSelector{},
+	}
 	account.Generation = 1
 	account.Status.Verified.AccountID = account.Spec.AccountID
 	account.Status.Conditions = []metav1.Condition{

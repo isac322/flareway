@@ -123,30 +123,41 @@ Procedure:
    `status.verified.accountId` matches `spec.accountId` (or legacy empty
    `accountId` when `Accepted.observedGeneration == account.generation`).
    Dependency controllers evaluate namespace authorization before checking
-   `cloudflareAccountReady` and record `appliedGeneration`/`appliedAccountId`
-   (or `status.applied.accountId` on routes) only when true remote changes
-   converge. During outage or dependency recovery, `AccessApplicationReconciler`
-   evaluates grants, scope, targets, local rule dependencies (`AccessGroup`,
-   `IdentityProvider`, `DevicePostureRule`, `ServiceToken`, `ZeroTrustList`),
-   and applied checkpoints first (failing closed on grant revocation, target loss,
-   deleted dependencies, unapplied edits, cross-account mismatches, or missing
-   `accountId`-bound AUD handoffs), freezes converged active applications
-   (`Accepted=False`/`Programmed=False` reason `AccountUnavailable`, or `Pending`
-   with requeue during dependency recovery) without revoking AUD Secrets or
-   latching revocation, and blocks unprovisioned applications with `403`.
+   `cloudflareAccountReady`, preserve `Pending` when referencing a recovering
+   dependency (`AccessGroup`, `AccessPolicy`, `DevicePostureRule`), and record
+   `appliedGeneration`/`appliedAccountId` (or `status.applied.accountId` on routes)
+   only when true remote changes converge. `HostnameRoute` and `NetworkRoute`
+   reconcilers check target namespace `allowedNamespaces` and `privateRoutes`
+   grants via `authorizePrivateTunnelTarget` before `requirePrivateAccountReady`.
+   During outage or dependency recovery, `AccessApplicationReconciler` evaluates
+   grants, scope, targets, nested local rule dependencies (`AccessGroup`
+   recursively, `IdentityProvider`, `DevicePostureRule` plus
+   `DevicePostureIntegration`, `ServiceToken`, `ZeroTrustList`) at matching
+   `Accepted` generation, and applied checkpoints with hard-error precedence over
+   `Pending` (failing closed on grant revocation, target loss, deleted/stale
+   dependencies, unapplied edits, cross-account mismatches, or missing
+   `accountId`-bound AUD handoffs, while permitting legacy empty-`accountId`
+   handoffs only when `status.verified.accountId == ""` with unchanged account
+   generation and verified tunnel `AccountID`), freezes converged active
+   applications (`Accepted=False`/`Programmed=False` reason `AccountUnavailable`,
+   or `Pending` with requeue during dependency recovery) without revoking AUD
+   Secrets or latching revocation, and blocks unprovisioned applications with `403`.
    `gatewayapi.Translate` rejects mismatched `status.verified.accountId != spec.accountId`
    or legacy stale `Accepted.observedGeneration` even for `OriginJWTModeDisabled`,
    and `accessHandoffMatchesAccount` enforces AUD handoff and tunnel `AccountID`
-   agreement. `GatewayReconciler` preserves `DriftDetected`, forces Envoy `403`
-   `Blocked` locally on teardown tunnels during outage (0 CF calls, updating
-   `status.hostnames` on Pod ACK), otherwise preserves the last Envoy snapshot
-   and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero Cloudflare
-   API calls (`cloudflareAccountReady` gates client construction and
+   agreement (plus target `allowedNamespaces` and `privateRoutes` grants for
+   Pending private routes). `GatewayReconciler` preserves `DriftDetected`, forces
+   Envoy `403` `Blocked` locally on teardown tunnels during outage (0 CF calls,
+   updating `status.hostnames` on Pod ACK), otherwise preserves the last Envoy
+   snapshot and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero
+   Cloudflare API calls (`cloudflareAccountReady` gates client construction and
    `GetDeviceSettings`), while converged private `DeviceSettings`/`VirtualNetwork`/
    `HostnameRoute`/`NetworkRoute` (`Pending` at converged `appliedGeneration` and
    `appliedAccountId`, including `VirtualNetwork.status.isDefault == spec.isDefault`
-   and namespace grants; or cached healthy `GetDeviceSettings` observation for
-   per-listener-converged private listeners only) remain usable.
+   and source + target namespace grants; or cached / tunnel-persisted
+   `CloudflareTunnel.status.observedDeviceSettings` observation for
+   per-listener-converged `Forwarding` or `Unprotected` private listeners)
+   remain usable across restarts.
    `CloudflareTunnelReconciler.reconcileDelete` gates remote cleanup on
    `cloudflareAccountReady` (`CredentialsUnavailable`). Per-account drift
    sweepers stop and refuse restarts when a rotated Secret `resourceVersion` or

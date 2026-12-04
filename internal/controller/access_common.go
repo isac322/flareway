@@ -234,12 +234,23 @@ func referenceNamespace(namespace string, ref v1alpha1.AccessObjectReference) st
 
 func resolveAccessRules(ctx context.Context, kube client.Client, namespace string, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, rules []v1alpha1.AccessRule) ([]flarecloudflare.ResolvedAccessRule, error) {
 	result := make([]flarecloudflare.ResolvedAccessRule, 0, len(rules))
+	var pendingErr error
 	for i := range rules {
 		resolved, err := resolveAccessRule(ctx, kube, namespace, account, api, rules[i])
 		if err != nil {
+			var pending accessReferencePendingError
+			if errors.As(err, &pending) {
+				if pendingErr == nil {
+					pendingErr = fmt.Errorf("resolve Access rule %d: %w", i, err)
+				}
+				continue
+			}
 			return nil, fmt.Errorf("resolve Access rule %d: %w", i, err)
 		}
 		result = append(result, resolved)
+	}
+	if pendingErr != nil {
+		return nil, pendingErr
 	}
 	return result, nil
 }
@@ -367,6 +378,14 @@ func validateAccessReference(_, _, kind, accountName string, deletionTimestamp *
 		return fmt.Errorf("referenced %s is not Accepted", kind)
 	}
 	return nil
+}
+
+func accessReferenceErrorReason(err error) string {
+	var pendingErr accessReferencePendingError
+	if errors.As(err, &pendingErr) {
+		return "Pending"
+	}
+	return "RefNotPermitted"
 }
 
 func resolveGroupID(ctx context.Context, kube client.Client, namespace string, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, ref v1alpha1.AccessObjectReference) (string, error) {

@@ -479,6 +479,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 		tunnel = currentTunnel
+		if tunnel != nil && privateState.ObservedDeviceSettings != nil {
+			tunnel.Status.ObservedDeviceSettings = privateState.ObservedDeviceSettings.DeepCopy()
+		}
 	}
 
 	if err := r.ensureXDSClientCertificate(ctx, &gateway); err != nil {

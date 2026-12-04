@@ -102,6 +102,13 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 	}
 	input, err := r.applicationInput(ctx, object, account, api)
 	if err != nil {
+		var pendingErr accessReferencePendingError
+		if errors.As(err, &pendingErr) {
+			if result, finishErr := r.finishError(ctx, object, "Pending", err); finishErr != nil {
+				return result, finishErr
+			}
+			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+		}
 		var validation accessValidationError
 		if errors.As(err, &validation) || standaloneApplicationIsValidationError(err) {
 			return r.finishError(ctx, object, accessValidationReason(err), err)

@@ -88,6 +88,9 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if _, err = authorizePrivateNamespace(ctx, r.Client, account, object.Namespace, authz.Request{PlatformObject: true}); err != nil {
 		return r.finishError(ctx, object, err)
 	}
+	if _, _, err = authorizePrivateTunnelTarget(ctx, r.Client, account, object.Namespace, object.Spec.TunnelRef, object.Spec.AllowedNamespaces, authz.PrivateRouteNetwork, object.Labels, ""); err != nil {
+		return r.finishError(ctx, object, err)
+	}
 	if err = requirePrivateAccountReady(account); err != nil {
 		return r.finishError(ctx, object, err)
 	}

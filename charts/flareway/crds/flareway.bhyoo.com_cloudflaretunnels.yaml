@@ -1498,6 +1498,18 @@ spec:
                 x-kubernetes-map-type: atomic
               name:
                 type: string
+              observedDeviceSettings:
+                description: |-
+                  ObservedDeviceSettings persists the last healthy fallback DeviceSettings
+                  observation for the owning account across controller restarts.
+                properties:
+                  accountId:
+                    type: string
+                  gatewayProxyEnabled:
+                    type: boolean
+                  gatewayUdpProxyEnabled:
+                    type: boolean
+                type: object
               observedGeneration:
                 format: int64
                 type: integer
