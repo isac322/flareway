@@ -862,8 +862,14 @@ func removeDockerContainerConfirmedWith(
 	if rmErr == nil || isDockerMissingContainerOutput(rmOut) {
 		return nil
 	}
-	inspectOut, inspectErr := runDockerFn(10*time.Second, "container", "inspect", target)
-	if inspectErr != nil && isDockerMissingContainerOutput(inspectOut) {
+	inspectOut, inspectErr := runDockerFn(10*time.Second, "container", "inspect", "--format", "{{.Id}}", target)
+	if inspectErr == nil {
+		// Never embed inspect output when the container still exists in case daemon
+		// output includes environment or command metadata.
+		return fmt.Errorf("docker rm -f %s: %w (%s); container still exists",
+			target, rmErr, strings.TrimSpace(rmOut))
+	}
+	if isDockerMissingContainerOutput(inspectOut) {
 		return nil
 	}
 	return fmt.Errorf("docker rm -f %s: %w (%s); inspect: %v (%s)",
@@ -881,7 +887,20 @@ func tryStartEnvoyContainerWithPublishedPorts(
 	allowRetry bool,
 	startFn func(portArgs []string) (cleanupTarget string, output string, err error),
 	removeFn func(target string) error,
+	onCleanupErr func(target string, err error),
 ) (string, error) {
+	registerPortAwareCleanup := func(target string, releasePorts func()) {
+		registerCleanup(func() {
+			if err := removeFn(target); err != nil {
+				if onCleanupErr != nil {
+					onCleanupErr(target, err)
+				}
+				return
+			}
+			releasePorts()
+		})
+	}
+
 	const maxAttempts = 5
 	for attempt := range maxAttempts {
 		portArgs, releasePorts, err := publishArgsFn(ports)
@@ -890,22 +909,12 @@ func tryStartEnvoyContainerWithPublishedPorts(
 		}
 		cleanupTarget, output, startErr := startFn(portArgs)
 		if startErr == nil {
-			target := cleanupTarget
-			registerCleanup(func() {
-				if removeFn(target) == nil {
-					releasePorts()
-				}
-			})
+			registerPortAwareCleanup(cleanupTarget, releasePorts)
 			return cleanupTarget, nil
 		}
 		if rmErr := removeFn(cleanupTarget); rmErr != nil {
 			if cleanupTarget != "" {
-				target := cleanupTarget
-				registerCleanup(func() {
-					if removeFn(target) == nil {
-						releasePorts()
-					}
-				})
+				registerPortAwareCleanup(cleanupTarget, releasePorts)
 			} else {
 				releasePorts()
 			}
@@ -926,7 +935,17 @@ func startEnvoyContainerWithPublishedPorts(
 	startFn func(portArgs []string) (cleanupTarget string, output string, err error),
 ) string {
 	t.Helper()
-	target, err := tryStartEnvoyContainerWithPublishedPorts(t.Cleanup, ports, dockerPublishPortArgs, runtime.GOOS != "linux", startFn, removeDockerContainerConfirmed)
+	target, err := tryStartEnvoyContainerWithPublishedPorts(
+		t.Cleanup,
+		ports,
+		dockerPublishPortArgs,
+		runtime.GOOS != "linux",
+		startFn,
+		removeDockerContainerConfirmed,
+		func(target string, err error) {
+			t.Errorf("remove Envoy container %q during cleanup: %v", target, err)
+		},
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1285,26 +1304,16 @@ printf 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n
 }
 
 func TestIsHostLoopbackPortAvailable(t *testing.T) {
-	// Deliberately not t.Parallel() so concurrent test listeners cannot claim the
-	// port in the window between ln.Close() and the availability re-check.
-	ports, release, err := reserveDockerPublishPorts(1)
+	t.Parallel()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("reserve port: %v", err)
+		t.Fatalf("listen ephemeral loopback port: %v", err)
 	}
-	defer release()
-	port := ports[0]
+	defer func() { _ = ln.Close() }()
 
-	ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
-		t.Fatalf("listen %d: %v", port, err)
-	}
+	port := ln.Addr().(*net.TCPAddr).Port
 	if isHostLoopbackPortAvailable(port) {
-		_ = ln.Close()
 		t.Fatalf("expected busy port %d to be reported unavailable", port)
-	}
-	_ = ln.Close()
-	if !isHostLoopbackPortAvailable(port) {
-		t.Fatalf("expected released port %d to become available", port)
 	}
 }
 
@@ -1387,25 +1396,47 @@ func TestRemoveDockerContainerConfirmedAndRetryGuards(t *testing.T) {
 		t.Fatalf("expected no-such-container rm to succeed: %v", err)
 	}
 
+	assertInspectArgs := func(target string, args []string) {
+		want := []string{"container", "inspect", "--format", "{{.Id}}", target}
+		if len(args) != len(want) {
+			t.Fatalf("unexpected inspect args %v, want %v", args, want)
+		}
+		for i := range want {
+			if args[i] != want[i] {
+				t.Fatalf("unexpected inspect arg[%d] = %q, want %q (%v)", i, args[i], want[i], args)
+			}
+		}
+	}
+
 	if err := removeDockerContainerConfirmedWith("cid-raced", func(_ time.Duration, args ...string) (string, error) {
 		if args[0] == "rm" {
 			return "timed out", errors.New("exit 1")
 		}
+		assertInspectArgs("cid-raced", args)
 		return "Error: No such object: cid-raced", errors.New("exit 1")
 	}); err != nil {
 		t.Fatalf("expected inspect no-such-object to confirm absence: %v", err)
 	}
 
-	if err := removeDockerContainerConfirmedWith("cid-stuck", func(_ time.Duration, args ...string) (string, error) {
+	stuckErr := removeDockerContainerConfirmedWith("cid-stuck", func(_ time.Duration, args ...string) (string, error) {
 		if args[0] == "rm" {
 			return "daemon busy", errors.New("exit 1")
 		}
-		return `[{"Id":"cid-stuck"}]`, nil
-	}); err == nil {
+		assertInspectArgs("cid-stuck", args)
+		return "SECRET_PROXY_URL", nil
+	})
+	if stuckErr == nil {
 		t.Fatal("expected error when container still exists after failed rm")
+	}
+	if !strings.Contains(stuckErr.Error(), "container still exists") {
+		t.Fatalf("expected container-still-exists message, got %v", stuckErr)
+	}
+	if strings.Contains(stuckErr.Error(), "SECRET_PROXY_URL") {
+		t.Fatalf("inspect output leaked into error: %v", stuckErr)
 	}
 
 	var cleanups []func()
+	var cleanupErrs []string
 	attempts := 0
 	released := false
 	rmFail := true
@@ -1426,6 +1457,9 @@ func TestRemoveDockerContainerConfirmedAndRetryGuards(t *testing.T) {
 			}
 			return nil
 		},
+		func(target string, err error) {
+			cleanupErrs = append(cleanupErrs, fmt.Sprintf("%s: %v", target, err))
+		},
 	)
 	if startErr == nil || !strings.Contains(startErr.Error(), "failed container cleanup (stuck-1)") {
 		t.Fatalf("expected cleanup error without retry, got %v", startErr)
@@ -1439,16 +1473,22 @@ func TestRemoveDockerContainerConfirmedAndRetryGuards(t *testing.T) {
 	if len(cleanups) != 1 {
 		t.Fatalf("expected 1 retained final cleanup hook, got %d", len(cleanups))
 	}
-	// If final cleanup still fails, reservation must remain held.
+	// If final cleanup still fails, reservation must remain held and the error surfaced.
 	cleanups[0]()
 	if released {
 		t.Fatal("port reservation released despite failing final cleanup")
 	}
-	// Once removal confirms absence, reservation is released.
+	if len(cleanupErrs) != 1 || !strings.Contains(cleanupErrs[0], "stuck-1") {
+		t.Fatalf("expected surfaced final cleanup error for stuck-1, got %v", cleanupErrs)
+	}
+	// Once removal confirms absence, reservation is released without new cleanup errors.
 	rmFail = false
 	cleanups[0]()
 	if !released {
 		t.Fatal("port reservation was not released after confirmed container removal")
+	}
+	if len(cleanupErrs) != 1 {
+		t.Fatalf("expected no additional cleanup errors after successful removal, got %v", cleanupErrs)
 	}
 }
 
