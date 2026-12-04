@@ -62,13 +62,20 @@ const (
 // IdentityProviderReconciler manages Cloudflare Access identity providers.
 type IdentityProviderReconciler struct {
 	client.Client
+	// APIReader reads SCIM create-intent journals authoritatively, bypassing the
+	// informer cache; SetupWithManager self-initializes it.
+	APIReader           client.Reader
 	Scheme              *runtime.Scheme
 	NewCloudflareClient NewAccessCloudflareClient
 	Now                 func() time.Time
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
+
+	scimCreateBackoff createRetryBackoffTracker
 }
+
+var errSCIMCreateJournalMismatch = errors.New("the SCIM Secret create journal changed concurrently")
 
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=identityproviders;cloudflareaccounts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=identityproviders,verbs=create;update;patch;delete
@@ -81,9 +88,13 @@ type IdentityProviderReconciler struct {
 func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
 	object := new(v1alpha1.IdentityProvider)
 	if err := r.Get(ctx, request.NamespacedName, object); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.scimCreateBackoff.clear(request.NamespacedName)
+		}
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "IdentityProvider", request.NamespacedName, err)
 	}
 	if !object.DeletionTimestamp.IsZero() {
+		r.scimCreateBackoff.clear(request.NamespacedName)
 		return ctrl.Result{}, r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.IdentityProviderFinalizer) {
@@ -101,6 +112,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		return ctrl.Result{}, err
 	}
 	if object.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly {
+		r.scimCreateBackoff.clear(request.NamespacedName)
 		remote, getErr := api.GetIdentityProvider(ctx, object.Spec.ExternalRef.IDPID)
 		if getErr != nil {
 			return ctrl.Result{}, r.finishRemoteError(ctx, object, getErr)
@@ -150,7 +162,10 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 	created := false
 	recovered := false
 	if id == "" {
-		pendingRemote, pending, pendingErr := r.resumeSCIMCreateIntent(ctx, api, object, input)
+		pendingRemote, pending, handled, pendingRes, pendingErr := r.resumeSCIMCreateIntent(ctx, api, object, account, input)
+		if handled {
+			return pendingRes, pendingErr
+		}
 		if pendingErr != nil {
 			return ctrl.Result{}, r.finishRemoteError(ctx, object, pendingErr)
 		}
@@ -183,6 +198,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 	}
 	if id == "" {
 		if object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID {
+			r.scimCreateBackoff.clear(request.NamespacedName)
 			id = object.Spec.ExternalRef.IDPID
 			remote, err = api.GetIdentityProvider(ctx, id)
 			if err != nil {
@@ -201,6 +217,9 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 				createInput.Config.EnableEncryption = nil
 			}
 			if scimCreate {
+				if remaining := r.scimCreateBackoff.retryAfter(request.NamespacedName, object.Generation, account.ResourceVersion, input.Name, r.now()); remaining > 0 {
+					return ctrl.Result{RequeueAfter: remaining}, nil
+				}
 				pendingName, createState, reserveErr := r.reserveSCIMCreateIntent(ctx, object)
 				if reserveErr != nil {
 					return ctrl.Result{}, reserveErr
@@ -220,10 +239,15 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 						}
 						return ctrl.Result{}, errors.Join(pendingErr, conflictErr)
 					}
-					if err = r.setSCIMCreateIntentState(ctx, object, pendingName, identityProviderSCIMCreatePrepared, identityProviderSCIMCreateIssued); err != nil {
+					var dispatched, handled bool
+					var rbRes ctrl.Result
+					remote, dispatched, handled, rbRes, err = r.dispatchPreparedSCIMCreate(ctx, api, object, account, input.Name, pendingName, createInput)
+					if handled {
+						return rbRes, err
+					}
+					if err != nil && !dispatched {
 						return ctrl.Result{}, err
 					}
-					remote, err = api.CreateIdentityProvider(ctx, createInput)
 				case identityProviderSCIMCreateIssued:
 					if pendingErr != nil {
 						return ctrl.Result{}, r.finishRemoteError(ctx, object, pendingErr)
@@ -237,11 +261,13 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 					return ctrl.Result{}, fmt.Errorf("the SCIM Secret contains unsupported remote create state %q", createState)
 				}
 			} else {
+				r.scimCreateBackoff.clear(request.NamespacedName)
 				remote, err = api.CreateIdentityProvider(ctx, createInput)
 			}
 			if err != nil {
 				return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
 			}
+			r.scimCreateBackoff.clear(request.NamespacedName)
 			created = true
 			id = remote.ID
 			if id == "" {
@@ -263,6 +289,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 			}
 		}
 	} else {
+		r.scimCreateBackoff.clear(request.NamespacedName)
 		if !recovered && !object.Status.OwnershipVerified {
 			return ctrl.Result{}, r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: id}, nil, metav1.ConditionFalse, "Conflict", "remote identity provider ID is not verified as owned or adopted")
 		}
@@ -383,7 +410,7 @@ func (r *IdentityProviderReconciler) reserveSCIMSecret(ctx context.Context, obje
 	}
 	key := types.NamespacedName{Namespace: object.Namespace, Name: object.Spec.SCIMConfig.SecretRef.Name}
 	secret := new(corev1.Secret)
-	err := r.Get(ctx, key, secret)
+	err := r.apiReader().Get(ctx, key, secret)
 	if apierrors.IsNotFound(err) {
 		secret = &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name},
@@ -398,7 +425,7 @@ func (r *IdentityProviderReconciler) reserveSCIMSecret(ctx context.Context, obje
 			return err
 		}
 		secret = new(corev1.Secret)
-		if err := r.Get(ctx, key, secret); err != nil {
+		if err := r.apiReader().Get(ctx, key, secret); err != nil {
 			return err
 		}
 	} else if err != nil {
@@ -420,7 +447,7 @@ func (r *IdentityProviderReconciler) reserveSCIMCreateIntent(ctx context.Context
 	key := types.NamespacedName{Namespace: object.Namespace, Name: object.Spec.SCIMConfig.SecretRef.Name}
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		secret := new(corev1.Secret)
-		if err := r.Get(ctx, key, secret); err != nil {
+		if err := r.apiReader().Get(ctx, key, secret); err != nil {
 			return err
 		}
 		if err := validateSCIMSecretDestination(secret, object, ""); err != nil {
@@ -455,9 +482,16 @@ func (r *IdentityProviderReconciler) reserveSCIMCreateIntent(ctx context.Context
 	return pendingName, state, err
 }
 
+func (r *IdentityProviderReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
 func (r *IdentityProviderReconciler) findOwnedSCIMCreateJournal(ctx context.Context, object *v1alpha1.IdentityProvider) (*corev1.Secret, error) {
 	var secrets corev1.SecretList
-	if err := r.List(ctx, &secrets, client.InNamespace(object.Namespace)); err != nil {
+	if err := r.apiReader().List(ctx, &secrets, client.InNamespace(object.Namespace)); err != nil {
 		return nil, err
 	}
 	var found *corev1.Secret
@@ -485,28 +519,92 @@ func (r *IdentityProviderReconciler) setSCIMCreateIntentState(ctx context.Contex
 		if secret == nil ||
 			secret.Annotations[identityProviderSCIMCreateIntentAnnotation] != pendingName ||
 			secret.Annotations[identityProviderSCIMCreateStateAnnotation] != expected {
-			return fmt.Errorf("the SCIM Secret create journal changed concurrently")
+			return errSCIMCreateJournalMismatch
 		}
 		secret.Annotations[identityProviderSCIMCreateStateAnnotation] = state
 		return r.Update(ctx, secret)
 	})
 }
 
-func (r *IdentityProviderReconciler) resumeSCIMCreateIntent(ctx context.Context, api flarecloudflare.IdentityProviderAPI, object *v1alpha1.IdentityProvider, input flarecloudflare.IdentityProviderInput) (flarecloudflare.IdentityProvider, bool, error) {
+func recoverableSCIMJournalWriteError(err error) bool {
+	return recoverableJournalWriteError(err) && !errors.Is(err, errSCIMCreateJournalMismatch)
+}
+
+// isGuaranteedIdentityProviderNonCreationError reports whether err proves no
+// remote identity provider was created. ErrRateLimitWait is safe here only
+// because CreateIdentityProvider enforces option.WithMaxRetries(0) and
+// rateLimitMiddleware runs before HTTP transmission.
+func isGuaranteedIdentityProviderNonCreationError(err error) bool {
+	return flarecloudflare.IsDefiniteNonCreationClientError(err) ||
+		errors.Is(err, flarecloudflare.ErrRateLimitWait) ||
+		errors.Is(err, flarecloudflare.ErrIdentityProviderPreSend)
+}
+
+func (r *IdentityProviderReconciler) clearSCIMCreateIntent(ctx context.Context, object *v1alpha1.IdentityProvider, pendingName, expectedState string) error {
+	return retry.OnError(retry.DefaultBackoff, recoverableSCIMJournalWriteError, func() error {
+		secret, err := r.findOwnedSCIMCreateJournal(ctx, object)
+		if err != nil {
+			return err
+		}
+		if secret == nil {
+			return nil
+		}
+		if secret.Annotations[identityProviderSCIMCreateIntentAnnotation] != pendingName ||
+			secret.Annotations[identityProviderSCIMCreateStateAnnotation] != expectedState {
+			return errSCIMCreateJournalMismatch
+		}
+		delete(secret.Annotations, identityProviderSCIMCreateIntentAnnotation)
+		delete(secret.Annotations, identityProviderSCIMCreateStateAnnotation)
+		if err := r.Update(ctx, secret); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		return nil
+	})
+}
+
+func (r *IdentityProviderReconciler) dispatchPreparedSCIMCreate(ctx context.Context, api flarecloudflare.IdentityProviderAPI, object *v1alpha1.IdentityProvider, account *v1alpha1.CloudflareAccount, inputName, pendingName string, createInput flarecloudflare.IdentityProviderInput) (flarecloudflare.IdentityProvider, bool, bool, ctrl.Result, error) {
+	attemptedGeneration := object.Generation
+	key := client.ObjectKeyFromObject(object)
+	if err := r.setSCIMCreateIntentState(ctx, object, pendingName, identityProviderSCIMCreatePrepared, identityProviderSCIMCreateIssued); err != nil {
+		return flarecloudflare.IdentityProvider{}, false, false, ctrl.Result{}, err
+	}
+	remote, createErr := api.CreateIdentityProvider(ctx, createInput)
+	if createErr != nil && isGuaranteedIdentityProviderNonCreationError(createErr) {
+		rbCtx, cancel := rollbackContext(ctx)
+		defer cancel()
+		// Arm backoff before clearing the Secret so watch-driven requeues from the
+		// annotation removal do not preempt exponential backoff.
+		delay := r.scimCreateBackoff.recordFailure(key, attemptedGeneration, account.ResourceVersion, inputName, r.now())
+		if clearErr := r.clearSCIMCreateIntent(rbCtx, object, pendingName, identityProviderSCIMCreateIssued); clearErr != nil {
+			r.scimCreateBackoff.clear(key)
+			return flarecloudflare.IdentityProvider{}, true, false, ctrl.Result{}, errors.Join(createErr, clearErr)
+		}
+		if patchErr := r.patchRemoteError(rbCtx, object, createErr); patchErr != nil {
+			return flarecloudflare.IdentityProvider{}, true, true, ctrl.Result{}, patchErr
+		}
+		return flarecloudflare.IdentityProvider{}, true, true, ctrl.Result{RequeueAfter: delay}, nil
+	}
+	return remote, true, false, ctrl.Result{}, createErr
+}
+
+func (r *IdentityProviderReconciler) resumeSCIMCreateIntent(ctx context.Context, api flarecloudflare.IdentityProviderAPI, object *v1alpha1.IdentityProvider, account *v1alpha1.CloudflareAccount, input flarecloudflare.IdentityProviderInput) (flarecloudflare.IdentityProvider, bool, bool, ctrl.Result, error) {
 	secret, err := r.findOwnedSCIMCreateJournal(ctx, object)
 	if err != nil {
-		return flarecloudflare.IdentityProvider{}, false, err
+		return flarecloudflare.IdentityProvider{}, false, false, ctrl.Result{}, err
 	}
 	if secret == nil {
-		return flarecloudflare.IdentityProvider{}, false, nil
+		return flarecloudflare.IdentityProvider{}, false, false, ctrl.Result{}, nil
 	}
 	pendingName := secret.Annotations[identityProviderSCIMCreateIntentAnnotation]
 	state := secret.Annotations[identityProviderSCIMCreateStateAnnotation]
 	if state == identityProviderSCIMCreateConflict {
-		return flarecloudflare.IdentityProvider{}, false, fmt.Errorf("the SCIM Secret %s/%s records a conflicting remote create marker", secret.Namespace, secret.Name)
+		return flarecloudflare.IdentityProvider{}, false, false, ctrl.Result{}, fmt.Errorf("the SCIM Secret %s/%s records a conflicting remote create marker", secret.Namespace, secret.Name)
 	}
 	if state != identityProviderSCIMCreatePrepared && state != identityProviderSCIMCreateIssued {
-		return flarecloudflare.IdentityProvider{}, false, fmt.Errorf("the SCIM Secret %s/%s contains unsupported remote create state %q", secret.Namespace, secret.Name, state)
+		return flarecloudflare.IdentityProvider{}, false, false, ctrl.Result{}, fmt.Errorf("the SCIM Secret %s/%s contains unsupported remote create state %q", secret.Namespace, secret.Name, state)
 	}
 	createInput := identityProviderInputWithSCIMEnabled(input, false)
 	createInput.Name = pendingName
@@ -516,29 +614,26 @@ func (r *IdentityProviderReconciler) resumeSCIMCreateIntent(ctx context.Context,
 	pendingRemote, pendingFound, pendingOccupied, pendingErr := findPendingSCIMIdentityProvider(ctx, api, createInput)
 	if state == identityProviderSCIMCreatePrepared {
 		if pendingErr != nil && !pendingOccupied {
-			return flarecloudflare.IdentityProvider{}, true, pendingErr
+			return flarecloudflare.IdentityProvider{}, true, false, ctrl.Result{}, pendingErr
 		}
 		if pendingOccupied {
 			conflictErr := r.setSCIMCreateIntentState(ctx, object, pendingName, identityProviderSCIMCreatePrepared, identityProviderSCIMCreateConflict)
 			if pendingErr == nil {
 				pendingErr = fmt.Errorf("the journaled remote identity provider create marker was occupied before this create attempt")
 			}
-			return flarecloudflare.IdentityProvider{}, true, errors.Join(pendingErr, conflictErr)
+			return flarecloudflare.IdentityProvider{}, true, false, ctrl.Result{}, errors.Join(pendingErr, conflictErr)
 		}
-		if err := r.setSCIMCreateIntentState(ctx, object, pendingName, identityProviderSCIMCreatePrepared, identityProviderSCIMCreateIssued); err != nil {
-			return flarecloudflare.IdentityProvider{}, true, err
-		}
-		returned, createErr := api.CreateIdentityProvider(ctx, createInput)
-		return returned, true, createErr
+		returned, _, handled, rbRes, createErr := r.dispatchPreparedSCIMCreate(ctx, api, object, account, input.Name, pendingName, createInput)
+		return returned, true, handled, rbRes, createErr
 	}
 	if pendingErr != nil {
-		return flarecloudflare.IdentityProvider{}, true, pendingErr
+		return flarecloudflare.IdentityProvider{}, true, false, ctrl.Result{}, pendingErr
 	}
 	if pendingFound {
-		return pendingRemote, true, nil
+		return pendingRemote, true, false, ctrl.Result{}, nil
 	}
 	returned, createErr := api.CreateIdentityProvider(ctx, createInput)
-	return returned, true, createErr
+	return returned, true, false, ctrl.Result{}, createErr
 }
 func findPendingSCIMIdentityProvider(ctx context.Context, api flarecloudflare.IdentityProviderAPI, input flarecloudflare.IdentityProviderInput) (flarecloudflare.IdentityProvider, bool, bool, error) {
 	providers, err := api.ListIdentityProviders(ctx)
@@ -971,7 +1066,7 @@ func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1
 // A typed 404 revokes acceptance because the remote object is gone; any other
 // failure is transient, so the existing Accepted condition and the recorded
 // remote identifiers are preserved while Ready flips to False.
-func (r *IdentityProviderReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.IdentityProvider, err error) error {
+func (r *IdentityProviderReconciler) patchRemoteError(ctx context.Context, object *v1alpha1.IdentityProvider, err error) error {
 	forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
 	conditions := []metav1.Condition{
 		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "RemoteError", err.Error()),
@@ -987,6 +1082,13 @@ func (r *IdentityProviderReconciler) finishRemoteError(ctx context.Context, obje
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), conditions...)
 	if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
 		return errors.Join(err, patchErr)
+	}
+	return nil
+}
+
+func (r *IdentityProviderReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.IdentityProvider, err error) error {
+	if patchErr := r.patchRemoteError(ctx, object, err); patchErr != nil {
+		return patchErr
 	}
 	return err
 }
@@ -1044,6 +1146,9 @@ func (r *IdentityProviderReconciler) now() time.Time {
 
 // SetupWithManager registers the IdentityProvider controller and dependency watches.
 func (r *IdentityProviderReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.APIReader == nil {
+		r.APIReader = manager.GetAPIReader()
+	}
 	indexer := manager.GetFieldIndexer()
 	if err := indexer.IndexField(context.Background(), &v1alpha1.IdentityProvider{}, identityProviderAccountIndex, func(object client.Object) []string {
 		return []string{object.(*v1alpha1.IdentityProvider).Spec.AccountRef.Name}

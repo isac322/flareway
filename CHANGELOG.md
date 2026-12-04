@@ -20,6 +20,7 @@
 - Run the drift sweep on its own `0.5 req/s` Cloudflare budget per account instead of also drawing on the `3.5 req/s` reconciler budget (#234).
 - Replace a ProxyEndpoint `AccessApplication` whose Cloudflare application was deleted even when a transient error interrupted the replacement, instead of leaving it stuck on the deleted `status.applicationId` (#233).
 - Keep a ProxyEndpoint `AccessApplication` bound to its application in the old zone when `spec.zone` changes, reporting an ownership conflict instead of orphaning it untracked; deleting the object removes the application from its recorded zone (#238).
+- Roll back pending `ServiceToken` create journals when `CreateServiceToken` fails with client-side `ErrRateLimitWait` before sending (and avoid redundant pre-create `ListServiceTokens` calls on empty scopes), disable SDK retries on `IdentityProvider` creation (`option.WithMaxRetries(0)`), and clear fresh SCIM `prepared -> issued` journal annotations on guaranteed non-creation failures (`ErrRateLimitWait`, definite non-creation `4xx`, or pre-send request-build errors) so retries and deletions do not wedge (#247).
 
 ## v0.6.1 - 2026-12-03
 
