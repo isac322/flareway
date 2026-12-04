@@ -235,6 +235,7 @@ func TestTranslateMixedAndPrivateAccountOutageLKG(t *testing.T) {
 		},
 		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tunnel", AccountID: acct.Spec.AccountID, OwnershipVerified: true},
 	}
+	inputs.CloudflareTunnels = []v1alpha1.CloudflareTunnel{*inputs.CloudflareTunnel}
 	inputs.VirtualNetworks = []v1alpha1.VirtualNetwork{{
 		ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "tenant", Generation: 1},
 		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}},
@@ -246,6 +247,7 @@ func TestTranslateMixedAndPrivateAccountOutageLKG(t *testing.T) {
 	}}
 	for i := range inputs.NetworkRoutes {
 		inputs.NetworkRoutes[i].Spec.AccountRef.Name = "acct"
+		inputs.NetworkRoutes[i].Spec.TunnelRef = v1alpha1.TunnelReference{Name: "edge"}
 		inputs.NetworkRoutes[i].Generation = 1
 		inputs.NetworkRoutes[i].Status.ObservedGeneration = 1
 		inputs.NetworkRoutes[i].Status.Applied.ObservedGeneration = 1
@@ -429,38 +431,31 @@ func TestOutageLegacyV061AUDHandoffAndPrivateRouteTargetAuthz(t *testing.T) {
 		return ""
 	}
 	gwLegacy, _ := Translate(in)
-	if guardForApp(gwLegacy, "apps/app-a") != ir.GuardForwarding {
-		t.Fatalf("legacy v0.6.1 AUD handoff should stay Forwarding during unchanged-generation outage, got %#v", gwLegacy.Domains)
+	if guardForApp(gwLegacy, "apps/app-a") != ir.GuardBlocked {
+		t.Fatalf("empty-accountId AUD handoff during outage must fail closed, got %#v", gwLegacy.Domains)
 	}
 
-	// Once status.verified.accountId is populated (v0.7.0+), empty-accountId handoff must fail closed during outage.
-	upgradedIn := in
-	upgradedAcct := legacyAcct.DeepCopy()
-	upgradedAcct.Status.Verified.AccountID = acctID
-	upgradedIn.CloudflareAccount = upgradedAcct
-	gwUpgraded, _ := Translate(upgradedIn)
-	if guardForApp(gwUpgraded, "apps/app-a") != ir.GuardBlocked {
-		t.Fatalf("empty-accountId handoff after v0.7.0 verified.accountId is recorded must fail closed, got %#v", gwUpgraded.Domains)
+	// Once status.verified.accountId and handoff accountId match, outage stays Forwarding.
+	boundIn := in
+	boundAcct := legacyAcct.DeepCopy()
+	boundAcct.Status.Verified.AccountID = acctID
+	boundIn.CloudflareAccount = boundAcct
+	boundIn.AUDSecrets = map[types.NamespacedName]AUDSecret{
+		{Namespace: "apps", Name: "app-a"}: {AUD: "aud-a", ApplicationID: "cf-a", AccountID: acctID, Ready: true},
+	}
+	gwBound, _ := Translate(boundIn)
+	if guardForApp(gwBound, "apps/app-a") != ir.GuardForwarding {
+		t.Fatalf("account-bound AUD handoff during outage should stay Forwarding, got %#v", gwBound.Domains)
 	}
 
-	// Mismatched or unverified tunnel must reject empty-accountId legacy handoff during outage.
-	badTunnel := in.CloudflareTunnel.DeepCopy()
-	badTunnel.Status.OwnershipVerified = false
-	badTunnelIn := in
+	// Mismatched tunnel account during outage must fail closed even when AUD handoff matches accountID.
+	badTunnel := boundIn.CloudflareTunnel.DeepCopy()
+	badTunnel.Status.AccountID = "99999999999999999999999999999999"
+	badTunnelIn := boundIn
 	badTunnelIn.CloudflareTunnel = badTunnel
 	gwBadTunnel, _ := Translate(badTunnelIn)
 	if guardForApp(gwBadTunnel, "apps/app-a") != ir.GuardBlocked {
-		t.Fatalf("unverified tunnel must reject legacy empty-accountId handoff during outage, got %#v", gwBadTunnel.Domains)
-	}
-
-	// Stale Accepted.ObservedGeneration on legacy account must also reject legacy empty-accountId handoff.
-	staleAcct := legacyAcct.DeepCopy()
-	staleAcct.Generation = 2
-	staleIn := in
-	staleIn.CloudflareAccount = staleAcct
-	gwStaleAcct, _ := Translate(staleIn)
-	if guardForApp(gwStaleAcct, "apps/app-a") != ir.GuardBlocked {
-		t.Fatalf("legacy account with stale Accepted.ObservedGeneration must fail closed, got %#v", gwStaleAcct.Domains)
+		t.Fatalf("mismatched tunnel account must fail closed during outage, got %#v", gwBadTunnel.Domains)
 	}
 
 	// Pending HostnameRoute/NetworkRoute target namespace grant and allowedNamespaces checks.
@@ -527,15 +522,72 @@ func TestOutageLegacyV061AUDHandoffAndPrivateRouteTargetAuthz(t *testing.T) {
 			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
 		},
 	}
+	edgeTunnel := v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "target-ns"},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: "acct"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "tunnel", AccountID: acctID, OwnershipVerified: true,
+		},
+	}
 	routeInputs := Inputs{
 		CloudflareAccount: privAcct,
 		Namespaces:        []corev1.Namespace{nsSource, nsTarget},
+		CloudflareTunnels: []v1alpha1.CloudflareTunnel{edgeTunnel},
 	}
 	if !networkRouteAppliedCurrentForInputs(&nr, routeInputs, true) {
 		t.Fatal("expected Pending NetworkRoute with permitted target namespace and PrivateRoutes grant to stay LKG")
 	}
 	if !hostnameRouteAppliedCurrentForInputs(&hr, routeInputs, true) {
 		t.Fatal("expected Pending HostnameRoute with permitted target namespace and PrivateRoutes grant to stay LKG")
+	}
+
+	// Deleting or missing target CloudflareTunnel / WARPConnector must fail closed for Pending routes.
+	deletingTunnel := edgeTunnel
+	now := metav1.Now()
+	deletingTunnel.DeletionTimestamp = &now
+	deletingIn := routeInputs
+	deletingIn.CloudflareTunnels = []v1alpha1.CloudflareTunnel{deletingTunnel}
+	if networkRouteAppliedCurrentForInputs(&nr, deletingIn, true) {
+		t.Fatal("expected Pending NetworkRoute to fail closed when target CloudflareTunnel is deleting")
+	}
+	if hostnameRouteAppliedCurrentForInputs(&hr, deletingIn, true) {
+		t.Fatal("expected Pending HostnameRoute to fail closed when target CloudflareTunnel is deleting")
+	}
+	missingTunnelIn := routeInputs
+	missingTunnelIn.CloudflareTunnels = nil
+	if networkRouteAppliedCurrentForInputs(&nr, missingTunnelIn, true) || hostnameRouteAppliedCurrentForInputs(&hr, missingTunnelIn, true) {
+		t.Fatal("expected Pending private routes to fail closed when target CloudflareTunnel is missing")
+	}
+
+	warpConn := v1alpha1.WARPConnector{
+		ObjectMeta: metav1.ObjectMeta{Name: "warp-edge", Namespace: "target-ns"},
+		Spec:       v1alpha1.WARPConnectorSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}},
+		Status: v1alpha1.WARPConnectorStatus{
+			TunnelID: "warp-tunnel", AccountID: acctID, OwnershipVerified: true,
+		},
+	}
+	warpNR := nr
+	warpNR.Spec.TunnelRef = v1alpha1.TunnelReference{Kind: v1alpha1.TunnelReferenceKindWARPConnector, Name: "warp-edge", Namespace: "target-ns"}
+	warpNR.Status.Applied.TunnelID = "warp-tunnel"
+	warpHR := hr
+	warpHR.Spec.TunnelRef = v1alpha1.TunnelReference{Kind: v1alpha1.TunnelReferenceKindWARPConnector, Name: "warp-edge", Namespace: "target-ns"}
+	warpHR.Status.Applied.TunnelID = "warp-tunnel"
+	warpIn := Inputs{
+		CloudflareAccount: privAcct,
+		Namespaces:        []corev1.Namespace{nsSource, nsTarget},
+		WARPConnectors:    []v1alpha1.WARPConnector{warpConn},
+	}
+	if !networkRouteAppliedCurrentForInputs(&warpNR, warpIn, true) || !hostnameRouteAppliedCurrentForInputs(&warpHR, warpIn, true) {
+		t.Fatal("expected Pending routes targeting active WARPConnector to stay LKG")
+	}
+	deletingWarp := warpConn
+	deletingWarp.DeletionTimestamp = &now
+	warpIn.WARPConnectors = []v1alpha1.WARPConnector{deletingWarp}
+	if networkRouteAppliedCurrentForInputs(&warpNR, warpIn, true) || hostnameRouteAppliedCurrentForInputs(&warpHR, warpIn, true) {
+		t.Fatal("expected Pending routes to fail closed when target WARPConnector is deleting")
 	}
 
 	// Revoking target PrivateRoutes grant must fail closed for both Pending NetworkRoute and HostnameRoute.

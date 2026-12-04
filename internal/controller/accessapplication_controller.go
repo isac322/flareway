@@ -201,8 +201,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		if err := r.validateLocalBypassPolicyReferences(ctx, application, resolved.account, false); err != nil {
 			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
 		}
-		allowLegacyHandoff := legacyVerifiedAccountUnchanged(resolved.account) && resolved.tunnelAccountsMatch && resolved.account.Spec.AccountID != ""
-		handoffReady, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true, allowLegacyHandoff)
+		handoffReady, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -219,12 +218,14 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 	remote, err := r.cloudflareClient(ctx, application.Namespace, resolved.account)
 	if err != nil {
+		if _, notReady := cloudflareAccountNotReady(err); notReady {
+			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+		}
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "RefNotPermitted", "Cloudflare Access client is unavailable: "+err.Error()))
 	}
 	handleDependencyError := func(depErr error) (ctrl.Result, error) {
 		if isAccessDependencyPendingError(depErr) {
-			allowLegacyHandoff := legacyVerifiedAccountUnchanged(resolved.account) && resolved.tunnelAccountsMatch && resolved.account.Spec.AccountID != ""
-			handoffReady, handoffErr := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true, allowLegacyHandoff)
+			handoffReady, handoffErr := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
 			if handoffErr != nil {
 				return ctrl.Result{}, handoffErr
 			}
@@ -329,7 +330,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 			return ctrl.Result{}, nil
 		}
 	}
-	handoffReady, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, false, false)
+	handoffReady, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, false)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -380,7 +381,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		handoffAccountBound, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true, false)
+		handoffAccountBound, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -980,11 +981,21 @@ func (r *AccessApplicationReconciler) privateAccessInputs(ctx context.Context, a
 	if err := r.List(ctx, &hostnameRoutes, client.InNamespace(application.Namespace)); err != nil {
 		return gatewayapi.Inputs{}, fmt.Errorf("list HostnameRoutes for private destinations: %w", err)
 	}
+	var tunnels v1alpha1.CloudflareTunnelList
+	if err := r.List(ctx, &tunnels); err != nil && !meta.IsNoMatchError(err) {
+		return gatewayapi.Inputs{}, fmt.Errorf("list CloudflareTunnels for private destinations: %w", err)
+	}
+	var warpConnectors v1alpha1.WARPConnectorList
+	if err := r.List(ctx, &warpConnectors); err != nil && !meta.IsNoMatchError(err) {
+		return gatewayapi.Inputs{}, fmt.Errorf("list WARPConnectors for private destinations: %w", err)
+	}
 	return gatewayapi.Inputs{
 		CloudflareAccount: account,
 		Namespaces:        namespaces.Items,
 		NetworkRoutes:     networkRoutes.Items,
 		HostnameRoutes:    hostnameRoutes.Items,
+		CloudflareTunnels: tunnels.Items,
+		WARPConnectors:    warpConnectors.Items,
 	}, nil
 }
 
@@ -1644,10 +1655,10 @@ func audSecretOwnedByApplication(secret *corev1.Secret, application *v1alpha1.Ac
 }
 
 func (r *AccessApplicationReconciler) audHandoffsPresent(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName) (bool, error) {
-	return r.audHandoffsPresentForAccount(ctx, application, gatewayKeys, "", false, false)
+	return r.audHandoffsPresentForAccount(ctx, application, gatewayKeys, "", false)
 }
 
-func (r *AccessApplicationReconciler) audHandoffsPresentForAccount(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName, expectedAccountID string, requireAccountID, allowLegacyEmptyAccountID bool) (bool, error) {
+func (r *AccessApplicationReconciler) audHandoffsPresentForAccount(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName, expectedAccountID string, requireAccountID bool) (bool, error) {
 	recordedTunnels := make(map[string]struct{}, len(application.Status.DataPlanes))
 	for _, dp := range application.Status.DataPlanes {
 		if dp.Tunnel != "" {
@@ -1694,14 +1705,7 @@ func (r *AccessApplicationReconciler) audHandoffsPresentForAccount(ctx context.C
 			return false, nil
 		}
 		if requireAccountID {
-			if expectedAccountID == "" {
-				return false, nil
-			}
-			if gotAccountID == "" {
-				if !allowLegacyEmptyAccountID {
-					return false, nil
-				}
-			} else if gotAccountID != expectedAccountID {
+			if expectedAccountID == "" || gotAccountID != expectedAccountID {
 				return false, nil
 			}
 		}
@@ -3058,10 +3062,15 @@ func (r *AccessApplicationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&v1alpha1.NetworkRoute{}, handler.EnqueueRequestsFromMapFunc(r.mapTargetToApplications)).
 		Watches(&v1alpha1.HostnameRoute{}, handler.EnqueueRequestsFromMapFunc(r.mapTargetToApplications)).
 		Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.mapPolicyToApplications)).
+		Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.mapGroupToApplications)).
 		Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.mapIdentityProviderToApplications)).
 		Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.mapCustomPageToApplications)).
 		Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.mapServiceTokenToApplications)).
+		Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.mapDevicePostureRuleToApplications)).
+		Watches(&v1alpha1.DevicePostureIntegration{}, handler.EnqueueRequestsFromMapFunc(r.mapDevicePostureIntegrationToApplications)).
+		Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.mapZeroTrustListToApplications)).
 		Watches(&v1alpha1.CloudflareTunnel{}, handler.EnqueueRequestsFromMapFunc(r.mapTunnelToApplications)).
+		Watches(&v1alpha1.WARPConnector{}, handler.EnqueueRequestsFromMapFunc(r.mapWARPConnectorToApplications)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.mapAccountToApplications)).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToApplications)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapHandoffSecretToApplications)).
@@ -3194,26 +3203,207 @@ func (r *AccessApplicationReconciler) mapPolicyToApplications(ctx context.Contex
 	return accessApplicationRequests(applications.Items)
 }
 
+func (r *AccessApplicationReconciler) mapGroupToApplications(ctx context.Context, object client.Object) []reconcile.Request {
+	return r.mapDependencyToApplications(ctx, "AccessGroup", client.ObjectKeyFromObject(object))
+}
+
+func (r *AccessApplicationReconciler) mapDevicePostureRuleToApplications(ctx context.Context, object client.Object) []reconcile.Request {
+	return r.mapDependencyToApplications(ctx, "DevicePostureRule", client.ObjectKeyFromObject(object))
+}
+
+func (r *AccessApplicationReconciler) mapDevicePostureIntegrationToApplications(ctx context.Context, object client.Object) []reconcile.Request {
+	return r.mapDependencyToApplications(ctx, "DevicePostureIntegration", client.ObjectKeyFromObject(object))
+}
+
+func (r *AccessApplicationReconciler) mapZeroTrustListToApplications(ctx context.Context, object client.Object) []reconcile.Request {
+	return r.mapDependencyToApplications(ctx, "ZeroTrustList", client.ObjectKeyFromObject(object))
+}
+
 func (r *AccessApplicationReconciler) mapIdentityProviderToApplications(ctx context.Context, object client.Object) []reconcile.Request {
+	return r.mapDependencyToApplications(ctx, "IdentityProvider", client.ObjectKeyFromObject(object))
+}
+
+func (r *AccessApplicationReconciler) mapDependencyToApplications(ctx context.Context, kind string, targetKey types.NamespacedName) []reconcile.Request {
 	var applications v1alpha1.AccessApplicationList
-	if err := r.List(ctx, &applications, client.InNamespace(object.GetNamespace())); err != nil {
+	if err := r.List(ctx, &applications); err != nil {
 		return nil
 	}
+	policyCache := make(map[types.NamespacedName]*v1alpha1.AccessPolicy)
+	groupCache := make(map[types.NamespacedName]*v1alpha1.AccessGroup)
+	postureRuleCache := make(map[types.NamespacedName]*v1alpha1.DevicePostureRule)
+	getPolicy := func(key types.NamespacedName) *v1alpha1.AccessPolicy {
+		if policy, cached := policyCache[key]; cached {
+			return policy
+		}
+		var policy v1alpha1.AccessPolicy
+		if err := r.Get(ctx, key, &policy); err != nil {
+			policyCache[key] = nil
+			return nil
+		}
+		policyCache[key] = &policy
+		return &policy
+	}
+	getGroup := func(key types.NamespacedName) *v1alpha1.AccessGroup {
+		if group, cached := groupCache[key]; cached {
+			return group
+		}
+		var group v1alpha1.AccessGroup
+		if err := r.Get(ctx, key, &group); err != nil {
+			groupCache[key] = nil
+			return nil
+		}
+		groupCache[key] = &group
+		return &group
+	}
+	getPostureRule := func(key types.NamespacedName) *v1alpha1.DevicePostureRule {
+		if rule, cached := postureRuleCache[key]; cached {
+			return rule
+		}
+		var rule v1alpha1.DevicePostureRule
+		if err := r.Get(ctx, key, &rule); err != nil {
+			postureRuleCache[key] = nil
+			return nil
+		}
+		postureRuleCache[key] = &rule
+		return &rule
+	}
+
+	var walkRules func(defaultNS string, visitedGroups map[types.NamespacedName]struct{}, ruleSets ...[]v1alpha1.AccessRule) bool
+	walkRules = func(defaultNS string, visitedGroups map[types.NamespacedName]struct{}, ruleSets ...[]v1alpha1.AccessRule) bool {
+		for _, rules := range ruleSets {
+			for i := range rules {
+				rule := rules[i]
+				if rule.Group != nil && rule.Group.GroupRef.ExternalID == "" {
+					groupKey := namespacedObjectKey(defaultNS, rule.Group.GroupRef)
+					if kind == "AccessGroup" && groupKey == targetKey {
+						return true
+					}
+					if _, seen := visitedGroups[groupKey]; !seen {
+						visitedGroups[groupKey] = struct{}{}
+						if group := getGroup(groupKey); group != nil {
+							if walkRules(groupKey.Namespace, visitedGroups, group.Spec.Include, group.Spec.Require, group.Spec.Exclude) {
+								return true
+							}
+						}
+					}
+				}
+				if idpRef, hasIDP := accessRuleIdentityProviderRef(rule); hasIDP && idpRef.ExternalID == "" {
+					if kind == "IdentityProvider" && namespacedObjectKey(defaultNS, idpRef) == targetKey {
+						return true
+					}
+				}
+				if rule.ServiceToken != nil && rule.ServiceToken.TokenRef.ExternalID == "" {
+					if kind == "ServiceToken" && namespacedObjectKey(defaultNS, rule.ServiceToken.TokenRef) == targetKey {
+						return true
+					}
+				}
+				if rule.EmailList != nil && rule.EmailList.ListID == "" && rule.EmailList.ListRef != nil {
+					if kind == "ZeroTrustList" && namespacedObjectKey(defaultNS, *rule.EmailList.ListRef) == targetKey {
+						return true
+					}
+				}
+				if rule.IPList != nil && rule.IPList.ListID == "" && rule.IPList.ListRef != nil {
+					if kind == "ZeroTrustList" && namespacedObjectKey(defaultNS, *rule.IPList.ListRef) == targetKey {
+						return true
+					}
+				}
+				if rule.DevicePosture != nil && rule.DevicePosture.RuleRef.ExternalID == "" {
+					postureKey := namespacedObjectKey(defaultNS, rule.DevicePosture.RuleRef)
+					if kind == "DevicePostureRule" && postureKey == targetKey {
+						return true
+					}
+					if kind == "DevicePostureIntegration" {
+						if postureRule := getPostureRule(postureKey); postureRule != nil {
+							if intRef := postureRule.Spec.Input.IntegrationRef; intRef != nil && intRef.ExternalID == "" && intRef.ObjectRef != nil {
+								intNS := postureKey.Namespace
+								if intRef.ObjectRef.Namespace != "" {
+									intNS = intRef.ObjectRef.Namespace
+								}
+								if (types.NamespacedName{Namespace: intNS, Name: intRef.ObjectRef.Name}) == targetKey {
+									return true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+
 	result := make([]v1alpha1.AccessApplication, 0)
 	for index := range applications.Items {
 		application := &applications.Items[index]
-		matches := false
-		for _, reference := range application.Spec.Application.AllowedIDPRefs {
-			matches = matches || reference.Name == object.GetName()
+		matched := false
+		switch kind {
+		case "IdentityProvider":
+			if application.Namespace == targetKey.Namespace {
+				for _, reference := range application.Spec.Application.AllowedIDPRefs {
+					if reference.Name == targetKey.Name {
+						matched = true
+						break
+					}
+				}
+				if !matched && application.Spec.Application.SCIMConfig != nil && application.Spec.Application.SCIMConfig.IDPRef.Name == targetKey.Name {
+					matched = true
+				}
+			}
+		case "ServiceToken":
+			if config := application.Spec.Application.SCIMConfig; config != nil && config.Authentication != nil {
+				matched = scimAuthenticationReferencesServiceToken(config.Authentication, application.Namespace, targetKey.Namespace, targetKey.Name)
+			}
 		}
-		if application.Spec.Application.SCIMConfig != nil {
-			matches = matches || application.Spec.Application.SCIMConfig.IDPRef.Name == object.GetName()
+		if !matched {
+			for _, keyStr := range accessApplicationPolicyKeys(application) {
+				ns, name, ok := strings.Cut(keyStr, "/")
+				if !ok {
+					continue
+				}
+				policyKey := types.NamespacedName{Namespace: ns, Name: name}
+				if policy := getPolicy(policyKey); policy != nil {
+					if walkRules(policyKey.Namespace, map[types.NamespacedName]struct{}{}, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude) {
+						matched = true
+						break
+					}
+				}
+			}
 		}
-		if matches {
+		if matched {
 			result = append(result, *application)
 		}
 	}
 	return accessApplicationRequests(result)
+}
+
+func namespacedObjectKey(defaultNamespace string, ref v1alpha1.AccessObjectReference) types.NamespacedName {
+	namespace := ref.Namespace
+	if namespace == "" {
+		namespace = defaultNamespace
+	}
+	return types.NamespacedName{Namespace: namespace, Name: ref.Name}
+}
+
+func accessRuleIdentityProviderRef(rule v1alpha1.AccessRule) (v1alpha1.AccessObjectReference, bool) {
+	switch {
+	case rule.AzureAD != nil:
+		return rule.AzureAD.IdentityProviderRef, true
+	case rule.GitHubOrganization != nil:
+		return rule.GitHubOrganization.IdentityProviderRef, true
+	case rule.GSuite != nil:
+		return rule.GSuite.IdentityProviderRef, true
+	case rule.Okta != nil:
+		return rule.Okta.IdentityProviderRef, true
+	case rule.SAML != nil:
+		return rule.SAML.IdentityProviderRef, true
+	case rule.OIDC != nil:
+		return rule.OIDC.IdentityProviderRef, true
+	case rule.LoginMethod != nil:
+		return rule.LoginMethod.IdentityProviderRef, true
+	case rule.AuthContext != nil:
+		return rule.AuthContext.IdentityProviderRef, true
+	default:
+		return v1alpha1.AccessObjectReference{}, false
+	}
 }
 
 func (r *AccessApplicationReconciler) mapCustomPageToApplications(ctx context.Context, object client.Object) []reconcile.Request {
@@ -3242,22 +3432,7 @@ func (r *AccessApplicationReconciler) mapCustomPageToApplications(ctx context.Co
 }
 
 func (r *AccessApplicationReconciler) mapServiceTokenToApplications(ctx context.Context, object client.Object) []reconcile.Request {
-	var applications v1alpha1.AccessApplicationList
-	if err := r.List(ctx, &applications); err != nil {
-		return nil
-	}
-	result := make([]v1alpha1.AccessApplication, 0)
-	for index := range applications.Items {
-		application := &applications.Items[index]
-		config := application.Spec.Application.SCIMConfig
-		if config == nil || config.Authentication == nil {
-			continue
-		}
-		if scimAuthenticationReferencesServiceToken(config.Authentication, application.Namespace, object.GetNamespace(), object.GetName()) {
-			result = append(result, *application)
-		}
-	}
-	return accessApplicationRequests(result)
+	return r.mapDependencyToApplications(ctx, "ServiceToken", client.ObjectKeyFromObject(object))
 }
 
 func scimAuthenticationReferencesServiceToken(authentication *v1alpha1.AccessSCIMAuthentication, defaultNamespace, namespace, name string) bool {
@@ -3282,31 +3457,41 @@ func scimAuthenticationReferencesServiceToken(authentication *v1alpha1.AccessSCI
 }
 
 func (r *AccessApplicationReconciler) mapTunnelToApplications(ctx context.Context, object client.Object) []reconcile.Request {
+	tunnelKey := client.ObjectKeyFromObject(object)
 	var applications v1alpha1.AccessApplicationList
-	if err := r.List(ctx, &applications, client.InNamespace(object.GetNamespace())); err != nil {
+	if err := r.List(ctx, &applications); err != nil {
 		return nil
 	}
 	result := make([]v1alpha1.AccessApplication, 0)
 	for i := range applications.Items {
-		matches := len(applications.Items[i].Spec.TargetRefs) > 0
-		for _, dataPlane := range applications.Items[i].Status.DataPlanes {
-			matches = matches || dataPlane.Tunnel == object.GetName()
+		application := &applications.Items[i]
+		matches := application.Namespace == tunnelKey.Namespace && len(application.Spec.TargetRefs) > 0
+		if !matches && application.Namespace == tunnelKey.Namespace {
+			for _, dataPlane := range application.Status.DataPlanes {
+				if dataPlane.Tunnel == tunnelKey.Name {
+					matches = true
+					break
+				}
+			}
+		}
+		if !matches && r.applicationReferencesPrivateTunnel(ctx, application, v1alpha1.TunnelReferenceKindCloudflareTunnel, tunnelKey) {
+			matches = true
 		}
 		if matches {
-			result = append(result, applications.Items[i])
+			result = append(result, *application)
 		}
 	}
 	requests := accessApplicationRequests(result)
-	tunnelKey := client.ObjectKeyFromObject(object).String()
+	tunnelKeyStr := tunnelKey.String()
 	var secrets corev1.SecretList
-	if err := r.List(ctx, &secrets, client.InNamespace(r.operatorNamespace()), client.HasLabels{accessApplicationPrivateTunnelsLabel}); err == nil && tunnelKey != "/" {
+	if err := r.List(ctx, &secrets, client.InNamespace(r.operatorNamespace()), client.HasLabels{accessApplicationPrivateTunnelsLabel}); err == nil && tunnelKeyStr != "/" {
 		for i := range secrets.Items {
 			owner, ok := accessHandoffOwnerOf(&secrets.Items[i], r.operatorNamespace())
 			if !ok {
 				continue
 			}
 			keys, parseErr := parsePrivateTunnelKeys(secrets.Items[i].Data[accessApplicationPrivateTunnelsKey])
-			if parseErr != nil || !slices.Contains(keys, tunnelKey) {
+			if parseErr != nil || !slices.Contains(keys, tunnelKeyStr) {
 				continue
 			}
 			for _, candidate := range owner.candidates {
@@ -3315,6 +3500,46 @@ func (r *AccessApplicationReconciler) mapTunnelToApplications(ctx context.Contex
 		}
 	}
 	return compactReconcileRequests(requests)
+}
+
+func (r *AccessApplicationReconciler) mapWARPConnectorToApplications(ctx context.Context, object client.Object) []reconcile.Request {
+	connectorKey := client.ObjectKeyFromObject(object)
+	var applications v1alpha1.AccessApplicationList
+	if err := r.List(ctx, &applications); err != nil {
+		return nil
+	}
+	result := make([]v1alpha1.AccessApplication, 0)
+	for i := range applications.Items {
+		application := &applications.Items[i]
+		if r.applicationReferencesPrivateTunnel(ctx, application, v1alpha1.TunnelReferenceKindWARPConnector, connectorKey) {
+			result = append(result, *application)
+		}
+	}
+	return accessApplicationRequests(result)
+}
+
+func (r *AccessApplicationReconciler) applicationReferencesPrivateTunnel(ctx context.Context, application *v1alpha1.AccessApplication, kind v1alpha1.TunnelReferenceKind, targetKey types.NamespacedName) bool {
+	for _, destination := range accessApplicationPrivateDestinations(application) {
+		switch {
+		case destination.NetworkRouteRef != nil:
+			var route v1alpha1.NetworkRoute
+			if err := r.Get(ctx, types.NamespacedName{Namespace: application.Namespace, Name: destination.NetworkRouteRef.Name}, &route); err != nil {
+				continue
+			}
+			if effectiveTunnelReferenceKind(route.Spec.TunnelRef.Kind) == kind && namespacedReferenceKey(route.Namespace, route.Spec.TunnelRef) == targetKey {
+				return true
+			}
+		case destination.HostnameRouteRef != nil:
+			var route v1alpha1.HostnameRoute
+			if err := r.Get(ctx, types.NamespacedName{Namespace: application.Namespace, Name: destination.HostnameRouteRef.Name}, &route); err != nil {
+				continue
+			}
+			if effectiveTunnelReferenceKind(route.Spec.TunnelRef.Kind) == kind && namespacedReferenceKey(route.Namespace, route.Spec.TunnelRef) == targetKey {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *AccessApplicationReconciler) mapAccountToApplications(ctx context.Context, object client.Object) []reconcile.Request {

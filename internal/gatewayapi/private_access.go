@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
@@ -361,29 +362,84 @@ func pendingLKGConditionForGeneration(conditions []metav1.Condition, conditionTy
 	return false
 }
 
-func privateRouteTargetAllowed(
-	account *v1alpha1.CloudflareAccount,
-	namespaces []corev1.Namespace,
+func lookupActivePrivateCloudflareTunnel(in Inputs, key types.NamespacedName) *v1alpha1.CloudflareTunnel {
+	for index := range in.CloudflareTunnels {
+		tunnel := &in.CloudflareTunnels[index]
+		if tunnel.Namespace == key.Namespace && tunnel.Name == key.Name {
+			return tunnel
+		}
+	}
+	if in.CloudflareTunnel != nil && in.CloudflareTunnel.Namespace == key.Namespace && in.CloudflareTunnel.Name == key.Name {
+		return in.CloudflareTunnel
+	}
+	return nil
+}
+
+func lookupActivePrivateWARPConnector(in Inputs, key types.NamespacedName) *v1alpha1.WARPConnector {
+	for index := range in.WARPConnectors {
+		connector := &in.WARPConnectors[index]
+		if connector.Namespace == key.Namespace && connector.Name == key.Name {
+			return connector
+		}
+	}
+	return nil
+}
+
+func privateRouteTargetActiveAndAllowed(
+	in Inputs,
 	routeNamespace string,
 	tunnelRef v1alpha1.TunnelReference,
 	allowed v1alpha1.AllowedNamespaces,
 	kind authz.PrivateRouteKind,
 	routeLabels map[string]string,
 	hostname string,
+	appliedTunnelID string,
 ) bool {
+	if tunnelRef.Name == "" || appliedTunnelID == "" || in.CloudflareAccount == nil {
+		return false
+	}
 	targetNSName := tunnelRef.Namespace
 	if targetNSName == "" {
 		targetNSName = routeNamespace
 	}
-	targetNS := namespaceByName(namespaces, targetNSName)
+	targetNS := namespaceByName(in.Namespaces, targetNSName)
 	if targetNS == nil || !allowedNamespace(routeNamespace, targetNS, allowed) {
 		return false
 	}
-	return authz.Evaluate(account, targetNS, authz.Request{
+	if !authz.Evaluate(in.CloudflareAccount, targetNS, authz.Request{
 		Hostname:     hostname,
 		Exposure:     v1alpha1.ExposurePrivate,
 		PrivateRoute: &authz.PrivateRouteRequest{Kind: kind, Labels: routeLabels},
-	}).Allowed
+	}).Allowed {
+		return false
+	}
+	key := types.NamespacedName{Namespace: targetNSName, Name: tunnelRef.Name}
+	refKind := tunnelRef.Kind
+	if refKind == "" {
+		refKind = v1alpha1.TunnelReferenceKindCloudflareTunnel
+	}
+	switch refKind {
+	case v1alpha1.TunnelReferenceKindCloudflareTunnel:
+		tunnel := lookupActivePrivateCloudflareTunnel(in, key)
+		return tunnel != nil &&
+			tunnel.DeletionTimestamp.IsZero() &&
+			tunnel.Status.DeletedAt == nil &&
+			tunnel.Spec.AccountRef.Name == in.CloudflareAccount.Name &&
+			tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly &&
+			tunnel.Status.OwnershipVerified &&
+			tunnel.Status.TunnelID == appliedTunnelID &&
+			(tunnel.Status.AccountID == "" || tunnel.Status.AccountID == in.CloudflareAccount.Spec.AccountID)
+	case v1alpha1.TunnelReferenceKindWARPConnector:
+		connector := lookupActivePrivateWARPConnector(in, key)
+		return connector != nil &&
+			connector.DeletionTimestamp.IsZero() &&
+			connector.Status.DeletedAt == nil &&
+			connector.Spec.AccountRef.Name == in.CloudflareAccount.Name &&
+			connector.Status.TunnelID == appliedTunnelID &&
+			(connector.Status.AccountID == "" || connector.Status.AccountID == in.CloudflareAccount.Spec.AccountID)
+	default:
+		return false
+	}
 }
 
 func networkRouteAppliedCurrentForInputs(route *v1alpha1.NetworkRoute, in Inputs, allowPendingLKG bool) bool {
@@ -411,7 +467,7 @@ func networkRouteAppliedCurrentForInputs(route *v1alpha1.NetworkRoute, in Inputs
 	if ns == nil || !authz.Evaluate(in.CloudflareAccount, ns, authz.Request{PlatformObject: true}).Allowed {
 		return false
 	}
-	return privateRouteTargetAllowed(in.CloudflareAccount, in.Namespaces, route.Namespace, route.Spec.TunnelRef, route.Spec.AllowedNamespaces, authz.PrivateRouteNetwork, route.Labels, "")
+	return privateRouteTargetActiveAndAllowed(in, route.Namespace, route.Spec.TunnelRef, route.Spec.AllowedNamespaces, authz.PrivateRouteNetwork, route.Labels, "", route.Status.Applied.TunnelID)
 }
 
 func hostnameRouteAppliedCurrentForInputs(route *v1alpha1.HostnameRoute, in Inputs, allowPendingLKG bool) bool {
@@ -454,7 +510,7 @@ func hostnameRouteAppliedCurrentForInputs(route *v1alpha1.HostnameRoute, in Inpu
 	if ns == nil || !authz.Evaluate(in.CloudflareAccount, ns, req).Allowed {
 		return false
 	}
-	return privateRouteTargetAllowed(in.CloudflareAccount, in.Namespaces, route.Namespace, route.Spec.TunnelRef, route.Spec.AllowedNamespaces, authz.PrivateRouteHostname, route.Labels, hostname)
+	return privateRouteTargetActiveAndAllowed(in, route.Namespace, route.Spec.TunnelRef, route.Spec.AllowedNamespaces, authz.PrivateRouteHostname, route.Labels, hostname, route.Status.Applied.TunnelID)
 }
 
 func privateRoutesRequireWARP(in Inputs) bool {

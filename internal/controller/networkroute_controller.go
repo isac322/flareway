@@ -88,7 +88,7 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if _, err = authorizePrivateNamespace(ctx, r.Client, account, object.Namespace, authz.Request{PlatformObject: true}); err != nil {
 		return r.finishError(ctx, object, err)
 	}
-	if _, _, err = authorizePrivateTunnelTarget(ctx, r.Client, account, object.Namespace, object.Spec.TunnelRef, object.Spec.AllowedNamespaces, authz.PrivateRouteNetwork, object.Labels, ""); err != nil {
+	if err = validatePrivateTunnelTargetLocal(ctx, r.Client, account, object.Namespace, object.Spec.TunnelRef, object.Spec.AllowedNamespaces, authz.PrivateRouteNetwork, object.Labels, ""); err != nil {
 		return r.finishError(ctx, object, err)
 	}
 	if err = requirePrivateAccountReady(account); err != nil {
@@ -152,7 +152,7 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		ObservedGeneration: object.Status.ObservedGeneration,
 		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
-	if decision.Open {
+	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.Applied.ObservedGeneration, object.Status.Applied.AccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
 	remote, err := r.ensureManaged(ctx, api, object, input)

@@ -1201,16 +1201,7 @@ func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
 	accountOutage := conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
 		conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
 	if accountOutage {
-		if accountID == "" {
-			return false
-		}
-		if handoff.AccountID == "" {
-			return legacyVerifiedAccountUnchanged(in.CloudflareAccount) &&
-				in.CloudflareTunnel != nil &&
-				in.CloudflareTunnel.Status.OwnershipVerified &&
-				in.CloudflareTunnel.Status.AccountID == accountID
-		}
-		if handoff.AccountID != accountID {
+		if accountID == "" || handoff.AccountID != accountID {
 			return false
 		}
 		if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.AccountID != accountID {

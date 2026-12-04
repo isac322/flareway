@@ -328,6 +328,46 @@ func authorizePrivateTunnelTarget(ctx context.Context, kube client.Client, accou
 	return key, namespace, nil
 }
 
+func validatePrivateTunnelTargetLocal(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, routeNamespace string, ref v1alpha1.TunnelReference, allowed v1alpha1.AllowedNamespaces, routeKind authz.PrivateRouteKind, routeLabels map[string]string, hostname string) error {
+	key, _, err := authorizePrivateTunnelTarget(ctx, kube, account, routeNamespace, ref, allowed, routeKind, routeLabels, hostname)
+	if err != nil {
+		return err
+	}
+	switch effectiveTunnelReferenceKind(ref.Kind) {
+	case v1alpha1.TunnelReferenceKindCloudflareTunnel:
+		tunnel := new(v1alpha1.CloudflareTunnel)
+		if err := kube.Get(ctx, key, tunnel); err != nil {
+			if apierrors.IsNotFound(err) {
+				return privateInvalid("TargetNotFound", "the CloudflareTunnel %s was not found", key)
+			}
+			return err
+		}
+		if !tunnel.DeletionTimestamp.IsZero() {
+			return privateInvalid("TargetNotFound", "the CloudflareTunnel %s is deleting", key)
+		}
+		if tunnel.Spec.AccountRef.Name != account.Name {
+			return privateInvalid("RefNotPermitted", "the CloudflareTunnel %s uses CloudflareAccount %q, want %q", key, tunnel.Spec.AccountRef.Name, account.Name)
+		}
+	case v1alpha1.TunnelReferenceKindWARPConnector:
+		tunnel := new(v1alpha1.WARPConnector)
+		if err := kube.Get(ctx, key, tunnel); err != nil {
+			if apierrors.IsNotFound(err) {
+				return privateInvalid("TargetNotFound", "the WARPConnector %s was not found", key)
+			}
+			return err
+		}
+		if !tunnel.DeletionTimestamp.IsZero() {
+			return privateInvalid("TargetNotFound", "the WARPConnector %s is deleting", key)
+		}
+		if tunnel.Spec.AccountRef.Name != account.Name {
+			return privateInvalid("RefNotPermitted", "the WARPConnector %s uses CloudflareAccount %q, want %q", key, tunnel.Spec.AccountRef.Name, account.Name)
+		}
+	default:
+		return privateInvalid("Invalid", "unsupported tunnelRef.kind %q", ref.Kind)
+	}
+	return nil
+}
+
 func resolvePrivateTunnel(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, routeNamespace string, ref v1alpha1.TunnelReference, allowed v1alpha1.AllowedNamespaces, routeKind authz.PrivateRouteKind, routeLabels map[string]string, hostname string) (*resolvedPrivateTunnel, error) {
 	key, _, err := authorizePrivateTunnelTarget(ctx, kube, account, routeNamespace, ref, allowed, routeKind, routeLabels, hostname)
 	if err != nil {

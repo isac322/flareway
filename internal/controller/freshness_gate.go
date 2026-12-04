@@ -154,6 +154,10 @@ func conditionTrueAtGeneration(conditions []metav1.Condition, condType string, g
 	return condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == generation
 }
 
+func appliedCheckpointCurrent(generation, appliedGeneration int64, appliedAccountID, wantAccountID string) bool {
+	return (generation == 0 || appliedGeneration == generation) && wantAccountID != "" && appliedAccountID == wantAccountID
+}
+
 // evaluateGateWithHash is evaluateGate for callers that already hold an
 // authoritative desired hash and must not recompute one.
 //

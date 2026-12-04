@@ -713,7 +713,8 @@ func (r *AccessApplicationReconciler) resolveSCIMAuthenticationMethod(
 				reason: "TargetNotFound", message: fmt.Sprintf("the ServiceToken %s/%s is not accepted for CloudflareAccount %q", namespace, token.Name, account.Name),
 			}
 		}
-		if err := r.verifyAccessDependencyStatus(
+		var pendingErr error
+		statusErr := r.verifyAccessDependencyStatus(
 			ctx, namespace, account, authz.Request{Zone: token.Spec.Zone, PlatformObject: true},
 			token.Generation, token.Status.AppliedGeneration, token.Status.AppliedAccountID, token.Status.Conditions, accessApplicationConditionAccepted,
 			accessValidationError{
@@ -723,8 +724,9 @@ func (r *AccessApplicationReconciler) resolveSCIMAuthenticationMethod(
 				message: fmt.Sprintf("the ServiceToken %s/%s is recovering after account verification", namespace, token.Name),
 			},
 			accountReady,
-		); err != nil {
-			return flarecloudflare.AccessSCIMAuthenticationInput{}, err
+		)
+		if hardErr := capturePendingError(&pendingErr, statusErr); hardErr != nil {
+			return flarecloudflare.AccessSCIMAuthenticationInput{}, hardErr
 		}
 		var secret corev1.Secret
 		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: token.Spec.SecretRef.Name}, &secret); err != nil {
@@ -736,6 +738,9 @@ func (r *AccessApplicationReconciler) resolveSCIMAuthenticationMethod(
 			return flarecloudflare.AccessSCIMAuthenticationInput{}, accessValidationError{
 				reason: "TargetNotFound", message: fmt.Sprintf("the ServiceToken Secret %s/%s does not contain the current credentials", namespace, token.Spec.SecretRef.Name),
 			}
+		}
+		if pendingErr != nil {
+			return flarecloudflare.AccessSCIMAuthenticationInput{}, pendingErr
 		}
 		return flarecloudflare.AccessSCIMAuthenticationInput{
 			Scheme:   flarecloudflare.AccessSCIMAuthenticationSchemeAccessServiceToken,

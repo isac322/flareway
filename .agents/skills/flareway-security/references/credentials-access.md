@@ -124,40 +124,49 @@ Procedure:
    `accountId` when `Accepted.observedGeneration == account.generation`).
    Dependency controllers evaluate namespace authorization before checking
    `cloudflareAccountReady`, preserve `Pending` when referencing a recovering
-   dependency (`AccessGroup`, `AccessPolicy`, `DevicePostureRule`), and record
-   `appliedGeneration`/`appliedAccountId` (or `status.applied.accountId` on routes)
-   only when true remote changes converge. `HostnameRoute` and `NetworkRoute`
-   reconcilers check target namespace `allowedNamespaces` and `privateRoutes`
-   grants via `authorizePrivateTunnelTarget` before `requirePrivateAccountReady`.
+   dependency (`AccessGroup`, `AccessPolicy`, `DevicePostureRule`,
+   `AccessStandaloneApplication` with requeue), close freshness gates when
+   `appliedCheckpointCurrent` sees missing `appliedGeneration`/`appliedAccountId`
+   so healthy reconciles backfill them, and record `appliedGeneration`/
+   `appliedAccountId` (or `status.applied.accountId` on routes) only when true
+   remote changes converge. `HostnameRoute` and `NetworkRoute` reconcilers check
+   target authorization plus live `CloudflareTunnel`/`WARPConnector` existence,
+   non-deletion, and matching `accountRef` via `validatePrivateTunnelTargetLocal`
+   before `requirePrivateAccountReady`.
    During outage or dependency recovery, `AccessApplicationReconciler` evaluates
-   grants, scope, targets, nested local rule dependencies (`AccessGroup`
-   recursively, `IdentityProvider`, `DevicePostureRule` plus
-   `DevicePostureIntegration`, `ServiceToken`, `ZeroTrustList`) at matching
-   `Accepted` generation, and applied checkpoints with hard-error precedence over
+   grants, scope, targets, SCIM Secret credentials (hard-failing missing or
+   mismatched credentials before propagating `Pending`), nested local rule
+   dependencies (`AccessGroup` recursively, `IdentityProvider`,
+   `DevicePostureRule` plus `DevicePostureIntegration`, `ServiceToken`,
+   `ZeroTrustList`) at matching `Accepted` generation with watches across direct
+   and transitive paths, and applied checkpoints with hard-error precedence over
    `Pending` (failing closed on grant revocation, target loss, deleted/stale
-   dependencies, unapplied edits, cross-account mismatches, or missing
-   `accountId`-bound AUD handoffs, while permitting legacy empty-`accountId`
-   handoffs only when `status.verified.accountId == ""` with unchanged account
-   generation and verified tunnel `AccountID`), freezes converged active
-   applications (`Accepted=False`/`Programmed=False` reason `AccountUnavailable`,
-   or `Pending` with requeue during dependency recovery) without revoking AUD
-   Secrets or latching revocation, and blocks unprovisioned applications with `403`.
-   `gatewayapi.Translate` rejects mismatched `status.verified.accountId != spec.accountId`
-   or legacy stale `Accepted.observedGeneration` even for `OriginJWTModeDisabled`,
-   and `accessHandoffMatchesAccount` enforces AUD handoff and tunnel `AccountID`
-   agreement (plus target `allowedNamespaces` and `privateRoutes` grants for
-   Pending private routes). `GatewayReconciler` preserves `DriftDetected`, forces
-   Envoy `403` `Blocked` locally on teardown tunnels during outage (0 CF calls,
+   dependencies, unapplied edits, cross-account mismatches, or missing/empty
+   `accountId` on AUD handoffs), freezes converged active applications
+   (`Accepted=False`/`Programmed=False` reason `AccountUnavailable`, or
+   `Pending` with requeue during dependency recovery) without revoking AUD
+   Secrets or latching revocation, requeues on transient `r.cloudflareClient`
+   `cloudflareAccountNotReadyError` races, and blocks unprovisioned applications
+   with `403`. `gatewayapi.Translate` rejects mismatched
+   `status.verified.accountId != spec.accountId` or legacy stale
+   `Accepted.observedGeneration` even for `OriginJWTModeDisabled`, and
+   `accessHandoffMatchesAccount` enforces non-empty AUD handoff and tunnel
+   `AccountID` agreement during outage (plus target `allowedNamespaces`,
+   `privateRoutes` grants, and active non-deleting `CloudflareTunnel`/
+   `WARPConnector` state via `privateRouteTargetActiveAndAllowed` for Pending
+   private routes). `GatewayReconciler` preserves `DriftDetected`, forces Envoy
+   `403` `Blocked` locally on teardown tunnels during outage (0 CF calls,
    updating `status.hostnames` on Pod ACK), otherwise preserves the last Envoy
    snapshot and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero
    Cloudflare API calls (`cloudflareAccountReady` gates client construction and
    `GetDeviceSettings`), while converged private `DeviceSettings`/`VirtualNetwork`/
    `HostnameRoute`/`NetworkRoute` (`Pending` at converged `appliedGeneration` and
    `appliedAccountId`, including `VirtualNetwork.status.isDefault == spec.isDefault`
-   and source + target namespace grants; or cached / tunnel-persisted
-   `CloudflareTunnel.status.observedDeviceSettings` observation for
-   per-listener-converged `Forwarding` or `Unprotected` private listeners)
-   remain usable across restarts.
+   and source + target namespace grants) keep forwarding whenever every live
+   private listener (`Forwarding` or `Unprotected`, across both Managed
+   `DeviceSettings` and cached or tunnel-persisted
+   `CloudflareTunnel.status.observedDeviceSettings`) matches normalized listener
+   hostname convergence proof on `tunnel.Status`.
    `CloudflareTunnelReconciler.reconcileDelete` gates remote cleanup on
    `cloudflareAccountReady` (`CredentialsUnavailable`). Per-account drift
    sweepers stop and refuse restarts when a rotated Secret `resourceVersion` or

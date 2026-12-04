@@ -1023,6 +1023,14 @@ func (r *GatewayReconciler) collectInputs(
 	if err := r.List(ctx, &hostnameRoutes); err != nil {
 		return gatewayapi.Inputs{}, nil, fmt.Errorf("list HostnameRoutes: %w", err)
 	}
+	var tunnels v1alpha1.CloudflareTunnelList
+	if err := r.List(ctx, &tunnels); err != nil && !meta.IsNoMatchError(err) {
+		return gatewayapi.Inputs{}, nil, fmt.Errorf("list CloudflareTunnels: %w", err)
+	}
+	var warpConnectors v1alpha1.WARPConnectorList
+	if err := r.List(ctx, &warpConnectors); err != nil && !meta.IsNoMatchError(err) {
+		return gatewayapi.Inputs{}, nil, fmt.Errorf("list WARPConnectors: %w", err)
+	}
 
 	now := metav1.NewTime(time.Now())
 	if r.Now != nil {
@@ -1037,6 +1045,8 @@ func (r *GatewayReconciler) collectInputs(
 		VirtualNetworks:    virtualNetworks.Items,
 		NetworkRoutes:      networkRoutes.Items,
 		HostnameRoutes:     hostnameRoutes.Items,
+		CloudflareTunnels:  tunnels.Items,
+		WARPConnectors:     warpConnectors.Items,
 		Namespaces:         namespaces.Items,
 		HTTPRoutes:         translationRoutes,
 		ReferenceGrants:    grants.Items,

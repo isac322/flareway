@@ -540,7 +540,14 @@ func TestPrivateListenersLKGAndDeviceSettingsGateDuringAccountOutage(t *testing.
 			AccountRef: corev1.LocalObjectReference{Name: account.Name}, ManagementPolicy: v1alpha1.ManagementPolicyManaged,
 			Listeners: []v1alpha1.CloudflareTunnelListener{{Name: "private", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "prod"}}},
 		},
-		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tunnel-id", AccountID: account.Spec.AccountID, OwnershipVerified: true},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID: "tunnel-id", AccountID: account.Spec.AccountID, OwnershipVerified: true,
+			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Desired: 1, Applied: 1},
+			Listeners:     []v1alpha1.CloudflareTunnelListenerStatus{{Name: "private", Exposure: v1alpha1.ExposurePrivate}},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{{
+				Hostname: "private.internal.example", ProtectionDomain: "private", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1,
+			}},
+		},
 	}
 	enabled := true
 	ds := &v1alpha1.DeviceSettings{

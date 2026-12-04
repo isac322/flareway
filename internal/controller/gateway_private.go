@@ -134,8 +134,8 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 		}
 		message := ""
 		switch {
-		case fromOutageCache && !privateListenerHasConvergenceProof(gateway, listener, tunnel, account.Spec.AccountID):
-			message = fmt.Sprintf("Private listener %q has no converged tunnel state and CloudflareAccount %q is not ready to read DeviceSettings", listener.Name, account.Name)
+		case !cloudflareAccountReady(account) && !privateListenerHasConvergenceProof(gateway, listener, tunnel, account.Spec.AccountID):
+			message = fmt.Sprintf("Private listener %q has no converged tunnel state while CloudflareAccount %q is not ready", listener.Name, account.Name)
 		case !r.privateListenerHasReadyVNetForInputs(listener.Name, tunnel, account, inputs):
 			message = fmt.Sprintf("Private listener %q requires a ready VirtualNetwork in the same account", listener.Name)
 		default:
@@ -378,6 +378,7 @@ func privateListenerHasConvergenceProof(gateway *ir.Gateway, listener ir.Listene
 	if !hasListener {
 		return false
 	}
+	normalized := normalizePrivateName(listener.Hostname)
 	if gateway != nil {
 		domainNames := make(map[string]struct{})
 		for _, domain := range gateway.Domains {
@@ -388,6 +389,7 @@ func privateListenerHasConvergenceProof(gateway *ir.Gateway, listener ir.Listene
 		if len(domainNames) > 0 {
 			for _, hostname := range tunnel.Status.Hostnames {
 				if _, match := domainNames[hostname.ProtectionDomain]; match &&
+					normalizePrivateName(hostname.Hostname) == normalized &&
 					privateHostnameGuardConverged(hostname.Guard) && hostname.AppliedVersion > 0 {
 					return true
 				}
@@ -395,7 +397,6 @@ func privateListenerHasConvergenceProof(gateway *ir.Gateway, listener ir.Listene
 			return false
 		}
 	}
-	normalized := normalizePrivateName(listener.Hostname)
 	for _, hostname := range tunnel.Status.Hostnames {
 		if normalizePrivateName(hostname.Hostname) == normalized &&
 			privateHostnameGuardConverged(hostname.Guard) && hostname.AppliedVersion > 0 {
