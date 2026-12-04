@@ -421,25 +421,59 @@ func privateRouteTargetActiveAndAllowed(
 	switch refKind {
 	case v1alpha1.TunnelReferenceKindCloudflareTunnel:
 		tunnel := lookupActivePrivateCloudflareTunnel(in, key)
-		return tunnel != nil &&
-			tunnel.DeletionTimestamp.IsZero() &&
-			tunnel.Status.DeletedAt == nil &&
-			tunnel.Spec.AccountRef.Name == in.CloudflareAccount.Name &&
-			tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly &&
-			tunnel.Status.OwnershipVerified &&
-			tunnel.Status.TunnelID == appliedTunnelID &&
-			(tunnel.Status.AccountID == "" || tunnel.Status.AccountID == in.CloudflareAccount.Spec.AccountID)
+		if tunnel == nil ||
+			!tunnel.DeletionTimestamp.IsZero() ||
+			tunnel.Status.DeletedAt != nil ||
+			tunnel.Spec.AccountRef.Name != in.CloudflareAccount.Name ||
+			tunnel.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly ||
+			!tunnel.Status.OwnershipVerified ||
+			tunnel.Status.TunnelID != appliedTunnelID ||
+			(tunnel.Status.AccountID != "" && tunnel.Status.AccountID != in.CloudflareAccount.Spec.AccountID) {
+			return false
+		}
+		if tunnel.Spec.Configuration.Mode == v1alpha1.CloudflareTunnelConfigurationModeDirect &&
+			!authz.Evaluate(in.CloudflareAccount, targetNS, authz.Request{PlatformObject: true}).Allowed {
+			return false
+		}
+		if accepted := findStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionAccepted); accepted != nil && accepted.Status == metav1.ConditionFalse {
+			switch accepted.Reason {
+			case authz.ReasonRefNotPermitted, "Conflict", "Invalid", "TargetNotFound":
+				return false
+			}
+		}
+		return true
 	case v1alpha1.TunnelReferenceKindWARPConnector:
+		if !authz.Evaluate(in.CloudflareAccount, targetNS, authz.Request{PlatformObject: true}).Allowed {
+			return false
+		}
 		connector := lookupActivePrivateWARPConnector(in, key)
-		return connector != nil &&
-			connector.DeletionTimestamp.IsZero() &&
-			connector.Status.DeletedAt == nil &&
-			connector.Spec.AccountRef.Name == in.CloudflareAccount.Name &&
-			connector.Status.TunnelID == appliedTunnelID &&
-			(connector.Status.AccountID == "" || connector.Status.AccountID == in.CloudflareAccount.Spec.AccountID)
+		if connector == nil ||
+			!connector.DeletionTimestamp.IsZero() ||
+			connector.Status.DeletedAt != nil ||
+			connector.Spec.AccountRef.Name != in.CloudflareAccount.Name ||
+			connector.Status.TunnelID != appliedTunnelID ||
+			(connector.Status.AccountID != "" && connector.Status.AccountID != in.CloudflareAccount.Spec.AccountID) {
+			return false
+		}
+		if accepted := findStatusCondition(connector.Status.Conditions, v1alpha1.WARPConnectorConditionAccepted); accepted != nil &&
+			accepted.Status == metav1.ConditionFalse &&
+			accepted.Reason != "Pending" &&
+			accepted.Reason != "AccountUnavailable" {
+			return false
+		}
+		return true
 	default:
 		return false
 	}
+}
+
+func findStatusCondition(conditions []metav1.Condition, conditionType string) *metav1.Condition {
+	for i := range conditions {
+		if conditions[i].Type == conditionType {
+			return &conditions[i]
+		}
+	}
+	return nil
 }
 
 func networkRouteAppliedCurrentForInputs(route *v1alpha1.NetworkRoute, in Inputs, allowPendingLKG bool) bool {

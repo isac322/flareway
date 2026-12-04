@@ -161,8 +161,13 @@ Procedure:
    `accessHandoffMatchesAccount` enforces non-empty AUD handoff and tunnel
    `AccountID` agreement during outage (plus target `allowedNamespaces`,
    `privateRoutes` grants, and active non-deleting `CloudflareTunnel`/
-   `WARPConnector` state via `privateRouteTargetActiveAndAllowed` for Pending
-   private routes). `GatewayReconciler` preserves `DriftDetected`, forces Envoy
+   `privateRouteTargetActiveAndAllowed` (and route-level
+   `validatePrivateTunnelTargetLocal` / `resolvePrivateTunnel`) for Pending
+   private routes, including rechecking target `PlatformObjects` grants for
+   `WARPConnector` and `Direct`-mode `CloudflareTunnel` targets and rejecting
+   hard target denials (`RefNotPermitted`, `Conflict`, `Invalid`, `InvalidAccountRef`)
+   without masking them as `Pending` while preserving LKG fallback for authorized
+   credential-waiting connectors). `GatewayReconciler` preserves `DriftDetected`, forces Envoy
    `403` `Blocked` locally on teardown tunnels during outage (0 CF calls,
    updating `status.hostnames` on Pod ACK), otherwise preserves the last Envoy
    snapshot and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero

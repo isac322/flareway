@@ -567,6 +567,7 @@ func TestOutageLegacyV061AUDHandoffAndPrivateRouteTargetAuthz(t *testing.T) {
 		Spec:       v1alpha1.WARPConnectorSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}},
 		Status: v1alpha1.WARPConnectorStatus{
 			TunnelID: "warp-tunnel", AccountID: acctID, OwnershipVerified: true,
+			Conditions: []metav1.Condition{{Type: v1alpha1.WARPConnectorConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending"}},
 		},
 	}
 	warpNR := nr
@@ -575,13 +576,27 @@ func TestOutageLegacyV061AUDHandoffAndPrivateRouteTargetAuthz(t *testing.T) {
 	warpHR := hr
 	warpHR.Spec.TunnelRef = v1alpha1.TunnelReference{Kind: v1alpha1.TunnelReferenceKindWARPConnector, Name: "warp-edge", Namespace: "target-ns"}
 	warpHR.Status.Applied.TunnelID = "warp-tunnel"
+	warpAcct := privAcct.DeepCopy()
+	warpAcct.Spec.Grants[1].PlatformObjects = v1alpha1.GrantPermissionAllowed
 	warpIn := Inputs{
-		CloudflareAccount: privAcct,
+		CloudflareAccount: warpAcct,
 		Namespaces:        []corev1.Namespace{nsSource, nsTarget},
 		WARPConnectors:    []v1alpha1.WARPConnector{warpConn},
 	}
 	if !networkRouteAppliedCurrentForInputs(&warpNR, warpIn, true) || !hostnameRouteAppliedCurrentForInputs(&warpHR, warpIn, true) {
-		t.Fatal("expected Pending routes targeting active WARPConnector to stay LKG")
+		t.Fatal("expected Pending routes targeting authorized credential-waiting WARPConnector to stay LKG")
+	}
+	revokedWarpIn := warpIn
+	revokedWarpIn.CloudflareAccount = privAcct
+	if networkRouteAppliedCurrentForInputs(&warpNR, revokedWarpIn, true) || hostnameRouteAppliedCurrentForInputs(&warpHR, revokedWarpIn, true) {
+		t.Fatal("expected Pending routes to fail closed when target WARPConnector namespace lacks PlatformObjects grant")
+	}
+	rejectedWarp := warpConn
+	rejectedWarp.Status.Conditions = []metav1.Condition{{Type: v1alpha1.WARPConnectorConditionAccepted, Status: metav1.ConditionFalse, Reason: "RefNotPermitted"}}
+	rejectedWarpIn := warpIn
+	rejectedWarpIn.WARPConnectors = []v1alpha1.WARPConnector{rejectedWarp}
+	if networkRouteAppliedCurrentForInputs(&warpNR, rejectedWarpIn, true) || hostnameRouteAppliedCurrentForInputs(&warpHR, rejectedWarpIn, true) {
+		t.Fatal("expected Pending routes to fail closed when target WARPConnector reports hard RefNotPermitted rejection")
 	}
 	deletingWarp := warpConn
 	deletingWarp.DeletionTimestamp = &now

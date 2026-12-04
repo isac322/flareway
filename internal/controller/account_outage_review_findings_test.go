@@ -2988,3 +2988,204 @@ func TestEighthReviewFinding1PrivateAndGlobalControllersWaitPendingOnUnverifiedS
 		t.Fatalf("expected grant revocation on DeviceSettings to fail closed with RefNotPermitted, got %+v", acc)
 	}
 }
+
+func TestNinthReviewFinding1RevokedOrRejectedWARPConnectorFailsClosedOnPrivateRoutes(t *testing.T) {
+	ctx := context.Background()
+	scheme := tunnelFreshnessScheme(t)
+	acctID := "0123456789abcdef0123456789abcdef"
+
+	makeAcct := func(ready bool, targetPlatformGrant bool) *v1alpha1.CloudflareAccount {
+		status := metav1.ConditionFalse
+		reason := "CredentialsInvalid"
+		if ready {
+			status = metav1.ConditionTrue
+			reason = "Accepted"
+		}
+		targetGrant := v1alpha1.CloudflareAccountGrant{
+			NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"role": "target"}},
+			Hostnames:         []string{"db.internal.example"},
+			Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePrivate},
+			PrivateRoutes: &v1alpha1.CloudflarePrivateRouteGrant{
+				HostnameRouteSelector: &metav1.LabelSelector{},
+				NetworkRouteSelector:  &metav1.LabelSelector{},
+			},
+		}
+		if targetPlatformGrant {
+			targetGrant.PlatformObjects = v1alpha1.GrantPermissionAllowed
+		}
+		return &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 1},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID: acctID,
+				Credentials: v1alpha1.CloudflareAccountCredentials{
+					APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "target-ns", Name: "cf-token", Key: "token"},
+				},
+				Grants: []v1alpha1.CloudflareAccountGrant{
+					{
+						NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"role": "source"}},
+						PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+					},
+					targetGrant,
+				},
+			},
+			Status: v1alpha1.CloudflareAccountStatus{
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: status, Reason: reason, ObservedGeneration: 1},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: status, Reason: reason, ObservedGeneration: 1},
+				},
+				Verified: v1alpha1.CloudflareAccountVerifiedStatus{AccountID: acctID, SecretResourceVersion: "1"},
+			},
+		}
+	}
+
+	nsSource := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "source-ns", Labels: map[string]string{"role": "source"}}}
+	nsTarget := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "target-ns", Labels: map[string]string{"role": "target"}}}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: "target-ns", ResourceVersion: "1"},
+		Data:       map[string][]byte{"token": []byte("tok")},
+	}
+	warpConn := &v1alpha1.WARPConnector{
+		ObjectMeta: metav1.ObjectMeta{Name: "warp-edge", Namespace: "target-ns", Generation: 1},
+		Spec:       v1alpha1.WARPConnectorSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}},
+		Status: v1alpha1.WARPConnectorStatus{
+			TunnelID: "warp-tunnel", AccountID: acctID, OwnershipVerified: true,
+			Conditions: []metav1.Condition{{Type: v1alpha1.WARPConnectorConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}
+	hr := &v1alpha1.HostnameRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "hr-warp", Namespace: "source-ns", Generation: 1, Finalizers: []string{v1alpha1.HostnameRouteFinalizer}},
+		Spec: v1alpha1.HostnameRouteSpec{
+			AccountRef:        corev1.LocalObjectReference{Name: "acct"},
+			Hostname:          "db.internal.example",
+			AllowedNamespaces: v1alpha1.AllowedNamespaces{From: v1alpha1.AllowedNamespaceFromAll},
+			TunnelRef:         v1alpha1.TunnelReference{Kind: v1alpha1.TunnelReferenceKindWARPConnector, Name: "warp-edge", Namespace: "target-ns"},
+		},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID: "hr-1", ObservedGeneration: 1, OwnershipVerified: true,
+			Applied:    v1alpha1.HostnameRouteAppliedStatus{ObservedGeneration: 1, AccountID: acctID, Hostname: "db.internal.example", TunnelID: "warp-tunnel"},
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}
+	nr := &v1alpha1.NetworkRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "nr-warp", Namespace: "source-ns", Generation: 1, Finalizers: []string{v1alpha1.NetworkRouteFinalizer}},
+		Spec: v1alpha1.NetworkRouteSpec{
+			AccountRef:        corev1.LocalObjectReference{Name: "acct"},
+			Network:           "10.30.0.0/24",
+			AllowedNamespaces: v1alpha1.AllowedNamespaces{From: v1alpha1.AllowedNamespaceFromAll},
+			TunnelRef:         v1alpha1.TunnelReference{Kind: v1alpha1.TunnelReferenceKindWARPConnector, Name: "warp-edge", Namespace: "target-ns"},
+		},
+		Status: v1alpha1.NetworkRouteStatus{
+			RouteID: "nr-1", ObservedGeneration: 1, OwnershipVerified: true,
+			Applied:    v1alpha1.NetworkRouteAppliedStatus{ObservedGeneration: 1, AccountID: acctID, Network: "10.30.0.0/24", TunnelID: "warp-tunnel", VirtualNetworkID: "vnet-1"},
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 1}},
+		},
+	}
+
+	kube := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&v1alpha1.HostnameRoute{}, &v1alpha1.NetworkRoute{}, &v1alpha1.WARPConnector{}, &v1alpha1.CloudflareAccount{}).
+		WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+			nsSource, nsTarget, secret, makeAcct(false, true), warpConn, hr, nr,
+		).
+		Build()
+
+	hrR := &HostnameRouteReconciler{Client: kube, Scheme: scheme}
+	nrR := &NetworkRouteReconciler{Client: kube, Scheme: scheme}
+
+	// (a) Authorized target namespace with WARPConnector Accepted=False(Pending) keeps Pending LKG during account outage.
+	if _, err := hrR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hr)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nrR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nr)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(hr), hr); err != nil {
+		t.Fatal(err)
+	}
+	if acc := conditionByType(hr.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted); acc == nil || acc.Reason != "Pending" {
+		t.Fatalf("authorized credential-waiting WARPConnector: expected HostnameRoute Pending LKG, got %+v", acc)
+	}
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(nr), nr); err != nil {
+		t.Fatal(err)
+	}
+	if acc := conditionByType(nr.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted); acc == nil || acc.Reason != "Pending" {
+		t.Fatalf("authorized credential-waiting WARPConnector: expected NetworkRoute Pending LKG, got %+v", acc)
+	}
+
+	// (b) Revoking PlatformObjects grant in target-ns while keeping PrivateRoutes grant must reject with RefNotPermitted during outage and after recovery.
+	for _, ready := range []bool{false, true} {
+		var acct v1alpha1.CloudflareAccount
+		if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, &acct); err != nil {
+			t.Fatal(err)
+		}
+		updated := makeAcct(ready, false)
+		acct.Spec = updated.Spec
+		if err := kube.Update(ctx, &acct); err != nil {
+			t.Fatal(err)
+		}
+		acct.Status = updated.Status
+		if err := kube.Status().Update(ctx, &acct); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hrR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hr)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nrR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nr)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(hr), hr); err != nil {
+			t.Fatal(err)
+		}
+		if acc := conditionByType(hr.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted); acc == nil || acc.Reason != authz.ReasonRefNotPermitted {
+			t.Fatalf("revoked WARPConnector platform grant (ready=%v): expected HostnameRoute RefNotPermitted, got %+v", ready, acc)
+		}
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(nr), nr); err != nil {
+			t.Fatal(err)
+		}
+		if acc := conditionByType(nr.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted); acc == nil || acc.Reason != authz.ReasonRefNotPermitted {
+			t.Fatalf("revoked WARPConnector platform grant (ready=%v): expected NetworkRoute RefNotPermitted, got %+v", ready, acc)
+		}
+	}
+
+	// (c) Restoring PlatformObjects grant while WARPConnector reports hard Conflict rejection must propagate Conflict (not Pending) during outage and recovery.
+	for _, ready := range []bool{false, true} {
+		var acct v1alpha1.CloudflareAccount
+		if err := kube.Get(ctx, types.NamespacedName{Name: "acct"}, &acct); err != nil {
+			t.Fatal(err)
+		}
+		updated := makeAcct(ready, true)
+		acct.Spec = updated.Spec
+		if err := kube.Update(ctx, &acct); err != nil {
+			t.Fatal(err)
+		}
+		acct.Status = updated.Status
+		if err := kube.Status().Update(ctx, &acct); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(warpConn), warpConn); err != nil {
+			t.Fatal(err)
+		}
+		warpConn.Status.Conditions = []metav1.Condition{{Type: v1alpha1.WARPConnectorConditionAccepted, Status: metav1.ConditionFalse, Reason: "Conflict", Message: "duplicate remote tunnel", ObservedGeneration: 1}}
+		if err := kube.Status().Update(ctx, warpConn); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hrR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(hr)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := nrR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(nr)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(hr), hr); err != nil {
+			t.Fatal(err)
+		}
+		if acc := conditionByType(hr.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted); acc == nil || acc.Reason != "Conflict" {
+			t.Fatalf("hard-rejected WARPConnector (ready=%v): expected HostnameRoute Conflict, got %+v", ready, acc)
+		}
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(nr), nr); err != nil {
+			t.Fatal(err)
+		}
+		if acc := conditionByType(nr.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted); acc == nil || acc.Reason != "Conflict" {
+			t.Fatalf("hard-rejected WARPConnector (ready=%v): expected NetworkRoute Conflict, got %+v", ready, acc)
+		}
+	}
+}
