@@ -132,6 +132,15 @@ func TestProxyEndpointCreateRateLimitWaitRollbacks(t *testing.T) {
 
 				var reconcileCtx context.Context
 				if cancelCtx {
+					baseKube := fixture.kube.(client.WithWatch)
+					fixture.reconciler.Client = interceptor.NewClient(baseKube, interceptor.Funcs{
+						Delete: func(delCtx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+							if err := delCtx.Err(); err != nil {
+								return err
+							}
+							return c.Delete(delCtx, obj, opts...)
+						},
+					})
 					// Wrap with a remote that cancels ctx right before ErrRateLimitWait
 					// to verify rollback uses context.WithoutCancel.
 					remote := &rateLimitProxyRemote{
