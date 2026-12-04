@@ -166,7 +166,7 @@ jobs:
           rm -rf "${src_dir}" "${src_list}"
           mkdir -p "${src_dir}"
           printf 'go.mod\0go.sum\0hack/build-manager.sh\0' > "${src_list}"
-          find cmd api internal ! -name '*_test.go' -print0 >> "${src_list}"
+          find cmd api internal -name '*_test.go' -prune -o -print0 >> "${src_list}"
           tar --no-recursion --null -T "${src_list}" -cf - | tar -xf - -C "${src_dir}"
           (
             cd "${src_dir}"
