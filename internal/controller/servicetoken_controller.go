@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -61,10 +60,9 @@ type ServiceTokenReconciler struct {
 	Now                 func() time.Time
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
-	SweepEvents         <-chan event.GenericEvent
+	SweepEvents <-chan event.GenericEvent
 
-	createBackoffMu sync.Mutex
-	createBackoff   map[types.NamespacedName]serviceTokenCreateBackoff
+	createBackoff createRetryBackoffTracker
 }
 
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=servicetokens;cloudflareaccounts,verbs=get;list;watch

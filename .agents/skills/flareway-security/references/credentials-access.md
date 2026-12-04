@@ -253,11 +253,15 @@ Procedure:
    with `ErrIdentityProviderPreSend`, and the provider is created with SCIM
    disabled. When a fresh `prepared` -> `issued` dispatch (`dispatchPreparedSCIMCreate`)
    fails with a guaranteed non-creation error (`IsDefiniteNonCreationClientError`,
-   `ErrRateLimitWait`, or `ErrIdentityProviderPreSend`), `clearSCIMCreateIntent`
-   removes only the `scim-create-intent` and `scim-create-state` annotations
-   (never deleting the Secret or rolling back an already-`issued` re-entry),
-   so subsequent `AdoptById`, SCIM disablement, or grant-revoked deletion make
-   zero Cloudflare calls; if clearing fails, `issued` stays fail-closed. A crashed
+   `ErrRateLimitWait`, or `ErrIdentityProviderPreSend`), `dispatchPreparedSCIMCreate`
+   arms per-CR exponential create backoff, `clearSCIMCreateIntent` removes only
+   the `scim-create-intent` and `scim-create-state` annotations (never deleting
+   the Secret or rolling back an already-`issued` re-entry), and the pass
+   requeues after the backoff delay so Secret watch events do not thrash
+   Cloudflare discovery and Secret writes; subsequent grant-revoked deletions of
+   an unbound provider make zero Cloudflare calls, and later `AdoptById` or
+   SCIM-disabled edits resume normal reconciliation (while persistent failures
+   stay fail-closed in `issued` if clearing fails). A crashed
    reconcile resumes via `resumeSCIMCreateIntent` instead of creating a
    duplicate remote object whose secret is unrecoverable. The remote identity
    is checkpointed (`checkpointIdentityProvider`) before SCIM is enabled, and

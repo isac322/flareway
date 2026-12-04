@@ -2548,8 +2548,13 @@ func TestIdentityProviderReconcilerSCIMPreparedNonCreationErrorsRollBack(t *test
 			stub := cfstub.New(t)
 			trueValue, falseValue := true, false
 			provider := newSCIMCaptureIdentityProvider("scim")
-			provider.Spec.SCIMConfig.Enabled = &trueValue
 			provider.Spec.DeletionPolicy = v1alpha1.DeletionPolicyDelete
+			if tc.clearSCIMAfter {
+				// Seed legacy persisted state directly (CRD CEL rejects removing an established scimConfig.secretRef via Update).
+				provider.Spec.SCIMConfig = nil
+			} else {
+				provider.Spec.SCIMConfig.Enabled = &trueValue
+			}
 			if tc.googleBadBody {
 				provider.Spec.Type = v1alpha1.IdentityProviderTypeGoogleApps
 				provider.Spec.Config = v1alpha1.IdentityProviderConfig{
@@ -2630,21 +2635,21 @@ func TestIdentityProviderReconcilerSCIMPreparedNonCreationErrorsRollBack(t *test
 			}
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(provider)}
 
-			if tc.clearSCIMAfter {
-				var current v1alpha1.IdentityProvider
-				if err := kube.Get(context.Background(), req.NamespacedName, &current); err != nil {
-					t.Fatal(err)
-				}
-				current.Spec.SCIMConfig = nil
-				if err := kube.Update(context.Background(), &current); err != nil {
-					t.Fatal(err)
-				}
-			}
-
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			if _, err := reconciler.Reconcile(ctx, req); err == nil {
-				t.Fatalf("expected non-creation create failure on %s", tc.name)
+			res, err := reconciler.Reconcile(ctx, req)
+			if err != nil {
+				t.Fatalf("expected non-creation create rollback with RequeueAfter on %s, got err=%v", tc.name, err)
+			}
+			if res.RequeueAfter != createRetryBackoffBase {
+				t.Fatalf("expected RequeueAfter=%v on %s, got %v", createRetryBackoffBase, tc.name, res.RequeueAfter)
+			}
+			var failedProvider v1alpha1.IdentityProvider
+			if err := kube.Get(context.Background(), req.NamespacedName, &failedProvider); err != nil {
+				t.Fatal(err)
+			}
+			if ready := identityProviderCondition(failedProvider.Status.Conditions, "Ready"); ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "RemoteError" {
+				t.Fatalf("expected Ready=False Reason=RemoteError on %s, got %#v", tc.name, failedProvider.Status.Conditions)
 			}
 
 			if tc.httpStatus == 0 {
@@ -2713,8 +2718,9 @@ func TestIdentityProviderReconcilerSCIMPreparedNonCreationErrorsRollBack(t *test
 				return
 			}
 
-			// Healthy recovery paths (resetting limiter to Inf).
+			// Healthy recovery paths (resetting limiter to Inf and advancing past create backoff).
 			limiter = rate.NewLimiter(rate.Inf, 0)
+			clock = clock.Add(createRetryBackoffBase)
 			if tc.googleBadBody {
 				var fix v1alpha1.IdentityProvider
 				if err := kube.Get(context.Background(), req.NamespacedName, &fix); err != nil {
@@ -2749,7 +2755,10 @@ func TestIdentityProviderReconcilerSCIMPreparedNonCreationErrorsRollBack(t *test
 				}
 				mut.Spec.Type = v1alpha1.IdentityProviderTypeOneTimePIN
 				mut.Spec.Config = v1alpha1.IdentityProviderConfig{}
-				mut.Spec.SCIMConfig = nil
+				mut.Spec.SCIMConfig = &v1alpha1.IdentityProviderSCIMConfig{
+					Enabled:   &falseValue,
+					SecretRef: mut.Spec.SCIMConfig.SecretRef,
+				}
 				mut.Spec.Adoption.Mode = v1alpha1.AdoptionModeAdoptByID
 				mut.Spec.ExternalRef = &v1alpha1.IdentityProviderExternalReference{IDPID: existing.ID}
 				if err := kube.Update(context.Background(), &mut); err != nil {
@@ -3170,7 +3179,7 @@ func TestIdentityProviderReconcilerSCIMAmbiguousErrorsRetainIssued(t *testing.T)
 	})
 }
 
-func TestIdentityProviderReconcilerNonSCIM500SinglePostDoesNotDuplicate(t *testing.T) {
+func TestIdentityProviderReconcilerNonSCIM500DisablesSDKRetries(t *testing.T) {
 	var postCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -3202,6 +3211,174 @@ func TestIdentityProviderReconcilerNonSCIM500SinglePostDoesNotDuplicate(t *testi
 		t.Fatal("expected HTTP 500 error on non-SCIM create")
 	}
 	if got := postCount.Load(); got != 1 {
-		t.Fatalf("expected 1 POST (no SDK retry on non-SCIM create), got %d", got)
+		t.Fatalf("expected 1 HTTP POST per SDK create call on HTTP 500 (SDK retries disabled), got %d", got)
+	}
+}
+
+func TestIdentityProviderReconcilerSCIMReserveReadsAuthoritativelyFromAPIReader(t *testing.T) {
+	stub := cfstub.New(t)
+	trueValue := true
+	provider := newSCIMCaptureIdentityProvider("scim")
+	provider.Spec.SCIMConfig.Enabled = &trueValue
+	provider.Spec.DeletionPolicy = v1alpha1.DeletionPolicyDelete
+
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = v1alpha1.AddToScheme(scheme)
+	clock := time.Date(2026, time.September, 14, 12, 0, 0, 0, time.UTC)
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account"},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID:   "0123456789abcdef0123456789abcdef",
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "tenant", Name: "api-token", Key: "token"}},
+			Grants:      []v1alpha1.CloudflareAccountGrant{{NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}}, PlatformObjects: v1alpha1.GrantPermissionAllowed}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{Conditions: []metav1.Condition{
+			{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", LastTransitionTime: metav1.NewTime(clock)},
+			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", LastTransitionTime: metav1.NewTime(clock)},
+		}},
+	}
+	tenantNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}
+	apiTokenSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "api-token", Namespace: "tenant"}, Data: map[string][]byte{"token": []byte("api-token")}}
+
+	staleSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "scim-secret",
+			Namespace: "tenant",
+			Annotations: map[string]string{
+				identityProviderSCIMCreateIntentAnnotation: identityProviderSCIMPendingRemoteNamePrefix + "stale-issued",
+				identityProviderSCIMCreateStateAnnotation:  identityProviderSCIMCreateIssued,
+			},
+		},
+	}
+	_ = controllerutil.SetControllerReference(provider, staleSecret, scheme)
+	staleClient := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.IdentityProvider{}).WithObjects(
+		tenantNS, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster")}},
+		apiTokenSecret, account, provider, staleSecret,
+	).Build()
+
+	clearedSecret := staleSecret.DeepCopy()
+	clearedSecret.Annotations = nil
+	liveReader := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.IdentityProvider{}).WithObjects(
+		tenantNS.DeepCopy(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster")}},
+		apiTokenSecret.DeepCopy(), account.DeepCopy(), provider.DeepCopy(), clearedSecret,
+	).Build()
+
+	// Point both Client writes and APIReader reads at liveReader while Client.Get
+	// still serves the stale issued Secret from informer cache.
+	staleCachedClient := &staleSecretCacheClient{Client: liveReader, staleReader: staleClient, secretKey: types.NamespacedName{Namespace: "tenant", Name: "scim-secret"}}
+	proxyURL := newSCIMStubProxy(t, stub.URL)
+	reconciler := &IdentityProviderReconciler{
+		Client:    staleCachedClient,
+		APIReader: liveReader,
+		Scheme:    scheme,
+		Now:       func() time.Time { return clock },
+		NewCloudflareClient: func(tok, acct string) (flarecloudflare.AccessAPI, error) {
+			return flarecloudflare.New(tok, acct, logr.Discard(), flarecloudflare.WithBaseURL(proxyURL), flarecloudflare.WithLimiter(rate.NewLimiter(rate.Inf, 0))), nil
+		},
+	}
+
+	stub.Fault(http.MethodPost, "^/accounts/[^/]+/access/identity_providers$", cfstub.Fault{Status: http.StatusInternalServerError, Times: 1})
+	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(provider)}); err == nil {
+		t.Fatal("expected HTTP 500 from CreateIdentityProvider")
+	}
+
+	var liveSecret corev1.Secret
+	if err := liveReader.Get(context.Background(), types.NamespacedName{Namespace: "tenant", Name: "scim-secret"}, &liveSecret); err != nil {
+		t.Fatal(err)
+	}
+	newIntent := liveSecret.Annotations[identityProviderSCIMCreateIntentAnnotation]
+	if newIntent == "" || newIntent == staleSecret.Annotations[identityProviderSCIMCreateIntentAnnotation] ||
+		liveSecret.Annotations[identityProviderSCIMCreateStateAnnotation] != identityProviderSCIMCreateIssued {
+		t.Fatalf("expected fresh prepared->issued journal persisted on live Secret instead of reusing stale cache, got %#v", liveSecret.Annotations)
+	}
+}
+
+type staleSecretCacheClient struct {
+	client.Client
+	staleReader client.Reader
+	secretKey   types.NamespacedName
+}
+
+func (c *staleSecretCacheClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok && key == c.secretKey {
+		return c.staleReader.Get(ctx, key, obj, opts...)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestIdentityProviderReconcilerSCIMCreateBackoffPreventsChurnAndAllowsDelete(t *testing.T) {
+	stub := cfstub.New(t)
+	proxyURL := newSCIMStubProxy(t, stub.URL)
+	trueValue := true
+	provider := newSCIMCaptureIdentityProvider("scim")
+	provider.Spec.SCIMConfig.Enabled = &trueValue
+	provider.Spec.DeletionPolicy = v1alpha1.DeletionPolicyDelete
+
+	clock := time.Date(2026, time.September, 14, 12, 0, 0, 0, time.UTC)
+	reconciler, kube := newIdentityProviderParityReconciler(t, newParityIdentityProviderCloudflare(), provider)
+	reconciler.Now = func() time.Time { return clock }
+	reconciler.NewCloudflareClient = func(tok, acct string) (flarecloudflare.AccessAPI, error) {
+		return flarecloudflare.New(tok, acct, logr.Discard(), flarecloudflare.WithBaseURL(proxyURL), flarecloudflare.WithLimiter(rate.NewLimiter(rate.Inf, 0))), nil
+	}
+	stub.Fault(http.MethodPost, "^/accounts/[^/]+/access/identity_providers$", cfstub.Fault{Status: http.StatusForbidden, Times: 2})
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(provider)}
+	res1, err := reconciler.Reconcile(context.Background(), req)
+	if err != nil || res1.RequeueAfter != createRetryBackoffBase {
+		t.Fatalf("pass 1 = (%v, %v), want RequeueAfter=%v, err=nil", res1, err, createRetryBackoffBase)
+	}
+	callsAfterFirst := len(stub.Journal())
+	var secretAfterFirst corev1.Secret
+	if err := kube.Get(context.Background(), types.NamespacedName{Namespace: "tenant", Name: "scim-secret"}, &secretAfterFirst); err != nil {
+		t.Fatal(err)
+	}
+
+	// Immediate Secret-watch requeue before backoff expires must not call Cloudflare or rewrite Secret annotations.
+	resWatch, err := reconciler.Reconcile(context.Background(), req)
+	if err != nil || resWatch.RequeueAfter != createRetryBackoffBase {
+		t.Fatalf("watch requeue = (%v, %v), want RequeueAfter=%v, err=nil", resWatch, err, createRetryBackoffBase)
+	}
+	if len(stub.Journal()) != callsAfterFirst {
+		t.Fatalf("expected 0 remote calls during backoff, got %#v", stub.Journal()[callsAfterFirst:])
+	}
+	var secretAfterWatch corev1.Secret
+	if err := kube.Get(context.Background(), types.NamespacedName{Namespace: "tenant", Name: "scim-secret"}, &secretAfterWatch); err != nil {
+		t.Fatal(err)
+	}
+	if secretAfterWatch.ResourceVersion != secretAfterFirst.ResourceVersion {
+		t.Fatalf("expected 0 Secret writes during backoff: rv %q -> %q", secretAfterFirst.ResourceVersion, secretAfterWatch.ResourceVersion)
+	}
+
+	// Advancing past the first backoff allows another attempt and doubles the backoff on a second 403.
+	clock = clock.Add(createRetryBackoffBase)
+	res2, err := reconciler.Reconcile(context.Background(), req)
+	if err != nil || res2.RequeueAfter != 2*createRetryBackoffBase {
+		t.Fatalf("pass 2 = (%v, %v), want RequeueAfter=%v, err=nil", res2, err, 2*createRetryBackoffBase)
+	}
+
+	// Deletion must remain immediately responsive without waiting for create backoff.
+	var ns corev1.Namespace
+	if err := kube.Get(context.Background(), types.NamespacedName{Name: "tenant"}, &ns); err != nil {
+		t.Fatal(err)
+	}
+	ns.Labels = map[string]string{}
+	if err := kube.Update(context.Background(), &ns); err != nil {
+		t.Fatal(err)
+	}
+	var current v1alpha1.IdentityProvider
+	if err := kube.Get(context.Background(), req.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Delete(context.Background(), &current); err != nil {
+		t.Fatal(err)
+	}
+	callsBeforeDelete := len(stub.Journal())
+	resDel, err := reconciler.Reconcile(context.Background(), req)
+	if err != nil || resDel.RequeueAfter != 0 {
+		t.Fatalf("delete during backoff = (%v, %v), want zero result & nil err", resDel, err)
+	}
+	if len(stub.Journal()) != callsBeforeDelete {
+		t.Fatalf("expected 0 remote calls on unbound delete during backoff, got %#v", stub.Journal()[callsBeforeDelete:])
 	}
 }

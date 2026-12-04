@@ -68,8 +68,8 @@ const (
 	serviceTokenJournalPhaseRetiring   = "retiring"
 	serviceTokenJournalPhaseRejected   = "rejected"
 
-	serviceTokenCreateBackoffBase = 5 * time.Second
-	serviceTokenCreateBackoffMax  = 5 * time.Minute
+	serviceTokenCreateBackoffBase = createRetryBackoffBase
+	serviceTokenCreateBackoffMax  = createRetryBackoffMax
 
 	// serviceTokenReservedForAnnotation marks a destination Secret that was
 	// reserved by a pending create attempt and carries no credential yet.
@@ -585,8 +585,11 @@ func isGuaranteedServiceTokenNonCreationError(err error) bool {
 	return flarecloudflare.IsDefiniteNonCreationClientError(err) || errors.Is(err, flarecloudflare.ErrRateLimitWait)
 }
 
-// rollbackContext detaches a tight caller deadline for local Kubernetes rollback
-// while preserving explicit parent cancellation.
+// rollbackContext detaches a timed caller's deadline for up to 5s via
+// WithoutCancel so local rollback writes can finish even when the create wait
+// consumed the caller deadline. Untimed callers (including the default
+// controller-runtime manager) preserve parent cancellation directly; timed
+// callers that cancel during that 5s window continue until the bounded timeout.
 func rollbackContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx.Err() == context.Canceled {
 		return ctx, func() {}
@@ -1081,59 +1084,14 @@ func authzRequestForJournal(journal *serviceTokenJournal) authz.Request {
 	return authz.Request{Zone: journal.specZone, PlatformObject: true}
 }
 
-type serviceTokenCreateBackoff struct {
-	until      time.Time
-	failures   int
-	generation int64
-	accountRV  string
-	inputName  string
-}
-
 func (r *ServiceTokenReconciler) serviceTokenCreateRetryAfter(object *v1alpha1.ServiceToken, account *v1alpha1.CloudflareAccount, inputName string, now time.Time) time.Duration {
-	key := client.ObjectKeyFromObject(object)
-	r.createBackoffMu.Lock()
-	defer r.createBackoffMu.Unlock()
-	entry, ok := r.createBackoff[key]
-	if !ok {
-		return 0
-	}
-	if entry.generation != object.Generation || entry.accountRV != account.ResourceVersion || entry.inputName != inputName {
-		delete(r.createBackoff, key)
-		return 0
-	}
-	if !now.Before(entry.until) {
-		return 0
-	}
-	return entry.until.Sub(now)
+	return r.createBackoff.retryAfter(client.ObjectKeyFromObject(object), object.Generation, account.ResourceVersion, inputName, now)
 }
 
 func (r *ServiceTokenReconciler) recordServiceTokenCreateBackoff(key types.NamespacedName, generation int64, accountRV, inputName string, now time.Time) time.Duration {
-	r.createBackoffMu.Lock()
-	defer r.createBackoffMu.Unlock()
-	if r.createBackoff == nil {
-		r.createBackoff = make(map[types.NamespacedName]serviceTokenCreateBackoff)
-	}
-	prev := r.createBackoff[key]
-	failures := 1
-	if prev.generation == generation && prev.accountRV == accountRV && prev.inputName == inputName {
-		failures = prev.failures + 1
-	}
-	delay := serviceTokenCreateBackoffBase << min(failures-1, 6)
-	if delay > serviceTokenCreateBackoffMax {
-		delay = serviceTokenCreateBackoffMax
-	}
-	r.createBackoff[key] = serviceTokenCreateBackoff{
-		until:      now.Add(delay),
-		failures:   failures,
-		generation: generation,
-		accountRV:  accountRV,
-		inputName:  inputName,
-	}
-	return delay
+	return r.createBackoff.recordFailure(key, generation, accountRV, inputName, now)
 }
 
 func (r *ServiceTokenReconciler) clearServiceTokenCreateBackoff(key types.NamespacedName) {
-	r.createBackoffMu.Lock()
-	defer r.createBackoffMu.Unlock()
-	delete(r.createBackoff, key)
+	r.createBackoff.clear(key)
 }

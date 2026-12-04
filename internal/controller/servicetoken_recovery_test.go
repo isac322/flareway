@@ -2164,6 +2164,10 @@ func TestServiceTokenErrRateLimitWaitTightDeadlineAndCanceledContext(t *testing.
 			},
 		}
 		world := newServiceTokenWorld(t, baseAPI, clock)
+		// Wrap client so K8s mutations honor ctx.Err() (controller-runtime fake ignores ctx.Err()).
+		checkingKube := &contextCheckingClient{Client: world.kube}
+		world.reconciler.Client = checkingKube
+		world.reconciler.APIReader = checkingKube
 		world.reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) { return api, nil }
 
 		res, err := world.reconciler.Reconcile(ctx, world.request)
@@ -2228,6 +2232,20 @@ func (c *contextCheckingClient) Update(ctx context.Context, obj client.Object, o
 		return err
 	}
 	return c.Client.Update(ctx, obj, opts...)
+}
+
+func (c *contextCheckingClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func (c *contextCheckingClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
 }
 
 func TestServiceTokenZoneRetiringReplacementErrRateLimitWaitRollsBack(t *testing.T) {

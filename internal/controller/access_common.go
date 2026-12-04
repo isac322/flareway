@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -591,3 +592,72 @@ func ignoreRemoteNotFound(err error) error {
 }
 
 func trimSecret(value []byte) string { return strings.TrimSpace(string(value)) }
+
+const (
+	createRetryBackoffBase = 5 * time.Second
+	createRetryBackoffMax  = 5 * time.Minute
+)
+
+type createRetryBackoffEntry struct {
+	until      time.Time
+	failures   int
+	generation int64
+	accountRV  string
+	inputName  string
+}
+
+// createRetryBackoffTracker throttles fresh create retries after guaranteed
+// non-creation rollbacks so local journal/Secret cleanup watch events do not
+// bypass exponential backoff.
+type createRetryBackoffTracker struct {
+	mu      sync.Mutex
+	entries map[types.NamespacedName]createRetryBackoffEntry
+}
+
+func (t *createRetryBackoffTracker) retryAfter(key types.NamespacedName, generation int64, accountRV, inputName string, now time.Time) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry, ok := t.entries[key]
+	if !ok {
+		return 0
+	}
+	if entry.generation != generation || entry.accountRV != accountRV || entry.inputName != inputName {
+		delete(t.entries, key)
+		return 0
+	}
+	if !now.Before(entry.until) {
+		return 0
+	}
+	return entry.until.Sub(now)
+}
+
+func (t *createRetryBackoffTracker) recordFailure(key types.NamespacedName, generation int64, accountRV, inputName string, now time.Time) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.entries == nil {
+		t.entries = make(map[types.NamespacedName]createRetryBackoffEntry)
+	}
+	prev := t.entries[key]
+	failures := 1
+	if prev.generation == generation && prev.accountRV == accountRV && prev.inputName == inputName {
+		failures = prev.failures + 1
+	}
+	delay := createRetryBackoffBase << min(failures-1, 6)
+	if delay > createRetryBackoffMax {
+		delay = createRetryBackoffMax
+	}
+	t.entries[key] = createRetryBackoffEntry{
+		until:      now.Add(delay),
+		failures:   failures,
+		generation: generation,
+		accountRV:  accountRV,
+		inputName:  inputName,
+	}
+	return delay
+}
+
+func (t *createRetryBackoffTracker) clear(key types.NamespacedName) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.entries, key)
+}
