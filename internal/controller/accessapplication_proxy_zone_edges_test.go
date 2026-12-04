@@ -2124,6 +2124,49 @@ func TestAccessApplicationOrphanLedgerBoundToTeardownAndClearedOnActiveRecovery(
 			t.Fatalf("expected reconcileActive to delete stale bypass orphan ledger, got err=%v", err)
 		}
 	})
+
+	t.Run("sameLatchOrphanIntentRespectsNewDeletePolicy", func(t *testing.T) {
+		w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, acc *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = proxyZoneB
+			a.Status.ApplicationID = "owned-parent"
+			a.Status.OwnershipVerified = true
+			acc.Spec.Grants = nil
+			a.Status.BypassApplications = []v1alpha1.AccessBypassApplicationStatus{{
+				Hostname:       "proxy.zone-a.example",
+				Path:           "/healthz",
+				ApplicationID:  "child-orphan",
+				Name:           bypassChildApplicationName("tenant/proxy", "proxy.zone-a.example", "/healthz"),
+				DeletionPolicy: v1alpha1.DeletionPolicyOrphan,
+			}}
+		})
+		w.putParent(proxyZoneB, "owned-parent")
+		w.signCheckpoint(t, "owned-parent", proxyZoneB)
+		w.putOwnedBypassChild(t, proxyZoneB, "child-orphan")
+
+		// Teardown 1 writes pending orphan intent under the initial latch, then fails before stripping markers.
+		w.remote.in(proxyZoneB).Fail("Get:child-orphan", http.ErrHandlerTimeout)
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err == nil {
+			t.Fatal("expected Get:child-orphan failure, got nil")
+		}
+		w.remote.in(proxyZoneB).ClearFailure("Get:child-orphan")
+
+		// Policy switches to Delete while the same latch (or empty latch) still matches the journal.
+		app := w.stored(t)
+		app.Status.BypassApplications[0].DeletionPolicy = v1alpha1.DeletionPolicyDelete
+		if err := w.kube.Status().Update(ctx, app); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err != nil {
+			t.Fatalf("teardown after switching to Delete policy with matching latch: %v", err)
+		}
+		if w.remote.in(proxyZoneB).Has("child-orphan") {
+			t.Fatalf("child-orphan was not deleted under new Delete policy: %v", w.remote.in(proxyZoneB).Calls())
+		}
+		var ledger corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(w.application.UID)}, &ledger); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected stale bypass orphan ledger deleted after Delete-policy teardown, got err=%v", err)
+		}
+	})
 }
 
 func TestProxyEndpointAccountScopedImplicitBypassScannedWithEmptyChildLists(t *testing.T) {

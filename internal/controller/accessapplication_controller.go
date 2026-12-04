@@ -3561,6 +3561,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplicationsWithCheckpo
 	bypassTags := make(map[string]struct{})
 	var scopedParents []scopedAccessApplicationID
 	newOrphans := make(map[string]struct{})
+	ownedChildIDs := make(map[string]struct{})
 	remoteByID := make(map[string]flarecloudflare.AccessApplication)
 	// Preflight all scopes before mutating any remote child so a transient list
 	// or ownership error in a later scope cannot strand marker-stripped orphans.
@@ -3588,6 +3589,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplicationsWithCheckpo
 		}
 		plan := deleteBypassScopePlan{scope: listScope}
 		for _, id := range sortedStringKeys(childIDs) {
+			ownedChildIDs[id] = struct{}{}
 			status, found := statusByID[id]
 			if found && effectiveBypassDeletionPolicy(status.DeletionPolicy) == v1alpha1.DeletionPolicyOrphan {
 				plan.orphanIDs = append(plan.orphanIDs, id)
@@ -3606,6 +3608,11 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplicationsWithCheckpo
 	}
 	allOrphanedIDs := make(map[string]struct{}, len(pendingOrphans)+len(newOrphans))
 	for id := range pendingOrphans {
+		if _, nowOwned := ownedChildIDs[id]; nowOwned {
+			if _, stillOrphan := newOrphans[id]; !stillOrphan {
+				continue
+			}
+		}
 		allOrphanedIDs[id] = struct{}{}
 	}
 	for id := range newOrphans {
@@ -3620,7 +3627,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplicationsWithCheckpo
 		if _, done := allCompletedOrphans[id]; done {
 			continue
 		}
-		if _, stillOwned := newOrphans[id]; stillOwned {
+		if _, stillOwned := ownedChildIDs[id]; stillOwned {
 			continue
 		}
 		if _, inStatus := statusByID[id]; inStatus {
@@ -3721,7 +3728,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplicationsWithCheckpo
 			return nil, err
 		}
 	}
-	if len(allOrphanedIDs) > 0 || len(allCompletedOrphans) > 0 {
+	if len(allOrphanedIDs) > 0 || len(allCompletedOrphans) > 0 || len(pendingOrphans) > 0 {
 		if err := r.deleteBypassOrphanLedger(ctx, application); err != nil {
 			return nil, err
 		}
