@@ -702,13 +702,18 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 		}
 		checkpoint = &recovered
 	}
+	// Only granted cleanup may treat a status application that Cloudflare no
+	// longer has as stale. Grant-exempt cleanup acts only when status, which
+	// the controller alone writes, matches the checkpoint.
+	var statusLost bool
 	if checkpoint.ApplicationID == "" {
 		if application.Status.ApplicationID != "" {
-			lost, err := proxyEndpointStatusApplicationLost(ctx, remote, scope, application.Status.ApplicationID)
-			if err != nil {
-				return "", err
+			if allowStatusFallback {
+				if statusLost, err = proxyEndpointStatusApplicationLost(ctx, remote, scope, application.Status.ApplicationID); err != nil {
+					return "", err
+				}
 			}
-			if !lost {
+			if !statusLost {
 				return "", fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q while its create checkpoint is still pending", application.Status.ApplicationID)
 			}
 		}
@@ -736,12 +741,13 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 		}
 		checkpoint = &completed
 	}
-	if application.Status.ApplicationID != "" && application.Status.ApplicationID != checkpoint.ApplicationID {
-		lost, err := proxyEndpointStatusApplicationLost(ctx, remote, scope, application.Status.ApplicationID)
-		if err != nil {
-			return "", err
+	if application.Status.ApplicationID != "" && application.Status.ApplicationID != checkpoint.ApplicationID && !statusLost {
+		if allowStatusFallback {
+			if statusLost, err = proxyEndpointStatusApplicationLost(ctx, remote, scope, application.Status.ApplicationID); err != nil {
+				return "", err
+			}
 		}
-		if !lost {
+		if !statusLost {
 			return "", fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its checkpoint identifies %q", application.Status.ApplicationID, checkpoint.ApplicationID)
 		}
 	}

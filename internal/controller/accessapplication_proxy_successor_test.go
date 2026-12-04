@@ -310,7 +310,7 @@ func TestProxyEndpointReplacementStillRejectsExistingForeignStatus(t *testing.T)
 		if _, err := fixture.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
 			t.Fatalf("foreign status over a pending replacement error = %v", err)
 		}
-		if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, false); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+		if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, true); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
 			t.Fatalf("deletion with foreign status over a pending replacement error = %v", err)
 		}
 		if countAccessCallsWithPrefix(fixture.remote.Calls(), "Create:") != before {
@@ -330,7 +330,7 @@ func TestProxyEndpointReplacementStillRejectsExistingForeignStatus(t *testing.T)
 		if _, err := fixture.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
 			t.Fatalf("foreign status over a completed replacement error = %v", err)
 		}
-		if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, false); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+		if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, true); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
 			t.Fatalf("deletion with foreign status over a completed replacement error = %v", err)
 		}
 		if !fixture.remote.Has(observed.ID) {
@@ -352,7 +352,7 @@ func TestProxyEndpointStatusLookupFailureFailsClosed(t *testing.T) {
 	if _, err := fixture.reconcile(ctx); err == nil {
 		t.Fatal("pass with a failing status lookup succeeded")
 	}
-	if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, false); err == nil {
+	if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, true); err == nil {
 		t.Fatal("deletion with a failing status lookup succeeded")
 	}
 	for _, call := range fixture.remote.Calls()[before:] {
@@ -368,50 +368,70 @@ func TestProxyEndpointStatusLookupFailureFailsClosed(t *testing.T) {
 	}
 }
 
-func TestProxyEndpointDeletionDuringReplacement(t *testing.T) {
-	ctx := context.Background()
-	for _, allowStatusFallback := range []bool{true, false} {
-		name := "granted"
-		if !allowStatusFallback {
-			name = "revoked"
+// replacementStates drives a lost ProxyEndpoint into each state a failed
+// replacement can leave behind, with status still naming the lost application.
+var replacementStates = []struct {
+	name  string
+	setup func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture)
+}{
+	{name: "pending without remote successor", setup: func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture) {
+		fixture.remote.Fail("Create:proxy-endpoint", &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable})
+		if _, err := fixture.reconcile(ctx); err == nil {
+			t.Fatal("pass with a failing remote create succeeded")
 		}
-		t.Run(name+"/pending without remote successor", func(t *testing.T) {
+	}},
+	{name: "pending with ambiguous remote successor", setup: func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture) {
+		fixture.remote.AmbiguousCreates(1)
+		if _, err := fixture.reconcile(ctx); err == nil {
+			t.Fatal("pass with an ambiguous remote create succeeded")
+		}
+	}},
+	{name: "completed with lagging status", setup: func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture) {
+		if _, err := fixture.reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}},
+}
+
+func TestProxyEndpointGrantedDeletionDuringReplacement(t *testing.T) {
+	ctx := context.Background()
+	for _, state := range replacementStates {
+		t.Run(state.name, func(t *testing.T) {
 			fixture := newLostProxyEndpointFixture(t, nil)
-			fixture.remote.Fail("Create:proxy-endpoint", &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable})
-			if _, err := fixture.reconcile(ctx); err == nil {
-				t.Fatal("pass with a failing remote create succeeded")
-			}
-			if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, allowStatusFallback); err != nil {
-				t.Fatalf("delete during pending replacement: %v", err)
-			}
-		})
-		t.Run(name+"/pending with ambiguous remote successor", func(t *testing.T) {
-			fixture := newLostProxyEndpointFixture(t, nil)
-			fixture.remote.AmbiguousCreates(1)
-			if _, err := fixture.reconcile(ctx); err == nil {
-				t.Fatal("pass with an ambiguous remote create succeeded")
-			}
-			if fixture.remote.ApplicationCount() != 1 {
-				t.Fatalf("ambiguous create left %d applications", fixture.remote.ApplicationCount())
-			}
-			if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, allowStatusFallback); err != nil {
-				t.Fatalf("delete during pending replacement: %v", err)
+			state.setup(ctx, t, fixture)
+			before := len(fixture.remote.Calls())
+			if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, true); err != nil {
+				t.Fatalf("granted delete during replacement: %v", err)
 			}
 			if fixture.remote.ApplicationCount() != 0 {
-				t.Fatalf("delete left the replacement behind: %#v", fixture.remote.Calls())
+				t.Fatalf("granted delete left the replacement behind: %#v", fixture.remote.Calls())
+			}
+			if lookups := countAccessCallsWithPrefix(fixture.remote.Calls()[before:], "Get:"+lostProxyEndpointID); lookups != 1 {
+				t.Fatalf("granted delete looked up the stale status %d times: %#v", lookups, fixture.remote.Calls())
 			}
 		})
-		t.Run(name+"/completed with lagging status", func(t *testing.T) {
+	}
+}
+
+func TestProxyEndpointGrantExemptCleanupRequiresMatchingStatus(t *testing.T) {
+	ctx := context.Background()
+	for _, state := range replacementStates {
+		t.Run(state.name, func(t *testing.T) {
 			fixture := newLostProxyEndpointFixture(t, nil)
-			observed, err := fixture.reconcile(ctx)
-			if err != nil {
-				t.Fatal(err)
+			state.setup(ctx, t, fixture)
+			remaining := fixture.remote.ApplicationCount()
+			before := len(fixture.remote.Calls())
+			if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, false); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+				t.Fatalf("grant-exempt delete with a mismatched status error = %v", err)
 			}
-			if err := fixture.reconciler.deleteManagedProxyEndpointApplicationWithFallback(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application, allowStatusFallback); err != nil {
-				t.Fatalf("delete with lagging status: %v", err)
+			if ids, err := fixture.reconciler.verifiedAccessApplicationIDs(ctx, fixture.remote, flarecloudflare.AccessScope{}, fixture.application); err == nil || len(ids) != 0 {
+				t.Fatalf("grant-exempt token revocation targets = %v, %v", ids, err)
 			}
-			if fixture.remote.Has(observed.ID) {
-				t.Fatalf("delete left the replacement behind: %#v", fixture.remote.Calls())
+			if calls := fixture.remote.Calls()[before:]; len(calls) != 0 {
+				t.Fatalf("grant-exempt cleanup with a mismatched status called Cloudflare: %#v", calls)
+			}
+			if fixture.remote.ApplicationCount() != remaining {
+				t.Fatal("grant-exempt cleanup with a mismatched status deleted an application")
 			}
 		})
 	}
