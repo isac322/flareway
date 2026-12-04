@@ -576,7 +576,10 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 	if targetInfrastructureUnavailable(invalid) &&
 		effectiveManagementPolicy(application.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged &&
 		effectiveDeletionPolicy(application.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete {
-		if err := r.deleteManagedRemoteApplications(ctx, application); err != nil {
+		// Retain the verified ProxyEndpoint checkpoint Secret until all remote
+		// tag cleanup succeeds AND the cleared status commits, so retries never
+		// lose signed provenance after remote deletion.
+		if err := r.deleteManagedRemoteApplicationsWithCheckpointCleanup(ctx, application, false); err != nil {
 			if account, waiting := cloudflareAccountNotReady(err); waiting {
 				return r.waitForCloudflareAccount(ctx, application, status, account)
 			}
@@ -600,9 +603,21 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		status.DataPlanes = nil
 		status.Destinations = nil
 		status.Revocation = nil
+		if err := r.patchStatus(ctx, application, status); err != nil {
+			return ctrl.Result{}, err
+		}
+		if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+			if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		if err := r.clearRevocationLatch(ctx, application); err != nil {
 			return ctrl.Result{}, err
 		}
+		if invalid.Reason == "AccountUnavailable" {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 	} else {
 		var latchDigest string
 		if latch, ok := gatewayapi.ParseAccessRevocationLatch(application.Annotations[accessApplicationRevocationAnnotation]); ok {
@@ -1087,10 +1102,7 @@ func (r *AccessApplicationReconciler) bypassOrphanLedger(ctx context.Context, ap
 	if err != nil {
 		return nil, fmt.Errorf("get bypass orphan ledger Secret: %w", err)
 	}
-	if !namespacedLabelMatches(secret.Labels, accessApplicationBypassOrphansLabel, application.Namespace, application.Name) {
-		return nil, errors.New("bypass orphan ledger Secret has an invalid application label")
-	}
-	record, err := parseBypassOrphanRecord(secret.Data[accessApplicationBypassOrphansKey])
+	record, err := validateBypassOrphanLedgerSecret(&secret, application)
 	if err != nil {
 		return nil, err
 	}
@@ -1102,6 +1114,19 @@ func (r *AccessApplicationReconciler) bypassOrphanLedger(ctx context.Context, ap
 		result[id] = struct{}{}
 	}
 	return result, nil
+}
+
+func validateBypassOrphanLedgerSecret(secret *corev1.Secret, application *v1alpha1.AccessApplication) (bypassOrphanLedgerRecord, error) {
+	if secret.Type != corev1.SecretTypeOpaque {
+		return bypassOrphanLedgerRecord{}, fmt.Errorf("bypass orphan ledger Secret has unexpected type %q", secret.Type)
+	}
+	if !namespacedLabelMatches(secret.Labels, accessApplicationBypassOrphansLabel, application.Namespace, application.Name) {
+		return bypassOrphanLedgerRecord{}, errors.New("bypass orphan ledger Secret has an invalid application label")
+	}
+	if string(secret.Data[v1alpha1.AccessApplicationNamespacedNameSecretKey]) != application.Namespace+"/"+application.Name {
+		return bypassOrphanLedgerRecord{}, errors.New("bypass orphan ledger Secret has a mismatched application name entry")
+	}
+	return parseBypassOrphanRecord(secret.Data[accessApplicationBypassOrphansKey])
 }
 
 func parseBypassOrphanRecord(raw []byte) (bypassOrphanLedgerRecord, error) {
@@ -1135,17 +1160,22 @@ func (r *AccessApplicationReconciler) setBypassOrphanLedger(ctx context.Context,
 		if getErr != nil {
 			return fmt.Errorf("get bypass orphan ledger Secret for deletion: %w", getErr)
 		}
-		if err := r.Delete(ctx, &secret); err != nil && !apierrors.IsNotFound(err) {
+		if _, err := validateBypassOrphanLedgerSecret(&secret, application); err != nil {
+			return err
+		}
+		uid, resourceVersion := secret.UID, secret.ResourceVersion
+		if err := r.Delete(ctx, &secret, client.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("delete bypass orphan ledger Secret: %w", err)
 		}
 		return nil
 	}
 	digest := accessApplicationRevocationLatchDigest(application)
 	if getErr == nil {
-		if !namespacedLabelMatches(secret.Labels, accessApplicationBypassOrphansLabel, application.Namespace, application.Name) {
-			return errors.New("bypass orphan ledger Secret has an invalid application label")
+		current, err := validateBypassOrphanLedgerSecret(&secret, application)
+		if err != nil {
+			return err
 		}
-		if current, err := parseBypassOrphanRecord(secret.Data[accessApplicationBypassOrphansKey]); err == nil && current.LatchDigest == digest {
+		if current.LatchDigest == digest {
 			slices.Sort(current.IDs)
 			if slices.Equal(slices.Compact(current.IDs), keys) {
 				return nil
@@ -1179,7 +1209,7 @@ func (r *AccessApplicationReconciler) setBypassOrphanLedger(ctx context.Context,
 	secret.Labels = labels
 	secret.Type = corev1.SecretTypeOpaque
 	secret.Data = data
-	if err := r.Patch(ctx, &secret, client.MergeFrom(before)); err != nil {
+	if err := r.Patch(ctx, &secret, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("update bypass orphan ledger Secret: %w", err)
 	}
 	return nil
@@ -3102,6 +3132,14 @@ func accessStatusHostnames(destinations []v1alpha1.AccessApplicationDestinationS
 }
 
 func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx context.Context, application *v1alpha1.AccessApplication) error {
+	return r.deleteManagedRemoteApplicationsWithCheckpointCleanup(ctx, application, application.DeletionTimestamp.IsZero())
+}
+
+func (r *AccessApplicationReconciler) deleteManagedRemoteApplicationsWithCheckpointCleanup(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	cleanupProxyCheckpoint bool,
+) error {
 	account, err := r.accountForDeletion(ctx, application)
 	if err != nil {
 		return err
@@ -3261,7 +3299,7 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx contex
 		}
 	}
 	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
-		if err := r.deleteManagedProxyEndpointApplicationWithCheckpoint(ctx, remote, account.Spec.AccountID, parentScope, application, granted, checkpoint, true); err != nil {
+		if err := r.deleteManagedProxyEndpointApplicationWithCheckpoint(ctx, remote, account.Spec.AccountID, parentScope, application, granted, false, checkpoint, true); err != nil {
 			return err
 		}
 	}
@@ -3285,6 +3323,11 @@ func (r *AccessApplicationReconciler) deleteManagedRemoteApplications(ctx contex
 			return err
 		}
 		if err := r.deleteBypassOrphanLedger(ctx, application); err != nil {
+			return err
+		}
+	}
+	if cleanupProxyCheckpoint && application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+		if err := r.deleteProxyEndpointCheckpoint(ctx, application); err != nil {
 			return err
 		}
 	}

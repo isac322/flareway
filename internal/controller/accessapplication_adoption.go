@@ -568,6 +568,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 		} else {
 			hadSecret = true
 			replacedID = trusted.ApplicationID
+			priorSecret = checkpoint.secret
 			checkpoint = nil
 		}
 	}
@@ -646,7 +647,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 			case hadSecret && priorAuthenticated:
 				written, _, err = r.replaceProxyEndpointCheckpointState(ctx, application, replacedID, priorSecret, candidate)
 			case hadSecret:
-				written, err = r.replaceUnsignedProxyEndpointCheckpointState(ctx, application, replacedID, candidate)
+				written, err = r.replaceUnsignedProxyEndpointCheckpointState(ctx, application, replacedID, priorSecret, candidate)
 			default:
 				written, err = r.persistProxyEndpointCheckpointState(ctx, application, candidate)
 			}
@@ -980,7 +981,7 @@ func (r *AccessApplicationReconciler) persistProxyEndpointCheckpoint(ctx context
 }
 
 func (r *AccessApplicationReconciler) persistProxyEndpointCheckpointState(ctx context.Context, application *v1alpha1.AccessApplication, checkpoint accessApplicationProxyCheckpoint) (*corev1.Secret, error) {
-	written, _, err := r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, nil, false, func(current accessApplicationProxyCheckpoint) error {
+	written, _, err := r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, nil, false, false, func(current accessApplicationProxyCheckpoint) error {
 		if !current.authenticated && current.ApplicationID == "" {
 			return errors.New("refuse to overwrite an unsigned pending ProxyEndpoint identity checkpoint")
 		}
@@ -1003,9 +1004,13 @@ func (r *AccessApplicationReconciler) replaceUnsignedProxyEndpointCheckpointStat
 	ctx context.Context,
 	application *v1alpha1.AccessApplication,
 	replacedID string,
+	priorSecret *corev1.Secret,
 	checkpoint accessApplicationProxyCheckpoint,
 ) (*corev1.Secret, error) {
-	written, _, err := r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, nil, false, func(current accessApplicationProxyCheckpoint) error {
+	written, _, err := r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, priorSecret, true, false, func(current accessApplicationProxyCheckpoint) error {
+		if current.authenticated {
+			return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s became signed before replacement", application.Namespace, proxyEndpointCheckpointName(application.UID))
+		}
 		if current.ApplicationID != replacedID {
 			return fmt.Errorf("refuse to replace ProxyEndpoint identity checkpoint for Access application %q: it now identifies %q", replacedID, current.ApplicationID)
 		}
@@ -1026,7 +1031,7 @@ func (r *AccessApplicationReconciler) replaceProxyEndpointCheckpointState(
 	priorSecret *corev1.Secret,
 	checkpoint accessApplicationProxyCheckpoint,
 ) (*corev1.Secret, map[string][]byte, error) {
-	return r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, priorSecret, true, func(current accessApplicationProxyCheckpoint) error {
+	return r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, priorSecret, true, true, func(current accessApplicationProxyCheckpoint) error {
 		if current.ApplicationID != replacedID {
 			return fmt.Errorf("refuse to replace ProxyEndpoint identity checkpoint for Access application %q: it now identifies %q", replacedID, current.ApplicationID)
 		}
@@ -1081,6 +1086,7 @@ func (r *AccessApplicationReconciler) writeProxyEndpointCheckpointState(
 	checkpoint accessApplicationProxyCheckpoint,
 	priorSecret *corev1.Secret,
 	enforcePrior bool,
+	requirePriorSignature bool,
 	allow func(current accessApplicationProxyCheckpoint) error,
 ) (*corev1.Secret, map[string][]byte, error) {
 	data, signingKey, err := r.signedProxyEndpointCheckpointData(ctx, application, checkpoint)
@@ -1132,9 +1138,11 @@ func (r *AccessApplicationReconciler) writeProxyEndpointCheckpointState(
 			!maps.EqualFunc(secret.Data, priorSecret.Data, bytes.Equal) {
 			return nil, nil, fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed before replacement", key.Namespace, key.Name)
 		}
-		sig := secret.Data[accessApplicationProxySignatureKey]
-		if current.AccountID == "" || len(sig) == 0 || !hmac.Equal(sig, proxyEndpointCheckpointSignature(signingKey, application.UID, payload)) {
-			return nil, nil, fmt.Errorf("ownership conflict: existing ProxyEndpoint identity checkpoint Secret %s/%s carries an unverified signature", key.Namespace, key.Name)
+		if requirePriorSignature {
+			sig := secret.Data[accessApplicationProxySignatureKey]
+			if current.AccountID == "" || len(sig) == 0 || !hmac.Equal(sig, proxyEndpointCheckpointSignature(signingKey, application.UID, payload)) {
+				return nil, nil, fmt.Errorf("ownership conflict: existing ProxyEndpoint identity checkpoint Secret %s/%s carries an unverified signature", key.Namespace, key.Name)
+			}
 		}
 		priorData = cloneSecretData(secret.Data)
 	}
@@ -1544,7 +1552,7 @@ func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithF
 	application *v1alpha1.AccessApplication,
 	allowStatusFallback bool,
 ) error {
-	return r.deleteManagedProxyEndpointApplicationWithCheckpoint(ctx, remote, accountID, scope, application, allowStatusFallback, nil, false)
+	return r.deleteManagedProxyEndpointApplicationWithCheckpoint(ctx, remote, accountID, scope, application, allowStatusFallback, application.DeletionTimestamp.IsZero(), nil, false)
 }
 
 func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithCheckpoint(
@@ -1554,23 +1562,22 @@ func (r *AccessApplicationReconciler) deleteManagedProxyEndpointApplicationWithC
 	scope flarecloudflare.AccessScope,
 	application *v1alpha1.AccessApplication,
 	allowStatusFallback bool,
+	deleteCheckpoint bool,
 	checkpoint *accessApplicationProxyCheckpoint,
 	checkpointLoaded bool,
 ) error {
-	cleanupCheckpoint := application.DeletionTimestamp.IsZero()
-	id, bound, err := r.verifiedProxyEndpointApplicationIDWithCheckpoint(ctx, remote, accountID, scope, application, allowStatusFallback, cleanupCheckpoint, checkpoint, checkpointLoaded)
+	id, bound, err := r.verifiedProxyEndpointApplicationIDWithCheckpoint(ctx, remote, accountID, scope, application, allowStatusFallback, deleteCheckpoint, checkpoint, checkpointLoaded)
 	if err != nil || id == "" {
 		return err
 	}
 	if err := remote.DeleteAccessApplication(ctx, bound, id); err != nil && !isRemoteNotFound(err) {
 		return fmt.Errorf("delete ProxyEndpoint Access application %s: %w", id, err)
 	}
-	if cleanupCheckpoint {
+	if deleteCheckpoint {
 		return r.deleteProxyEndpointCheckpoint(ctx, application)
 	}
-	// When deleting (!DeletionTimestamp.IsZero()), retain the OwnerReference-owned
-	// checkpoint Secret across delete/finalizer retries regardless of grant state
-	// transitions; Kubernetes GC cleans it up once AccessApplication finalization completes.
+	// Caller retains the Secret until all remote tag/status cleanup commits (or
+	// during deletion, Kubernetes GC cleans it up after finalization completes).
 	return nil
 }
 

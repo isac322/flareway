@@ -1634,9 +1634,18 @@ func TestProxyEndpointPersistCheckpointImmutabilityAndUpgrade(t *testing.T) {
 
 type faultInjectedAccessClient struct {
 	flarecloudflare.AccessAPI
-	listErr   func(flarecloudflare.AccessScope) error
-	updateErr func(flarecloudflare.AccessScope, string) error
-	deleteErr func(flarecloudflare.AccessScope, string) error
+	getHook      func(flarecloudflare.AccessScope, string)
+	listErr      func(flarecloudflare.AccessScope) error
+	updateErr    func(flarecloudflare.AccessScope, string) error
+	deleteErr    func(flarecloudflare.AccessScope, string) error
+	deleteTagErr func(string) error
+}
+
+func (f *faultInjectedAccessClient) GetAccessApplication(ctx context.Context, scope flarecloudflare.AccessScope, id string) (flarecloudflare.AccessApplication, error) {
+	if f.getHook != nil {
+		f.getHook(scope, id)
+	}
+	return f.AccessAPI.GetAccessApplication(ctx, scope, id)
 }
 
 func (f *faultInjectedAccessClient) ListAccessApplications(ctx context.Context, scope flarecloudflare.AccessScope) ([]flarecloudflare.AccessApplication, error) {
@@ -1664,6 +1673,15 @@ func (f *faultInjectedAccessClient) DeleteAccessApplication(ctx context.Context,
 		}
 	}
 	return f.AccessAPI.DeleteAccessApplication(ctx, scope, id)
+}
+
+func (f *faultInjectedAccessClient) DeleteAccessTag(ctx context.Context, name string) error {
+	if f.deleteTagErr != nil {
+		if err := f.deleteTagErr(name); err != nil {
+			return err
+		}
+	}
+	return f.AccessAPI.DeleteAccessTag(ctx, name)
 }
 
 func TestSelfHostedActiveRevocationUsesResolvedScopeBeforeStatusZoneUpdates(t *testing.T) {
@@ -2210,5 +2228,298 @@ func TestAccessApplicationInvalidationPreservesTokensRevokedAcrossPartialCleanup
 	stored := w.stored(t)
 	if stored.Status.ApplicationID != "" || len(stored.Status.BypassApplications) != 0 {
 		t.Fatalf("status not cleared after invalidation cleanup: %+v", stored.Status)
+	}
+}
+
+func TestProxyEndpointAccountScopedInvalidationRetainsCheckpointUntilStatusCommits(t *testing.T) {
+	ctx := context.Background()
+	targetLost := rejectedCompilationLoss("target gateway lost", gatewayapi.AccessTargetLossGateway)
+
+	t.Run("retainsCheckpointAcrossDeleteAccessTagFailure", func(t *testing.T) {
+		w := newProxyFullWorld(t, "", func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = ""
+			a.Status.ApplicationID = "acct-app"
+			a.Status.OwnershipVerified = true
+		})
+		w.putParent("", "acct-app")
+		w.signCheckpoint(t, "acct-app", "")
+
+		var failTagDelete atomic.Bool
+		failTagDelete.Store(true)
+		faulty := &faultInjectedAccessClient{
+			AccessAPI: w.remote,
+			deleteTagErr: func(string) error {
+				if failTagDelete.Load() {
+					return http.ErrHandlerTimeout
+				}
+				return nil
+			},
+		}
+		w.reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) { return faulty, nil }
+
+		if _, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost); err == nil {
+			t.Fatal("expected DeleteAccessTag failure on first pass, got nil")
+		}
+		var cpSecret corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: w.application.Namespace, Name: proxyEndpointCheckpointName(w.application.UID)}, &cpSecret); err != nil {
+			t.Fatalf("checkpoint Secret was deleted before owner tag cleanup finished: %v", err)
+		}
+		if w.stored(t).Status.ApplicationID != "acct-app" {
+			t.Fatalf("expected status.applicationId retained on error, got %q", w.stored(t).Status.ApplicationID)
+		}
+
+		failTagDelete.Store(false)
+		if _, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost); err != nil {
+			t.Fatalf("retry reconcileInvalidation after tag delete failure failed: %v", err)
+		}
+		if w.stored(t).Status.ApplicationID != "" || w.stored(t).Annotations[accessApplicationRevocationAnnotation] != "" {
+			t.Fatalf("expected status.applicationId and latch cleared after retry: id=%q ann=%q",
+				w.stored(t).Status.ApplicationID, w.stored(t).Annotations[accessApplicationRevocationAnnotation])
+		}
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: w.application.Namespace, Name: proxyEndpointCheckpointName(w.application.UID)}, &cpSecret); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected checkpoint Secret deleted after status commit, got err=%v", err)
+		}
+	})
+
+	t.Run("retainsCheckpointAcrossStatusPatchFailure", func(t *testing.T) {
+		w := newProxyFullWorld(t, "", func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+			a.Status.ZoneID = ""
+			a.Status.ApplicationID = "acct-app"
+			a.Status.OwnershipVerified = true
+		})
+		w.putParent("", "acct-app")
+		w.signCheckpoint(t, "acct-app", "")
+
+		var failClearPatch atomic.Bool
+		failClearPatch.Store(true)
+		baseClient := w.kube
+		wrappedClient := clientWithInterceptor{
+			Client: baseClient,
+			statusPatch: func(ctx context.Context, sw client.SubResourceWriter, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if app, ok := obj.(*v1alpha1.AccessApplication); ok && app.Status.ApplicationID == "" && failClearPatch.Load() {
+					return http.ErrHandlerTimeout
+				}
+				return sw.Patch(ctx, obj, patch, opts...)
+			},
+		}
+		w.reconciler.Client = wrappedClient
+		w.reconciler.APIReader = wrappedClient
+
+		if _, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost); err == nil {
+			t.Fatal("expected status patch failure, got nil")
+		}
+		var cpSecret corev1.Secret
+		if err := baseClient.Get(ctx, types.NamespacedName{Namespace: w.application.Namespace, Name: proxyEndpointCheckpointName(w.application.UID)}, &cpSecret); err != nil {
+			t.Fatalf("checkpoint Secret deleted despite status patch failure: %v", err)
+		}
+
+		failClearPatch.Store(false)
+		if _, err := w.reconciler.reconcileInvalidation(ctx, w.stored(t), targetLost); err != nil {
+			t.Fatalf("retry reconcileInvalidation after status patch failure failed: %v", err)
+		}
+		if err := baseClient.Get(ctx, types.NamespacedName{Namespace: w.application.Namespace, Name: proxyEndpointCheckpointName(w.application.UID)}, &cpSecret); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected checkpoint Secret deleted after status commit retry, got err=%v", err)
+		}
+	})
+}
+
+type clientWithInterceptor struct {
+	client.Client
+	statusPatch func(context.Context, client.SubResourceWriter, client.Object, client.Patch, ...client.SubResourcePatchOption) error
+}
+
+func (c clientWithInterceptor) Status() client.SubResourceWriter {
+	return statusWriterWithInterceptor{SubResourceWriter: c.Client.Status(), patch: c.statusPatch}
+}
+
+type statusWriterWithInterceptor struct {
+	client.SubResourceWriter
+	patch func(context.Context, client.SubResourceWriter, client.Object, client.Patch, ...client.SubResourcePatchOption) error
+}
+
+func (s statusWriterWithInterceptor) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if s.patch != nil {
+		return s.patch(ctx, s.SubResourceWriter, obj, patch, opts...)
+	}
+	return s.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+}
+
+func TestAccessApplicationOrphanLedgerDeleteValidationAndPreconditions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("refusesDeleteOfForeignSecret", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			secret *corev1.Secret
+		}{
+			{
+				name: "wrongLabel",
+				secret: &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      bypassOrphanLedgerSecretName("proxy-uid"),
+						Namespace: dataplane.DefaultOperatorNamespace,
+						Labels:    map[string]string{accessApplicationBypassOrphansLabel: "other--other"},
+					},
+					Type: corev1.SecretTypeOpaque,
+					Data: map[string][]byte{
+						accessApplicationBypassOrphansKey:                []byte(`{"ids":["child-1"]}`),
+						v1alpha1.AccessApplicationNamespacedNameSecretKey: []byte("tenant/proxy"),
+					},
+				},
+			},
+			{
+				name: "wrongNamespacedNameData",
+				secret: &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      bypassOrphanLedgerSecretName("proxy-uid"),
+						Namespace: dataplane.DefaultOperatorNamespace,
+						Labels:    map[string]string{accessApplicationBypassOrphansLabel: "tenant--proxy"},
+					},
+					Type: corev1.SecretTypeOpaque,
+					Data: map[string][]byte{
+						accessApplicationBypassOrphansKey:                []byte(`{"ids":["child-1"]}`),
+						v1alpha1.AccessApplicationNamespacedNameSecretKey: []byte("other/other"),
+					},
+				},
+			},
+			{
+				name: "wrongSecretType",
+				secret: &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      bypassOrphanLedgerSecretName("proxy-uid"),
+						Namespace: dataplane.DefaultOperatorNamespace,
+						Labels:    map[string]string{accessApplicationBypassOrphansLabel: "tenant--proxy"},
+					},
+					Type: corev1.SecretTypeTLS,
+					Data: map[string][]byte{
+						accessApplicationBypassOrphansKey:                []byte(`{"ids":["child-1"]}`),
+						v1alpha1.AccessApplicationNamespacedNameSecretKey: []byte("tenant/proxy"),
+					},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				w := newProxyFullWorld(t, proxyZoneAName, func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+					a.Status.ZoneID = proxyZoneA
+					a.Status.ApplicationID = "owned-parent"
+					delete(a.Annotations, accessApplicationRevocationAnnotation)
+				})
+				w.putParent(proxyZoneA, "owned-parent")
+				w.signCheckpoint(t, "owned-parent", proxyZoneA)
+				if err := w.kube.Create(ctx, tc.secret); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.reconciler.deleteBypassOrphanLedger(ctx, w.stored(t)); err == nil {
+					t.Fatal("expected deleteBypassOrphanLedger to reject foreign Secret")
+				}
+				if _, err := w.reconciler.reconcileActive(ctx, w.stored(t)); err == nil {
+					t.Fatal("expected reconcileActive to fail rather than delete foreign Secret")
+				}
+				var kept corev1.Secret
+				if err := w.kube.Get(ctx, client.ObjectKeyFromObject(tc.secret), &kept); err != nil {
+					t.Fatalf("foreign Secret was deleted: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("deletePassesUIDAndResourceVersionPreconditions", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = v1alpha1.AddToScheme(scheme)
+		app := &v1alpha1.AccessApplication{ObjectMeta: metav1.ObjectMeta{Name: "proxy", Namespace: "tenant", UID: "proxy-uid"}}
+		var sawPrecond bool
+		var gotUID types.UID
+		var gotRV string
+		kube := accessApplicationTestClientBuilder(scheme).
+			WithObjects(app).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if obj.GetName() == bypassOrphanLedgerSecretName(app.UID) {
+						var delOpts client.DeleteOptions
+						for _, opt := range opts {
+							opt.ApplyToDelete(&delOpts)
+						}
+						if delOpts.Preconditions != nil {
+							sawPrecond = true
+							if delOpts.Preconditions.UID != nil {
+								gotUID = *delOpts.Preconditions.UID
+							}
+							if delOpts.Preconditions.ResourceVersion != nil {
+								gotRV = *delOpts.Preconditions.ResourceVersion
+							}
+						}
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).
+			Build()
+		r := &AccessApplicationReconciler{Client: kube, APIReader: kube, Scheme: scheme}
+		if err := r.setBypassOrphanLedger(ctx, app, map[string]struct{}{"child-1": {}}); err != nil {
+			t.Fatal(err)
+		}
+		var created corev1.Secret
+		if err := kube.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: bypassOrphanLedgerSecretName(app.UID)}, &created); err != nil {
+			t.Fatal(err)
+		}
+		if created.UID == "" {
+			created.UID = types.UID("ledger-uid")
+			if err := kube.Update(ctx, &created); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.deleteBypassOrphanLedger(ctx, app); err != nil {
+			t.Fatalf("deleteBypassOrphanLedger: %v", err)
+		}
+		if !sawPrecond || gotUID != created.UID || gotRV != created.ResourceVersion {
+			t.Fatalf("delete preconditions = (saw=%t uid=%q rv=%q), want (%q %q)", sawPrecond, gotUID, gotRV, created.UID, created.ResourceVersion)
+		}
+	})
+}
+
+func TestProxyEndpointAdoptByIdUnsignedReplacementDetectsRestoredSignedCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	w := newProxyFullWorld(t, proxyZoneBName, func(a *v1alpha1.AccessApplication, _ *v1alpha1.CloudflareAccount) {
+		a.Status.ZoneID = proxyZoneA
+		a.Status.ApplicationID = "old-app"
+		a.Spec.Adoption = v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID}
+		a.Spec.ExternalRef = &v1alpha1.AccessApplicationExternalReference{ApplicationID: "target-app"}
+	})
+	// target-app is live in zone-b; old-app is gone in zone-a.
+	w.putParent(proxyZoneB, "target-app")
+	w.writeUnsignedCheckpoint(t, accessApplicationProxyCheckpoint{
+		ApplicationID: "old-app",
+		Type:          flarecloudflare.AccessApplicationTypeProxyEndpoint,
+		Domain:        "proxy.zone-a.example",
+	})
+
+	// Simulate an admin restoring a signed checkpoint (even with the same ID) right after
+	// locateProxyEndpointApplication saw old-app missing and before replacement writes.
+	var restoredOnce atomic.Bool
+	racedRemote := &faultInjectedAccessClient{
+		AccessAPI: w.remote,
+		getHook: func(scope flarecloudflare.AccessScope, id string) {
+			if scope.ZoneID == proxyZoneB && id == "target-app" && restoredOnce.CompareAndSwap(false, true) {
+				cp := proxyEndpointCheckpointFromInput("old-app", testProxyAccountID, flarecloudflare.AccessScope{ZoneID: proxyZoneA}, flarecloudflare.AccessApplicationInput{
+					Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Name: "tenant/proxy", Domain: "proxy.zone-a.example",
+				})
+				data, _, err := w.reconciler.signedProxyEndpointCheckpointData(ctx, w.application, cp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.writeCheckpointBytes(t, data)
+			}
+		},
+	}
+
+	input := flarecloudflare.AccessApplicationInput{
+		Type: flarecloudflare.AccessApplicationTypeProxyEndpoint, Name: "tenant/proxy", Domain: "proxy.zone-a.example",
+	}
+	if _, err := w.reconciler.reconcileRemoteApplication(ctx, racedRemote, testProxyAccountID, flarecloudflare.AccessScope{ZoneID: proxyZoneB}, w.stored(t), input, "owner"); err == nil || !strings.Contains(err.Error(), "changed before replacement") {
+		t.Fatalf("expected ownership conflict on concurrent signed checkpoint restore, got %v", err)
+	}
+	cp, err := w.reconciler.proxyEndpointCheckpoint(ctx, w.stored(t))
+	if err != nil || cp == nil || !cp.authenticated || cp.ApplicationID != "old-app" || cp.ZoneID != proxyZoneA {
+		t.Fatalf("restored signed checkpoint was overwritten: cp=%#v err=%v", cp, err)
 	}
 }
