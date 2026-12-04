@@ -36,15 +36,28 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/gatewayapi"
-	gatewaystatus "github.com/isac322/flareway/internal/gatewayapi/status"
 )
 
 func (r *AccessApplicationReconciler) reconcileBypassApplications(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
 	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	bypasses []gatewayapi.AccessBypass,
+	ownerTag string,
+	clusterID string,
+) ([]v1alpha1.AccessBypassApplicationStatus, *bypassExpectation, error) {
+	return r.reconcileBypassApplicationsForAccount(ctx, remote, scope, nil, application, bypasses, ownerTag, clusterID)
+}
+
+func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	scope flarecloudflare.AccessScope,
+	account *v1alpha1.CloudflareAccount,
 	application *v1alpha1.AccessApplication,
 	bypasses []gatewayapi.AccessBypass,
 	ownerTag string,
@@ -137,7 +150,7 @@ func (r *AccessApplicationReconciler) reconcileBypassApplications(
 		}
 		policyID := defaultPolicyID
 		if declaredFound && declared.PolicyRef != nil {
-			policyID, err = r.resolveBypassPolicyReference(ctx, application, application.Spec.AccountRef.Name, remote, *declared.PolicyRef)
+			policyID, err = r.resolveBypassPolicyReference(ctx, application, account, true, remote, *declared.PolicyRef)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -479,14 +492,37 @@ func normalizeBypassPath(value string) (string, error) {
 	return normalized, nil
 }
 
+func (r *AccessApplicationReconciler) validateLocalBypassPolicyReferences(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	account *v1alpha1.CloudflareAccount,
+	accountReady bool,
+) error {
+	var pendingErr error
+	for _, child := range application.Spec.Bypass.Children {
+		if child.PolicyRef == nil {
+			continue
+		}
+		_, err := r.resolveBypassPolicyReference(ctx, application, account, accountReady, nil, *child.PolicyRef)
+		if hardErr := capturePendingError(&pendingErr, err); hardErr != nil {
+			return hardErr
+		}
+	}
+	return pendingErr
+}
+
 func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	ctx context.Context,
 	application *v1alpha1.AccessApplication,
-	accountName string,
+	account *v1alpha1.CloudflareAccount,
+	accountReady bool,
 	remote AccessApplicationCloudflareClient,
 	reference v1alpha1.AccessApplicationPolicyReference,
 ) (string, error) {
 	if reference.ExternalRef != nil {
+		if remote == nil {
+			return reference.ExternalRef.PolicyID, nil
+		}
 		policy, err := remote.GetAccessPolicy(ctx, reference.ExternalRef.PolicyID)
 		if err != nil {
 			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err)}
@@ -513,6 +549,10 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	if policy.Spec.Decision != v1alpha1.AccessPolicyDecisionBypass {
 		return "", accessValidationError{reason: "Invalid", message: fmt.Sprintf("the AccessPolicy %s/%s has decision %q, want Bypass", namespace, policy.Name, policy.Spec.Decision)}
 	}
+	accountName := application.Spec.AccountRef.Name
+	if account != nil {
+		accountName = account.Name
+	}
 	if policy.Spec.AccountRef.Name != accountName {
 		return "", fmt.Errorf("the AccessPolicy %s/%s uses CloudflareAccount %q, want %q", namespace, policy.Name, policy.Spec.AccountRef.Name, accountName)
 	}
@@ -521,11 +561,14 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		if err := r.Get(ctx, types.NamespacedName{Name: application.Namespace}, &applicationNamespace); err != nil {
 			return "", fmt.Errorf("get AccessApplication namespace: %w", err)
 		}
-		allowed := false
-		var account v1alpha1.CloudflareAccount
-		if err := r.Get(ctx, types.NamespacedName{Name: accountName}, &account); err != nil {
-			return "", fmt.Errorf("get CloudflareAccount %q: %w", accountName, err)
+		if account == nil {
+			loaded := new(v1alpha1.CloudflareAccount)
+			if err := r.Get(ctx, types.NamespacedName{Name: accountName}, loaded); err != nil {
+				return "", fmt.Errorf("get CloudflareAccount %q: %w", accountName, err)
+			}
+			account = loaded
 		}
+		allowed := false
 		for _, grant := range account.Spec.Grants {
 			selector, err := metav1.LabelSelectorAsSelector(&grant.NamespaceSelector)
 			if err == nil && selector.Matches(labels.Set(applicationNamespace.Labels)) && grant.AccessPolicyRefs == v1alpha1.GrantPermissionAllowed {
@@ -537,11 +580,28 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 			return "", fmt.Errorf("the AccessPolicy %s/%s is not permitted by CloudflareAccount grants", namespace, policy.Name)
 		}
 	}
-	if policy.Status.PolicyID == "" || !gatewaystatus.ConditionTrue(policy.Status.Conditions, accessApplicationConditionAccepted) || !policy.DeletionTimestamp.IsZero() {
+	if policy.Status.PolicyID == "" || !policy.DeletionTimestamp.IsZero() {
 		return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name)}
 	}
+	var pendingErr error
+	statusErr := r.verifyAccessDependencyStatus(
+		ctx, namespace, account, authz.Request{PlatformObject: true},
+		policy.Generation, policy.Status.AppliedGeneration, policy.Status.AppliedAccountID, policy.Status.Conditions, accessApplicationConditionAccepted,
+		accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name)},
+		accessDependencyPendingError{message: fmt.Sprintf("the bypass AccessPolicy %s/%s is recovering after account verification", namespace, policy.Name)},
+		accountReady,
+	)
+	if hardErr := capturePendingError(&pendingErr, statusErr); hardErr != nil {
+		return "", hardErr
+	}
+	if hardErr := capturePendingError(&pendingErr, r.validateLocalAccessPolicyRules(ctx, namespace, account, accountReady, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude)); hardErr != nil {
+		return "", hardErr
+	}
+	if pendingErr != nil {
+		return "", pendingErr
+	}
 	policyID := policy.Status.PolicyID
-	if effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
+	if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		observed, err := remote.GetAccessPolicy(ctx, policyID)
 		if err != nil {
 			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err)}

@@ -243,6 +243,8 @@ spec:
                 description: HostnameRouteAppliedStatus is the exact hostname and
                   resolved remote tunnel last applied.
                 properties:
+                  accountId:
+                    type: string
                   hostname:
                     type: string
                   observedGeneration:

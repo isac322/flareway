@@ -65,6 +65,15 @@ var _ = ginkgo.Describe("AccessApplication CloudflareAccount recovery", ginkgo.O
 		revoke := "Revoke:" + application.Status.ApplicationID
 
 		setAccessFixtureAccountReady(fixture.account, false)
+		// An active converged AccessApplication preserves LKG during a pure account
+		// outage; removing its AUD handoff Secret during the outage triggers the
+		// fail-closed revocation latch and exercises the AccountNotReady wait.
+		gomega.Expect(testClient.Delete(testContext, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: accessApplicationAUDNamespace,
+				Name:      accessAUDSecretName(&application, fixture.gatewayKey),
+			},
+		})).To(gomega.Succeed())
 		awaitRevocationLatchAndBlock(fixture, &application)
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())

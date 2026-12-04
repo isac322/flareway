@@ -33,6 +33,8 @@ type Inputs struct {
 	GatewayClass       *gatewayv1.GatewayClass
 	GatewayClassConfig *v1alpha1.GatewayClassConfig
 	CloudflareTunnel   *v1alpha1.CloudflareTunnel
+	CloudflareTunnels  []v1alpha1.CloudflareTunnel
+	WARPConnectors     []v1alpha1.WARPConnector
 	CloudflareAccount  *v1alpha1.CloudflareAccount
 	AccessApplications []v1alpha1.AccessApplication
 	AUDSecrets         map[types.NamespacedName]AUDSecret

@@ -45,10 +45,18 @@ const accessAccountIndex = ".spec.accountRef.name"
 // CloudflareAccount watches requeue dependents when the account recovers.
 type cloudflareAccountNotReadyError struct {
 	account string
+	detail  string
 }
 
 func (e *cloudflareAccountNotReadyError) Error() string {
+	if e.detail != "" {
+		return e.detail
+	}
 	return fmt.Sprintf("the CloudflareAccount %q is not ready", e.account)
+}
+
+func (e *cloudflareAccountNotReadyError) Unwrap() error {
+	return errCloudflareAccountUnavailable
 }
 
 // cloudflareAccountNotReady returns the account name when err reports an
@@ -61,12 +69,15 @@ func cloudflareAccountNotReady(err error) (string, bool) {
 	return notReady.account, true
 }
 
-// cloudflareAccountReady returns a cloudflareAccountNotReadyError unless the
-// account is Accepted with valid credentials.
-func cloudflareAccountReady(account *v1alpha1.CloudflareAccount) error {
-	if !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
-		!metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
-		return &cloudflareAccountNotReadyError{account: account.Name}
+// requireCloudflareAccountReady returns a cloudflareAccountNotReadyError unless
+// the account is Accepted with valid credentials.
+func requireCloudflareAccountReady(account *v1alpha1.CloudflareAccount) error {
+	if !cloudflareAccountReady(account) {
+		name := ""
+		if account != nil {
+			name = account.Name
+		}
+		return &cloudflareAccountNotReadyError{account: name}
 	}
 	return nil
 }
@@ -138,19 +149,31 @@ func accessAccountAndClient(
 	if err := kube.Get(ctx, types.NamespacedName{Name: accountName}, account); err != nil {
 		return nil, nil, fmt.Errorf("get CloudflareAccount %q: %w", accountName, err)
 	}
-	if err := cloudflareAccountReady(account); err != nil {
-		return nil, nil, err
-	}
 	if authorize != nil {
 		if err := authorize(account); err != nil {
 			return nil, nil, err
 		}
 	}
+	if err := requireCloudflareAccountReady(account); err != nil {
+		return nil, nil, err
+	}
 
 	ref := account.Spec.Credentials.APITokenSecretRef
 	secret := new(corev1.Secret)
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, &cloudflareAccountNotReadyError{
+				account: account.Name,
+				detail:  fmt.Sprintf("get Cloudflare API token Secret %s/%s: %v", ref.Namespace, ref.Name, err),
+			}
+		}
 		return nil, nil, fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	}
+	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
+		return nil, nil, &cloudflareAccountNotReadyError{
+			account: account.Name,
+			detail:  fmt.Sprintf("cloudflare API token Secret %s/%s revision %q is not yet verified", ref.Namespace, ref.Name, secret.ResourceVersion),
+		}
 	}
 	key := ref.Key
 	if key == "" {
@@ -158,13 +181,58 @@ func accessAccountAndClient(
 	}
 	token := secret.Data[key]
 	if len(token) == 0 {
-		return nil, nil, fmt.Errorf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key)
+		return nil, nil, &cloudflareAccountNotReadyError{
+			account: account.Name,
+			detail:  fmt.Sprintf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key),
+		}
 	}
 	api, err := factory(string(token), account.Spec.AccountID)
 	if err != nil {
 		return nil, nil, err
 	}
 	return api, account, nil
+}
+
+var errCloudflareAccountUnavailable = errors.New("cloudflare account is unavailable")
+
+type accessReferencePendingError struct {
+	message string
+}
+
+func (e accessReferencePendingError) Error() string { return e.message }
+
+func cloudflareAccountReady(account *v1alpha1.CloudflareAccount) bool {
+	return account != nil &&
+		cloudflareAccountConditionCurrentTrue(account, v1alpha1.CloudflareAccountConditionAccepted) &&
+		cloudflareAccountConditionCurrentTrue(account, v1alpha1.CloudflareAccountConditionCredentialsValid)
+}
+
+func cloudflareAccountConditionCurrentTrue(account *v1alpha1.CloudflareAccount, conditionType string) bool {
+	for i := range account.Status.Conditions {
+		condition := account.Status.Conditions[i]
+		if condition.Type != conditionType {
+			continue
+		}
+		if condition.Status != metav1.ConditionTrue {
+			return false
+		}
+		if account.Generation > 0 &&
+			(condition.ObservedGeneration > 0 || account.Status.Verified.SecretResourceVersion != "") &&
+			condition.ObservedGeneration != account.Generation {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func conditionPending(conditions []metav1.Condition, conditionType string) bool {
+	for i := range conditions {
+		if conditions[i].Type == conditionType {
+			return conditions[i].Status == metav1.ConditionFalse && conditions[i].Reason == "Pending"
+		}
+	}
+	return false
 }
 
 func metaConditionTrue(conditions []metav1.Condition, conditionType string) bool {
@@ -204,12 +272,23 @@ func referenceNamespace(namespace string, ref v1alpha1.AccessObjectReference) st
 
 func resolveAccessRules(ctx context.Context, kube client.Client, namespace string, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, rules []v1alpha1.AccessRule) ([]flarecloudflare.ResolvedAccessRule, error) {
 	result := make([]flarecloudflare.ResolvedAccessRule, 0, len(rules))
+	var pendingErr error
 	for i := range rules {
 		resolved, err := resolveAccessRule(ctx, kube, namespace, account, api, rules[i])
 		if err != nil {
+			var pending accessReferencePendingError
+			if errors.As(err, &pending) {
+				if pendingErr == nil {
+					pendingErr = fmt.Errorf("resolve Access rule %d: %w", i, err)
+				}
+				continue
+			}
 			return nil, fmt.Errorf("resolve Access rule %d: %w", i, err)
 		}
 		result = append(result, resolved)
+	}
+	if pendingErr != nil {
+		return nil, pendingErr
 	}
 	return result, nil
 }
@@ -331,9 +410,20 @@ func validateAccessReference(_, _, kind, accountName string, deletionTimestamp *
 		return fmt.Errorf("referenced %s uses CloudflareAccount %q, want %q", kind, referencedAccount, accountName)
 	}
 	if !metaConditionTrue(conditions, "Accepted") {
+		if conditionPending(conditions, "Accepted") {
+			return accessReferencePendingError{message: fmt.Sprintf("referenced %s is pending", kind)}
+		}
 		return fmt.Errorf("referenced %s is not Accepted", kind)
 	}
 	return nil
+}
+
+func accessReferenceErrorReason(err error) string {
+	var pendingErr accessReferencePendingError
+	if errors.As(err, &pendingErr) {
+		return "Pending"
+	}
+	return "RefNotPermitted"
 }
 
 func resolveGroupID(ctx context.Context, kube client.Client, namespace string, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, ref v1alpha1.AccessObjectReference) (string, error) {
@@ -464,14 +554,23 @@ func resolveListID(ctx context.Context, kube client.Client, namespace string, ac
 		return "", err
 	}
 	accepted := false
+	pending := false
 	for _, raw := range conditions {
 		condition, ok := raw.(map[string]any)
-		if ok && condition["type"] == "Accepted" && condition["status"] == "True" {
-			accepted = true
-			break
+		if ok && condition["type"] == "Accepted" {
+			if condition["status"] == "True" {
+				accepted = true
+				break
+			}
+			if condition["status"] == "False" && condition["reason"] == "Pending" {
+				pending = true
+			}
 		}
 	}
 	if !accepted {
+		if pending {
+			return "", accessReferencePendingError{message: "referenced ZeroTrustList is pending"}
+		}
 		return "", errors.New("referenced ZeroTrustList is not Accepted")
 	}
 	id, found, err := unstructured.NestedString(object.Object, "status", "listId")

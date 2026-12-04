@@ -40,6 +40,7 @@ const (
 	BlockReasonDNSNotReady         = "DNSNotReady"
 	BlockReasonPrivatePrerequisite = "PrivatePrerequisite"
 	BlockReasonRevocation          = "Revocation"
+	BlockReasonTeardown            = "Teardown"
 
 	ListenerBindingLoopback = "Loopback"
 	ListenerBindingPodIP    = "PodIP"

@@ -117,6 +117,95 @@ Procedure:
    apply. A reconcile error here would grow the per-object failure backoff for
    the whole outage and delay the first retry after it. A Cloudflare failure
    after recovery is reported as `RemoteError`.
+8. Account control-plane outage LKG freeze (`CloudflareAccount` `Accepted=False`
+   or `CredentialsValid=False`, and transient dependency recovery races):
+   `CloudflareAccountReconciler.patchFailure` retains `status.verified` only while
+   `status.verified.accountId` matches `spec.accountId` (or legacy empty
+   `accountId` when `Accepted.observedGeneration == account.generation`).
+   Dependency controllers evaluate namespace authorization before checking
+   `cloudflareAccountReady`, preserve `Pending` when referencing a recovering
+   dependency (`AccessGroup`, `AccessPolicy`, `DevicePostureRule`,
+   `AccessStandaloneApplication` with requeue), close freshness gates when
+   `appliedCheckpointCurrent` sees missing `appliedGeneration`/`appliedAccountId`
+   so healthy reconciles backfill them, and record `appliedGeneration`/
+   `appliedAccountId` (or `status.applied.accountId` on routes) only when true
+   remote changes converge. `HostnameRoute` and `NetworkRoute` reconcilers check
+   target authorization plus live `CloudflareTunnel`/`WARPConnector` existence,
+   non-deletion, and matching `accountRef` via `validatePrivateTunnelTargetLocal`
+   before `requirePrivateAccountReady`.
+   During outage or dependency recovery, `AccessApplicationReconciler` evaluates
+   grants, scope, targets, SCIM Secret credentials (hard-failing missing or
+   mismatched credentials before propagating `Pending`, and watching both
+   direct SCIM Secrets and referenced `ServiceToken` Secrets), nested local rule
+   dependencies (`AccessGroup` recursively, `IdentityProvider`,
+   `DevicePostureRule` plus `DevicePostureIntegration`, `ServiceToken`,
+   `ZeroTrustList`) at matching `Accepted` generation with watches across direct
+   and transitive paths, and applied checkpoints with hard-error precedence over
+   `Pending` (failing closed on grant revocation, target loss, deleted/stale
+   dependencies, unapplied edits, cross-account mismatches, or missing/empty
+   `accountId` on AUD handoffs), freezes converged active applications
+   (`Accepted=False`/`Programmed=False` reason `AccountUnavailable`, or
+   `Pending` with requeue during dependency recovery) without revoking AUD
+   Secrets or latching revocation, requeues on transient `r.cloudflareClient`
+   `errCloudflareAccountRevisionChanged` races or routes transient
+   `cloudflareAccountNotReadyError` races (including unready or
+   stale-generation account conditions where `cloudflareAccountReady` enforces
+   current `ObservedGeneration == Generation`, missing/empty
+   `APITokenSecretRef` Secret/key, or `Secret.ResourceVersion !=
+   status.verified.secretResourceVersion` on unverified in-place rotations in
+   both `accessAccountAndClient` and `GatewayReconciler.cloudflareClient` /
+   `gatewayAccountReady`) through `reconcileAccountOutage`, and blocks unprovisioned applications with
+   `403`. `gatewayapi.Translate` rejects mismatched
+   `status.verified.accountId != spec.accountId` or legacy stale
+   `Accepted.observedGeneration` even for `OriginJWTModeDisabled`, and
+   `accessHandoffMatchesAccount` enforces non-empty AUD handoff and tunnel
+   `AccountID` agreement during outage, while `privateRouteTargetActiveAndAllowed`
+   (and route-level `validatePrivateTunnelTargetLocal` / `resolvePrivateTunnel`)
+   evaluates Pending private routes against target `allowedNamespaces`,
+   `privateRoutes` grants, active non-deleting `CloudflareTunnel`/`WARPConnector`
+   state, and target `PlatformObjects` grants for `WARPConnector` and `Direct`-mode
+   `CloudflareTunnel` targets. For `WARPConnector` targets, any hard rejection
+   (`Accepted=False` with a reason other than `Pending` or `AccountUnavailable`,
+   such as `RefNotPermitted`, `Conflict`, `Invalid`, or `InvalidAccountRef`) fails
+   closed without being masked as `Pending`, while authorized credential-waiting
+   connectors (`Pending` or `AccountUnavailable`) preserve applied-route LKG
+   fallback. For `CloudflareTunnel` targets, `RefNotPermitted`, `Conflict`,
+   `Invalid`, and `TargetNotFound` fail closed, whereas transient unready-account
+   waits (`Pending`, `AccountUnavailable`, and `CloudflareTunnel` `InvalidAccountRef`
+   when the account is temporarily unready) can still retain previously applied
+   routes during outage. `GatewayReconciler` preserves `DriftDetected`, forces Envoy
+   `403` `Blocked` locally on teardown tunnels during outage (0 CF calls,
+   updating `status.hostnames` on Pod ACK), otherwise preserves the last Envoy
+   snapshot and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero
+   Cloudflare API calls (`gatewayAccountReady` and `errCloudflareAccountUnavailable`
+   gate `cloudflared` config writes and `GetDeviceSettings` without `RemoteError`
+   backoff), keeps `PrivateListenerDegraded=True` (`PodIPFallback`)
+   via `privateActiveUsesPodIPBinding` whenever a PodIP private listener still
+   has non-`Blocked` serving domains, and keeps converged private
+   `DeviceSettings`/`VirtualNetwork`/`HostnameRoute`/`NetworkRoute` (`Pending` at
+   converged `appliedGeneration` and `appliedAccountId`, including
+   `VirtualNetwork.status.isDefault == spec.isDefault` and source + target
+   namespace grants) forwarding by splitting Private TLS (`listener.TLS != nil`)
+   mixed domains per `VirtualHost` in both `accessBlockFirstGateway` and
+   `checkPrivateListenerConvergence` (so already-converged `Forwarding` or
+   `Unprotected` hosts remain active while unconverged/new hosts in the same
+   domain are blocked individually).
+   `verifiedAccountAPIToken` routes unverified Secret revisions (`Secret.ResourceVersion !=
+   status.verified.secretResourceVersion`) to `privateInvalid("Pending", ...)` and
+   propagates Secret read failures (`NotFound` included) and empty-token errors with `Pending`
+   status and zero Cloudflare calls after local grant/target checks across
+   `privateNetworkClient` (`HostnameRoute`, `NetworkRoute`, `VirtualNetwork`),
+   `globalAccountToken` (Managed `DeviceSettings`, `ZeroTrustList`, `ZeroTrustOrganization`),
+   and `WARPConnectorReconciler.clientForAccount`, preventing `CloudflareError` disruption on
+   established private listeners.
+   `CloudflareTunnelReconciler.reconcileDelete` and `cloudflareClient` gate
+   client creation and remote cleanup on `cloudflareAccountReady` plus matching
+   `Secret.ResourceVersion == status.verified.secretResourceVersion` and
+   non-empty Secret token presence (`CredentialsUnavailable` / `errCloudflareAccountUnavailable`
+   watch wait without error backoff, while propagating non-NotFound Secret read errors).
+   Per-account drift
+   sweepers stop and refuse restarts when a rotated Secret `resourceVersion` or
+   changed `AccountID` has not yet been verified on `CloudflareAccount.status.verified`.
 
 Verification:
 

@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
@@ -137,6 +138,9 @@ type GatewayReconciler struct {
 	// Programmed drops when a dataplane stream closes. When nil no raw source
 	// is registered in SetupWithManager.
 	XDSEvents <-chan event.GenericEvent
+
+	deviceSettingsMu    sync.RWMutex
+	deviceSettingsCache map[string]cachedDeviceSettings
 }
 
 func (r *GatewayReconciler) operatorNamespace() string {
@@ -312,6 +316,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, fmt.Errorf("reconcile private listener prerequisites: %w", err)
 		}
 	}
+	blockDomainsForTeardown(compiled)
 
 	r.prepareGatewayStatus(&statuses.Gateway, &gateway)
 	accepted := meta.FindStatusCondition(statuses.Gateway.Conditions, string(gatewayv1.GatewayConditionAccepted))
@@ -363,6 +368,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				return ctrl.Result{}, err
 			}
 		}
+		blockDomainsForTeardown(compiled)
 		r.prepareGatewayStatus(&statuses.Gateway, &gateway)
 		accepted = meta.FindStatusCondition(statuses.Gateway.Conditions, string(gatewayv1.GatewayConditionAccepted))
 	}
@@ -473,6 +479,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 		tunnel = currentTunnel
+		if tunnel != nil && privateState.ObservedDeviceSettings != nil {
+			tunnel.Status.ObservedDeviceSettings = privateState.ObservedDeviceSettings.DeepCopy()
+		}
 	}
 
 	if err := r.ensureXDSClientCertificate(ctx, &gateway); err != nil {
@@ -547,23 +556,53 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			case cloudflareResult.drift:
 				reason = "OutOfBandChange"
 				message = cloudflareResult.message
+			case cloudflareResult.accountUnready:
+				reason = "AccountUnavailable"
+				if message == "" {
+					message = "CloudflareAccount is not accepted with valid credentials"
+				}
 			case message == "":
 				message = fmt.Sprintf("Waiting for cloudflared configuration version %d", config.Desired)
 			}
-			driftCondition := gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionFalse, "Synchronized", "Cloudflare Tunnel configuration matches the applied state", now)
-			if cloudflareResult.drift {
-				driftCondition = gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionTrue, "OutOfBandChangeDetected", cloudflareResult.message, now)
+			hostnames := tunnel.Status.Hostnames
+			teardownWaitingLocalACK := false
+			if cloudflareResult.accountUnready && compiled.Cloudflare != nil && compiled.Cloudflare.Teardown {
+				teardownNodeIDs, err := r.activeDataplaneEnvoyNodeIDs(ctx, compiled, true)
+				if err != nil {
+					if demoteErr := r.demoteTunnelConfigApplied(ctx, compiled, tunnel, r.gatewayNow(), "GateError", "Cloudflare programming gate observation failed; see controller logs"); demoteErr != nil {
+						return ctrl.Result{}, fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", err, demoteErr)
+					}
+					return ctrl.Result{}, err
+				}
+				if len(teardownNodeIDs) == 0 || r.Snapshots.IsACKedForNodes(key, version, teardownNodeIDs) {
+					hostnames = desiredTunnelHostnames(compiled, tunnel.Status.ConfigVersion.Applied)
+				} else {
+					teardownWaitingLocalACK = true
+				}
 			}
-			if err := r.patchTunnelGatewayStatus(
+			conditions := []metav1.Condition{
+				gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, reason, message, now),
+				privateListenerCondition(compiled, privateState, now),
+			}
+			if !cloudflareResult.accountUnready {
+				driftCondition := gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionFalse, "Synchronized", "Cloudflare Tunnel configuration matches the applied state", now)
+				if cloudflareResult.drift {
+					driftCondition = gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionDriftDetected, metav1.ConditionTrue, "OutOfBandChangeDetected", cloudflareResult.message, now)
+				}
+				conditions = append(conditions, driftCondition)
+			}
+			if cloudflareResult.accountUnready && (compiled.Cloudflare == nil || !compiled.Cloudflare.Teardown || teardownWaitingLocalACK) {
+				if err := r.patchTunnelGatewayConditions(ctx, compiled, tunnel, now, conditions...); err != nil {
+					return ctrl.Result{}, err
+				}
+			} else if err := r.patchTunnelGatewayStatus(
 				ctx,
 				compiled,
 				tunnel,
 				config,
-				tunnel.Status.Hostnames,
+				hostnames,
 				desiredTunnelListeners(compiled),
-				gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, reason, message, now),
-				privateListenerCondition(compiled, privateState, now),
-				driftCondition,
+				conditions...,
 			); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -576,6 +615,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			if err := r.patchBackendTLSPolicyStatuses(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName); err != nil {
 				return ctrl.Result{}, err
+			}
+			if cloudflareResult.accountUnready && !teardownWaitingLocalACK {
+				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{RequeueAfter: programmedRequeue}, nil
 		}
@@ -981,6 +1023,14 @@ func (r *GatewayReconciler) collectInputs(
 	if err := r.List(ctx, &hostnameRoutes); err != nil {
 		return gatewayapi.Inputs{}, nil, fmt.Errorf("list HostnameRoutes: %w", err)
 	}
+	var tunnels v1alpha1.CloudflareTunnelList
+	if err := r.List(ctx, &tunnels); err != nil && !meta.IsNoMatchError(err) {
+		return gatewayapi.Inputs{}, nil, fmt.Errorf("list CloudflareTunnels: %w", err)
+	}
+	var warpConnectors v1alpha1.WARPConnectorList
+	if err := r.List(ctx, &warpConnectors); err != nil && !meta.IsNoMatchError(err) {
+		return gatewayapi.Inputs{}, nil, fmt.Errorf("list WARPConnectors: %w", err)
+	}
 
 	now := metav1.NewTime(time.Now())
 	if r.Now != nil {
@@ -995,6 +1045,8 @@ func (r *GatewayReconciler) collectInputs(
 		VirtualNetworks:    virtualNetworks.Items,
 		NetworkRoutes:      networkRoutes.Items,
 		HostnameRoutes:     hostnameRoutes.Items,
+		CloudflareTunnels:  tunnels.Items,
+		WARPConnectors:     warpConnectors.Items,
 		Namespaces:         namespaces.Items,
 		HTTPRoutes:         translationRoutes,
 		ReferenceGrants:    grants.Items,
@@ -1155,6 +1207,7 @@ func verifiedAUDSecrets(
 		result[key] = gatewayapi.AUDSecret{
 			AUD:           string(secret.Data[v1alpha1.AccessApplicationAUDSecretKey]),
 			ApplicationID: string(secret.Data[v1alpha1.AccessApplicationIDSecretKey]),
+			AccountID:     string(secret.Data[v1alpha1.AccessApplicationAccountIDSecretKey]),
 			Ready:         string(secret.Data[accessApplicationAUDReadyKey]) == "true",
 		}
 	}

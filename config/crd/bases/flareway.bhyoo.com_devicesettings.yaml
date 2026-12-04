@@ -98,11 +98,20 @@ spec:
             description: DeviceSettingsStatus records observed values and the pending
               ObserveOnly diff.
             properties:
+              appliedAccountId:
+                description: AppliedAccountID is the Cloudflare account ID that last
+                  converged DeviceSettings.
+                type: string
               appliedAt:
                 description: AppliedAt is when AppliedHash was last recorded; nil
                   means never applied.
                 format: date-time
                 type: string
+              appliedGeneration:
+                description: AppliedGeneration is the spec generation that last converged
+                  with Cloudflare.
+                format: int64
+                type: integer
               appliedHash:
                 description: AppliedHash is the desired-state hash recorded after
                   the last successful remote convergence.

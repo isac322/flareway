@@ -340,8 +340,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 		status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
 		return ctrl.Result{}, r.patchOwnedStatus(ctx, tunnel, status, clearIntent)
 	}
-	if !gatewaystatus.ConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
-		!gatewaystatus.ConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
+	if !cloudflareAccountReady(&account) {
 		message := fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", account.Name)
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionAccepted, metav1.ConditionFalse, "InvalidAccountRef", message, tunnel.Generation, now))
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "Pending", message, tunnel.Generation, now))
@@ -401,6 +400,9 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 		status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
 		if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
 			return ctrl.Result{}, patchErr
+		}
+		if errors.Is(err, errCloudflareAccountSecretUnverified) {
+			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -735,6 +737,9 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 			return r.cleanupFailure(ctx, tunnel, status, clearIntent, "CredentialsUnavailable", fmt.Errorf("get CloudflareAccount for cleanup: %w", err))
 		}
 		accountID = account.Spec.AccountID
+		if !cloudflareAccountReady(&account) {
+			return r.cleanupFailure(ctx, tunnel, status, clearIntent, "CredentialsUnavailable", fmt.Errorf("%w: CloudflareAccount %q is not accepted with valid credentials", errCloudflareAccountUnavailable, account.Name))
+		}
 		cf, err = r.cloudflareClient(ctx, &account)
 		if err != nil {
 			return r.cleanupFailure(ctx, tunnel, status, clearIntent, "CredentialsUnavailable", err)
@@ -884,6 +889,10 @@ func (r *CloudflareTunnelReconciler) cleanupFailure(ctx context.Context, tunnel 
 	setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionCleanupBlocked, metav1.ConditionTrue, reason, err.Error(), tunnel.Generation, now), now)
 	if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
 		return ctrl.Result{}, patchErr
+	}
+	if errors.Is(err, errCloudflareAccountUnavailable) {
+		// Wait on CloudflareAccount/Secret watches without exponential error backoff.
+		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{}, err
 }
@@ -1680,7 +1689,16 @@ func removeDNSRecords(
 	return remaining, strings.Join(conflicts, "; "), nil
 }
 
+var errCloudflareAccountSecretUnverified = fmt.Errorf("%w: credential secret revision is not yet verified", errCloudflareAccountUnavailable)
+
 func (r *CloudflareTunnelReconciler) cloudflareClient(ctx context.Context, account *v1alpha1.CloudflareAccount) (TunnelCloudflareClient, error) {
+	if !cloudflareAccountReady(account) {
+		accountName := "<nil>"
+		if account != nil {
+			accountName = account.Name
+		}
+		return nil, fmt.Errorf("%w: CloudflareAccount %q is not accepted with valid credentials", errCloudflareAccountUnavailable, accountName)
+	}
 	if r.NewCloudflareClient == nil {
 		return nil, errors.New("the CloudflareTunnel reconciler requires NewCloudflareClient")
 	}
@@ -1689,15 +1707,22 @@ func (r *CloudflareTunnelReconciler) cloudflareClient(ctx context.Context, accou
 	if key == "" {
 		key = "token"
 	}
+	secretKey := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
 	var secret corev1.Secret
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, &secret); err != nil {
-		return nil, fmt.Errorf("get Cloudflare API token Secret: %w", err)
+	if err := r.Get(ctx, secretKey, &secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: get Cloudflare API token Secret %s: %v", errCloudflareAccountUnavailable, secretKey, err)
+		}
+		return nil, fmt.Errorf("get Cloudflare API token Secret %s: %w", secretKey, err)
 	}
-	token := secret.Data[key]
-	if len(token) == 0 {
-		return nil, fmt.Errorf("cloudflare API token Secret %s/%s has no %q key", ref.Namespace, ref.Name, key)
+	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
+		return nil, fmt.Errorf("%w: Cloudflare API token Secret %s revision %q", errCloudflareAccountSecretUnverified, secretKey, secret.ResourceVersion)
 	}
-	cf, err := r.NewCloudflareClient(string(token), account.Spec.AccountID)
+	token := strings.TrimSpace(string(secret.Data[key]))
+	if token == "" {
+		return nil, fmt.Errorf("%w: cloudflare API token Secret %s has no %q key", errCloudflareAccountUnavailable, secretKey, key)
+	}
+	cf, err := r.NewCloudflareClient(token, account.Spec.AccountID)
 	if err != nil {
 		return nil, fmt.Errorf("construct Cloudflare client: %w", err)
 	}
@@ -3031,7 +3056,7 @@ func hasGatewayOnlyTunnelCondition(conditions []metav1.Condition) bool {
 // zero reads or writes once cleared. AUD revocation latches (audRevocations /
 // audRevocationSequence) are deliberately untouched (G3).
 func (r *CloudflareTunnelReconciler) clearGatewayOwnedTunnelStatus(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel) error {
-	if tunnel == nil || (len(tunnel.Status.Hostnames) == 0 && len(tunnel.Status.Listeners) == 0 && !hasGatewayOnlyTunnelCondition(tunnel.Status.Conditions)) {
+	if tunnel == nil || (len(tunnel.Status.Hostnames) == 0 && len(tunnel.Status.Listeners) == 0 && tunnel.Status.ObservedDeviceSettings == nil && !hasGatewayOnlyTunnelCondition(tunnel.Status.Conditions)) {
 		return nil
 	}
 	reader := r.APIReader
@@ -3050,13 +3075,16 @@ func (r *CloudflareTunnelReconciler) clearGatewayOwnedTunnelStatus(ctx context.C
 		if err := tunnelConditionIdentityCheck(tunnel, &live); err != nil {
 			return err
 		}
-		ops := make([]map[string]any, 0, 3+2*len(live.Status.Conditions))
+		ops := make([]map[string]any, 0, 4+2*len(live.Status.Conditions))
 		ops = append(ops, map[string]any{"op": "test", "path": "/metadata/uid", "value": string(live.UID)})
 		if len(live.Status.Hostnames) > 0 {
 			ops = append(ops, map[string]any{"op": "remove", "path": "/status/hostnames"})
 		}
 		if len(live.Status.Listeners) > 0 {
 			ops = append(ops, map[string]any{"op": "remove", "path": "/status/listeners"})
+		}
+		if live.Status.ObservedDeviceSettings != nil {
+			ops = append(ops, map[string]any{"op": "remove", "path": "/status/observedDeviceSettings"})
 		}
 		// Remove Gateway-only conditions from highest index to lowest so
 		// lower indices do not shift, testing each index's type first.
@@ -3099,6 +3127,7 @@ func tunnelOwnedStatusMap(tunnel *v1alpha1.CloudflareTunnel, status v1alpha1.Clo
 	}
 	delete(statusMap, "hostnames")
 	delete(statusMap, "listeners")
+	delete(statusMap, "observedDeviceSettings")
 	// Conditions are owned exclusively by the shared flareway-tunnel-status
 	// manager; carrying them here would fight it for ownership.
 	delete(statusMap, "conditions")

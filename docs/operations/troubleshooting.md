@@ -17,12 +17,13 @@ kubectl describe accessapplication -n <namespace> <name>
 
 | Observation | Meaning and action |
 |---|---|
-| `CloudflareAccount` `CredentialsValid=False` | The Secret is absent, the token is invalid, or the token lacks a read permission. Fix the Secret reference or token scope. |
+| `CloudflareAccount` `CredentialsValid=False` | The Secret is absent, the token is invalid, or the token lacks verification permission. Fix the Secret reference or token scope. Already-converged workloads keep serving last-known-good rules if `status.verified.accountId` matches; new workloads, grant revocations, spec changes, and remote deletions stay blocked until verification recovers. |
+| `Accepted=False` or `Programmed=False`, reason `AccountUnavailable` | The referenced `CloudflareAccount` is not accepted with valid credentials. Already-converged `AccessApplication`s and Gateway tunnels keep last-known-good data-plane enforcement with zero Cloudflare API calls; unprovisioned applications report `403`, and pending deletions report `CleanupBlocked=True` with `AccountNotReady` for `AccessApplication` token revocation or remote cleanup (`AccountUnavailable` while waiting for tunnel acknowledgment, `CredentialsUnavailable` on `CloudflareTunnel`) until the account recovers. |
 | `Accepted=False`, reason `RefNotPermitted` | A namespace grant, `ReferenceGrant`, backend grant, policy reference grant, or private-route namespace rule denied the reference. Fix authorization; do not widen unrelated grants. |
 | `Accepted=False`, reason `Conflict` | The remote object's ownership marker, expected adoption attributes, DNS record owner, or another policy writer conflicts. Identify the current owner before changing `managementPolicy` or adoption. |
 | `Programmed=False`, reason `Pending` | xDS has not been acknowledged, the data plane is not ready, cloudflared has not applied the desired version, DNS is absent, an Access AUD is unavailable, or a private prerequisite is missing. Read the condition message for the exact gate. |
 | Listener `Programmed=False`, reason `DNSConflict` | This listener's required managed DNS record is conflicted. Flareway blocks its hostname configuration and leaves the foreign record alone. Other listeners with ready records can continue forwarding after data-plane convergence. |
-| `ConfigApplied=False` | Compare `CloudflareTunnel.status.configVersion.desired` and `.applied`; inspect data-plane Pods and cloudflared `/config` reachability. Flareway does not mark the Gateway programmed until every active Pod converges. |
+| `ConfigApplied=False` | Compare `CloudflareTunnel.status.configVersion.desired` and `.applied`; if the reason is `AccountUnavailable`, restore `CloudflareAccount` readiness first; otherwise inspect data-plane Pods and cloudflared `/config` reachability. Flareway does not mark the Gateway programmed until every active Pod converges. |
 | `DNSReady=False` | The zone is not granted, the zone was not discovered, or an existing record has a foreign ownership comment. Flareway omits DNS tags and will not overwrite a foreign record. |
 | `CleanupBlocked=True` | A finalizer is preserving teardown order. Remove remaining route references (`CloudflareTunnel` deletion waits with `DependenciesRemain` for referencing `NetworkRoute`/`HostnameRoute` objects; `VirtualNetwork` deletion waits with `Referenced` for referencing active or terminating `NetworkRoute` objects; `WARPConnector` deletion waits with `Referenced` for referencing active or terminating `NetworkRoute`/`HostnameRoute` objects) or restore the Cloudflare permission needed for deletion. Deleting a `Gateway` cleans up its auto-generated platform `HostnameRoute`s in the operator namespace via the `flareway.bhyoo.com/gateway` finalizer. When one tunnel is removed from a multi-tunnel or Worker-shared `AccessApplication`, Flareway verifies the `403` block for that removed tunnel and drains it from the operator-namespace `private-tunnels-<uid>` ledger Secret while keeping active tunnels and the remote application intact. Do not strip a finalizer unless you accept remote leaks or exposed traffic. If you strip an `AccessApplication` finalizer, the controller still removes that application's AUD handoff and private-tunnel ledger Secrets from the operator namespace, but the remote Cloudflare objects are left behind. |
 | `Ready=False`, reason `RecoveryPending` | A ServiceToken create attempt was journaled as dispatched but the remote token is not yet visible, or a zone-scope recovery is waiting for the retiring token's deletion to be confirmed. The controller treats absence from the remote list as unknown, so it blocks and re-lists instead of issuing a blind create or rotate. This bounded wait is intended fail-closed behavior. |
@@ -55,7 +56,11 @@ blocked rules; they do not prove all managed DNS records or private routing
 prerequisites are ready. A missing private VirtualNetwork, HostnameRoute, or
 origin-JWT TLS-decryption contract blocks its listener, while healthy
 listeners can still converge. Shared account and DeviceSettings failures
-affect all private listeners. Inspect each listener's `Programmed` condition
+deny unprovisioned and uncached private listeners; during a transient
+CloudflareAccount outage, already-converged private listeners keep
+last-known-good forwarding only when an authorized converged
+`DeviceSettings/default` object or a cached or tunnel-persisted (`CloudflareTunnel.status.observedDeviceSettings`) healthy `DeviceSettings`
+observation exists for the same account. Inspect each listener's `Programmed` condition
 for its prerequisite message; Tunnel `Ready` alone does not prove private
 routing availability.
 

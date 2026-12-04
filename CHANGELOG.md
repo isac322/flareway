@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Add `CloudflareAccount.status.verified.{accountId,secretResourceVersion}` to bind retained control-plane verification facts (`teamName`, `authDomain`, `zones`) to the verified Cloudflare account and API token Secret revision, `appliedGeneration`/`appliedAccountId` checkpoints (`status.applied.accountId` on routes), `CloudflareTunnel.status.observedDeviceSettings` fallback persistence across controller restarts (for both `Forwarding` and `Unprotected` private listeners), and AUD handoff Secret `accountId` binding with healthy backfill (#219).
+- Preserve `Pending` state during dependency recovery on `AccessGroup`, `AccessPolicy`, `DevicePostureRule`, and `AccessStandaloneApplication` (requeue on `Pending` references) with hard-error precedence, close freshness gates on missing `appliedGeneration`/`appliedAccountId` checkpoints, enforce nested `AccessGroup`/`DevicePostureIntegration`/stale-`Accepted` checks across `AccessApplication` resolution with transitive watches (including SCIM and `ServiceToken` credential Secrets), and validate `HostnameRoute`/`NetworkRoute` target `allowedNamespaces`, `privateRoutes` grants, and active non-deleting `CloudflareTunnel`/`WARPConnector` existence before account readiness and on `Pending` LKG (#219).
+
 ### Fixed
 
+- Preserve last-known-good `AccessApplication` AUD handoffs, Envoy xDS enforcement, and converged private listeners during transient `CloudflareAccount` verification or API outages (`AccountUnavailable`) and dependency recovery races, evaluate local grants, rule dependencies, SCIM Secrets, and live route targets before `CloudflareAccount` readiness checks, requeue `AccessApplication` cleanly on transient `cloudflareAccountNotReadyError` client races, fail closed when AUD `accountId` is missing during outage or private listeners lack matching hostname convergence proof (including under Managed `DeviceSettings`), enforce local Envoy `403` blocking on teardown tunnels and fail closed on unprovisioned/unapplied specs while preserving `DriftDetected`, gate `CloudflareTunnel` deletion and `Gateway` remote writes with watch-driven readiness (`CredentialsUnavailable`/`AccountUnavailable`) without error backoff, and stop per-account drift sweepers immediately on unverified Secret rotations or account changes (#219).
 - Run the drift sweep on its own `0.5 req/s` Cloudflare budget per account instead of also drawing on the `3.5 req/s` reconciler budget (#234).
 
 ## v0.6.1 - 2026-12-03

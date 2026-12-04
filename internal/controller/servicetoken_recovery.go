@@ -572,7 +572,7 @@ func (r *ServiceTokenReconciler) dispatchServiceTokenCreate(ctx context.Context,
 	if refreshed, getErr := api.GetServiceToken(ctx, scope, issued.ID); getErr == nil {
 		remote = refreshed
 	}
-	return r.convergeCapturedServiceToken(ctx, object, api, scope, input, journal.attemptName, journalSecret, remote)
+	return r.convergeCapturedServiceToken(ctx, object, api, journal.accountID, scope, input, journal.attemptName, journalSecret, remote)
 }
 
 func (journal *serviceTokenJournal) sameAttemptBinding(other *serviceTokenJournal) bool {
@@ -818,7 +818,7 @@ func (r *ServiceTokenReconciler) resumeDispatchedServiceToken(ctx context.Contex
 	if refreshed, getErr := api.GetServiceToken(ctx, scope, issued.ID); getErr == nil {
 		remote = refreshed
 	}
-	return r.convergeCapturedServiceToken(ctx, object, api, scope, input, journal.attemptName, journalSecret, remote)
+	return r.convergeCapturedServiceToken(ctx, object, api, journal.accountID, scope, input, journal.attemptName, journalSecret, remote)
 }
 
 // resumeRetiringServiceToken finishes a zone-scope recovery: the retiring
@@ -880,14 +880,14 @@ func (r *ServiceTokenReconciler) convergeCommittedServiceToken(ctx context.Conte
 	if err != nil {
 		return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
 	}
-	return r.convergeCapturedServiceToken(ctx, object, api, scope, input, journal.attemptName, journalSecret, remote)
+	return r.convergeCapturedServiceToken(ctx, object, api, journal.accountID, scope, input, journal.attemptName, journalSecret, remote)
 }
 
 // convergeCapturedServiceToken aligns mutable fields and the canonical name
 // after credential capture, checkpoints status, and only then reaps the
 // journal. journalSecret may be nil when the journal was already reaped or is
 // not needed for this pass.
-func (r *ServiceTokenReconciler) convergeCapturedServiceToken(ctx context.Context, object *v1alpha1.ServiceToken, api flarecloudflare.AccessAPI, scope flarecloudflare.AccessScope, input flarecloudflare.ServiceTokenInput, attemptName string, journalSecret *corev1.Secret, remote flarecloudflare.ServiceToken) (ctrl.Result, error) {
+func (r *ServiceTokenReconciler) convergeCapturedServiceToken(ctx context.Context, object *v1alpha1.ServiceToken, api flarecloudflare.AccessAPI, accountID string, scope flarecloudflare.AccessScope, input flarecloudflare.ServiceTokenInput, attemptName string, journalSecret *corev1.Secret, remote flarecloudflare.ServiceToken) (ctrl.Result, error) {
 	if attemptName != "" && remote.Name != input.Name && remote.Name != attemptName {
 		return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", "remote service token name diverged from the journaled attempt name", serviceTokenStatusUpdate{})
 	}
@@ -898,7 +898,7 @@ func (r *ServiceTokenReconciler) convergeCapturedServiceToken(ctx context.Contex
 			return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
 		}
 	}
-	if err := r.patchStatus(ctx, object, scope, remote, metav1.ConditionTrue, "Ready", "Service token is created", serviceTokenStatusUpdate{OwnershipVerified: true, ObserveRotationRequest: true}); err != nil {
+	if err := r.patchStatus(ctx, object, scope, remote, metav1.ConditionTrue, "Ready", "Service token is created", serviceTokenStatusUpdate{OwnershipVerified: true, ObserveRotationRequest: true, AppliedAccountID: accountID}); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.deleteServiceTokenJournalSecret(ctx, journalSecret); err != nil {

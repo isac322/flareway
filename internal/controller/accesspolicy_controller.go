@@ -87,20 +87,39 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if err != nil {
 		return r.finishAccessPolicyError(ctx, object, privateErrorReason(err), err)
 	}
+	var pendingRuleErr error
+	captureRuleErr := func(ruleErr error) error {
+		if ruleErr == nil {
+			return nil
+		}
+		if accessReferenceErrorReason(ruleErr) == "Pending" {
+			if pendingRuleErr == nil {
+				pendingRuleErr = ruleErr
+			}
+			return nil
+		}
+		return ruleErr
+	}
 	include, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Include)
-	if err != nil {
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+	if hardErr := captureRuleErr(err); hardErr != nil {
+		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
 	}
 	require, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Require)
-	if err != nil {
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+	if hardErr := captureRuleErr(err); hardErr != nil {
+		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
 	}
 	if object.Spec.Require == nil {
 		require = nil
 	}
 	exclude, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Exclude)
-	if err != nil {
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "RefNotPermitted", err.Error())
+	if hardErr := captureRuleErr(err); hardErr != nil {
+		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+	}
+	if pendingRuleErr != nil {
+		if patchErr := r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "Pending", pendingRuleErr.Error()); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 	}
 	if object.Spec.Exclude == nil {
 		exclude = nil
@@ -113,7 +132,7 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		if object.Spec.ExternalRef == nil {
-			return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "Invalid", "ObserveOnly AccessPolicy requires externalRef")
+			return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "Invalid", "ObserveOnly AccessPolicy requires externalRef")
 		}
 		remote, getErr := api.GetAccessPolicy(ctx, object.Spec.ExternalRef.PolicyID)
 		if getErr != nil {
@@ -129,7 +148,7 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			message = "Access policy drift is observed without mutation"
 		}
 		owned := object.Status.OwnershipVerified && object.Status.PolicyID == remote.ID
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, &remote, owned, wouldApply, metav1.ConditionTrue, "Observed", message)
+		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, account.Spec.AccountID, &remote, owned, wouldApply, metav1.ConditionTrue, "Observed", message)
 	}
 
 	// T1 gate: the managed path below reads the remote policy before any
@@ -149,7 +168,7 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		ObservedGeneration: object.Status.ObservedGeneration,
 		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
-	if decision.Open {
+	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
 
@@ -159,14 +178,14 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if policyID == "" {
 		if object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID {
 			if object.Spec.ExternalRef == nil {
-				return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, false, nil, metav1.ConditionFalse, "Invalid", "AdoptById AccessPolicy requires externalRef")
+				return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, false, nil, metav1.ConditionFalse, "Invalid", "AdoptById AccessPolicy requires externalRef")
 			}
 			remote, err = api.GetAccessPolicy(ctx, object.Spec.ExternalRef.PolicyID)
 			if err != nil {
 				return r.finishAccessPolicyError(ctx, object, "CloudflareError", err)
 			}
 			if err = validateAccessPolicyAdoption(object, input, remote); err != nil {
-				return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, false, nil, metav1.ConditionFalse, "Conflict", err.Error())
+				return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, false, nil, metav1.ConditionFalse, "Conflict", err.Error())
 			}
 			policyID = remote.ID
 			owned = true
@@ -202,7 +221,7 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		}
 	} else {
 		if !owned {
-			return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, false, nil, metav1.ConditionFalse, "Conflict", "remote policy ID is not verified as created or explicitly adopted by this AccessPolicy")
+			return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, false, nil, metav1.ConditionFalse, "Conflict", "remote policy ID is not verified as created or explicitly adopted by this AccessPolicy")
 		}
 		remote, err = api.GetAccessPolicy(ctx, policyID)
 		if err != nil {
@@ -222,7 +241,7 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				}
 				observability.ObserveDrift("AccessPolicy", observability.DriftCaseMismatch)
 				if r.DriftPolicy == DriftPolicyHold {
-					return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, nil, owned, nil, metav1.ConditionFalse, "DriftHold", message)
+					return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, owned, nil, metav1.ConditionFalse, "DriftHold", message)
 				}
 			} else if r.DriftPolicy == DriftPolicyHold {
 				// A DriftHold latched at this generation keeps holding until the
@@ -241,7 +260,7 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if remote.ID == "" {
 		remote.ID = policyID
 	}
-	if err := r.patchAccessPolicyStatus(ctx, object, &remote, owned, nil, metav1.ConditionTrue, "Ready", "Access policy is synchronized"); err != nil {
+	if err := r.patchAccessPolicyStatus(ctx, object, account.Spec.AccountID, &remote, owned, nil, metav1.ConditionTrue, "Ready", "Access policy is synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	// The sweep's policy listing carries every field AccessPolicyMatchesInput
@@ -491,7 +510,7 @@ func (r *AccessPolicyReconciler) finishAccessPolicyError(ctx context.Context, ob
 	if accessPolicyErrorReason(err) == "Unsupported" {
 		reason = "Unsupported"
 	}
-	if patchErr := r.patchAccessPolicyStatus(ctx, object, nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, reason, err.Error()); patchErr != nil {
+	if patchErr := r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, reason, err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	if reason == "Unsupported" || reason == "Invalid" || reason == "Conflict" {
@@ -525,7 +544,7 @@ func (r *AccessPolicyReconciler) reconcileDelete(ctx context.Context, object *v1
 	controllerutil.RemoveFinalizer(object, v1alpha1.AccessPolicyFinalizer)
 	return r.Patch(ctx, object, base)
 }
-func (r *AccessPolicyReconciler) patchAccessPolicyStatus(ctx context.Context, object *v1alpha1.AccessPolicy, remote *flarecloudflare.AccessPolicy, owned bool, wouldApply *v1alpha1.AccessPolicyObservedState, status metav1.ConditionStatus, reason, message string) error {
+func (r *AccessPolicyReconciler) patchAccessPolicyStatus(ctx context.Context, object *v1alpha1.AccessPolicy, accountID string, remote *flarecloudflare.AccessPolicy, owned bool, wouldApply *v1alpha1.AccessPolicyObservedState, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "AccessPolicy", client.ObjectKeyFromObject(object))
 	}
@@ -561,6 +580,12 @@ func (r *AccessPolicyReconciler) patchAccessPolicyStatus(ctx context.Context, ob
 			current.Status.OwnershipVerified = owned
 			current.Status.Observed = observed
 			current.Status.WouldApply = wouldApply
+		}
+		if status == metav1.ConditionTrue {
+			current.Status.AppliedGeneration = generation
+			if accountID != "" {
+				current.Status.AppliedAccountID = accountID
+			}
 		}
 		current.Status.AppliedHash = object.Status.AppliedHash
 		current.Status.AppliedAt = object.Status.AppliedAt

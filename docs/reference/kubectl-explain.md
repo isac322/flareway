@@ -10,6 +10,7 @@ Flareway serves `v1alpha1` resources in the `flareway.bhyoo.com` API group. The 
 kubectl explain gatewayclassconfig.spec --api-version=flareway.bhyoo.com/v1alpha1
 kubectl explain gatewayclassconfig.spec.scheduling --api-version=flareway.bhyoo.com/v1alpha1
 kubectl explain cloudflareaccount.spec.grants --api-version=flareway.bhyoo.com/v1alpha1
+kubectl explain cloudflareaccount.status.verified --api-version=flareway.bhyoo.com/v1alpha1
 kubectl explain cloudflaretunnel.spec --api-version=flareway.bhyoo.com/v1alpha1
 kubectl explain cloudflaretunnel.status.hostnames --api-version=flareway.bhyoo.com/v1alpha1
 kubectl explain cloudflaretunnel.status.hostnames.accessBinding --api-version=flareway.bhyoo.com/v1alpha1

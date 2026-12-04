@@ -295,6 +295,8 @@ spec:
                 description: NetworkRouteAppliedStatus is the exact CIDR and resolved
                   remote target last applied.
                 properties:
+                  accountId:
+                    type: string
                   network:
                     type: string
                   observedGeneration:

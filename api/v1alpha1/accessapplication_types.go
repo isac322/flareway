@@ -43,6 +43,8 @@ const (
 	AccessApplicationGatewayNamespacedNameSecretKey = "gatewayNamespacedName"
 	// AccessApplicationGatewayUIDSecretKey stores the bound Gateway UID.
 	AccessApplicationGatewayUIDSecretKey = "gatewayUID"
+	// AccessApplicationAccountIDSecretKey stores the verified Cloudflare account identifier that provisioned the handoff.
+	AccessApplicationAccountIDSecretKey = "accountId"
 )
 
 // AccessApplicationType selects a Gateway-attached Access application variant.

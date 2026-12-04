@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -83,25 +82,16 @@ func GatewayClientFromFactory(factory flarecloudflare.ClientFactory) NewGatewayC
 }
 
 func globalAccountToken(ctx context.Context, kube client.Client, namespace, accountName string) (*v1alpha1.CloudflareAccount, string, error) {
-	account, err := loadPrivateAccount(ctx, kube, accountName)
+	account, err := loadPrivateAccountObject(ctx, kube, accountName)
 	if err != nil {
 		return nil, "", err
 	}
 	if _, err = authorizePrivateNamespace(ctx, kube, account, namespace, authz.Request{PlatformObject: true}); err != nil {
 		return nil, "", err
 	}
-	ref := account.Spec.Credentials.APITokenSecretRef
-	secret := new(corev1.Secret)
-	if err = kube.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
-		return nil, "", fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
-	}
-	key := ref.Key
-	if key == "" {
-		key = "token"
-	}
-	token := strings.TrimSpace(string(secret.Data[key]))
-	if token == "" {
-		return nil, "", fmt.Errorf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key)
+	token, err := verifiedAccountAPIToken(ctx, kube, account)
+	if err != nil {
+		return nil, "", err
 	}
 	return account, token, nil
 }

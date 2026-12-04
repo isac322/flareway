@@ -120,7 +120,7 @@ func privateIsValidationError(err error) bool {
 	return errors.As(err, &validation)
 }
 
-func loadPrivateAccount(ctx context.Context, kube client.Client, accountName string) (*v1alpha1.CloudflareAccount, error) {
+func loadPrivateAccountObject(ctx context.Context, kube client.Client, accountName string) (*v1alpha1.CloudflareAccount, error) {
 	if accountName == "" {
 		return nil, privateInvalid("InvalidAccountRef", "accountRef.name is required")
 	}
@@ -131,8 +131,27 @@ func loadPrivateAccount(ctx context.Context, kube client.Client, accountName str
 		}
 		return nil, fmt.Errorf("get CloudflareAccount %q: %w", accountName, err)
 	}
-	if !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) || !metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) {
-		return nil, privateInvalid("Pending", "the CloudflareAccount %q is not accepted with valid credentials", accountName)
+	return account, nil
+}
+
+func requirePrivateAccountReady(account *v1alpha1.CloudflareAccount) error {
+	if !cloudflareAccountReady(account) {
+		name := ""
+		if account != nil {
+			name = account.Name
+		}
+		return privateInvalid("Pending", "the CloudflareAccount %q is not accepted with valid credentials", name)
+	}
+	return nil
+}
+
+func loadPrivateAccount(ctx context.Context, kube client.Client, accountName string) (*v1alpha1.CloudflareAccount, error) {
+	account, err := loadPrivateAccountObject(ctx, kube, accountName)
+	if err != nil {
+		return nil, err
+	}
+	if err := requirePrivateAccountReady(account); err != nil {
+		return nil, err
 	}
 	return account, nil
 }
@@ -152,14 +171,17 @@ func authorizePrivateNamespace(ctx context.Context, kube client.Client, account 
 	return namespace, nil
 }
 
-func privateNetworkClient(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, factory NewPrivateNetworkCloudflareClient) (flarecloudflare.NetworkAPI, error) {
-	if factory == nil {
-		return nil, errors.New("cloudflare private-network client factory is required")
+func verifiedAccountAPIToken(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount) (string, error) {
+	if err := requirePrivateAccountReady(account); err != nil {
+		return "", err
 	}
 	ref := account.Spec.Credentials.APITokenSecretRef
 	secret := new(corev1.Secret)
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
-		return nil, fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+		return "", fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
+	}
+	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
+		return "", privateInvalid("Pending", "the CloudflareAccount %q API token Secret %s/%s revision %q is not yet verified", account.Name, ref.Namespace, ref.Name, secret.ResourceVersion)
 	}
 	key := ref.Key
 	if key == "" {
@@ -167,7 +189,18 @@ func privateNetworkClient(ctx context.Context, kube client.Client, account *v1al
 	}
 	token := strings.TrimSpace(string(secret.Data[key]))
 	if token == "" {
-		return nil, fmt.Errorf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key)
+		return "", fmt.Errorf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key)
+	}
+	return token, nil
+}
+
+func privateNetworkClient(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, factory NewPrivateNetworkCloudflareClient) (flarecloudflare.NetworkAPI, error) {
+	if factory == nil {
+		return nil, errors.New("cloudflare private-network client factory is required")
+	}
+	token, err := verifiedAccountAPIToken(ctx, kube, account)
+	if err != nil {
+		return nil, err
 	}
 	return factory(token, account.Spec.AccountID)
 }
@@ -279,24 +312,24 @@ type resolvedPrivateTunnel struct {
 	tunnelType flarecloudflare.NetworkTunnelType
 }
 
-func resolvePrivateTunnel(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, routeNamespace string, ref v1alpha1.TunnelReference, allowed v1alpha1.AllowedNamespaces, routeKind authz.PrivateRouteKind, routeLabels map[string]string, hostname string) (*resolvedPrivateTunnel, error) {
+func authorizePrivateTunnelTarget(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, routeNamespace string, ref v1alpha1.TunnelReference, allowed v1alpha1.AllowedNamespaces, routeKind authz.PrivateRouteKind, routeLabels map[string]string, hostname string) (types.NamespacedName, *corev1.Namespace, error) {
 	key := namespacedReferenceKey(routeNamespace, ref)
 	if key.Name == "" {
-		return nil, privateInvalid("TargetNotFound", "tunnelRef.name is required")
+		return types.NamespacedName{}, nil, privateInvalid("TargetNotFound", "tunnelRef.name is required")
 	}
 	namespace := new(corev1.Namespace)
 	if err := kube.Get(ctx, types.NamespacedName{Name: key.Namespace}, namespace); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, privateInvalid("TargetNotFound", "the Tunnel Namespace %q was not found", key.Namespace)
+			return types.NamespacedName{}, nil, privateInvalid("TargetNotFound", "the Tunnel Namespace %q was not found", key.Namespace)
 		}
-		return nil, err
+		return types.NamespacedName{}, nil, err
 	}
 	allowedNamespace, err := privateRouteAllowsNamespace(routeNamespace, allowed, namespace)
 	if err != nil {
-		return nil, privateInvalid("Invalid", "%v", err)
+		return types.NamespacedName{}, nil, privateInvalid("Invalid", "%v", err)
 	}
 	if !allowedNamespace {
-		return nil, privateInvalid("RefNotPermitted", "the Namespace %q is not allowed by this route", namespace.Name)
+		return types.NamespacedName{}, nil, privateInvalid("RefNotPermitted", "the Namespace %q is not allowed by this route", namespace.Name)
 	}
 	decision := authz.Evaluate(account, namespace, authz.Request{
 		Hostname:     hostname,
@@ -304,7 +337,87 @@ func resolvePrivateTunnel(ctx context.Context, kube client.Client, account *v1al
 		PrivateRoute: &authz.PrivateRouteRequest{Kind: routeKind, Labels: routeLabels},
 	})
 	if !decision.Allowed {
-		return nil, privateInvalid(decision.Reason, "%s", decision.Message)
+		return types.NamespacedName{}, nil, privateInvalid(decision.Reason, "%s", decision.Message)
+	}
+	return key, namespace, nil
+}
+
+func warpConnectorHardRejected(connector *v1alpha1.WARPConnector) (string, string, bool) {
+	if connector == nil {
+		return "", "", false
+	}
+	for i := range connector.Status.Conditions {
+		cond := &connector.Status.Conditions[i]
+		if cond.Type != v1alpha1.WARPConnectorConditionAccepted {
+			continue
+		}
+		if cond.Status != metav1.ConditionFalse || cond.Reason == "Pending" || cond.Reason == "AccountUnavailable" {
+			return "", "", false
+		}
+		reason := cond.Reason
+		if reason == "" {
+			reason = "Invalid"
+		}
+		return reason, cond.Message, true
+	}
+	return "", "", false
+}
+
+func validatePrivateTunnelTargetLocal(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, routeNamespace string, ref v1alpha1.TunnelReference, allowed v1alpha1.AllowedNamespaces, routeKind authz.PrivateRouteKind, routeLabels map[string]string, hostname string) error {
+	key, _, err := authorizePrivateTunnelTarget(ctx, kube, account, routeNamespace, ref, allowed, routeKind, routeLabels, hostname)
+	if err != nil {
+		return err
+	}
+	switch effectiveTunnelReferenceKind(ref.Kind) {
+	case v1alpha1.TunnelReferenceKindCloudflareTunnel:
+		tunnel := new(v1alpha1.CloudflareTunnel)
+		if err := kube.Get(ctx, key, tunnel); err != nil {
+			if apierrors.IsNotFound(err) {
+				return privateInvalid("TargetNotFound", "the CloudflareTunnel %s was not found", key)
+			}
+			return err
+		}
+		if !tunnel.DeletionTimestamp.IsZero() {
+			return privateInvalid("TargetNotFound", "the CloudflareTunnel %s is deleting", key)
+		}
+		if tunnel.Spec.AccountRef.Name != account.Name {
+			return privateInvalid("RefNotPermitted", "the CloudflareTunnel %s uses CloudflareAccount %q, want %q", key, tunnel.Spec.AccountRef.Name, account.Name)
+		}
+		if tunnel.Spec.Configuration.Mode == v1alpha1.CloudflareTunnelConfigurationModeDirect {
+			if _, err := authorizePrivateNamespace(ctx, kube, account, key.Namespace, authz.Request{PlatformObject: true}); err != nil {
+				return err
+			}
+		}
+	case v1alpha1.TunnelReferenceKindWARPConnector:
+		if _, err := authorizePrivateNamespace(ctx, kube, account, key.Namespace, authz.Request{PlatformObject: true}); err != nil {
+			return err
+		}
+		tunnel := new(v1alpha1.WARPConnector)
+		if err := kube.Get(ctx, key, tunnel); err != nil {
+			if apierrors.IsNotFound(err) {
+				return privateInvalid("TargetNotFound", "the WARPConnector %s was not found", key)
+			}
+			return err
+		}
+		if !tunnel.DeletionTimestamp.IsZero() {
+			return privateInvalid("TargetNotFound", "the WARPConnector %s is deleting", key)
+		}
+		if tunnel.Spec.AccountRef.Name != account.Name {
+			return privateInvalid("RefNotPermitted", "the WARPConnector %s uses CloudflareAccount %q, want %q", key, tunnel.Spec.AccountRef.Name, account.Name)
+		}
+		if reason, message, rejected := warpConnectorHardRejected(tunnel); rejected {
+			return privateInvalid(reason, "the WARPConnector %s is rejected: %s", key, message)
+		}
+	default:
+		return privateInvalid("Invalid", "unsupported tunnelRef.kind %q", ref.Kind)
+	}
+	return nil
+}
+
+func resolvePrivateTunnel(ctx context.Context, kube client.Client, account *v1alpha1.CloudflareAccount, routeNamespace string, ref v1alpha1.TunnelReference, allowed v1alpha1.AllowedNamespaces, routeKind authz.PrivateRouteKind, routeLabels map[string]string, hostname string) (*resolvedPrivateTunnel, error) {
+	key, _, err := authorizePrivateTunnelTarget(ctx, kube, account, routeNamespace, ref, allowed, routeKind, routeLabels, hostname)
+	if err != nil {
+		return nil, err
 	}
 	switch effectiveTunnelReferenceKind(ref.Kind) {
 	case v1alpha1.TunnelReferenceKindCloudflareTunnel:
@@ -328,6 +441,9 @@ func resolvePrivateTunnel(ctx context.Context, kube client.Client, account *v1al
 		}
 		return &resolvedPrivateTunnel{id: tunnel.Status.TunnelID, tunnelType: flarecloudflare.NetworkTunnelTypeCloudflareTunnel}, nil
 	case v1alpha1.TunnelReferenceKindWARPConnector:
+		if _, err := authorizePrivateNamespace(ctx, kube, account, key.Namespace, authz.Request{PlatformObject: true}); err != nil {
+			return nil, err
+		}
 		tunnel := new(v1alpha1.WARPConnector)
 		if err := kube.Get(ctx, key, tunnel); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -340,6 +456,9 @@ func resolvePrivateTunnel(ctx context.Context, kube client.Client, account *v1al
 		}
 		if tunnel.Spec.AccountRef.Name != account.Name {
 			return nil, privateInvalid("RefNotPermitted", "the WARPConnector %s uses CloudflareAccount %q, want %q", key, tunnel.Spec.AccountRef.Name, account.Name)
+		}
+		if reason, message, rejected := warpConnectorHardRejected(tunnel); rejected {
+			return nil, privateInvalid(reason, "the WARPConnector %s is rejected: %s", key, message)
 		}
 		if !metaConditionTrue(tunnel.Status.Conditions, v1alpha1.WARPConnectorConditionAccepted) || tunnel.Status.TunnelID == "" {
 			return nil, privateInvalid("Pending", "the WARPConnector %s is not accepted with a remote tunnel ID", key)

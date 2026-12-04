@@ -568,6 +568,15 @@ type CloudflareAUDRevocationLatch struct {
 	PrivateOnly bool `json:"privateOnly,omitempty"`
 }
 
+// CloudflareObservedDeviceSettings persists a healthy account-level Gateway
+// DeviceSettings observation used as fallback proof when no converged
+// DeviceSettings/default object exists during an account outage.
+type CloudflareObservedDeviceSettings struct {
+	AccountID              string `json:"accountId,omitempty"`
+	GatewayProxyEnabled    bool   `json:"gatewayProxyEnabled,omitempty"`
+	GatewayUDPProxyEnabled bool   `json:"gatewayUdpProxyEnabled,omitempty"`
+}
+
 // CloudflareTunnelStatus contains bounded remote observations and disjoint controller-owned fields.
 type CloudflareTunnelStatus struct {
 	TunnelID                 string                       `json:"tunnelId,omitempty"`
@@ -611,6 +620,9 @@ type CloudflareTunnelStatus struct {
 	// +listType=map
 	// +listMapKey=name
 	Listeners []CloudflareTunnelListenerStatus `json:"listeners,omitempty"`
+	// ObservedDeviceSettings persists the last healthy fallback DeviceSettings
+	// observation for the owning account across controller restarts.
+	ObservedDeviceSettings *CloudflareObservedDeviceSettings `json:"observedDeviceSettings,omitempty"`
 	// AUDRevocationSequence is the monotonic sequence counter used to allocate
 	// revocation latch tokens.
 	// +kubebuilder:validation:Minimum=0

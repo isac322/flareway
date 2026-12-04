@@ -43,6 +43,7 @@ const allowOriginJWTDisableLabel = "flareway.bhyoo.com/allow-origin-jwt-disable"
 type AUDSecret struct {
 	AUD           string
 	ApplicationID string
+	AccountID     string
 	Ready         bool
 }
 
@@ -949,7 +950,7 @@ func partitionAccessVirtualHost(
 		case v1alpha1.AccessOriginJWTModeDisabled:
 			protected.OriginJWTDisabled = true
 			protected.Access = nil
-			if accessApplicationReady(in, key) {
+			if cloudflareAccountVerifiedForAccess(in.CloudflareAccount) && accessApplicationReady(in, key) {
 				protected.Guard = ir.GuardForwarding
 			} else {
 				protected.Guard = ir.GuardBlocked
@@ -957,8 +958,7 @@ func partitionAccessVirtualHost(
 			}
 		default:
 			audiences, ready := accessAudiencesForDomain(in, statuses, key, base.ListenerName, host.Hostname)
-			if ready && in.CloudflareAccount != nil &&
-				in.CloudflareAccount.Status.Verified.TeamName != "" && in.CloudflareAccount.Status.Verified.AuthDomain != "" {
+			if ready && cloudflareAccountVerifiedForAccess(in.CloudflareAccount) {
 				protected.Access = &ir.AccessGuard{
 					AUDs: audiences, TeamName: in.CloudflareAccount.Status.Verified.TeamName, AuthDomain: in.CloudflareAccount.Status.Verified.AuthDomain,
 				}
@@ -1160,9 +1160,59 @@ func validatePrivateHTTPSAccessClaims(gateway *ir.Gateway, claims []accessClaim,
 	return nil
 }
 
+func legacyVerifiedAccountUnchanged(account *v1alpha1.CloudflareAccount) bool {
+	if account == nil || account.Status.Verified.AccountID != "" ||
+		account.Status.Verified.TeamName == "" || account.Status.Verified.AuthDomain == "" {
+		return false
+	}
+	if account.Generation > 0 {
+		for i := range account.Status.Conditions {
+			if account.Status.Conditions[i].Type == v1alpha1.CloudflareAccountConditionAccepted {
+				return account.Status.Conditions[i].ObservedGeneration == account.Generation
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func cloudflareAccountVerifiedForAccess(account *v1alpha1.CloudflareAccount) bool {
+	if account == nil || account.Status.Verified.TeamName == "" || account.Status.Verified.AuthDomain == "" {
+		return false
+	}
+	if account.Status.Verified.AccountID != "" {
+		return account.Status.Verified.AccountID == account.Spec.AccountID
+	}
+	return legacyVerifiedAccountUnchanged(account)
+}
+
+func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
+	if !handoff.Ready || handoff.ApplicationID == "" || in.CloudflareAccount == nil {
+		return false
+	}
+	accountID := in.CloudflareAccount.Spec.AccountID
+	if handoff.AccountID != "" && accountID != "" && handoff.AccountID != accountID {
+		return false
+	}
+	if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.AccountID != "" && accountID != "" &&
+		in.CloudflareTunnel.Status.AccountID != accountID {
+		return false
+	}
+	accountOutage := conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
+		conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+	if accountOutage {
+		if accountID == "" || handoff.AccountID != accountID {
+			return false
+		}
+		if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.AccountID != accountID {
+			return false
+		}
+	}
+	return true
+}
+
 func accessApplicationReady(in Inputs, applicationKey types.NamespacedName) bool {
-	handoff := in.AUDSecrets[applicationKey]
-	return handoff.Ready && handoff.ApplicationID != ""
+	return accessHandoffMatchesAccount(in, in.AUDSecrets[applicationKey])
 }
 
 func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey types.NamespacedName, listener, hostname string) ([]string, bool) {

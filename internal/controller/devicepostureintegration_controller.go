@@ -91,13 +91,13 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 
 	accessAPI, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 	if err != nil {
-		_ = r.patchStatus(ctx, object, nil, object.Status.IntegrationID, metav1.ConditionFalse, privateErrorReason(err), err.Error())
+		_ = r.patchStatus(ctx, object, "", nil, object.Status.IntegrationID, metav1.ConditionFalse, privateErrorReason(err), err.Error())
 		return ctrl.Result{}, err
 	}
 	api, ok := accessAPI.(flarecloudflare.DevicePostureIntegrationAPI)
 	if !ok {
 		err = errors.New("the Cloudflare client does not support device posture integrations")
-		return ctrl.Result{}, r.patchStatus(ctx, object, nil, object.Status.IntegrationID, metav1.ConditionFalse, "Unsupported", err.Error())
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, object.Status.IntegrationID, metav1.ConditionFalse, "Unsupported", err.Error())
 	}
 
 	if object.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly {
@@ -107,16 +107,16 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 			return r.finishRemoteError(ctx, object, getErr)
 		}
 		if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
-			return ctrl.Result{}, r.patchStatus(ctx, object, &remote, id, metav1.ConditionFalse, "Conflict", "remote device posture integration name does not match expectation")
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", &remote, id, metav1.ConditionFalse, "Conflict", "remote device posture integration name does not match expectation")
 		}
-		return ctrl.Result{}, r.patchStatus(ctx, object, &remote, id, metav1.ConditionTrue, "Ready", "Device posture integration is observed")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, &remote, id, metav1.ConditionTrue, "Ready", "Device posture integration is observed")
 	}
 	if err = validateDevicePostureIntegrationSpec(&object.Spec); err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, nil, object.Status.IntegrationID, metav1.ConditionFalse, "Invalid", err.Error())
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, object.Status.IntegrationID, metav1.ConditionFalse, "Invalid", err.Error())
 	}
 	credentials, revision, err := r.integrationCredentials(ctx, object)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, nil, object.Status.IntegrationID, metav1.ConditionFalse, "SecretNotFound", err.Error())
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, object.Status.IntegrationID, metav1.ConditionFalse, "SecretNotFound", err.Error())
 	}
 	credentialsChanged := r.credentialsRevisionChanged(object, revision)
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
@@ -139,7 +139,7 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 		ObservedGeneration: object.Status.ObservedGeneration,
 		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
-	if decision.Open {
+	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
 
@@ -153,7 +153,7 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 				return r.finishRemoteError(ctx, object, err)
 			}
 			if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
-				return ctrl.Result{}, r.patchStatus(ctx, object, &remote, id, metav1.ConditionFalse, "Conflict", "remote device posture integration name does not match adoption expectation")
+				return ctrl.Result{}, r.patchStatus(ctx, object, "", &remote, id, metav1.ConditionFalse, "Conflict", "remote device posture integration name does not match adoption expectation")
 			}
 			if !devicePostureIntegrationMatches(input, remote) || credentialsChanged {
 				remote, err = api.UpdateDevicePostureIntegration(ctx, id, input)
@@ -170,7 +170,7 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 		}
 	} else {
 		if !object.Status.OwnershipVerified {
-			return ctrl.Result{}, r.patchStatus(ctx, object, nil, id, metav1.ConditionFalse, "Conflict", "remote device posture integration ID is not verified as owned or adopted")
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, id, metav1.ConditionFalse, "Conflict", "remote device posture integration ID is not verified as owned or adopted")
 		}
 		remote, err = api.GetDevicePostureIntegration(ctx, id)
 		if err != nil {
@@ -184,7 +184,7 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 		}
 	}
 	r.rememberCredentialsRevision(object, revision)
-	if err := r.patchStatus(ctx, object, &remote, id, metav1.ConditionTrue, "Ready", "Device posture integration is synchronized"); err != nil {
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, &remote, id, metav1.ConditionTrue, "Ready", "Device posture integration is synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := persistGateStamp(ctx, r.Client, r.Invalidator, object, newGateStamp(decision.DesiredHash, r.now())); err != nil {
@@ -353,7 +353,7 @@ func (r *DevicePostureIntegrationReconciler) reconcileDelete(ctx context.Context
 	return r.Patch(ctx, object, base)
 }
 
-func (r *DevicePostureIntegrationReconciler) patchStatus(ctx context.Context, object *v1alpha1.DevicePostureIntegration, remote *flarecloudflare.DevicePostureIntegration, id string, status metav1.ConditionStatus, reason, message string) error {
+func (r *DevicePostureIntegrationReconciler) patchStatus(ctx context.Context, object *v1alpha1.DevicePostureIntegration, appliedAccountID string, remote *flarecloudflare.DevicePostureIntegration, id string, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "DevicePostureIntegration", client.ObjectKeyFromObject(object))
 	}
@@ -364,6 +364,10 @@ func (r *DevicePostureIntegrationReconciler) patchStatus(ctx context.Context, ob
 		object.Status.Observed = &v1alpha1.DevicePostureIntegrationObservedState{Name: remote.Name, Type: remote.Type, Interval: remote.Interval, Config: remote.Config}
 	}
 	object.Status.ObservedGeneration = object.Generation
+	if status == metav1.ConditionTrue && appliedAccountID != "" {
+		object.Status.AppliedGeneration = object.Generation
+		object.Status.AppliedAccountID = appliedAccountID
+	}
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), accessCondition(object.Generation, "Accepted", status, reason, message), accessCondition(object.Generation, "Ready", status, reason, message))
 	if reflect.DeepEqual(baseObject.Status, object.Status) {
 		return nil

@@ -413,6 +413,12 @@ func TestGatewayReconcilerTimeoutAndStopsSteady2sPolling(t *testing.T) {
 				UnprotectedHostnames: []string{"*.example.com"},
 			}},
 		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Verified"},
+			},
+		},
 	}
 	tunnel := &v1alpha1.CloudflareTunnel{
 		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "default", UID: "tunnel-uid", Generation: 1},

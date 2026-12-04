@@ -98,7 +98,7 @@ func (r *DeviceSettingsReconciler) Reconcile(ctx context.Context, request ctrl.R
 			ObservedGeneration: object.Status.ObservedGeneration,
 			Conditions:         object.Status.Conditions,
 		}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
-		if decision.Open {
+		if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 			return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 		}
 	}
@@ -107,7 +107,7 @@ func (r *DeviceSettingsReconciler) Reconcile(ctx context.Context, request ctrl.R
 		return r.finishRemoteError(ctx, object, err)
 	}
 	if effectiveGlobalManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
-		return ctrl.Result{}, r.patchStatus(ctx, object, observed, deviceSettingsDiff(object.Spec, observed), metav1.ConditionTrue, "Observed", "Device settings are observed without mutation")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, observed, deviceSettingsDiff(object.Spec, observed), metav1.ConditionTrue, "Observed", "Device settings are observed without mutation")
 	}
 	if deviceSettingsDiff(object.Spec, observed) != nil {
 		if _, err = api.UpdateDeviceSettings(ctx, deviceSettingsInput(object.Spec)); err != nil {
@@ -119,7 +119,7 @@ func (r *DeviceSettingsReconciler) Reconcile(ctx context.Context, request ctrl.R
 		}
 	}
 	clearGate(r.Invalidator, "DeviceSettings", request.NamespacedName)
-	if err := r.patchStatus(ctx, object, observed, nil, metav1.ConditionTrue, "Ready", "Device settings are synchronized"); err != nil {
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, observed, nil, metav1.ConditionTrue, "Ready", "Device settings are synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := persistGateStamp(ctx, r.Client, r.Invalidator, object, newGateStamp(decision.DesiredHash, r.now())); err != nil {
@@ -217,7 +217,7 @@ func (r *DeviceSettingsReconciler) reconcileDelete(ctx context.Context, object *
 }
 
 func (r *DeviceSettingsReconciler) finishError(ctx context.Context, object *v1alpha1.DeviceSettings, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, flarecloudflare.DeviceSettings{}, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.DeviceSettings{}, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	if privateIsValidationError(err) {
@@ -230,13 +230,13 @@ func (r *DeviceSettingsReconciler) finishError(ctx context.Context, object *v1al
 }
 
 func (r *DeviceSettingsReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.DeviceSettings, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, flarecloudflare.DeviceSettings{}, nil, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.DeviceSettings{}, nil, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
 }
 
-func (r *DeviceSettingsReconciler) patchStatus(ctx context.Context, object *v1alpha1.DeviceSettings, remote flarecloudflare.DeviceSettings, wouldApply *v1alpha1.DeviceSettingsValues, status metav1.ConditionStatus, reason, message string) error {
+func (r *DeviceSettingsReconciler) patchStatus(ctx context.Context, object *v1alpha1.DeviceSettings, accountID string, remote flarecloudflare.DeviceSettings, wouldApply *v1alpha1.DeviceSettingsValues, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "DeviceSettings", client.ObjectKeyFromObject(object))
 	}
@@ -244,6 +244,10 @@ func (r *DeviceSettingsReconciler) patchStatus(ctx context.Context, object *v1al
 	if status == metav1.ConditionTrue {
 		object.Status.Observed = deviceSettingsObserved(remote)
 		object.Status.WouldApply = wouldApply
+		object.Status.AppliedGeneration = object.Generation
+		if accountID != "" {
+			object.Status.AppliedAccountID = accountID
+		}
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = globalConditions(object.Status.Conditions, object.Generation, status, reason, message, r.now())

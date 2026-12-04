@@ -359,6 +359,12 @@ func TestGatewayTunnelConfigConfirmKeepsAppliedAt(t *testing.T) {
 				Name: "cloudflare-token", Namespace: "apps", Key: "token",
 			}},
 		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Verified"},
+			},
+		},
 	}
 	counter := &configVersionWriteCounter{}
 	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
@@ -796,6 +802,12 @@ func TestQA2C_1_GatewayConfigGateBlocksDemotedOrStaleConfigApplied(t *testing.T)
 				Name: "cloudflare-token", Namespace: "apps", Key: "token",
 			}},
 		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Verified"},
+			},
+		},
 	}
 
 	runWithCondition := func(t *testing.T, cond metav1.Condition) []string {
@@ -1055,6 +1067,12 @@ func TestQA2B_1_GatewayRecoversImmediatelyOnTunnelDriftInsideTTL(t *testing.T) {
 			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
 				Name: "cloudflare-token", Namespace: "apps", Key: "token",
 			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Verified"},
+			},
 		},
 	}
 	kube := fakeclient.NewClientBuilder().WithScheme(scheme).

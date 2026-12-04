@@ -709,8 +709,8 @@ func createReadyDeviceProfileAccount(name, secretNamespace, secretName, accountI
 		}
 		before := current.DeepCopy()
 		current.Status.Conditions = []metav1.Condition{
-			{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now()},
-			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now()},
+			{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: current.Generation, LastTransitionTime: metav1.Now()},
+			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: current.Generation, LastTransitionTime: metav1.Now()},
 		}
 		return testClient.Status().Patch(testContext, &current, client.MergeFrom(before))
 	}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())

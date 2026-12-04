@@ -96,7 +96,7 @@ func (r *ZeroTrustListReconciler) Reconcile(ctx context.Context, request ctrl.Re
 			return r.finishRemoteOrValidationError(ctx, object, resolveErr)
 		}
 		owned := object.Status.OwnershipVerified && object.Status.ListID != "" && object.Status.ListID == remote.ID
-		return ctrl.Result{}, r.patchStatus(ctx, object, remote, owned, zeroTrustListDiff(desiredItems, remote.Items), metav1.ConditionTrue, "Observed", "Zero Trust list is observed without mutation")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, owned, zeroTrustListDiff(desiredItems, remote.Items), metav1.ConditionTrue, "Observed", "Zero Trust list is observed without mutation")
 	}
 	clusterID := gateClusterID(ctx, r.Client)
 	decision := evaluateGate(r.Freshness, r.Invalidator, freshness.GradeTraffic, gateInput{
@@ -108,7 +108,7 @@ func (r *ZeroTrustListReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		ObservedGeneration: object.Status.ObservedGeneration,
 		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
-	if decision.Open {
+	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
 	remote, err := r.ensureManaged(ctx, api, object, desiredItems)
@@ -116,7 +116,7 @@ func (r *ZeroTrustListReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return r.finishRemoteOrValidationError(ctx, object, err)
 	}
 	clearGate(r.Invalidator, "ZeroTrustList", request.NamespacedName)
-	if err := r.patchStatus(ctx, object, remote, true, nil, metav1.ConditionTrue, "Ready", "Zero Trust list is synchronized"); err != nil {
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, true, nil, metav1.ConditionTrue, "Ready", "Zero Trust list is synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := persistGateStamp(ctx, r.Client, r.Invalidator, object, newGateStamp(decision.DesiredHash, r.now())); err != nil {
@@ -373,7 +373,7 @@ func (r *ZeroTrustListReconciler) patchCleanupBlocked(ctx context.Context, objec
 }
 
 func (r *ZeroTrustListReconciler) finishError(ctx context.Context, object *v1alpha1.ZeroTrustList, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, flarecloudflare.GatewayList{ID: object.Status.ListID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.GatewayList{ID: object.Status.ListID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	if privateIsValidationError(err) {
@@ -389,13 +389,13 @@ func (r *ZeroTrustListReconciler) finishRemoteOrValidationError(ctx context.Cont
 	if privateIsValidationError(err) {
 		return r.finishError(ctx, object, err)
 	}
-	if patchErr := r.patchStatus(ctx, object, flarecloudflare.GatewayList{ID: object.Status.ListID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.GatewayList{ID: object.Status.ListID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
 }
 
-func (r *ZeroTrustListReconciler) patchStatus(ctx context.Context, object *v1alpha1.ZeroTrustList, remote flarecloudflare.GatewayList, owned bool, wouldApply *v1alpha1.ZeroTrustListItemsDiff, status metav1.ConditionStatus, reason, message string) error {
+func (r *ZeroTrustListReconciler) patchStatus(ctx context.Context, object *v1alpha1.ZeroTrustList, accountID string, remote flarecloudflare.GatewayList, owned bool, wouldApply *v1alpha1.ZeroTrustListItemsDiff, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "ZeroTrustList", client.ObjectKeyFromObject(object))
 	}
@@ -412,6 +412,10 @@ func (r *ZeroTrustListReconciler) patchStatus(ctx context.Context, object *v1alp
 		object.Status.Observed = &v1alpha1.ZeroTrustListObservedState{Name: remote.Name, Type: v1alpha1.ZeroTrustListType(remote.Type), Items: items}
 		object.Status.OwnershipVerified = owned
 		object.Status.WouldApply = wouldApply
+		object.Status.AppliedGeneration = object.Generation
+		if accountID != "" {
+			object.Status.AppliedAccountID = accountID
+		}
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = globalConditions(object.Status.Conditions, object.Generation, status, reason, message, r.now())

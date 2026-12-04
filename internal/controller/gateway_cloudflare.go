@@ -95,6 +95,9 @@ type cloudflareConfigResult struct {
 	// held reports that drift was detected but the configured DriftPolicy
 	// suppressed the overwrite.
 	held bool
+	// accountUnready reports that the referenced CloudflareAccount is not ready,
+	// so cloudflared config writes are paused and the data plane keeps LKG.
+	accountUnready bool
 	// remoteChanged reports that this pass issued a remote
 	// UpdateTunnelConfiguration and carries the provider-assigned version.
 	// The caller checkpoints desired=remote before the convergence gate.
@@ -105,14 +108,25 @@ func accessBlockFirstGateway(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTun
 	if gateway == nil || tunnel == nil || gateway.Cloudflare == nil {
 		return gateway, false, nil
 	}
+	privateTLSListeners := make(map[string]bool, len(gateway.Listeners))
+	for _, listener := range gateway.Listeners {
+		if listener.Exposure == ir.ExposurePrivate && listener.TLS != nil {
+			privateTLSListeners[listener.Name] = true
+		}
+	}
 	currentGuards := make(map[string]v1alpha1.CloudflareTunnelHostnameStatus, len(tunnel.Status.Hostnames))
 	for _, hostname := range tunnel.Status.Hostnames {
 		host := strings.ToLower(hostname.Hostname)
 		currentGuards[strings.Join([]string{host, hostname.ProtectionDomain, hostname.AccessApplication}, "\x00")] = hostname
 	}
-	changedDomains := make(map[string]bool)
+	// Non-Private-TLS listeners share one Envoy route table and guard per (listener, protectionDomain),
+	// so every fragment with that key must transition together across gateway.Domains.
+	changedSharedDomains := make(map[string]bool)
 	for _, domain := range gateway.Domains {
 		if !domain.Protected || domain.Guard != ir.GuardForwarding {
+			continue
+		}
+		if privateTLSListeners[domain.ListenerName] && len(domain.VirtualHosts) > 0 {
 			continue
 		}
 		binding := accessBindingDigest(domain)
@@ -121,25 +135,64 @@ func accessBlockFirstGateway(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTun
 			status, found := currentGuards[strings.Join([]string{host, domain.Name, domain.AccessApplication}, "\x00")]
 			if !found || binding == "" || status.AccessBinding != binding ||
 				(status.Guard != v1alpha1.HostnameGuardForwarding && status.Guard != v1alpha1.HostnameGuardBlocked) {
-				changedDomains[domain.ListenerName+"\x00"+domain.Name] = true
+				changedSharedDomains[domain.ListenerName+"\x00"+domain.Name] = true
 				break
 			}
 		}
 	}
-	if len(changedDomains) == 0 {
+	newDomains := make([]ir.ProtectionDomain, 0, len(gateway.Domains))
+	anyChanged := false
+	for _, domain := range gateway.Domains {
+		if !domain.Protected || domain.Guard != ir.GuardForwarding {
+			newDomains = append(newDomains, domain)
+			continue
+		}
+		if !privateTLSListeners[domain.ListenerName] || len(domain.VirtualHosts) == 0 {
+			if changedSharedDomains[domain.ListenerName+"\x00"+domain.Name] {
+				anyChanged = true
+				blockDomain(&domain, ir.BlockReasonAccessTransition)
+			}
+			newDomains = append(newDomains, domain)
+			continue
+		}
+		binding := accessBindingDigest(domain)
+		unchangedHosts := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
+		changedHosts := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
+		for _, virtualHost := range domain.VirtualHosts {
+			host := strings.ToLower(virtualHost.Hostname)
+			status, found := currentGuards[strings.Join([]string{host, domain.Name, domain.AccessApplication}, "\x00")]
+			if !found || binding == "" || status.AccessBinding != binding ||
+				(status.Guard != v1alpha1.HostnameGuardForwarding && status.Guard != v1alpha1.HostnameGuardBlocked) {
+				changedHosts = append(changedHosts, virtualHost)
+			} else {
+				unchangedHosts = append(unchangedHosts, virtualHost)
+			}
+		}
+		if len(changedHosts) == 0 {
+			newDomains = append(newDomains, domain)
+			continue
+		}
+		anyChanged = true
+		if len(unchangedHosts) > 0 {
+			// Private TLS listeners share one filter chain and Envoy route table, so
+			// already-converged hosts keep forwarding while only newly claimed or
+			// rebound hosts enter block-first transition.
+			kept := domain
+			kept.VirtualHosts = append([]ir.VirtualHost(nil), unchangedHosts...)
+			blockedDom := domain
+			blockedDom.VirtualHosts = append([]ir.VirtualHost(nil), changedHosts...)
+			blockDomain(&blockedDom, ir.BlockReasonAccessTransition)
+			newDomains = append(newDomains, kept, blockedDom)
+			continue
+		}
+		blockDomain(&domain, ir.BlockReasonAccessTransition)
+		newDomains = append(newDomains, domain)
+	}
+	if !anyChanged {
 		return gateway, false, nil
 	}
 	blocked := *gateway
-	blocked.Domains = append([]ir.ProtectionDomain(nil), gateway.Domains...)
-	for index := range blocked.Domains {
-		domain := &blocked.Domains[index]
-		if domain.Protected && changedDomains[domain.ListenerName+"\x00"+domain.Name] {
-			// A domain shares one Envoy route table and guard across its hosts.
-			// Keep that table intact during the binding handshake.
-			blockDomain(domain, ir.BlockReasonAccessTransition)
-		}
-	}
-
+	blocked.Domains = newDomains
 	return &blocked, true, nil
 }
 
@@ -705,6 +758,15 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 	const configFreshnessKind = "CloudflareTunnelConfig"
 	now := r.gatewayNow()
 	gateKey := client.ObjectKeyFromObject(tunnel)
+	if !r.gatewayAccountReady(ctx, account) {
+		forgetGate(r.Invalidator, configFreshnessKind, gateKey)
+		return cloudflareConfigResult{
+			pending:         fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", account.Name),
+			remoteVersion:   tunnel.Status.ConfigVersion.Remote,
+			remoteCreatedAt: tunnel.Status.ConfigVersion.CreatedAt,
+			accountUnready:  true,
+		}, nil
+	}
 	appliedHash := tunnel.Status.ConfigVersion.DesiredHash
 	if configApplied := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied); configApplied != nil &&
 		(configApplied.Status != metav1.ConditionTrue || (configApplied.ObservedGeneration > 0 && configApplied.ObservedGeneration != tunnel.Generation)) {
@@ -740,6 +802,15 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 	}
 	api, err := r.cloudflareClient(ctx, account)
 	if err != nil {
+		if errors.Is(err, errCloudflareAccountUnavailable) {
+			forgetGate(r.Invalidator, configFreshnessKind, gateKey)
+			return cloudflareConfigResult{
+				pending:         err.Error(),
+				remoteVersion:   tunnel.Status.ConfigVersion.Remote,
+				remoteCreatedAt: tunnel.Status.ConfigVersion.CreatedAt,
+				accountUnready:  true,
+			}, nil
+		}
 		return cloudflareConfigResult{}, r.remoteConfigFailure(ctx, gateway, tunnel, now, err)
 	}
 	remoteTunnel, err := api.GetTunnel(ctx, tunnel.Status.TunnelID)
@@ -867,7 +938,40 @@ func (r *GatewayReconciler) demoteTunnelConfigApplied(ctx context.Context, gatew
 		gatewayTunnelCondition(tunnel, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, reason, message, metav1.NewTime(now)))
 }
 
+func (r *GatewayReconciler) gatewayAccountReady(ctx context.Context, account *v1alpha1.CloudflareAccount) bool {
+	if !cloudflareAccountReady(account) {
+		return false
+	}
+	verifiedRV := account.Status.Verified.SecretResourceVersion
+	if r.Client == nil || verifiedRV == "" {
+		return true
+	}
+	ref := account.Spec.Credentials.APITokenSecretRef
+	if ref.Name == "" {
+		return false
+	}
+	var secret corev1.Secret
+	if err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, &secret); err != nil {
+		return false
+	}
+	if secret.ResourceVersion != verifiedRV {
+		return false
+	}
+	key := ref.Key
+	if key == "" {
+		key = "token"
+	}
+	return len(secret.Data[key]) > 0
+}
+
 func (r *GatewayReconciler) cloudflareClient(ctx context.Context, account *v1alpha1.CloudflareAccount) (flarecloudflare.API, error) {
+	if !cloudflareAccountReady(account) {
+		accountName := "<nil>"
+		if account != nil {
+			accountName = account.Name
+		}
+		return nil, fmt.Errorf("%w: CloudflareAccount %q is not accepted with valid credentials", errCloudflareAccountUnavailable, accountName)
+	}
 	if r.CloudflareFactory == nil {
 		return nil, errors.New("gateway reconciler requires a Cloudflare client factory in Cloudflare mode")
 	}
@@ -875,14 +979,20 @@ func (r *GatewayReconciler) cloudflareClient(ctx context.Context, account *v1alp
 	key := types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}
 	var secret corev1.Secret
 	if err := r.Get(ctx, key, &secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: get Cloudflare API token Secret %s: %v", errCloudflareAccountUnavailable, key, err)
+		}
 		return nil, fmt.Errorf("get Cloudflare API token Secret %s: %w", key, err)
+	}
+	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
+		return nil, fmt.Errorf("%w: Cloudflare API token Secret %s revision %q is not yet verified", errCloudflareAccountUnavailable, key, secret.ResourceVersion)
 	}
 	if ref.Key == "" {
 		ref.Key = "token"
 	}
 	token := secret.Data[ref.Key]
 	if len(token) == 0 {
-		return nil, fmt.Errorf("cloudflare API token Secret %s has no %q key", key, ref.Key)
+		return nil, fmt.Errorf("%w: cloudflare API token Secret %s has no %q key", errCloudflareAccountUnavailable, key, ref.Key)
 	}
 	api := r.CloudflareFactory.Client(string(token), account.Spec.AccountID)
 	if api == nil {
@@ -1036,6 +1146,15 @@ func blockDomainsForUnreadyDNS(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareT
 		if !ready[domain.ListenerName] {
 			blockDomain(domain, ir.BlockReasonDNSNotReady)
 		}
+	}
+}
+
+func blockDomainsForTeardown(gateway *ir.Gateway) {
+	if gateway == nil || gateway.Cloudflare == nil || !gateway.Cloudflare.Teardown {
+		return
+	}
+	for index := range gateway.Domains {
+		blockDomain(&gateway.Domains[index], ir.BlockReasonTeardown)
 	}
 }
 
@@ -1351,23 +1470,6 @@ func (r *GatewayReconciler) patchTunnelGatewayData(
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
 		return errors.New("the Gateway reconciler cannot own Direct-mode CloudflareTunnel status")
 	}
-	statusValue := v1alpha1.CloudflareTunnelStatus{
-		ConfigVersion: config,
-		Hostnames:     hostnames,
-		Listeners:     listeners,
-	}
-	statusMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&statusValue)
-	if err != nil {
-		return fmt.Errorf("convert Gateway-owned CloudflareTunnel status: %w", err)
-	}
-	// Force empty lists into the apply document so removing the last hostname or
-	// listener releases stale status instead of omitting the field.
-	if len(hostnames) == 0 {
-		statusMap["hostnames"] = []any{}
-	}
-	if len(listeners) == 0 {
-		statusMap["listeners"] = []any{}
-	}
 	key := client.ObjectKeyFromObject(tunnel)
 	validate := r.gatewayTunnelConditionGuard(ctx, gateway, tunnel)
 	var lastErr error
@@ -1386,6 +1488,30 @@ func (r *GatewayReconciler) patchTunnelGatewayData(
 		}
 		if err := validate(&live); err != nil {
 			return err
+		}
+		observedDeviceSettings := tunnel.Status.ObservedDeviceSettings.DeepCopy()
+		if observedDeviceSettings == nil && live.Status.ObservedDeviceSettings != nil &&
+			live.Status.OwnershipVerified && live.Status.AccountID != "" &&
+			live.Status.ObservedDeviceSettings.AccountID == live.Status.AccountID {
+			observedDeviceSettings = live.Status.ObservedDeviceSettings.DeepCopy()
+		}
+		statusValue := v1alpha1.CloudflareTunnelStatus{
+			ConfigVersion:          config,
+			Hostnames:              hostnames,
+			Listeners:              listeners,
+			ObservedDeviceSettings: observedDeviceSettings,
+		}
+		statusMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&statusValue)
+		if err != nil {
+			return fmt.Errorf("convert Gateway-owned CloudflareTunnel status: %w", err)
+		}
+		// Force empty lists into the apply document so removing the last hostname or
+		// listener releases stale status instead of omitting the field.
+		if len(hostnames) == 0 {
+			statusMap["hostnames"] = []any{}
+		}
+		if len(listeners) == 0 {
+			statusMap["listeners"] = []any{}
 		}
 		apply := &unstructured.Unstructured{Object: map[string]any{"status": statusMap}}
 		apply.SetAPIVersion(v1alpha1.GroupVersion.String())

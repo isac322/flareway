@@ -165,6 +165,7 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 		missing string
 	}
 	references := make([]pageReference, 0, len(application.Spec.Application.CustomPageRefs))
+	var pendingErr error
 	for index, reference := range application.Spec.Application.CustomPageRefs {
 		if reference.ExternalID != "" {
 			references = append(references, pageReference{id: reference.ExternalID, missing: fmt.Sprintf("external Access custom page %q", reference.ExternalID)})
@@ -191,34 +192,49 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 		if object.Spec.AccountRef.Name != account.Name {
 			return nil, accessValidationError{reason: "RefNotPermitted", message: fmt.Sprintf("the AccessCustomPage %s uses CloudflareAccount %q, want %q", key, object.Spec.AccountRef.Name, account.Name)}
 		}
-		if object.Status.CustomPageID == "" || !metaConditionTrue(object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted) {
+		if object.Status.CustomPageID == "" {
 			return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is not accepted", key)}
 		}
+		statusErr := r.verifyAccessDependencyStatus(
+			ctx, object.Namespace, account, authz.Request{PlatformObject: true},
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted,
+			accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is not accepted", key)},
+			accessDependencyPendingError{message: fmt.Sprintf("the AccessCustomPage %s is recovering after account verification", key)},
+			remote != nil,
+		)
+		if hardErr := capturePendingError(&pendingErr, statusErr); hardErr != nil {
+			return nil, hardErr
+		}
 		references = append(references, pageReference{id: object.Status.CustomPageID, missing: fmt.Sprintf("the AccessCustomPage %s remote page", key)})
+	}
+	if pendingErr != nil {
+		return nil, pendingErr
 	}
 	if len(references) == 0 {
 		return []string{}, nil
 	}
-	checks.add(func(ctx context.Context) error {
-		pageTypes := make(map[v1alpha1.AccessCustomPageType]string, len(references))
-		for _, reference := range references {
-			page, err := remote.GetAccessCustomPage(ctx, reference.id)
-			if err != nil {
-				return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("%s could not be resolved: %v", reference.missing, err)}
-			}
-			if err := confirmResolvedID("Access custom page", reference.id, page.ID); err != nil {
-				return err
-			}
-			if existing, found := pageTypes[page.Type]; found {
-				return accessValidationError{
-					reason:  "Conflict",
-					message: fmt.Sprintf("the Access custom pages %q and %q both have type %s", existing, page.ID, page.Type),
+	if remote != nil {
+		checks.add(func(ctx context.Context) error {
+			pageTypes := make(map[v1alpha1.AccessCustomPageType]string, len(references))
+			for _, reference := range references {
+				page, err := remote.GetAccessCustomPage(ctx, reference.id)
+				if err != nil {
+					return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("%s could not be resolved: %v", reference.missing, err)}
 				}
+				if err := confirmResolvedID("Access custom page", reference.id, page.ID); err != nil {
+					return err
+				}
+				if existing, found := pageTypes[page.Type]; found {
+					return accessValidationError{
+						reason:  "Conflict",
+						message: fmt.Sprintf("the Access custom pages %q and %q both have type %s", existing, page.ID, page.Type),
+					}
+				}
+				pageTypes[page.Type] = page.ID
 			}
-			pageTypes[page.Type] = page.ID
-		}
-		return nil
-	})
+			return nil
+		})
+	}
 	ids := make([]string, 0, len(references))
 	for _, reference := range references {
 		ids = append(ids, reference.id)

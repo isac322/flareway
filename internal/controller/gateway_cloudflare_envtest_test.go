@@ -176,12 +176,20 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			Data:       map[string][]byte{"token": []byte("test-token")},
 		}
 		gomega.Expect(testClient.Create(testContext, tokenSecret)).To(gomega.Succeed())
-		account := &v1alpha1.CloudflareAccount{Spec: v1alpha1.CloudflareAccountSpec{
-			AccountID: "0123456789abcdef0123456789abcdef",
-			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
-				Name: tokenSecret.Name, Namespace: namespaceName, Key: "token",
-			}},
-		}}
+		account := &v1alpha1.CloudflareAccount{
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID: "0123456789abcdef0123456789abcdef",
+				Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
+					Name: tokenSecret.Name, Namespace: namespaceName, Key: "token",
+				}},
+			},
+			Status: v1alpha1.CloudflareAccountStatus{
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Verified"},
+				},
+			},
+		}
 		gomega.Eventually(func() error {
 			var current v1alpha1.CloudflareTunnel
 			if err := directClient.Get(testContext, key, &current); err != nil {
