@@ -409,9 +409,10 @@ func TestProxyEndpointStatusLookupFailureFailsClosed(t *testing.T) {
 // replacementStates drives a lost ProxyEndpoint into each state a failed
 // replacement can leave behind.
 var replacementStates = []struct {
-	name  string
-	fault string
-	setup func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture)
+	name         string
+	fault        string
+	hasSuccessor bool
+	setup        func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture)
 }{
 	{name: "pending without remote successor", setup: func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture) {
 		fixture.failRemoteCreate()
@@ -419,13 +420,13 @@ var replacementStates = []struct {
 			t.Fatal("pass with a failing remote create succeeded")
 		}
 	}},
-	{name: "pending with ambiguous remote successor", setup: func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture) {
+	{name: "pending with ambiguous remote successor", hasSuccessor: true, setup: func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture) {
 		fixture.remote.AmbiguousCreates(1)
 		if _, err := fixture.reconcile(ctx); err == nil {
 			t.Fatal("pass with an ambiguous remote create succeeded")
 		}
 	}},
-	{name: "status recorded before checkpoint completed", fault: "Patch", setup: func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture) {
+	{name: "status recorded before checkpoint completed", fault: "Patch", hasSuccessor: true, setup: func(ctx context.Context, t *testing.T, fixture lostProxyEndpointFixture) {
 		if _, err := fixture.reconcile(ctx); err == nil {
 			t.Fatal("pass with a failing checkpoint completion succeeded")
 		}
@@ -465,6 +466,53 @@ func TestProxyEndpointGrantedDeletionDuringReplacement(t *testing.T) {
 				t.Fatalf("granted delete looked up the stale status %d times: %#v", lookups, fixture.remote.Calls())
 			}
 		})
+	}
+}
+
+func TestProxyEndpointGrantedFinalizerRetriesAfterFailedRemoteDelete(t *testing.T) {
+	ctx := context.Background()
+	for _, state := range replacementStates {
+		if !state.hasSuccessor {
+			continue
+		}
+		t.Run(state.name, func(t *testing.T) {
+			fixture := newReplacementStateFixture(ctx, t, state.fault, state.setup)
+			applications, err := fixture.remote.ListAccessApplications(ctx, flarecloudflare.AccessScope{})
+			if err != nil || len(applications) != 1 {
+				t.Fatalf("remote successor = %#v, %v", applications, err)
+			}
+			successor := applications[0].ID
+			now := metav1.Now()
+			fixture.application.DeletionTimestamp = &now
+			fixture.remote.Fail("Delete:"+successor, &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable})
+			if err := fixture.deleteGranted(ctx); err == nil {
+				t.Fatal("finalizer pass with a failing remote delete succeeded")
+			}
+			fixture.remote.ClearFailure("Delete:" + successor)
+			if err := fixture.deleteGranted(ctx); err != nil {
+				t.Fatalf("finalizer retry after a failed remote delete: %v", err)
+			}
+			if fixture.remote.Has(successor) {
+				t.Fatalf("finalizer retry left the successor behind: %#v", fixture.remote.Calls())
+			}
+		})
+	}
+}
+
+func TestProxyEndpointPendingReplacementKeepsCheckpointWhenSpecChanges(t *testing.T) {
+	ctx := context.Background()
+	state := replacementStates[len(replacementStates)-1]
+	fixture := newReplacementStateFixture(ctx, t, state.fault, state.setup)
+	successor := fixture.storedStatusID(ctx, t)
+	fixture.input.Domain = "moved.example.test"
+	if _, err := fixture.reconcile(ctx); err == nil || !strings.Contains(err.Error(), "ownership conflict") {
+		t.Fatalf("spec change over a pending replacement error = %v", err)
+	}
+	if checkpoint := readProxyEndpointCheckpointForTest(ctx, t, fixture.kube, fixture.application); checkpoint.ApplicationID != "" || checkpoint.Domain != "proxy.example.test" {
+		t.Fatalf("spec change rewrote the pending checkpoint: %#v", checkpoint)
+	}
+	if !fixture.remote.Has(successor) || countAccessCallsWithPrefix(fixture.remote.Calls(), "Create:") != 1 {
+		t.Fatalf("spec change dropped or duplicated the successor: %#v", fixture.remote.Calls())
 	}
 }
 

@@ -766,8 +766,12 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationID(
 		completed := *checkpoint
 		completed.ApplicationID = recovered.ID
 		completed.ExistingIDs = nil
-		if err := r.persistProxyEndpointCheckpoint(ctx, application, completed); err != nil {
-			return "", err
+		// A stale status cannot vouch for a completed checkpoint, so leave the
+		// intent pending; a retry finds the same candidate again.
+		if !statusLost {
+			if err := r.persistProxyEndpointCheckpoint(ctx, application, completed); err != nil {
+				return "", err
+			}
 		}
 		checkpoint = &completed
 	}
