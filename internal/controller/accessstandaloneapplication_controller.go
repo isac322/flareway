@@ -18,6 +18,9 @@ package controller
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -41,20 +44,25 @@ import (
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/freshness"
+	"github.com/isac322/flareway/internal/ownership"
 )
 
 const (
-	accessStandaloneApplicationAccountIndex = accessAccountIndex + ".standaloneApplication"
-	accessStandaloneApplicationPolicyIndex  = ".spec.policies.standaloneApplication"
-	accessStandaloneApplicationSecretID     = "flareway.bhyoo.com/access-standalone-application-id"
-	accessStandaloneApplicationRequeue      = 2 * time.Second
+	accessStandaloneApplicationAccountIndex            = accessAccountIndex + ".standaloneApplication"
+	accessStandaloneApplicationPolicyIndex             = ".spec.policies.standaloneApplication"
+	accessStandaloneApplicationSecretID                = "flareway.bhyoo.com/access-standalone-application-id"
+	accessStandaloneApplicationDeleteAccountAnnotation = "flareway.bhyoo.com/delete-account-binding"
+	accessStandaloneDeleteBindingDomain                = "flareway.bhyoo.com/access-standalone-delete-binding/v1"
+	accessStandaloneApplicationRequeue                 = 2 * time.Second
 )
 
 // AccessStandaloneApplicationReconciler manages non-Gateway Cloudflare Access applications.
 type AccessStandaloneApplicationReconciler struct {
 	client.Client
 	Scheme              *runtime.Scheme
+	OperatorNamespace   string
 	NewCloudflareClient NewAccessCloudflareClient
 	Now                 func() time.Time
 	Freshness           freshness.Policy
@@ -104,7 +112,7 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 	if err != nil {
 		var pendingErr accessReferencePendingError
 		if errors.As(err, &pendingErr) {
-			if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), scope, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, "Pending", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+			if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, "Pending", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
 			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
@@ -197,6 +205,9 @@ func accessStandaloneScope(account *v1alpha1.CloudflareAccount, zoneName string)
 	wanted := strings.ToLower(strings.TrimSuffix(zoneName, "."))
 	for _, zone := range account.Status.Verified.Zones {
 		if strings.ToLower(strings.TrimSuffix(zone.Name, ".")) == wanted {
+			if zone.ID == "" {
+				return flarecloudflare.AccessScope{}, fmt.Errorf("zone %q has no verified ID in CloudflareAccount %q status.verified.zones", zoneName, account.Name)
+			}
 			return flarecloudflare.AccessScope{ZoneID: zone.ID}, nil
 		}
 	}
@@ -901,23 +912,122 @@ func (r *AccessStandaloneApplicationReconciler) recoverApplicationID(ctx context
 	return secret.Annotations[accessStandaloneApplicationSecretID], nil
 }
 
+func (r *AccessStandaloneApplicationReconciler) operatorNamespace() string {
+	if r.OperatorNamespace != "" {
+		return r.OperatorNamespace
+	}
+	return dataplane.DefaultOperatorNamespace
+}
+
+func accessStandaloneDeleteBindingMAC(key []byte, uid types.UID, accountID, appID string) []byte {
+	mac := hmac.New(sha256.New, key)
+	msg := make([]byte, 0, len(accessStandaloneDeleteBindingDomain)+len(uid)+len(accountID)+len(appID)+3)
+	msg = append(msg, accessStandaloneDeleteBindingDomain...)
+	msg = append(msg, 0)
+	msg = append(msg, uid...)
+	msg = append(msg, 0)
+	msg = append(msg, accountID...)
+	msg = append(msg, 0)
+	msg = append(msg, appID...)
+	_, _ = mac.Write(msg)
+	return mac.Sum(nil)
+}
+
+func (r *AccessStandaloneApplicationReconciler) signDeleteAccountBinding(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, accountID string) (string, error) {
+	if r.Client == nil {
+		return "", errors.New("kubernetes client is required to sign delete account binding")
+	}
+	key, err := ownership.NewSecretKeyProvider(r.Client, r.operatorNamespace()).GetOrCreateKey(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(key) != ownership.KeyLengthBytes {
+		return "", errors.New("cluster ownership key has invalid length")
+	}
+	sigHex := hex.EncodeToString(accessStandaloneDeleteBindingMAC(key, object.UID, accountID, object.Status.ApplicationID))
+	return accountID + "/" + object.Status.ApplicationID + "/" + sigHex, nil
+}
+
+func (r *AccessStandaloneApplicationReconciler) accessStandaloneRecordedAccountID(ctx context.Context, object *v1alpha1.AccessStandaloneApplication) (string, error) {
+	if object.Status.ApplicationID == "" || len(object.Annotations) == 0 {
+		return "", nil
+	}
+	raw := object.Annotations[accessStandaloneApplicationDeleteAccountAnnotation]
+	if raw == "" {
+		return "", nil
+	}
+	parts := strings.Split(raw, "/")
+	if len(parts) != 3 || parts[0] == "" || parts[1] != object.Status.ApplicationID {
+		return "", nil
+	}
+	sig, err := hex.DecodeString(parts[2])
+	if err != nil {
+		return "", nil
+	}
+	if r.Client == nil {
+		return "", nil
+	}
+	var keySecret corev1.Secret
+	if err := r.Get(ctx, types.NamespacedName{Namespace: r.operatorNamespace(), Name: ownership.SecretName}, &keySecret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("get ownership key Secret: %w", err)
+	}
+	key := keySecret.Data[ownership.SecretKey]
+	if len(key) != ownership.KeyLengthBytes {
+		return "", nil
+	}
+	expected := accessStandaloneDeleteBindingMAC(key, object.UID, parts[0], parts[1])
+	if !hmac.Equal(sig, expected) {
+		return "", nil
+	}
+	return parts[0], nil
+}
+
 func (r *AccessStandaloneApplicationReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.AccessStandaloneApplication) error {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessStandaloneApplicationFinalizer) {
 		return nil
 	}
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly && effectiveStandaloneDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.ApplicationID != "" && object.Status.OwnershipVerified {
-		api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{Zone: object.Spec.Zone, PlatformObject: true}, r.NewCloudflareClient)
+		recordedAccountID, err := r.accessStandaloneRecordedAccountID(ctx, object)
 		if err != nil {
 			return err
 		}
-		scope, err := accessStandaloneScope(account, object.Spec.Zone)
+		api, account, err := accessClientForRecordedZone(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, recordedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
 			return err
 		}
-		if err := ignoreRemoteNotFound(api.RevokeAccessApplicationTokens(ctx, scope, object.Status.ApplicationID)); err != nil {
+		scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
+		if object.Status.ZoneID == "" && recordedAccountID == "" && object.Spec.Zone != "" {
+			remote, getErr := api.GetAccessApplication(ctx, scope, object.Status.ApplicationID)
+			if getErr != nil {
+				return ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
+			}
+			if remote.ID != object.Status.ApplicationID {
+				return fmt.Errorf("%w: remote Access application ID %q does not match status.applicationId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.ApplicationID)
+			}
+			if account.Spec.AccountID == "" {
+				return errors.New("selected CloudflareAccount spec.accountId is empty")
+			}
+			signedBinding, signErr := r.signDeleteAccountBinding(ctx, object, account.Spec.AccountID)
+			if signErr != nil {
+				return signErr
+			}
+			base := client.MergeFromWithOptions(object.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			if object.Annotations == nil {
+				object.Annotations = map[string]string{}
+			}
+			object.Annotations[accessStandaloneApplicationDeleteAccountAnnotation] = signedBinding
+			if err := r.Patch(ctx, object, base); err != nil {
+				return err
+			}
+			recordedAccountID = account.Spec.AccountID
+		}
+		if err := ignoreRecordedScopeDeleteNotFound(api.RevokeAccessApplicationTokens(ctx, scope, object.Status.ApplicationID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
 			return err
 		}
-		if err := ignoreRemoteNotFound(api.DeleteAccessApplication(ctx, scope, object.Status.ApplicationID)); err != nil {
+		if err := ignoreRecordedScopeDeleteNotFound(api.DeleteAccessApplication(ctx, scope, object.Status.ApplicationID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
 			return err
 		}
 	}
@@ -1153,6 +1263,9 @@ func (r *AccessStandaloneApplicationReconciler) now() time.Time {
 
 // SetupWithManager registers dependency indexes and watches.
 func (r *AccessStandaloneApplicationReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.OperatorNamespace == "" {
+		r.OperatorNamespace = dataplane.DefaultOperatorNamespace
+	}
 	indexer := manager.GetFieldIndexer()
 	if err := indexer.IndexField(context.Background(), &v1alpha1.AccessStandaloneApplication{}, accessStandaloneApplicationAccountIndex, func(object client.Object) []string {
 		return []string{object.(*v1alpha1.AccessStandaloneApplication).Spec.AccountRef.Name}

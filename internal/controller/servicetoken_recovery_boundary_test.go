@@ -70,6 +70,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -1668,4 +1669,116 @@ func TestServiceTokenAttemptMarkerCleanupAndSteadyState(t *testing.T) {
 			t.Fatalf("steady-state reconcile changed token identity: %#v", current.Status)
 		}
 	})
+}
+
+type staleAccountClient struct {
+	client.Client
+	staleAccount *v1alpha1.CloudflareAccount
+}
+
+func (c *staleAccountClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if acct, ok := obj.(*v1alpha1.CloudflareAccount); ok && c.staleAccount != nil && key.Name == c.staleAccount.Name {
+		c.staleAccount.DeepCopyInto(acct)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestServiceTokenCleanupRecordedZoneAndAPIReader(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// cleanupUntrackedServiceTokenAttempts with Status.ZoneID != "" scans the recorded zone, not edited Spec.Zone.
+	t.Run("untracked_attempts_use_recorded_zone_id_when_non_empty", func(t *testing.T) {
+		t.Parallel()
+		api := newServiceTokenBoundaryAPI()
+		world := newZoneBoundaryWorld(t, api)
+		var account v1alpha1.CloudflareAccount
+		if err := world.kube.Get(ctx, types.NamespacedName{Name: world.account.Name}, &account); err != nil {
+			t.Fatal(err)
+		}
+		account.Spec.Grants[0].Zones = []string{"*"}
+		account.Status.Verified.Zones = []v1alpha1.CloudflareVerifiedZone{
+			{ID: "zone-1", Name: "example.test"},
+			{ID: "zone-2", Name: "other.example.test"},
+		}
+		if err := world.kube.Update(ctx, &account); err != nil {
+			t.Fatal(err)
+		}
+
+		object, _ := pendingServiceToken(ctx, t, world)
+		journal := boundaryServiceTokenJournal(ctx, t, world, &object)
+		if err := world.kube.Delete(ctx, &journal); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate Status.ZoneID recorded while TokenID is empty and Spec.Zone changed to zone-2.
+		object.Status.ZoneID = "zone-1"
+		if err := world.kube.Status().Update(ctx, &object); err != nil {
+			t.Fatal(err)
+		}
+		object.Spec.Zone = "other.example.test"
+		object.Generation++
+		if err := world.kube.Update(ctx, &object); err != nil {
+			t.Fatal(err)
+		}
+		if err := world.kube.Delete(ctx, &object); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = world.reconciler.Reconcile(ctx, world.request)
+
+		var blocked v1alpha1.ServiceToken
+		if err := world.kube.Get(ctx, world.request.NamespacedName, &blocked); err != nil {
+			t.Fatalf("expected CleanupBlocked ServiceToken to remain, got err=%v", err)
+		}
+		if !controllerutil.ContainsFinalizer(&blocked, v1alpha1.ServiceTokenFinalizer) {
+			t.Fatal("finalizer was dropped despite unresolved attempt token in recorded zone-1")
+		}
+		if cond := serviceTokenCondition(blocked.Status.Conditions, "CleanupBlocked"); cond == nil || cond.Status != metav1.ConditionTrue {
+			t.Fatalf("expected CleanupBlocked=True, got %#v", blocked.Status.Conditions)
+		}
+	})
+
+	// reconcileDelete bypasses stale informer Client cache via r.apiReader().
+	t.Run("reconcile_delete_reads_live_account_via_api_reader", func(t *testing.T) {
+		t.Parallel()
+		api := newServiceTokenBoundaryAPI()
+		world := newZoneBoundaryWorld(t, api)
+		issued := world.issueToken(ctx, t)
+
+		var liveAccount v1alpha1.CloudflareAccount
+		if err := world.kube.Get(ctx, types.NamespacedName{Name: world.account.Name}, &liveAccount); err != nil {
+			t.Fatal(err)
+		}
+		staleAccount := liveAccount.DeepCopy()
+
+		// Revoke grant on the authoritative API server while staleClient still serves the granted account.
+		liveAccount.Spec.Grants = nil
+		if err := world.kube.Update(ctx, &liveAccount); err != nil {
+			t.Fatal(err)
+		}
+		if err := world.kube.Delete(ctx, &issued); err != nil {
+			t.Fatal(err)
+		}
+		staleClient := &staleAccountClient{Client: world.kube, staleAccount: staleAccount}
+		world.reconciler = &ServiceTokenReconciler{
+			Client:              staleClient,
+			APIReader:           world.kube,
+			Scheme:              world.scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return api, nil },
+			Now:                 func() time.Time { return serviceTokenBoundaryClock },
+		}
+		callsBefore := len(api.calls)
+		if _, err := world.reconciler.Reconcile(ctx, world.request); err == nil {
+			t.Fatal("expected delete blocked when live APIReader sees revoked grant")
+		}
+		if len(api.calls) != callsBefore {
+			t.Fatalf("expected 0 remote calls through stale cache, got %v", api.calls[callsBefore:])
+		}
+		if _, ok := api.tokens["zone:zone-1/"+issued.Status.TokenID]; !ok {
+			t.Fatal("remote token was unexpectedly deleted despite revoked live grant")
+		}
+	})
+
+	// Avoid unused import if fakeclient isn't referenced elsewhere.
+	_ = fakeclient.NewClientBuilder
 }

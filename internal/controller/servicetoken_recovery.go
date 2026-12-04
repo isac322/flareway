@@ -1052,16 +1052,27 @@ func (r *ServiceTokenReconciler) cleanupPendingServiceTokenJournal(ctx context.C
 // cleanupUntrackedServiceTokenAttempts refuses to mutate any remote token when
 // a lost journal leaves either an attempt-prefix or canonical legacy collision.
 func (r *ServiceTokenReconciler) cleanupUntrackedServiceTokenAttempts(ctx context.Context, object *v1alpha1.ServiceToken) error {
-	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{Zone: object.Spec.Zone, PlatformObject: true}, r.NewCloudflareClient)
-	if err != nil {
-		return err
-	}
-	scope, scopeErr := serviceTokenScope(object.Spec.Zone, account.Status.Verified.Zones)
-	if scopeErr != nil {
-		if object.Status.ZoneID == "" {
+	var api flarecloudflare.AccessAPI
+	var scope flarecloudflare.AccessScope
+	if object.Status.ZoneID != "" {
+		var err error
+		api, _, err = accessClientForRecordedZone(ctx, r.apiReader(), object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, object.Status.AppliedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		if err != nil {
+			return err
+		}
+		scope = flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
+	} else {
+		var account *v1alpha1.CloudflareAccount
+		var err error
+		api, account, err = accessClientForAccount(ctx, r.apiReader(), object.Namespace, object.Spec.AccountRef.Name, authz.Request{Zone: object.Spec.Zone, PlatformObject: true}, r.NewCloudflareClient)
+		if err != nil {
+			return err
+		}
+		var scopeErr error
+		scope, scopeErr = serviceTokenScope(object.Spec.Zone, account.Status.Verified.Zones)
+		if scopeErr != nil {
 			return scopeErr
 		}
-		scope.ZoneID = object.Status.ZoneID
 	}
 	clusterID, err := r.authoritativeClusterID(ctx)
 	if err != nil {

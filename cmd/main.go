@@ -502,6 +502,7 @@ func main() {
 		if err := (&controller.AccessStandaloneApplicationReconciler{
 			Client:              observedClient,
 			Scheme:              mgr.GetScheme(),
+			OperatorNamespace:   operatorNamespace,
 			NewCloudflareClient: controller.AccessClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
