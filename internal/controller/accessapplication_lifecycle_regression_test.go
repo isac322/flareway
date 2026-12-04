@@ -1698,7 +1698,7 @@ func TestAccessApplicationApplicationWideTargetAbsenceThroughReconcile(t *testin
 			Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now.Time },
 			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return remote, nil },
 		}
-		if err := r.revokeApplicationTokensWithClient(ctx, remote, flarecloudflare.AccessScope{}, app); err != nil {
+		if err := r.revokeApplicationTokensWithClient(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, app); err != nil {
 			t.Fatalf("ObserveOnly revokeApplicationTokensWithClient: %v", err)
 		}
 		var stored v1alpha1.AccessApplication
@@ -1715,7 +1715,7 @@ func TestAccessApplicationApplicationWideTargetAbsenceThroughReconcile(t *testin
 		if err := kube.Update(ctx, &stored); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.revokeApplicationTokensWithClient(ctx, remote, flarecloudflare.AccessScope{}, &stored); err != nil {
+		if err := r.revokeApplicationTokensWithClient(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, &stored); err != nil {
 			t.Fatalf("Managed revokeApplicationTokensWithClient: %v", err)
 		}
 		revoked := false
@@ -2160,7 +2160,7 @@ func TestAccessApplicationApplicationWideTargetAbsenceThroughReconcile(t *testin
 			WithObjects(app).
 			Build()
 		r := &AccessApplicationReconciler{Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now.Time }}
-		if err := r.revokeApplicationTokensWithClient(ctx, remote, flarecloudflare.AccessScope{}, app); err != nil {
+		if err := r.revokeApplicationTokensWithClient(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, app); err != nil {
 			t.Fatalf("revokeApplicationTokensWithClient: %v", err)
 		}
 		if err := r.clearRevocationLatch(ctx, app); err == nil {
@@ -2177,7 +2177,7 @@ func TestAccessApplicationApplicationWideTargetAbsenceThroughReconcile(t *testin
 			t.Fatalf("status.revocation = %+v, want Acknowledged=true TokensRevoked=true preserved on failed metadata clear", stored.Status.Revocation)
 		}
 		failClear = false
-		if err := r.revokeApplicationTokensWithClient(ctx, remote, flarecloudflare.AccessScope{}, &stored); err != nil {
+		if err := r.revokeApplicationTokensWithClient(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, &stored); err != nil {
 			t.Fatalf("retry revokeApplicationTokensWithClient: %v", err)
 		}
 		if err := r.clearRevocationLatch(ctx, &stored); err != nil {

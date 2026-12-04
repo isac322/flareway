@@ -289,7 +289,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, reason, message, r.now())
 				return ctrl.Result{RequeueAfter: accessApplicationRequeue}, r.patchStatus(ctx, application, status)
 			}
-			if err := r.revokeApplicationTokensWithClient(ctx, remote, resolved.scope, application); err != nil {
+			if err := r.revokeApplicationTokensWithClient(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application); err != nil {
 				// Report the failure instead of a stale wait reason such as
 				// AccountNotReady; the latch stays until revocation succeeds.
 				status := r.desiredStatus(application, resolved.compilation, application.Status.ApplicationID, application.Status.BypassApplications, false)
@@ -2377,7 +2377,7 @@ func (r *AccessApplicationReconciler) revokeApplicationTokensAfterHandoff(ctx co
 		return err
 	}
 	if granted {
-		return r.revokeApplicationTokensWithClient(ctx, remote, scope, application)
+		return r.revokeApplicationTokensWithClient(ctx, remote, account.Spec.AccountID, scope, application)
 	}
 	ids, idScope, err := r.verifiedAccessApplicationIDs(ctx, remote, account.Spec.AccountID, scope, application)
 	if err != nil {
@@ -2473,6 +2473,7 @@ func verifyOwnedRemoteApplications(
 func (r *AccessApplicationReconciler) revokeApplicationTokensWithClient(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
+	accountID string,
 	scope flarecloudflare.AccessScope,
 	application *v1alpha1.AccessApplication,
 ) error {
@@ -2484,7 +2485,7 @@ func (r *AccessApplicationReconciler) revokeApplicationTokensWithClient(
 		return err
 	}
 	if application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
-		if err := r.revokeProxyEndpointCheckpointTokens(ctx, remote, application); err != nil {
+		if err := r.revokeProxyEndpointCheckpointTokens(ctx, remote, accountID, application); err != nil {
 			return err
 		}
 	}

@@ -1114,6 +1114,7 @@ func (r *AccessApplicationReconciler) verifiedBoundProxyEndpointApplicationID(
 func (r *AccessApplicationReconciler) revokeProxyEndpointCheckpointTokens(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
+	accountID string,
 	application *v1alpha1.AccessApplication,
 ) error {
 	checkpoint, err := r.proxyEndpointCheckpoint(ctx, application)
@@ -1122,6 +1123,9 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointCheckpointTokens(
 	}
 	if checkpoint == nil || !checkpoint.authenticated || checkpoint.ApplicationID == "" {
 		return nil
+	}
+	if checkpoint.AccountID != accountID {
+		return proxyEndpointAccountConflict(*checkpoint, accountID)
 	}
 	if err := proxyEndpointCheckpointAnchored(application, *checkpoint); err != nil {
 		return err

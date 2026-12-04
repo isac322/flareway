@@ -710,7 +710,7 @@ func TestProxyEndpointRevocationCoversCheckpointSuccessor(t *testing.T) {
 	fixture.putRemote(proxyZoneA, "successor")
 	fixture.setStatus(lostProxyEndpointID, "")
 	fixture.signCheckpoint(t, "successor", proxyZoneA)
-	if err := fixture.reconciler.revokeProxyEndpointCheckpointTokens(ctx, fixture.remote, fixture.application); err != nil {
+	if err := fixture.reconciler.revokeProxyEndpointCheckpointTokens(ctx, fixture.remote, fixture.accountID, fixture.application); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	if !containsAccessCall(fixture.remote.in(proxyZoneA).Calls(), "Revoke:successor") {
