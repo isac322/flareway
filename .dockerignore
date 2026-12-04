@@ -4,6 +4,8 @@
 !go.mod
 !go.sum
 
+!hack/build-manager.sh
+
 !cmd/
 !cmd/**/*.go
 !api/

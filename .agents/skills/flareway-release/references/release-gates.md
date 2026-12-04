@@ -84,8 +84,16 @@ resources by hand through the dashboard as the normal workflow.
   SHA as the version; `release.yaml` re-runs it per tag and uploads the report
   plus `artifacts/conformance/` diagnostics.
 - `ci.yaml` covers generation diff, lint, unit/envtest, Envoy tests, artifact
-  verification (`make verify-artifacts`), and container verification (building
-  with `docker/build-push-action` and BuildKit GHA cache, then running
-  `make verify-container-image`; locally `make verify-container` runs both).
+  verification (`make verify-artifacts`), and container verification:
+  `Container build and runtime` runs the full in-container `BINARY_STAGE=build`
+  path whenever `Dockerfile.dockerignore` is present or any of `Dockerfile`,
+  `Dockerfile.dockerignore`, `.dockerignore`, `hack/build-manager.sh`, `go.mod`,
+  or `go.sum` change (refreshing `scope=ci-container` on `main`), and otherwise
+  compiles incrementally with `hack/build-manager.sh` from a staged copy of
+  `.dockerignore`-selected inputs (`go.mod`, `go.sum`, `hack/build-manager.sh`,
+  and `cmd/`, `api/`, `internal/` including non-Go assets and excluding
+  `*_test.go`) using the shared `GOCACHE` and packages via
+  `BINARY_STAGE=prebuilt` before running `make verify-container-image` (locally
+  `make verify-container` runs the standalone build).
   The release `quality` job re-checks generated files, lint, and tests on the
   tagged commit.

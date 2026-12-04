@@ -261,8 +261,7 @@ install_tool "${KUSTOMIZE_BIN}" sigs.k8s.io/kustomize/kustomize/v5 "${KUSTOMIZE_
 LAUNCHING=1
 set -m
 (
-  CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET_ARCH}" \
-    go build -o "${TMP_DIR}/manager" ./cmd
+  TARGETPLATFORM="linux/${TARGET_ARCH}" sh hack/build-manager.sh "${TMP_DIR}/manager"
   ctrl_hash="$(file_hash12 "${TMP_DIR}/manager")"
   image_tag_with_hash "flareway-controller" "${ctrl_hash}" > "${TMP_DIR}/controller.tag"
   cat > "${TMP_DIR}/ControllerDockerfile" <<'EOF'

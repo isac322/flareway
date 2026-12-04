@@ -166,7 +166,7 @@ warm-build-cache: ## Compile every Go artifact CI builds, populating the shared 
 	go test $(COMPILE_ONLY_TEST_FLAGS) -race -tags exploratory ./test/exploratory
 	go test $(COMPILE_ONLY_TEST_FLAGS) -tags e2e ./test/e2e
 	$(MAKE) test-envoy GO_TEST_FLAGS='$(COMPILE_ONLY_TEST_FLAGS)'
-	CGO_ENABLED=0 GOOS=linux go build -o /dev/null ./cmd
+	TARGETPLATFORM="linux/$$(go env GOARCH)" sh hack/build-manager.sh /dev/null
 	CGO_ENABLED=0 GOOS=linux go test -c -tags conformance -o /dev/null ./test/conformance
 
 .PHONY: kind-up
