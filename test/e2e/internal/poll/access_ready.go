@@ -18,7 +18,6 @@ package poll
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -40,12 +39,7 @@ func ValidateAccessChallenge(headers http.Header, scenario string) error {
 	}
 	target, err := url.Parse(location)
 	if err != nil {
-		reason := err.Error()
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) && urlErr.Err != nil {
-			reason = urlErr.Err.Error()
-		}
-		return fmt.Errorf("%s redirect Location must parse (%s): %s", scenario, redactRawLocation(location), reason)
+		return fmt.Errorf("%s redirect Location must be a valid URL", scenario)
 	}
 	if target.User != nil {
 		return fmt.Errorf("%s redirect Location must not include userinfo: %q", scenario, sanitizedParsedLocation(target))
@@ -98,14 +92,14 @@ func WaitForAccessChallenge(
 		if headers != nil {
 			lastHeaders = headers
 		}
+		if status >= http.StatusOK && status < http.StatusMultipleChoices {
+			deterministicFailure = true
+			return false, fmt.Errorf("protected hostname became public while waiting for Access challenge: HTTP %d", status)
+		}
 		if probeErr != nil {
 			consecutive = 0
 			lastDetail = probeErr.Error()
 			return false, nil
-		}
-		if status >= http.StatusOK && status < http.StatusMultipleChoices {
-			deterministicFailure = true
-			return false, fmt.Errorf("protected hostname became public while waiting for Access challenge: HTTP %d", status)
 		}
 		if status == http.StatusFound {
 			if validateErr := ValidateAccessChallenge(headers, "Access readiness"); validateErr != nil {
@@ -146,19 +140,4 @@ func sanitizedParsedLocation(target *url.URL) string {
 		return "//" + host + target.Path
 	}
 	return scheme + "://" + host + target.Path
-}
-
-func redactRawLocation(raw string) string {
-	trimmed := raw
-	if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
-		trimmed = trimmed[:idx]
-	}
-	if schemeEnd := strings.Index(trimmed, "://"); schemeEnd >= 0 {
-		rest := trimmed[schemeEnd+3:]
-		if at := strings.Index(rest, "@"); at >= 0 {
-			rest = "<redacted>@" + rest[at+1:]
-		}
-		return trimmed[:schemeEnd+3] + rest
-	}
-	return trimmed
 }

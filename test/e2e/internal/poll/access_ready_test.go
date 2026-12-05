@@ -19,6 +19,7 @@ package poll
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -76,9 +77,14 @@ func TestValidateAccessChallenge(t *testing.T) {
 			headers: http.Header{},
 		},
 		{
-			name:       "unparseable Location redacts query and fragment",
-			headers:    accessChallengeHeader("https://[::1/cdn-cgi/access/login?kid=secret-kid&meta=secret-jwt#frag-secret"),
-			mustRedact: []string{"secret-kid", "secret-jwt", "frag-secret"},
+			name:       "unparseable Location redacts raw URL and userinfo",
+			headers:    accessChallengeHeader("https://leaked-user:leaked-pass@[::1/cdn-cgi/access/login?kid=secret-kid&meta=secret-jwt#frag-secret"),
+			mustRedact: []string{"leaked-user", "leaked-pass", "secret-kid", "secret-jwt", "frag-secret", "::1"},
+		},
+		{
+			name:       "opaque malformed Location without double-slash redacts userinfo",
+			headers:    accessChallengeHeader("https:leaked-user:leaked-pass@[::1]/cdn-cgi/access/login?meta=secret-jwt"),
+			mustRedact: []string{"leaked-user", "leaked-pass", "secret-jwt", "::1"},
 		},
 		{
 			name:       "userinfo smuggling rejected and redacted",
@@ -191,6 +197,30 @@ func TestWaitForAccessChallenge(t *testing.T) {
 			if lastStatus != okStatus {
 				t.Fatalf("expected lastStatus=%d, got %d", okStatus, lastStatus)
 			}
+		}
+	})
+
+	t.Run("QA-2b fails immediately when 2xx is paired with a read error", func(t *testing.T) {
+		t.Parallel()
+		calls := 0
+		valid := accessChallengeHeader("https://team.cloudflareaccess.com/cdn-cgi/access/login")
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, lastStatus, _, err := WaitForAccessChallenge(ctx, time.Millisecond, 3, func(context.Context) (int, http.Header, error) {
+			calls++
+			if calls == 1 {
+				return http.StatusOK, http.Header{}, io.ErrUnexpectedEOF
+			}
+			return http.StatusFound, valid, nil
+		})
+		if err == nil {
+			t.Fatal("expected deterministic failure when 200 headers are followed by a body read error, got nil")
+		}
+		if calls != 1 {
+			t.Fatalf("expected immediate abort after 200+error (1 call), got %d calls", calls)
+		}
+		if lastStatus != http.StatusOK {
+			t.Fatalf("expected lastStatus=200, got %d", lastStatus)
 		}
 	})
 
