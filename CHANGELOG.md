@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.7.1 - 2026-12-05
+
 ### Fixed
 
 - Fold the `Update` managedFields entry that a Gateway-owned object still holds next to its `Apply` entry for the `flareway-gateway` field manager (objects first created by Flareway `v0.2.x` or earlier) into the `Apply` entry, so server-side apply removes fields the controller no longer sets. Upgrading such a Cloudflare-mode `Gateway` to `v0.7.0` was rejected as `Invalid` because `envoy` stayed in `containers` after moving to native sidecar `initContainers` (#259).
