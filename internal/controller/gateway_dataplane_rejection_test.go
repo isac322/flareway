@@ -662,6 +662,45 @@ var _ = ginkgo.Describe("Gateway dataplane mutation rejection", func() {
 		f.expectWorkloadPreserved()
 	})
 
+	ginkgo.It("keeps a blocking managed-field migration that keeps conflicting retry-only (Q7)", func() {
+		f := newRejectionUnitFixture(func(deployment *appsv1.Deployment, _ *corev1.Service) {
+			deployment.ManagedFields = []metav1.ManagedFieldsEntry{{
+				Manager:    gatewayFieldManager,
+				Operation:  metav1.ManagedFieldsOperationUpdate,
+				APIVersion: "apps/v1",
+				FieldsType: "FieldsV1",
+				FieldsV1:   metav1.NewFieldsV1(`{"f:spec":{"f:replicas":{}}}`),
+			}}
+		})
+		applied := false
+		f.fault.apply = func(object client.Object) error {
+			if f.isDataplane(object, "Deployment") {
+				applied = true
+			}
+			return nil
+		}
+		// A cache that keeps returning the same stale object makes every
+		// resourceVersion-guarded migration patch conflict; that is an ordinary
+		// write race, not an admission rejection.
+		migrationPatches := 0
+		f.fault.patch = func(object client.Object) error {
+			if f.isDataplane(object, "Deployment") {
+				migrationPatches++
+				return apierrors.NewConflict(deploymentsResource, f.dataplane.Name, errors.New("object has been modified"))
+			}
+			return nil
+		}
+
+		err := f.reconcile()
+
+		gomega.Expect(apierrors.IsConflict(err)).To(gomega.BeTrue(), "got %v", err)
+		gomega.Expect(migrationPatches).To(gomega.Equal(3), "a Conflict retries the migration a bounded number of times")
+		gomega.Expect(applied).To(gomega.BeFalse(), "apply must not run before the migration succeeds")
+		f.expectStillProgrammed()
+		gomega.Expect(f.events.recorded()).To(gomega.BeEmpty())
+		f.expectWorkloadPreserved()
+	})
+
 	ginkgo.It("keeps a failed best-effort migration after a successful create non-blocking (Q7)", func() {
 		f := newRejectionUnitFixture(nil)
 		gomega.Expect(f.backing.Delete(context.Background(), &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
@@ -693,7 +732,7 @@ var _ = ginkgo.Describe("Gateway dataplane mutation rejection", func() {
 		err := f.reconcile()
 
 		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "a best-effort migration failure after create must not block reconcile")
-		gomega.Expect(migrationPatches).To(gomega.Equal(3), "the post-create migration must exhaust its bounded retries")
+		gomega.Expect(migrationPatches).To(gomega.Equal(1), "only a Conflict retries the post-create migration; an admission rejection stops it")
 		for _, condition := range f.programmedConditions() {
 			gomega.Expect(condition.Reason).NotTo(gomega.Equal(string(gatewayv1.GatewayReasonInvalid)), "condition %#v", condition)
 			gomega.Expect(condition.Message).NotTo(gomega.ContainSubstring(sensitiveDetail))

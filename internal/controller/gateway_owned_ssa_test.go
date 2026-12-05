@@ -105,6 +105,14 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		return entries
 	}
 
+	waitForCachedResourceVersion := func(object client.Object) {
+		gomega.Eventually(func(g gomega.Gomega) {
+			cached := object.DeepCopyObject().(client.Object)
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(object), cached)).To(gomega.Succeed())
+			g.Expect(cached.GetResourceVersion()).To(gomega.Equal(object.GetResourceVersion()))
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+	}
+
 	createClassAndGateway := func(scheduling v1alpha1.DataplaneSchedulingSpec) {
 		config := conformanceConfig(configName, corev1.ServiceTypeClusterIP)
 		config.Spec.Scheduling = scheduling
@@ -128,7 +136,7 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		expectDeploymentScheduling(false)
 	})
 
-	ginkgo.It("keeps the ownership of objects already applied by an earlier controller", func() {
+	ginkgo.It("folds the Create-time entry an earlier controller left beside its Apply entry", func() {
 		createClassAndGateway(v1alpha1.DataplaneSchedulingSpec{})
 
 		// Reshape the converged Deployment into what an earlier controller left
@@ -156,7 +164,8 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 
 		var deployment appsv1.Deployment
 		gomega.Expect(testClient.Get(testContext, deploymentKey, &deployment)).To(gomega.Succeed())
-		gomega.Expect(gatewayManagerEntries(&deployment, metav1.ManagedFieldsOperationUpdate)).To(gomega.HaveLen(1), "earlier-controller Update entry must not be migrated")
+		gomega.Expect(gatewayManagerEntries(&deployment, metav1.ManagedFieldsOperationUpdate)).To(gomega.BeEmpty(), "earlier-controller Update entry must be folded into the Apply entry")
+		gomega.Expect(gatewayManagerEntries(&deployment, metav1.ManagedFieldsOperationApply)).To(gomega.HaveLen(1))
 	})
 
 	ginkgo.It("migrates a stale Create-time entry without dropping concurrent status ownership", func() {
@@ -172,6 +181,9 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		deployment.Status.ObservedGeneration = 1
 		gomega.Expect(testClient.Status().Update(testContext, deployment, client.FieldOwner("status-writer"))).To(gomega.Succeed())
 		gomega.Expect(deployment.ResourceVersion).NotTo(gomega.Equal(stale.ResourceVersion))
+		// The migration re-reads through the manager cache after its first
+		// patch conflicts; let the cache observe the status write first.
+		waitForCachedResourceVersion(deployment)
 
 		gomega.Expect(migrateGatewayCreateOwnership(testContext, testClient, stale)).To(gomega.Succeed())
 
@@ -188,6 +200,51 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		gomega.Expect(statusEntries).To(gomega.HaveLen(1), "the other manager's status entry must survive the migration")
 	})
 
+	ginkgo.It("does not migrate an object whose controller changed after it was verified", func() {
+		current, _ := deploymentDataplaneObjects(namespaceName, "dataplane")
+		deployment := current.(*appsv1.Deployment)
+		isController := true
+		deployment.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: gatewayv1.GroupVersion.String(), Kind: "Gateway", Name: "verified", UID: "verified-uid", Controller: &isController,
+		}}
+		gomega.Expect(testClient.Create(testContext, deployment, client.FieldOwner(gatewayFieldManager))).To(gomega.Succeed())
+		verified := deployment.DeepCopy()
+
+		// Another writer hands the object to a different controller after the
+		// reconciler verified it, so the migration's write conflicts and the
+		// re-read shows the new controller.
+		deployment.OwnerReferences[0].Name = "replacement"
+		deployment.OwnerReferences[0].UID = "replacement-uid"
+		gomega.Expect(testClient.Update(testContext, deployment, client.FieldOwner("other-writer"))).To(gomega.Succeed())
+		waitForCachedResourceVersion(deployment)
+
+		err := migrateGatewayCreateOwnership(testContext, testClient, verified)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("changed identity or controller")))
+		gomega.Expect(isDataplaneRejection(err)).To(gomega.BeFalse())
+
+		var live appsv1.Deployment
+		gomega.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(deployment), &live)).To(gomega.Succeed())
+		gomega.Expect(gatewayManagerEntries(&live, metav1.ManagedFieldsOperationUpdate)).To(gomega.HaveLen(1), "the re-owned object must keep its managedFields")
+		gomega.Expect(gatewayManagerEntries(&live, metav1.ManagedFieldsOperationApply)).To(gomega.BeEmpty())
+	})
+
+	ginkgo.It("fails a migration whose saved object no longer has the verified controller", func() {
+		current, _ := deploymentDataplaneObjects(namespaceName, "dataplane")
+		deployment := current.(*appsv1.Deployment)
+		isController := true
+		deployment.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: gatewayv1.GroupVersion.String(), Kind: "Gateway", Name: "verified", UID: "verified-uid", Controller: &isController,
+		}}
+		gomega.Expect(testClient.Create(testContext, deployment, client.FieldOwner(gatewayFieldManager))).To(gomega.Succeed())
+
+		// Mutating admission can change the object a successful patch saves;
+		// the caller must not continue with a version owned by someone else.
+		admission := &controllerRewritingClient{Client: testClient, uid: "admission-uid"}
+		err := migrateGatewayCreateOwnership(testContext, admission, deployment)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("changed identity or controller")))
+		gomega.Expect(isDataplaneRejection(err)).To(gomega.BeFalse())
+	})
+
 	ginkgo.It("leaves a created object Apply-owned on the first reconcile", func() {
 		gateway := httpGateway(gatewayKey, className)
 		gomega.Expect(testClient.Create(testContext, gateway)).To(gomega.Succeed())
@@ -202,3 +259,22 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		gomega.Expect(gatewayManagerEntries(&created, metav1.ManagedFieldsOperationUpdate)).To(gomega.BeEmpty())
 	})
 })
+
+// controllerRewritingClient stands in for mutating admission: after a
+// successful patch it rewrites the controller UID of the returned object.
+type controllerRewritingClient struct {
+	client.Client
+	uid types.UID
+}
+
+func (c *controllerRewritingClient) Patch(ctx context.Context, object client.Object, patch client.Patch, options ...client.PatchOption) error {
+	if err := c.Client.Patch(ctx, object, patch, options...); err != nil {
+		return err
+	}
+	references := object.GetOwnerReferences()
+	for i := range references {
+		references[i].UID = c.uid
+	}
+	object.SetOwnerReferences(references)
+	return nil
+}

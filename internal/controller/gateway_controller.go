@@ -59,6 +59,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
@@ -2465,62 +2466,139 @@ func reconcileGatewayOwnedObject(
 	return rejectDataplaneMutation(applyObject(ctx, kube, scheme, desired, client.FieldOwner(gatewayFieldManager), client.ForceOwnership))
 }
 
-// migrateGatewayCreateOwnership converts the Update managedFields entry that
-// Create records for gatewayFieldManager into an Apply entry, so later
-// server-side applies can remove fields the object was created with. Only
-// objects carrying the Update entry without any Apply entry are migrated;
-// objects already applied by an earlier controller version keep their
-// ownership unchanged. The JSON patch touches only the gatewayFieldManager
-// entry and does not pin resourceVersion, so concurrent writes by other
-// managers neither conflict nor get dropped. If the entry moved between the
-// read and the patch, the object is re-read and the patch retried a small
-// bounded number of times.
+// migrateGatewayCreateOwnership leaves gatewayFieldManager with a single
+// Apply managedFields entry on the main resource, so later server-side applies
+// can remove every field the controller no longer desires.
+//
+// Create records an Update entry for gatewayFieldManager. When no Apply entry
+// exists yet, that Update entry becomes the Apply entry. Controllers before
+// v0.3.0 applied without this migration, so objects they created carry both
+// entries; the Update entry keeps owning every Create-time field, and the API
+// server retains fields it owns even after the Apply entry drops them. Such
+// Update entries are folded into the Apply entry (field set union) and
+// removed, so the next apply prunes what neither the current configuration
+// nor any other manager owns.
+//
+// The patch rewrites only gatewayFieldManager entries and carries the
+// resourceVersion it was computed from, so a concurrent write fails it with a
+// Conflict instead of being dropped. The object is then re-read, and the patch
+// is retried a small bounded number of times. Every re-read and the patch
+// response must keep the verified UID and controller, since mutating
+// admission may change the object the patch saves. A Conflict left after the
+// retries is returned as a plain error, never as a dataplane rejection.
 func migrateGatewayCreateOwnership(ctx context.Context, kube client.Client, object client.Object) error {
-	candidate := object
-	var lastErr error
-	for range 3 {
-		index := -1
-		migrated := false
-		for i, entry := range candidate.GetManagedFields() {
-			if entry.Manager != gatewayFieldManager {
-				continue
-			}
-			switch entry.Operation {
-			case metav1.ManagedFieldsOperationApply:
-				migrated = true
-			case metav1.ManagedFieldsOperationUpdate:
-				if entry.Subresource == "" && index < 0 {
-					index = i
-				}
-			}
+	key := client.ObjectKeyFromObject(object)
+	verifiedUID := object.GetUID()
+	verifiedController := metav1.GetControllerOf(object)
+	checkIdentity := func() error {
+		if object.GetUID() != verifiedUID || !reflect.DeepEqual(metav1.GetControllerOf(object), verifiedController) {
+			return fmt.Errorf("%T %s changed identity or controller during field ownership migration", object, key)
 		}
-		if migrated || index < 0 {
-			return nil
-		}
-		ops := []map[string]any{
-			{"op": "test", "path": fmt.Sprintf("/metadata/managedFields/%d/manager", index), "value": gatewayFieldManager},
-			{"op": "test", "path": fmt.Sprintf("/metadata/managedFields/%d/operation", index), "value": string(metav1.ManagedFieldsOperationUpdate)},
-			{"op": "replace", "path": fmt.Sprintf("/metadata/managedFields/%d/operation", index), "value": string(metav1.ManagedFieldsOperationApply)},
-		}
-		patch, err := json.Marshal(ops)
-		if err != nil {
-			return fmt.Errorf("compute %T %s field ownership migration: %w", object, client.ObjectKeyFromObject(object), err)
-		}
-		lastErr = kube.Patch(ctx, candidate, client.RawPatch(types.JSONPatchType, patch))
-		if lastErr == nil {
-			// Keep the caller's object current so a following Apply does not
-			// reuse the pre-patch resourceVersion.
-			object.SetResourceVersion(candidate.GetResourceVersion())
-			object.SetManagedFields(candidate.GetManagedFields())
-			return nil
-		}
-		fresh := candidate.DeepCopyObject().(client.Object)
-		if err := kube.Get(ctx, client.ObjectKeyFromObject(candidate), fresh); err != nil {
-			return fmt.Errorf("re-read %T %s for field ownership migration: %w", object, client.ObjectKeyFromObject(object), err)
-		}
-		candidate = fresh
+		return nil
 	}
-	return fmt.Errorf("migrate %T %s field ownership to server-side apply: %w", object, client.ObjectKeyFromObject(object), rejectDataplaneMutation(lastErr))
+	const attempts = 3
+	var lastErr error
+	for attempt := range attempts {
+		managedFields, err := gatewayOwnershipMigration(object.GetManagedFields())
+		if err != nil {
+			return fmt.Errorf("compute %T %s field ownership migration: %w", object, key, err)
+		}
+		if managedFields == nil {
+			return nil
+		}
+		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+			"resourceVersion": object.GetResourceVersion(),
+			"managedFields":   managedFields,
+		}})
+		if err != nil {
+			return fmt.Errorf("compute %T %s field ownership migration: %w", object, key, err)
+		}
+		// The patch response replaces object, so the caller continues with one
+		// consistent version and never reuses a pre-patch resourceVersion.
+		lastErr = kube.Patch(ctx, object, client.RawPatch(types.MergePatchType, patch))
+		if lastErr == nil {
+			return checkIdentity()
+		}
+		if !apierrors.IsConflict(lastErr) || attempt == attempts-1 {
+			break
+		}
+		if err := kube.Get(ctx, key, object); err != nil {
+			return fmt.Errorf("re-read %T %s for field ownership migration: %w", object, key, err)
+		}
+		if err := checkIdentity(); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("migrate %T %s field ownership to server-side apply: %w", object, key, rejectDataplaneMutation(lastErr))
+}
+
+// gatewayOwnershipMigration returns the managedFields list with
+// gatewayFieldManager left with one Apply entry on the main resource, or nil
+// when it has no Update entry there. Update entries recorded for another API
+// version are left alone: their field paths are not comparable with the Apply
+// entry's.
+func gatewayOwnershipMigration(entries []metav1.ManagedFieldsEntry) ([]metav1.ManagedFieldsEntry, error) {
+	target := -1
+	var updates []int
+	for i, entry := range entries {
+		if entry.Manager != gatewayFieldManager || entry.Subresource != "" {
+			continue
+		}
+		switch entry.Operation {
+		case metav1.ManagedFieldsOperationApply:
+			target = i
+		case metav1.ManagedFieldsOperationUpdate:
+			updates = append(updates, i)
+		}
+	}
+	promote := target < 0
+	if promote {
+		if len(updates) == 0 {
+			return nil, nil
+		}
+		target, updates = updates[0], updates[1:]
+	}
+	updates = slices.DeleteFunc(updates, func(i int) bool { return entries[i].APIVersion != entries[target].APIVersion })
+	if !promote && len(updates) == 0 {
+		return nil, nil
+	}
+
+	migrated := slices.Clone(entries)
+	migrated[target].Operation = metav1.ManagedFieldsOperationApply
+	if len(updates) == 0 {
+		return migrated, nil
+	}
+	merged, err := managedFieldSet(entries[target])
+	if err != nil {
+		return nil, err
+	}
+	for _, i := range updates {
+		owned, err := managedFieldSet(entries[i])
+		if err != nil {
+			return nil, err
+		}
+		merged = merged.Union(owned)
+	}
+	raw, err := merged.ToJSON()
+	if err != nil {
+		return nil, fmt.Errorf("encode merged %s field set: %w", gatewayFieldManager, err)
+	}
+	migrated[target].FieldsV1 = metav1.NewFieldsV1(string(raw))
+	// Delete from the highest index down so earlier deletions do not shift the
+	// indices of later ones.
+	for _, i := range slices.Backward(updates) {
+		migrated = slices.Delete(migrated, i, i+1)
+	}
+	return migrated, nil
+}
+
+// managedFieldSet decodes the FieldsV1 set a managedFields entry owns.
+func managedFieldSet(entry metav1.ManagedFieldsEntry) (*fieldpath.Set, error) {
+	set := &fieldpath.Set{}
+	if err := set.FromJSON(entry.FieldsV1.GetRawReader()); err != nil {
+		return nil, fmt.Errorf("decode %s %s managedFields entry: %w", entry.Manager, entry.Operation, err)
+	}
+	return set, nil
 }
 
 func replaceGatewayServicePorts(
