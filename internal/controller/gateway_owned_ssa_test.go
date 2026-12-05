@@ -128,7 +128,7 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		expectDeploymentScheduling(false)
 	})
 
-	ginkgo.It("keeps the ownership of objects already applied by an earlier controller", func() {
+	ginkgo.It("folds the Create-time entry an earlier controller left beside its Apply entry", func() {
 		createClassAndGateway(v1alpha1.DataplaneSchedulingSpec{})
 
 		// Reshape the converged Deployment into what an earlier controller left
@@ -156,7 +156,8 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 
 		var deployment appsv1.Deployment
 		gomega.Expect(testClient.Get(testContext, deploymentKey, &deployment)).To(gomega.Succeed())
-		gomega.Expect(gatewayManagerEntries(&deployment, metav1.ManagedFieldsOperationUpdate)).To(gomega.HaveLen(1), "earlier-controller Update entry must not be migrated")
+		gomega.Expect(gatewayManagerEntries(&deployment, metav1.ManagedFieldsOperationUpdate)).To(gomega.BeEmpty(), "earlier-controller Update entry must be folded into the Apply entry")
+		gomega.Expect(gatewayManagerEntries(&deployment, metav1.ManagedFieldsOperationApply)).To(gomega.HaveLen(1))
 	})
 
 	ginkgo.It("migrates a stale Create-time entry without dropping concurrent status ownership", func() {

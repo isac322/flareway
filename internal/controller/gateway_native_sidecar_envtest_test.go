@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -234,58 +236,11 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 		Name:      dataplane.ResourceName(&ir.Gateway{Key: gwKey}),
 	}
 
-	// Create Gateway first so we have its UID, before creating the GatewayClass that enables reconciliation.
-	hostname := gatewayv1.Hostname("edge.example.com")
-	gw := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{Name: gwKey.Name, Namespace: gwKey.Namespace},
-		Spec: gatewayv1.GatewaySpec{
-			GatewayClassName: gatewayv1.ObjectName(className),
-			Listeners: []gatewayv1.Listener{{
-				Name: "http", Hostname: &hostname, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
-			}},
-		},
-	}
-	if err := h.direct.Create(h.ctx, gw); err != nil {
-		t.Fatal(err)
-	}
-
-	// Pre-seed a legacy sibling-container Deployment owned by this Gateway under the controller's field manager.
-	desired := dataplane.BuildDeployment(&ir.Gateway{
-		Key: gwKey,
-		UID: gw.UID,
-		Listeners: []ir.Listener{{
-			Name: "http", Hostname: "edge.example.com", Port: 80, EnvoyPort: 18080,
-			Protocol: "HTTP", Exposure: ir.ExposurePublic,
-		}},
-	}, nil, "boot", "hash-legacy")
-	legacy := desired.DeepCopy()
-	legacy.Spec.Template.Spec.Containers = append([]corev1.Container{}, desired.Spec.Template.Spec.Containers...)
-	for _, ic := range desired.Spec.Template.Spec.InitContainers {
-		c := *ic.DeepCopy()
-		c.RestartPolicy = nil
-		legacy.Spec.Template.Spec.Containers = append(legacy.Spec.Template.Spec.Containers, c)
-	}
-	legacy.Spec.Template.Spec.InitContainers = nil
-	legacy.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To[int64](90)
-	if err := controllerutil.SetControllerReference(gw, legacy, h.direct.Scheme()); err != nil {
-		t.Fatal(err)
-	}
+	legacy := legacySiblingDeployment(t, h, gwKey, className)
 	if err := h.direct.Create(h.ctx, legacy, client.FieldOwner(gatewayFieldManager)); err != nil {
 		t.Fatal(err)
 	}
-	// Now create the GatewayClass so GatewayReconciler reconciles the pre-seeded legacy Deployment via SSA.
-	group := gatewayv1.Group(v1alpha1.Group)
-	kind := gatewayv1.Kind("GatewayClassConfig")
-	if err := h.direct.Create(h.ctx, &gatewayv1.GatewayClass{
-		ObjectMeta: metav1.ObjectMeta{Name: className},
-		Spec: gatewayv1.GatewayClassSpec{
-			ControllerName: gatewayapi.ControllerName,
-			ParametersRef:  &gatewayv1.ParametersReference{Group: group, Kind: kind, Name: cfgName},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
+	createNativeSidecarGatewayClass(t, h, className, cfgName)
 	h.waitFor(15*time.Second, "GatewayReconciler upgrades legacy Deployment to native sidecar initContainers", func() (bool, error) {
 		var dep appsv1.Deployment
 		if err := h.direct.Get(h.ctx, deployKey, &dep); err != nil {
@@ -327,6 +282,145 @@ func TestGatewaySSAUpgradeToNativeSidecars(t *testing.T) {
 		}
 		return dep.Spec.Template.Spec.TerminationGracePeriodSeconds != nil && *dep.Spec.Template.Spec.TerminationGracePeriodSeconds == 90, nil
 	})
+}
+
+// TestGatewaySSAUpgradeFoldsCoexistingUpdateOwnership covers a dataplane
+// Deployment created before v0.3.0: Create recorded an Update managedFields
+// entry for the Gateway field manager and later reconciles added a separate
+// Apply entry. The Update entry kept owning containers[name="envoy"] and every
+// Create-time field, so moving envoy into initContainers produced a duplicate
+// container name and the API server rejected the apply as Invalid.
+func TestGatewaySSAUpgradeFoldsCoexistingUpdateOwnership(t *testing.T) {
+	h := newXDSEnvHarness(t)
+	gwKey, className, cfgName := setupCloudflareXDSEnvNamespace(t, h, "coexist", false)
+	deployKey := types.NamespacedName{
+		Namespace: gwKey.Namespace,
+		Name:      dataplane.ResourceName(&ir.Gateway{Key: gwKey}),
+	}
+	const pinnedAnnotation = "flareway.test/create-only"
+
+	legacy := legacySiblingDeployment(t, h, gwKey, className)
+	created := legacy.DeepCopy()
+	if created.Spec.Template.Annotations == nil {
+		created.Spec.Template.Annotations = map[string]string{}
+	}
+	created.Spec.Template.Annotations[pinnedAnnotation] = "pinned"
+	if err := h.direct.Create(h.ctx, created, client.FieldOwner(gatewayFieldManager)); err != nil {
+		t.Fatal(err)
+	}
+	// An earlier controller then applied without migrating the Create-time
+	// entry, so both entries coexist and only the Update entry owns the
+	// annotation the applied configuration no longer carries.
+	if err := applyObject(h.ctx, h.direct, h.direct.Scheme(), legacy.DeepCopy(), client.FieldOwner(gatewayFieldManager), client.ForceOwnership); err != nil {
+		t.Fatal(err)
+	}
+	var seeded appsv1.Deployment
+	if err := h.direct.Get(h.ctx, deployKey, &seeded); err != nil {
+		t.Fatal(err)
+	}
+	if got := gatewayFieldManagerOperations(&seeded); !reflect.DeepEqual(got, []metav1.ManagedFieldsOperationType{metav1.ManagedFieldsOperationApply, metav1.ManagedFieldsOperationUpdate}) {
+		t.Fatalf("seeded managedFields operations for %s = %v, want Update and Apply", gatewayFieldManager, got)
+	}
+	if seeded.Spec.Template.Annotations[pinnedAnnotation] != "pinned" {
+		t.Fatalf("seeded Deployment lost the Update-owned annotation %q", pinnedAnnotation)
+	}
+
+	createNativeSidecarGatewayClass(t, h, className, cfgName)
+
+	h.waitFor(15*time.Second, "GatewayReconciler folds the legacy Update entry and moves envoy to initContainers", func() (bool, error) {
+		var dep appsv1.Deployment
+		if err := h.direct.Get(h.ctx, deployKey, &dep); err != nil {
+			return false, err
+		}
+		pod := dep.Spec.Template.Spec
+		if len(pod.InitContainers) != 1 || pod.InitContainers[0].Name != "envoy" {
+			return false, nil
+		}
+		if len(pod.Containers) != 1 || pod.Containers[0].Name != "cloudflared" {
+			return false, nil
+		}
+		if pod.TerminationGracePeriodSeconds == nil || *pod.TerminationGracePeriodSeconds != 105 {
+			return false, nil
+		}
+		if _, pinned := dep.Spec.Template.Annotations[pinnedAnnotation]; pinned {
+			return false, nil
+		}
+		return reflect.DeepEqual(gatewayFieldManagerOperations(&dep), []metav1.ManagedFieldsOperationType{metav1.ManagedFieldsOperationApply}), nil
+	})
+}
+
+// legacySiblingDeployment creates the Gateway and returns the pre-v0.7.0
+// Cloudflare-mode dataplane Deployment it owned, not yet created: every
+// container, envoy included, is a regular sibling container with a 90s grace
+// period. The Gateway is created before its GatewayClass so the reconciler
+// does not run until the caller seeds the Deployment.
+func legacySiblingDeployment(t *testing.T, h *xdsEnvHarness, gwKey types.NamespacedName, className string) *appsv1.Deployment {
+	t.Helper()
+	hostname := gatewayv1.Hostname("edge.example.com")
+	gw := &gatewayv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: gwKey.Name, Namespace: gwKey.Namespace},
+		Spec: gatewayv1.GatewaySpec{
+			GatewayClassName: gatewayv1.ObjectName(className),
+			Listeners: []gatewayv1.Listener{{
+				Name: "http", Hostname: &hostname, Port: 80, Protocol: gatewayv1.HTTPProtocolType,
+			}},
+		},
+	}
+	if err := h.direct.Create(h.ctx, gw); err != nil {
+		t.Fatal(err)
+	}
+
+	desired := dataplane.BuildDeployment(&ir.Gateway{
+		Key: gwKey,
+		UID: gw.UID,
+		Listeners: []ir.Listener{{
+			Name: "http", Hostname: "edge.example.com", Port: 80, EnvoyPort: 18080,
+			Protocol: "HTTP", Exposure: ir.ExposurePublic,
+		}},
+	}, nil, "boot", "hash-legacy")
+	legacy := desired.DeepCopy()
+	legacy.Spec.Template.Spec.Containers = append([]corev1.Container{}, desired.Spec.Template.Spec.Containers...)
+	for _, ic := range desired.Spec.Template.Spec.InitContainers {
+		c := *ic.DeepCopy()
+		c.RestartPolicy = nil
+		legacy.Spec.Template.Spec.Containers = append(legacy.Spec.Template.Spec.Containers, c)
+	}
+	legacy.Spec.Template.Spec.InitContainers = nil
+	legacy.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To[int64](90)
+	if err := controllerutil.SetControllerReference(gw, legacy, h.direct.Scheme()); err != nil {
+		t.Fatal(err)
+	}
+	return legacy
+}
+
+// createNativeSidecarGatewayClass creates the GatewayClass that lets
+// GatewayReconciler reconcile the seeded Gateway.
+func createNativeSidecarGatewayClass(t *testing.T, h *xdsEnvHarness, className, cfgName string) {
+	t.Helper()
+	group := gatewayv1.Group(v1alpha1.Group)
+	kind := gatewayv1.Kind("GatewayClassConfig")
+	if err := h.direct.Create(h.ctx, &gatewayv1.GatewayClass{
+		ObjectMeta: metav1.ObjectMeta{Name: className},
+		Spec: gatewayv1.GatewayClassSpec{
+			ControllerName: gatewayapi.ControllerName,
+			ParametersRef:  &gatewayv1.ParametersReference{Group: group, Kind: kind, Name: cfgName},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// gatewayFieldManagerOperations lists, sorted, the operations of the Gateway
+// field manager's main-resource managedFields entries.
+func gatewayFieldManagerOperations(object client.Object) []metav1.ManagedFieldsOperationType {
+	var operations []metav1.ManagedFieldsOperationType
+	for _, entry := range object.GetManagedFields() {
+		if entry.Manager == gatewayFieldManager && entry.Subresource == "" {
+			operations = append(operations, entry.Operation)
+		}
+	}
+	slices.Sort(operations)
+	return operations
 }
 
 func TestGatewayPendingInitPodBlocksProgrammed(t *testing.T) {
