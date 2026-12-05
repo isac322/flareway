@@ -28,7 +28,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -250,7 +249,7 @@ var _ = Describe("Cloudflare Access", Label("access"), Ordered, func() {
 		defer cancel()
 		consecutive := 0
 		duration, readyErr := poll.Until(readyCtx, 2*time.Second, func(checkCtx context.Context) (bool, error) {
-			status, _, _, err := edgeRequestTo(checkCtx, mixedHostname, "/dashboard", nil)
+			status, headers, _, err := edgeRequestTo(checkCtx, mixedHostname, "/dashboard", nil)
 			GinkgoWriter.Printf("bypass convergence /dashboard: HTTP %d, request error=%v\n", status, err)
 			if err != nil {
 				consecutive = 0
@@ -259,7 +258,7 @@ var _ = Describe("Cloudflare Access", Label("access"), Ordered, func() {
 			if status >= http.StatusOK && status < http.StatusMultipleChoices {
 				return false, fmt.Errorf("protected dashboard became public while waiting for bypass convergence: HTTP %d", status)
 			}
-			ready := status == http.StatusFound
+			ready := status == http.StatusFound && poll.ValidateAccessChallenge(headers, "bypass convergence") == nil
 			for _, path := range []string{"/v1", "/backend-api/tools"} {
 				status, _, _, err = edgeRequestTo(checkCtx, mixedHostname, path, nil)
 				GinkgoWriter.Printf("bypass convergence %s: HTTP %d, request error=%v\n", path, status, err)
@@ -412,13 +411,11 @@ func waitForAccessReady(ctx context.Context, gateway, tunnel, application *unstr
 		statusSummary(gateway),
 		statusSummary(tunnel),
 	)
-	var lastStatus int
-	var lastEdgeErr error
-	_, err = poll.Until(ctx, 2*time.Second, func(checkCtx context.Context) (bool, error) {
-		lastStatus, _, _, lastEdgeErr = edgeRequestTo(checkCtx, host, "/", nil)
-		return lastEdgeErr == nil && lastStatus < http.StatusInternalServerError, nil
+	_, lastStatus, _, err := poll.WaitForAccessChallenge(ctx, 2*time.Second, 3, func(checkCtx context.Context) (int, http.Header, error) {
+		status, headers, _, requestErr := edgeRequestTo(checkCtx, host, "/", nil)
+		return status, headers, requestErr
 	})
-	Expect(err).NotTo(HaveOccurred(), "wait for edge hostname %s: status=%d error=%v", host, lastStatus, lastEdgeErr)
+	Expect(err).NotTo(HaveOccurred(), "wait for edge hostname %s: lastStatus=%d error=%v", host, lastStatus, err)
 	recordLatency("access-ready-"+application.GetName(), time.Since(started))
 }
 
@@ -499,22 +496,8 @@ func edgeRequestTo(ctx context.Context, host, path string, headers map[string]st
 // expectAccessChallenge proves a redirect leads to the Cloudflare Access
 // login flow instead of an origin-controlled location.
 func expectAccessChallenge(headers http.Header, scenario string) {
-	location := headers.Get("Location")
-	Expect(location).NotTo(BeEmpty(), "%s must redirect to the Access login flow", scenario)
-	target, err := url.Parse(location)
-	Expect(err).NotTo(HaveOccurred(), "%s redirect Location must parse: %q", scenario, location)
-	Expect(target.Hostname()).To(
-		HaveSuffix(".cloudflareaccess.com"),
-		"%s must redirect to a Cloudflare Access team domain, got %q",
-		scenario,
-		location,
-	)
-	Expect(target.Path).To(
-		HavePrefix("/cdn-cgi/access/"),
-		"%s must use the Access login path, got %q",
-		scenario,
-		location,
-	)
+	GinkgoHelper()
+	Expect(poll.ValidateAccessChallenge(headers, scenario)).To(Succeed())
 }
 
 func syntheticJWT(audience string) string {
