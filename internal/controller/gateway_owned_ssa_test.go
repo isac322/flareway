@@ -228,6 +228,23 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		gomega.Expect(gatewayManagerEntries(&live, metav1.ManagedFieldsOperationApply)).To(gomega.BeEmpty())
 	})
 
+	ginkgo.It("fails a migration whose saved object no longer has the verified controller", func() {
+		current, _ := deploymentDataplaneObjects(namespaceName, "dataplane")
+		deployment := current.(*appsv1.Deployment)
+		isController := true
+		deployment.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: gatewayv1.GroupVersion.String(), Kind: "Gateway", Name: "verified", UID: "verified-uid", Controller: &isController,
+		}}
+		gomega.Expect(testClient.Create(testContext, deployment, client.FieldOwner(gatewayFieldManager))).To(gomega.Succeed())
+
+		// Mutating admission can change the object a successful patch saves;
+		// the caller must not continue with a version owned by someone else.
+		admission := &controllerRewritingClient{Client: testClient, uid: "admission-uid"}
+		err := migrateGatewayCreateOwnership(testContext, admission, deployment)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("changed identity or controller")))
+		gomega.Expect(isDataplaneRejection(err)).To(gomega.BeFalse())
+	})
+
 	ginkgo.It("leaves a created object Apply-owned on the first reconcile", func() {
 		gateway := httpGateway(gatewayKey, className)
 		gomega.Expect(testClient.Create(testContext, gateway)).To(gomega.Succeed())
@@ -242,3 +259,22 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		gomega.Expect(gatewayManagerEntries(&created, metav1.ManagedFieldsOperationUpdate)).To(gomega.BeEmpty())
 	})
 })
+
+// controllerRewritingClient stands in for mutating admission: after a
+// successful patch it rewrites the controller UID of the returned object.
+type controllerRewritingClient struct {
+	client.Client
+	uid types.UID
+}
+
+func (c *controllerRewritingClient) Patch(ctx context.Context, object client.Object, patch client.Patch, options ...client.PatchOption) error {
+	if err := c.Client.Patch(ctx, object, patch, options...); err != nil {
+		return err
+	}
+	references := object.GetOwnerReferences()
+	for i := range references {
+		references[i].UID = c.uid
+	}
+	object.SetOwnerReferences(references)
+	return nil
+}

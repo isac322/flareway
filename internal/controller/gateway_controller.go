@@ -2481,14 +2481,21 @@ func reconcileGatewayOwnedObject(
 //
 // The patch rewrites only gatewayFieldManager entries and carries the
 // resourceVersion it was computed from, so a concurrent write fails it with a
-// Conflict instead of being dropped. The object is then re-read, its UID and
-// controller are checked against the verified object, and the patch is
-// retried a small bounded number of times. A Conflict left after the retries
-// is returned as a plain error, never as a dataplane rejection.
+// Conflict instead of being dropped. The object is then re-read, and the patch
+// is retried a small bounded number of times. Every re-read and the patch
+// response must keep the verified UID and controller, since mutating
+// admission may change the object the patch saves. A Conflict left after the
+// retries is returned as a plain error, never as a dataplane rejection.
 func migrateGatewayCreateOwnership(ctx context.Context, kube client.Client, object client.Object) error {
 	key := client.ObjectKeyFromObject(object)
 	verifiedUID := object.GetUID()
 	verifiedController := metav1.GetControllerOf(object)
+	checkIdentity := func() error {
+		if object.GetUID() != verifiedUID || !reflect.DeepEqual(metav1.GetControllerOf(object), verifiedController) {
+			return fmt.Errorf("%T %s changed identity or controller during field ownership migration", object, key)
+		}
+		return nil
+	}
 	const attempts = 3
 	var lastErr error
 	for attempt := range attempts {
@@ -2510,7 +2517,7 @@ func migrateGatewayCreateOwnership(ctx context.Context, kube client.Client, obje
 		// consistent version and never reuses a pre-patch resourceVersion.
 		lastErr = kube.Patch(ctx, object, client.RawPatch(types.MergePatchType, patch))
 		if lastErr == nil {
-			return nil
+			return checkIdentity()
 		}
 		if !apierrors.IsConflict(lastErr) || attempt == attempts-1 {
 			break
@@ -2518,8 +2525,8 @@ func migrateGatewayCreateOwnership(ctx context.Context, kube client.Client, obje
 		if err := kube.Get(ctx, key, object); err != nil {
 			return fmt.Errorf("re-read %T %s for field ownership migration: %w", object, key, err)
 		}
-		if object.GetUID() != verifiedUID || !reflect.DeepEqual(metav1.GetControllerOf(object), verifiedController) {
-			return fmt.Errorf("%T %s changed identity or controller during field ownership migration", object, key)
+		if err := checkIdentity(); err != nil {
+			return err
 		}
 	}
 	return fmt.Errorf("migrate %T %s field ownership to server-side apply: %w", object, key, rejectDataplaneMutation(lastErr))
