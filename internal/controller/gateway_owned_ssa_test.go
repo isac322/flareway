@@ -105,6 +105,14 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		return entries
 	}
 
+	waitForCachedResourceVersion := func(object client.Object) {
+		gomega.Eventually(func(g gomega.Gomega) {
+			cached := object.DeepCopyObject().(client.Object)
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(object), cached)).To(gomega.Succeed())
+			g.Expect(cached.GetResourceVersion()).To(gomega.Equal(object.GetResourceVersion()))
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+	}
+
 	createClassAndGateway := func(scheduling v1alpha1.DataplaneSchedulingSpec) {
 		config := conformanceConfig(configName, corev1.ServiceTypeClusterIP)
 		config.Spec.Scheduling = scheduling
@@ -173,6 +181,9 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		deployment.Status.ObservedGeneration = 1
 		gomega.Expect(testClient.Status().Update(testContext, deployment, client.FieldOwner("status-writer"))).To(gomega.Succeed())
 		gomega.Expect(deployment.ResourceVersion).NotTo(gomega.Equal(stale.ResourceVersion))
+		// The migration re-reads through the manager cache after its first
+		// patch conflicts; let the cache observe the status write first.
+		waitForCachedResourceVersion(deployment)
 
 		gomega.Expect(migrateGatewayCreateOwnership(testContext, testClient, stale)).To(gomega.Succeed())
 
@@ -205,6 +216,7 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		deployment.OwnerReferences[0].Name = "replacement"
 		deployment.OwnerReferences[0].UID = "replacement-uid"
 		gomega.Expect(testClient.Update(testContext, deployment, client.FieldOwner("other-writer"))).To(gomega.Succeed())
+		waitForCachedResourceVersion(deployment)
 
 		err := migrateGatewayCreateOwnership(testContext, testClient, verified)
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("changed identity or controller")))

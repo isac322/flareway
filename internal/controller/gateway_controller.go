@@ -2487,11 +2487,12 @@ func reconcileGatewayOwnedObject(
 // is returned as a plain error, never as a dataplane rejection.
 func migrateGatewayCreateOwnership(ctx context.Context, kube client.Client, object client.Object) error {
 	key := client.ObjectKeyFromObject(object)
+	verifiedUID := object.GetUID()
 	verifiedController := metav1.GetControllerOf(object)
-	candidate := object
+	const attempts = 3
 	var lastErr error
-	for range 3 {
-		managedFields, err := gatewayOwnershipMigration(candidate.GetManagedFields())
+	for attempt := range attempts {
+		managedFields, err := gatewayOwnershipMigration(object.GetManagedFields())
 		if err != nil {
 			return fmt.Errorf("compute %T %s field ownership migration: %w", object, key, err)
 		}
@@ -2499,31 +2500,27 @@ func migrateGatewayCreateOwnership(ctx context.Context, kube client.Client, obje
 			return nil
 		}
 		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
-			"resourceVersion": candidate.GetResourceVersion(),
+			"resourceVersion": object.GetResourceVersion(),
 			"managedFields":   managedFields,
 		}})
 		if err != nil {
 			return fmt.Errorf("compute %T %s field ownership migration: %w", object, key, err)
 		}
-		lastErr = kube.Patch(ctx, candidate, client.RawPatch(types.MergePatchType, patch))
+		// The patch response replaces object, so the caller continues with one
+		// consistent version and never reuses a pre-patch resourceVersion.
+		lastErr = kube.Patch(ctx, object, client.RawPatch(types.MergePatchType, patch))
 		if lastErr == nil {
-			// Keep the caller's object current so a following Apply does not
-			// reuse the pre-patch resourceVersion.
-			object.SetResourceVersion(candidate.GetResourceVersion())
-			object.SetManagedFields(candidate.GetManagedFields())
 			return nil
 		}
-		if !apierrors.IsConflict(lastErr) {
+		if !apierrors.IsConflict(lastErr) || attempt == attempts-1 {
 			break
 		}
-		fresh := candidate.DeepCopyObject().(client.Object)
-		if err := kube.Get(ctx, key, fresh); err != nil {
+		if err := kube.Get(ctx, key, object); err != nil {
 			return fmt.Errorf("re-read %T %s for field ownership migration: %w", object, key, err)
 		}
-		if fresh.GetUID() != object.GetUID() || !reflect.DeepEqual(metav1.GetControllerOf(fresh), verifiedController) {
+		if object.GetUID() != verifiedUID || !reflect.DeepEqual(metav1.GetControllerOf(object), verifiedController) {
 			return fmt.Errorf("%T %s changed identity or controller during field ownership migration", object, key)
 		}
-		candidate = fresh
 	}
 	return fmt.Errorf("migrate %T %s field ownership to server-side apply: %w", object, key, rejectDataplaneMutation(lastErr))
 }
