@@ -18,9 +18,9 @@ package controller
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
-	jsonpatch "github.com/evanphx/json-patch/v5"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -98,87 +98,38 @@ func TestGatewayOwnershipMigration(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ops, err := gatewayOwnershipMigration(tt.entries)
+			before := managedFieldsJSON(t, tt.entries)
+			got, err := gatewayOwnershipMigration(tt.entries)
 			if err != nil {
 				t.Fatal(err)
 			}
+			if after := managedFieldsJSON(t, tt.entries); !reflect.DeepEqual(after, before) {
+				t.Fatalf("migration mutated its input:\n got %v\nwant %v", after, before)
+			}
 			if tt.want == nil {
-				if ops != nil {
-					t.Fatalf("expected no patch, got %v", ops)
+				if got != nil {
+					t.Fatalf("expected no migration, got %v", got)
 				}
 				return
 			}
-			got := applyManagedFieldsPatch(t, tt.entries, ops)
-			wantJSON, err := json.Marshal(tt.want)
-			if err != nil {
-				t.Fatal(err)
-			}
-			gotJSON, err := json.Marshal(got)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !jsonpatch.Equal(gotJSON, wantJSON) {
-				t.Fatalf("managedFields after patch:\n got %s\nwant %s", gotJSON, wantJSON)
+			if gotJSON, wantJSON := managedFieldsJSON(t, got), managedFieldsJSON(t, tt.want); !reflect.DeepEqual(gotJSON, wantJSON) {
+				t.Fatalf("migrated managedFields:\n got %v\nwant %v", gotJSON, wantJSON)
 			}
 		})
 	}
-
-	t.Run("patch fails when an entry changed after it was read", func(t *testing.T) {
-		read := []metav1.ManagedFieldsEntry{
-			entry(gatewayFieldManager, update, "apps/v1", "", `{"f:spec":{"f:paused":{}}}`),
-			entry(gatewayFieldManager, apply, "apps/v1", "", `{"f:spec":{"f:replicas":{}}}`),
-		}
-		ops, err := gatewayOwnershipMigration(read)
-		if err != nil {
-			t.Fatal(err)
-		}
-		live := []metav1.ManagedFieldsEntry{
-			read[0],
-			entry(gatewayFieldManager, apply, "apps/v1", "", `{"f:spec":{"f:minReadySeconds":{}}}`),
-		}
-		document := managedFieldsDocument(t, live)
-		patch := mustDecodePatch(t, ops)
-		if _, err := patch.Apply(document); err == nil {
-			t.Fatal("expected the patch test operations to reject an Apply entry that changed after the read")
-		}
-	})
 }
 
-func managedFieldsDocument(t *testing.T, entries []metav1.ManagedFieldsEntry) []byte {
+// managedFieldsJSON decodes entries into generic JSON so field sets compare by
+// content rather than by byte layout.
+func managedFieldsJSON(t *testing.T, entries []metav1.ManagedFieldsEntry) any {
 	t.Helper()
-	document, err := json.Marshal(map[string]any{"metadata": map[string]any{"managedFields": entries}})
+	raw, err := json.Marshal(entries)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return document
-}
-
-func mustDecodePatch(t *testing.T, ops []map[string]any) jsonpatch.Patch {
-	t.Helper()
-	raw, err := json.Marshal(ops)
-	if err != nil {
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	patch, err := jsonpatch.DecodePatch(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return patch
-}
-
-func applyManagedFieldsPatch(t *testing.T, entries []metav1.ManagedFieldsEntry, ops []map[string]any) []metav1.ManagedFieldsEntry {
-	t.Helper()
-	patched, err := mustDecodePatch(t, ops).Apply(managedFieldsDocument(t, entries))
-	if err != nil {
-		t.Fatalf("apply migration patch: %v", err)
-	}
-	var object struct {
-		Metadata struct {
-			ManagedFields []metav1.ManagedFieldsEntry `json:"managedFields"`
-		} `json:"metadata"`
-	}
-	if err := json.Unmarshal(patched, &object); err != nil {
-		t.Fatal(err)
-	}
-	return object.Metadata.ManagedFields
+	return decoded
 }

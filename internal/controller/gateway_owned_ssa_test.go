@@ -189,6 +189,33 @@ var _ = ginkgo.Describe("Gateway-owned object field ownership", func() {
 		gomega.Expect(statusEntries).To(gomega.HaveLen(1), "the other manager's status entry must survive the migration")
 	})
 
+	ginkgo.It("does not migrate an object whose controller changed after it was verified", func() {
+		current, _ := deploymentDataplaneObjects(namespaceName, "dataplane")
+		deployment := current.(*appsv1.Deployment)
+		isController := true
+		deployment.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: gatewayv1.GroupVersion.String(), Kind: "Gateway", Name: "verified", UID: "verified-uid", Controller: &isController,
+		}}
+		gomega.Expect(testClient.Create(testContext, deployment, client.FieldOwner(gatewayFieldManager))).To(gomega.Succeed())
+		verified := deployment.DeepCopy()
+
+		// Another writer hands the object to a different controller after the
+		// reconciler verified it, so the migration's write conflicts and the
+		// re-read shows the new controller.
+		deployment.OwnerReferences[0].Name = "replacement"
+		deployment.OwnerReferences[0].UID = "replacement-uid"
+		gomega.Expect(testClient.Update(testContext, deployment, client.FieldOwner("other-writer"))).To(gomega.Succeed())
+
+		err := migrateGatewayCreateOwnership(testContext, testClient, verified)
+		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("changed identity or controller")))
+		gomega.Expect(isDataplaneRejection(err)).To(gomega.BeFalse())
+
+		var live appsv1.Deployment
+		gomega.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(deployment), &live)).To(gomega.Succeed())
+		gomega.Expect(gatewayManagerEntries(&live, metav1.ManagedFieldsOperationUpdate)).To(gomega.HaveLen(1), "the re-owned object must keep its managedFields")
+		gomega.Expect(gatewayManagerEntries(&live, metav1.ManagedFieldsOperationApply)).To(gomega.BeEmpty())
+	})
+
 	ginkgo.It("leaves a created object Apply-owned on the first reconcile", func() {
 		gateway := httpGateway(gatewayKey, className)
 		gomega.Expect(testClient.Create(testContext, gateway)).To(gomega.Succeed())

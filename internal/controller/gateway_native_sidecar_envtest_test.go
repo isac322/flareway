@@ -347,6 +347,57 @@ func TestGatewaySSAUpgradeFoldsCoexistingUpdateOwnership(t *testing.T) {
 		}
 		return reflect.DeepEqual(gatewayFieldManagerOperations(&dep), []metav1.ManagedFieldsOperationType{metav1.ManagedFieldsOperationApply}), nil
 	})
+
+	// The rejected apply wedged the Gateway at Programmed=False; once the
+	// Deployment converges, a connected dataplane Pod makes it Programmed again.
+	useTunnelConfigProber(h, gwKey)
+	pod := createDataplanePod(t, h, gwKey, "dp-ready", corev1.PodRunning, "10.10.0.1", corev1.ConditionTrue)
+	stop := h.connectEnvoyStream(t, gwKey, pod.UID, true)
+	defer stop()
+	h.waitFor(15*time.Second, "Gateway Programmed=True for its current generation", func() (bool, error) {
+		var gw gatewayv1.Gateway
+		if err := h.direct.Get(h.ctx, gwKey, &gw); err != nil {
+			return false, err
+		}
+		cond := meta.FindStatusCondition(gw.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+		return cond != nil && cond.Status == metav1.ConditionTrue && cond.ObservedGeneration == gw.Generation, nil
+	})
+}
+
+// useTunnelConfigProber makes the harness report the Gateway tunnel's remote
+// configuration version as applied by connected connectors.
+func useTunnelConfigProber(h *xdsEnvHarness, gwKey types.NamespacedName) {
+	h.prober.set(true, func() int64 {
+		var tun v1alpha1.CloudflareTunnel
+		if err := h.direct.Get(h.ctx, gwKey, &tun); err != nil {
+			return -1
+		}
+		return h.remote.configVersion(tun.Status.TunnelID)
+	})
+}
+
+// createDataplanePod creates a dataplane Pod for the Gateway and sets its
+// phase, Pod IP, and readiness.
+func createDataplanePod(t *testing.T, h *xdsEnvHarness, gwKey types.NamespacedName, name string, phase corev1.PodPhase, ip string, ready corev1.ConditionStatus) *corev1.Pod {
+	t.Helper()
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: gwKey.Namespace,
+			Labels:    map[string]string{dataplane.StandardGatewayLabelKey: gwKey.Name},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "cloudflared", Image: "example.invalid/cloudflared"}}},
+	}
+	if err := h.direct.Create(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	p.Status.Phase = phase
+	p.Status.PodIP = ip
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: ready}}
+	if err := h.direct.Status().Update(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 // legacySiblingDeployment creates the Gateway and returns the pre-v0.7.0
@@ -438,33 +489,10 @@ func TestGatewayPendingInitPodBlocksProgrammed(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h.prober.set(true, func() int64 {
-		var tun v1alpha1.CloudflareTunnel
-		if err := h.direct.Get(h.ctx, gwKey, &tun); err != nil {
-			return -1
-		}
-		return h.remote.configVersion(tun.Status.TunnelID)
-	})
+	useTunnelConfigProber(h, gwKey)
 
 	createPod := func(name string, phase corev1.PodPhase, ip string, ready corev1.ConditionStatus) *corev1.Pod {
-		p := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: gwKey.Namespace,
-				Labels:    map[string]string{dataplane.StandardGatewayLabelKey: gwKey.Name},
-			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "cloudflared", Image: "example.invalid/cloudflared"}}},
-		}
-		if err := h.direct.Create(h.ctx, p); err != nil {
-			t.Fatal(err)
-		}
-		p.Status.Phase = phase
-		p.Status.PodIP = ip
-		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: ready}}
-		if err := h.direct.Status().Update(h.ctx, p); err != nil {
-			t.Fatal(err)
-		}
-		return p
+		return createDataplanePod(t, h, gwKey, name, phase, ip, ready)
 	}
 
 	readyPod := createPod("dp-ready", corev1.PodRunning, "10.10.0.1", corev1.ConditionTrue)

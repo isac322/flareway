@@ -2479,27 +2479,33 @@ func reconcileGatewayOwnedObject(
 // removed, so the next apply prunes what neither the current configuration
 // nor any other manager owns.
 //
-// The JSON patch tests every entry it reads, touches only gatewayFieldManager
-// entries, and does not pin resourceVersion, so concurrent writes by other
-// managers neither conflict nor get dropped. If an entry changed between the
-// read and the patch, the object is re-read and the patch retried a small
-// bounded number of times.
+// The patch rewrites only gatewayFieldManager entries and carries the
+// resourceVersion it was computed from, so a concurrent write fails it with a
+// Conflict instead of being dropped. The object is then re-read, its UID and
+// controller are checked against the verified object, and the patch is
+// retried a small bounded number of times. A Conflict left after the retries
+// is returned as a plain error, never as a dataplane rejection.
 func migrateGatewayCreateOwnership(ctx context.Context, kube client.Client, object client.Object) error {
+	key := client.ObjectKeyFromObject(object)
+	verifiedController := metav1.GetControllerOf(object)
 	candidate := object
 	var lastErr error
 	for range 3 {
-		ops, err := gatewayOwnershipMigration(candidate.GetManagedFields())
+		managedFields, err := gatewayOwnershipMigration(candidate.GetManagedFields())
 		if err != nil {
-			return fmt.Errorf("compute %T %s field ownership migration: %w", object, client.ObjectKeyFromObject(object), err)
+			return fmt.Errorf("compute %T %s field ownership migration: %w", object, key, err)
 		}
-		if ops == nil {
+		if managedFields == nil {
 			return nil
 		}
-		patch, err := json.Marshal(ops)
+		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+			"resourceVersion": candidate.GetResourceVersion(),
+			"managedFields":   managedFields,
+		}})
 		if err != nil {
-			return fmt.Errorf("compute %T %s field ownership migration: %w", object, client.ObjectKeyFromObject(object), err)
+			return fmt.Errorf("compute %T %s field ownership migration: %w", object, key, err)
 		}
-		lastErr = kube.Patch(ctx, candidate, client.RawPatch(types.JSONPatchType, patch))
+		lastErr = kube.Patch(ctx, candidate, client.RawPatch(types.MergePatchType, patch))
 		if lastErr == nil {
 			// Keep the caller's object current so a following Apply does not
 			// reuse the pre-patch resourceVersion.
@@ -2507,21 +2513,27 @@ func migrateGatewayCreateOwnership(ctx context.Context, kube client.Client, obje
 			object.SetManagedFields(candidate.GetManagedFields())
 			return nil
 		}
+		if !apierrors.IsConflict(lastErr) {
+			break
+		}
 		fresh := candidate.DeepCopyObject().(client.Object)
-		if err := kube.Get(ctx, client.ObjectKeyFromObject(candidate), fresh); err != nil {
-			return fmt.Errorf("re-read %T %s for field ownership migration: %w", object, client.ObjectKeyFromObject(object), err)
+		if err := kube.Get(ctx, key, fresh); err != nil {
+			return fmt.Errorf("re-read %T %s for field ownership migration: %w", object, key, err)
+		}
+		if fresh.GetUID() != object.GetUID() || !reflect.DeepEqual(metav1.GetControllerOf(fresh), verifiedController) {
+			return fmt.Errorf("%T %s changed identity or controller during field ownership migration", object, key)
 		}
 		candidate = fresh
 	}
-	return fmt.Errorf("migrate %T %s field ownership to server-side apply: %w", object, client.ObjectKeyFromObject(object), rejectDataplaneMutation(lastErr))
+	return fmt.Errorf("migrate %T %s field ownership to server-side apply: %w", object, key, rejectDataplaneMutation(lastErr))
 }
 
-// gatewayOwnershipMigration returns the JSON patch operations that leave
-// gatewayFieldManager with one Apply entry on the main resource, or nil when
-// it has no Update entry there. Update entries recorded for another API
+// gatewayOwnershipMigration returns the managedFields list with
+// gatewayFieldManager left with one Apply entry on the main resource, or nil
+// when it has no Update entry there. Update entries recorded for another API
 // version are left alone: their field paths are not comparable with the Apply
 // entry's.
-func gatewayOwnershipMigration(entries []metav1.ManagedFieldsEntry) ([]map[string]any, error) {
+func gatewayOwnershipMigration(entries []metav1.ManagedFieldsEntry) ([]metav1.ManagedFieldsEntry, error) {
 	target := -1
 	var updates []int
 	for i, entry := range entries {
@@ -2547,46 +2559,33 @@ func gatewayOwnershipMigration(entries []metav1.ManagedFieldsEntry) ([]map[strin
 		return nil, nil
 	}
 
-	entryPath := func(i int, field string) string { return fmt.Sprintf("/metadata/managedFields/%d/%s", i, field) }
-	ops := []map[string]any{
-		{"op": "test", "path": entryPath(target, "manager"), "value": gatewayFieldManager},
-		{"op": "test", "path": entryPath(target, "operation"), "value": string(entries[target].Operation)},
-	}
-	if promote {
-		ops = append(ops, map[string]any{"op": "replace", "path": entryPath(target, "operation"), "value": string(metav1.ManagedFieldsOperationApply)})
-	}
+	migrated := slices.Clone(entries)
+	migrated[target].Operation = metav1.ManagedFieldsOperationApply
 	if len(updates) == 0 {
-		return ops, nil
+		return migrated, nil
 	}
-
 	merged, err := managedFieldSet(entries[target])
 	if err != nil {
 		return nil, err
 	}
-	ops = append(ops, map[string]any{"op": "test", "path": entryPath(target, "fieldsV1"), "value": json.RawMessage(entries[target].FieldsV1.GetRawBytes())})
 	for _, i := range updates {
 		owned, err := managedFieldSet(entries[i])
 		if err != nil {
 			return nil, err
 		}
 		merged = merged.Union(owned)
-		ops = append(ops,
-			map[string]any{"op": "test", "path": entryPath(i, "manager"), "value": gatewayFieldManager},
-			map[string]any{"op": "test", "path": entryPath(i, "operation"), "value": string(metav1.ManagedFieldsOperationUpdate)},
-			map[string]any{"op": "test", "path": entryPath(i, "fieldsV1"), "value": json.RawMessage(entries[i].FieldsV1.GetRawBytes())},
-		)
 	}
 	raw, err := merged.ToJSON()
 	if err != nil {
 		return nil, fmt.Errorf("encode merged %s field set: %w", gatewayFieldManager, err)
 	}
-	ops = append(ops, map[string]any{"op": "replace", "path": entryPath(target, "fieldsV1"), "value": json.RawMessage(raw)})
-	// Remove from the highest index down so earlier removals do not shift the
-	// indices of later ones; the target was already rewritten above.
+	migrated[target].FieldsV1 = metav1.NewFieldsV1(string(raw))
+	// Delete from the highest index down so earlier deletions do not shift the
+	// indices of later ones.
 	for _, i := range slices.Backward(updates) {
-		ops = append(ops, map[string]any{"op": "remove", "path": fmt.Sprintf("/metadata/managedFields/%d", i)})
+		migrated = slices.Delete(migrated, i, i+1)
 	}
-	return ops, nil
+	return migrated, nil
 }
 
 // managedFieldSet decodes the FieldsV1 set a managedFields entry owns.
