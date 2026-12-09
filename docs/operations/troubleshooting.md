@@ -44,19 +44,21 @@ Compare the listener's hostname with `CloudflareTunnel.status.dnsRecords`.
 Readiness requires exactly one `state: Ready` entry per canonical normalized DNS hostname.
 Missing records, empty or unknown states, and duplicates keep that listener
 pending; a record with `state: Conflict` reports listener `Programmed=False`
-with reason `DNSConflict`. These cases
-block the listener's hostname configuration in cloudflared and Envoy. Fix
-the zone grant or foreign ownership conflict rather than editing status.
-With `dns.mode: External`, Flareway skips this managed-record check.
+with reason `DNSConflict`. None of these inject `http_status:403` into Envoy or
+`cloudflared`. Fix the zone grant or foreign ownership conflict rather than
+editing status. With `dns.mode: External`, Flareway skips this managed-record
+check.
 
 Gateway `Programmed` stays false until every required managed record is ready.
 Listeners whose records are ready can still forward after cloudflared and
 Envoy converge. `ConfigApplied=True` and matching desired/applied versions
 prove the published configuration reached the data plane, including its
 blocked rules; they do not prove all managed DNS records or private routing
-prerequisites are ready. A missing private VirtualNetwork, HostnameRoute, or
-origin-JWT TLS-decryption contract blocks its listener, while healthy
-listeners can still converge. Shared account and DeviceSettings failures
+prerequisites are ready. A missing private VirtualNetwork or HostnameRoute
+blocks its listener, while a missing origin-JWT TLS-decryption contract on a
+private HTTPS/TLS listener blocks only the offending domain (`cleartext HTTP`
+private listeners do not carry Access JWTs and are exempt). Healthy listeners can
+still converge. Shared account and DeviceSettings failures
 deny unprovisioned and uncached private listeners; during a transient
 CloudflareAccount outage, already-converged private listeners keep
 last-known-good forwarding only when an authorized converged
@@ -71,7 +73,7 @@ be retiring. Active listeners that could reuse that route stay blocked and
 hostnames and listeners with automatic route creation disabled. Healthy
 listeners with unrelated hostnames continue forwarding.
 
-An Access binding change first blocks its protection domain and keeps the affected listener and Gateway `Programmed=False` (`Pending`) until forwarding resumes. Public protected hostnames have separate domains; private hosts sharing a route table transition together. Inspect `status.hostnames[].guard`, `appliedVersion`, and `accessBinding` to follow that handoff. Older status without `accessBinding` completes one blocked configuration carrying the digest before forwarding resumes. Unchanged bindings in independent domains continue forwarding on sticky Envoy ports through an unrelated domain's transition or listener change.
+A security-weakening Access binding change (`Required -> Disabled` or disjoint AUD swap where `old ∩ new == empty`) or initially unprovisioned protected domain first blocks its protection domain and keeps the affected listener and Gateway `Programmed=False` (`Pending`) until forwarding resumes; non-weakening transitions (overlapping AUD updates, `Disabled -> Required`, recovery from `Blocked`, and legacy 64-hex `v1` digest backfills) proceed directly to `Forwarding`. Public protected hostnames have separate domains; private hosts sharing a route table transition together. Inspect `status.hostnames[].guard`, `appliedVersion`, and `accessBinding` to follow that handoff. Unchanged bindings in independent domains continue forwarding on sticky Envoy ports through an unrelated domain's transition or listener change.
 
 ## xDS convergence after a controller restart
 

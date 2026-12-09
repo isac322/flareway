@@ -406,7 +406,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if depErr != nil {
 			return ctrl.Result{}, depErr
 		}
-		retractDataplane := compiled.ConformanceMode || !hasLiveDeployment || (block != nil && block.retractDataplane)
+		preserveLiveConfigError := !compiled.ConformanceMode && hasLiveDeployment &&
+			(topLevelInvalid || accepted.Reason == string(gatewayv1.GatewayReasonInvalidParameters)) &&
+			(block == nil || !block.retractDataplane)
+		retractDataplane := !preserveLiveConfigError
 		if retractDataplane {
 			r.clearSnapshot(req.NamespacedName)
 			statuses.Gateway.Addresses = nil

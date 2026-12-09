@@ -1076,6 +1076,9 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 		}
 		observed, err := remote.GetAccessApplication(ctx, scope, id)
 		if err != nil {
+			if isRemoteNotFound(err) {
+				return flarecloudflare.AccessApplication{}, accessSecurityFailureError{reason: "TargetNotFound", err: err}
+			}
 			return flarecloudflare.AccessApplication{}, err
 		}
 		if err := verifyAccessApplicationExpectation(observed, application.Spec.Adoption.Expect); err != nil {

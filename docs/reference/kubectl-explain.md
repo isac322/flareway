@@ -39,7 +39,7 @@ Add `--recursive` to inspect nested fields. Use `kubectl explain httproute.spec.
 
 All condition-bearing `flareway.bhyoo.com/v1alpha1` CRDs also include a `REASON` column in `kubectl get` and a `MESSAGE` column under `kubectl get -o wide`, and `kubectl explain cloudflareaccount.spec.grants` documents which resource kinds require `platformObjects: Allowed` versus reference-only permissions such as `accessPolicyRefs`.
 
-`CloudflareTunnel.status.hostnames[].accessBinding` records the applied Access binding as a digest, without exposing AUD values. A missing digest in older status triggers one blocked configuration before forwarding can resume. See [Applied hostname status and Access transitions](api.md#applied-hostname-status-and-access-transitions) for the handoff and per-listener DNS gates.
+`CloudflareTunnel.status.hostnames[].accessBinding` records the applied `v2:` Access binding as a digest (`optionsPreflightBypass` excluded), without exposing AUD values. Only security-weakening changes or initially unprovisioned domains trigger a blocked handoff before forwarding; non-weakening transitions and legacy `v1` 64-hex backfills proceed directly to `Forwarding`. See [Applied hostname status and Access transitions](api.md#applied-hostname-status-and-access-transitions) for the handoff and per-listener DNS gates.
 
 ## Resource groups
 

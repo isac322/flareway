@@ -163,10 +163,9 @@ remain unready. This check is skipped for `dns.mode: External`.
 
 Gateway `Programmed=True` requires both results and private readiness. Each public listener uses its own
 DNS record, so a healthy listener can report `Programmed=True` while another
-keeps the Gateway pending. A missing record leaves that listener pending;
-a conflict reports `DNSConflict`. `blockDomainsForUnreadyDNS` blocks the
-affected listener's actual IR before cloudflared compilation and xDS
-publication, preserving the binding digest in the denied configuration.
+keeps the Gateway pending. A missing record leaves that listener `Programmed=False` (`Pending`);
+a conflict reports `DNSConflict`. Neither condition injects `http_status:403` into Envoy or `cloudflared`
+(`blockDomainsForUnreadyDNS` is a no-op).
 
 When a gate fails, `Programmed=False`/`Pending` lists the lagging items;
 after the 30s convergence timeout (tracked from `ConfigApplied=False` or from persisted `Gateway.Programmed=False` at the same generation) the message switches to "Timed out".

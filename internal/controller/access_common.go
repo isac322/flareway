@@ -540,7 +540,7 @@ func authorizeAccessReference(ctx context.Context, kube client.Client, sourceNam
 	}
 	decision := authz.Evaluate(account, namespace, request)
 	if !decision.Allowed {
-		return privateInvalid(decision.Reason, "%s", decision.Message)
+		return accessSecurityFailureError{reason: decision.Reason, err: privateInvalid(decision.Reason, "%s", decision.Message)}
 	}
 	return nil
 }

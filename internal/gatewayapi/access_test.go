@@ -459,6 +459,55 @@ func TestAccessOnEmptyWildcardListenerFindsNoTarget(t *testing.T) {
 	}
 }
 
+func TestConflictedNonOverlappingClaimRemainsBlocked(t *testing.T) {
+	in := accessInputs(true)
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("admin", "/admin", "backend"),
+				namedRouteRule("secret", "/secret", "backend"),
+			},
+		},
+	}}
+	winner := accessApplication("app1-admin", "HTTPRoute", "web", "admin")
+	winner.CreationTimestamp = metav1.NewTime(time.Unix(10, 0))
+	loser := accessApplication("app2-both", "HTTPRoute", "web", "admin")
+	loser.CreationTimestamp = metav1.NewTime(time.Unix(20, 0))
+	loser.Spec.TargetRefs = append(loser.Spec.TargetRefs, gatewayv1.LocalPolicyTargetReferenceWithSectionName{
+		LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.Group(gatewayv1.GroupName), Kind: "HTTPRoute", Name: "web"},
+		SectionName:                new(gatewayv1.SectionName("secret")),
+	})
+	in.AccessApplications = []v1alpha1.AccessApplication{winner, loser}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+		{Namespace: "default", Name: "app1-admin"}: {AUD: "aud-1", Ready: true},
+	}
+
+	gateway, statuses := Translate(in)
+	if loserStatus := statuses.AccessApplications[types.NamespacedName{Namespace: "default", Name: "app2-both"}]; loserStatus.Accepted || loserStatus.Reason != "Conflicted" {
+		t.Fatalf("loser status = %+v, want Accepted=false Reason=Conflicted", loserStatus)
+	}
+	var blockedHasSecret, unprotectedHasSecret bool
+	for _, domain := range gateway.Domains {
+		for _, vh := range domain.VirtualHosts {
+			for _, route := range vh.Routes {
+				if route.Match.Value == "/secret" {
+					switch domain.Guard {
+					case ir.GuardBlocked:
+						blockedHasSecret = true
+					case ir.GuardUnprotected:
+						unprotectedHasSecret = true
+					}
+				}
+			}
+		}
+	}
+	if unprotectedHasSecret || !blockedHasSecret {
+		t.Fatalf("secret route on Conflicted claim must fail closed (blocked=%t, unprotected=%t)", blockedHasSecret, unprotectedHasSecret)
+	}
+}
+
 func accessInputs(unprotected bool) Inputs {
 	in := baseInputs()
 	in.GatewayClassConfig.Spec.ConformanceMode = false

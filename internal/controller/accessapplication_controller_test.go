@@ -1355,6 +1355,11 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(testAccessCloudflare.Input(parentID).Policies).To(gomega.Equal(
 				[]flarecloudflare.AccessApplicationPolicyAttachment{{ID: policy.Status.PolicyID, Precedence: 1}},
 			))
+			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
+			g.Expect(application.Status.ObservedGeneration).To(gomega.Equal(application.Generation))
+			accepted := findCondition(application.Status.Conditions, accessApplicationConditionAccepted)
+			g.Expect(accepted).NotTo(gomega.BeNil())
+			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionTrue))
 		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, policy)).To(gomega.Succeed())

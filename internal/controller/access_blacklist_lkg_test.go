@@ -42,6 +42,7 @@ import (
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/freshness"
+	"github.com/isac322/flareway/internal/gatewayapi"
 	"github.com/isac322/flareway/internal/ir"
 	"github.com/isac322/flareway/internal/xds/translator"
 )
@@ -694,5 +695,55 @@ func TestSecurityBlacklistB1ThroughB8AndB10FailClosed(t *testing.T) {
 			t.Fatal("B10 persisted access-revocation annotation must prevent LKG preservation")
 		}
 		_ = app
+	})
+
+	t.Run("Audit regressions: unready AccessPolicy preserves LKG, Conflicted is B9, Verified.AccountID mismatch is B4", func(t *testing.T) {
+		// 1. Editing an active app to reference an unready AccessPolicy (PolicyID == "", no Accepted yet)
+		// must preserve LKG without misclassifying as B2 RefNotPermitted.
+		unreadyPol := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "unready-pol", Namespace: "tenant", UID: "unready-uid", Generation: 1},
+			Spec: v1alpha1.AccessPolicySpec{
+				AccountRef: corev1.LocalObjectReference{Name: "account"},
+				Name:       "unready-pol",
+				Decision:   v1alpha1.AccessPolicyDecisionAllow,
+				Include:    []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+			},
+		}
+		world := newBlacklistWorld(t)
+		app := world.converge(t)
+		_ = world.kube.Create(ctx, unreadyPol)
+		world.updateSpec(t, func(spec *v1alpha1.AccessApplicationSpec) {
+			spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{
+				PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "unready-pol"},
+			}}
+		})
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatalf("reconcile with unready AccessPolicy: %v", err)
+		}
+		if !hasActiveAUDSecret(t, world.reconciler, &app) || countAUDRevokeCalls(world.remote.Calls()) != 0 {
+			t.Fatal("unready AccessPolicy (PolicyID == \"\") wrongly revoked active LKG")
+		}
+
+		// 2. B9 Conflicted reason from gatewayapi is treated as a security failure.
+		conflictedCtx := accessApplicationContext{
+			account:     &v1alpha1.CloudflareAccount{Spec: v1alpha1.CloudflareAccountSpec{AccountID: "0123456789abcdef0123456789abcdef"}},
+			compilation: gatewayapi.AccessApplicationCompilation{Accepted: false, Reason: "Conflicted", Message: "collision loser"},
+		}
+		if !isResolveCompilationSecurityFailure(&app, conflictedCtx) {
+			t.Fatal("B9 Conflicted reason must fail closed in isResolveCompilationSecurityFailure")
+		}
+
+		// 3. B4 Verified.AccountID != Spec.AccountID refuses LKG even without AUD Secret checks.
+		privApp := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "priv-b4", Namespace: "tenant", UID: "priv-b4-uid", Generation: 1},
+			Status:     v1alpha1.AccessApplicationStatus{ApplicationID: "cf-priv-id", ObservedGeneration: 1, OwnershipVerified: true},
+		}
+		b4Acct := &v1alpha1.CloudflareAccount{
+			Spec:   v1alpha1.CloudflareAccountSpec{AccountID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			Status: v1alpha1.CloudflareAccountStatus{Verified: v1alpha1.CloudflareAccountVerifiedStatus{AccountID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
+		}
+		if world.reconciler.canPreserveAccessApplicationLKG(ctx, privApp, accessApplicationContext{account: b4Acct, tunnelAccountsMatch: true, scopeOK: true}, true) {
+			t.Fatal("B4 Verified.AccountID != Spec.AccountID must refuse LKG preservation")
+		}
 	})
 }

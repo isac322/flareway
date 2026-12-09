@@ -901,7 +901,7 @@ func isResolveCompilationSecurityFailure(application *v1alpha1.AccessApplication
 		return true
 	}
 	if resolved.compilation.NoTargetsResolved &&
-		(conditionTrueAtGeneration(application.Status.Conditions, accessApplicationConditionAccepted, application.Generation) ||
+		(isCurrentGenerationBound(application) ||
 			application.Status.ObservedGeneration == 0) {
 		// B8: all targets resolving to zero remaining targets on an already-bound
 		// generation (for example, deleting the last HTTPRoute) fails closed.
@@ -915,7 +915,7 @@ func isResolveCompilationSecurityFailure(application *v1alpha1.AccessApplication
 	case authz.ReasonRefNotPermitted:
 		// B2: grant / allow-origin-jwt-disable denial, excluding bad spec.zone typos.
 		return !resolved.scopeUnverified
-	case "Conflict":
+	case "Conflict", "Conflicted":
 		// B9: losing hostname collision precedence to an older AccessApplication.
 		return true
 	default:
@@ -1026,6 +1026,10 @@ func (r *AccessApplicationReconciler) canPreserveAccessApplicationLKG(
 		return false
 	}
 	if resolved.account != nil {
+		if resolved.account.Status.Verified.AccountID != "" &&
+			resolved.account.Status.Verified.AccountID != resolved.account.Spec.AccountID {
+			return false
+		}
 		if len(resolved.gateways) > 0 && !resolved.tunnelAccountsMatch {
 			return false
 		}
@@ -1242,30 +1246,49 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 			compilation:  rejectedCompilation(decision.Reason, decision.Message),
 		}, nil
 	}
-	scope, err := accessApplicationScope(application, &account)
-	scopeOK := err == nil
-	if err != nil && accountReady {
+	if application.Spec.OriginJWT.Mode == v1alpha1.AccessOriginJWTModeDisabled &&
+		namespace.Labels["flareway.bhyoo.com/allow-origin-jwt-disable"] != "true" {
 		return accessApplicationContext{
-			account:         &account,
-			accountReady:    accountReady,
-			scopeUnverified: true,
-			compilation:     rejectedCompilation("RefNotPermitted", err.Error()),
+			account:      &account,
+			accountReady: accountReady,
+			compilation:  rejectedCompilation(authz.ReasonRefNotPermitted, "originJWT Disabled requires namespace label flareway.bhyoo.com/allow-origin-jwt-disable=true"),
 		}, nil
 	}
+	scope, scopeErr := accessApplicationScope(application, &account)
+	scopeOK := scopeErr == nil
+	result, err := r.resolveApplicationTargets(ctx, application, &applications, &account, accountReady, scope, scopeOK)
+	if err != nil {
+		return accessApplicationContext{}, err
+	}
+	if scopeErr != nil && accountReady && (result.compilation.Accepted || !isResolveCompilationSecurityFailure(application, result)) {
+		result.scopeUnverified = true
+		result.compilation = rejectedCompilation("RefNotPermitted", scopeErr.Error())
+	}
+	return result, nil
+}
 
+func (r *AccessApplicationReconciler) resolveApplicationTargets(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	applications *v1alpha1.AccessApplicationList,
+	account *v1alpha1.CloudflareAccount,
+	accountReady bool,
+	scope flarecloudflare.AccessScope,
+	scopeOK bool,
+) (accessApplicationContext, error) {
 	targetRes, err := r.resolveTargetGateways(ctx, application)
 	if err != nil {
 		return accessApplicationContext{}, err
 	}
 	if targetRes.invalidMessage != "" {
 		return accessApplicationContext{
-			account: &account, accountReady: accountReady, scope: scope, scopeOK: scopeOK,
+			account: account, accountReady: accountReady, scope: scope, scopeOK: scopeOK,
 			compilation: rejectedCompilation("Invalid", targetRes.invalidMessage),
 		}, nil
 	}
 	gatewayKeys := targetRes.gatewayKeys
 	result := accessApplicationContext{
-		account:             &account,
+		account:             account,
 		accountReady:        accountReady,
 		tunnelAccountsMatch: true,
 		scope:               scope,
@@ -1276,9 +1299,9 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 		gateways: gatewayKeys,
 	}
 
-	privateInputs := gatewayapi.Inputs{CloudflareAccount: &account}
+	privateInputs := gatewayapi.Inputs{CloudflareAccount: account}
 	if len(accessApplicationPrivateDestinations(application)) > 0 {
-		privateInputs, err = r.privateAccessInputs(ctx, application, &account)
+		privateInputs, err = r.privateAccessInputs(ctx, application, account)
 		if err != nil {
 			return accessApplicationContext{}, err
 		}
@@ -1406,7 +1429,7 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 			result.tunnelAccountsMatch = false
 		}
 		inputs.CloudflareTunnel = tunnel
-		inputs.CloudflareAccount = &account
+		inputs.CloudflareAccount = account
 		inputs.AccessApplications = slices.Clone(applications.Items)
 		inputs.AUDSecrets, err = r.loadAUDSecrets(ctx, applications.Items, gatewayKey)
 		if err != nil {

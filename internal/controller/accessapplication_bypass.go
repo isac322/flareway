@@ -193,6 +193,12 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 			}
 			child, err = remote.GetAccessApplication(ctx, scope, declared.ExternalRef.ApplicationID)
 			if err != nil {
+				if isRemoteNotFound(err) {
+					return nil, nil, accessSecurityFailureError{
+						reason: "TargetNotFound",
+						err:    fmt.Errorf("get adopted bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err),
+					}
+				}
 				return nil, nil, fmt.Errorf("get adopted bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err)
 			}
 			managedRecovery := false
@@ -614,7 +620,10 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		policy, err := remote.GetAccessPolicy(ctx, reference.ExternalRef.PolicyID)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err)}
+				return "", accessSecurityFailureError{
+					reason: "TargetNotFound",
+					err:    accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err)},
+				}
 			}
 			return "", fmt.Errorf("resolve external bypass Access policy %q: %w", reference.ExternalRef.PolicyID, err)
 		}
@@ -633,7 +642,7 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	var policy v1alpha1.AccessPolicy
 	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: reference.PolicyRef.Name}, &policy); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s was not found", namespace, reference.PolicyRef.Name)}
+			return "", accessDependencyDeletedError{err: accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s was not found", namespace, reference.PolicyRef.Name)}}
 		}
 		return "", fmt.Errorf("get AccessPolicy %s/%s: %w", namespace, reference.PolicyRef.Name, err)
 	}
@@ -700,7 +709,10 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		observed, err := remote.GetAccessPolicy(ctx, policyID)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err)}
+				return "", accessSecurityFailureError{
+					reason: "TargetNotFound",
+					err:    accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err)},
+				}
 			}
 			return "", fmt.Errorf("resolve AccessPolicy %s/%s remote policy: %w", namespace, policy.Name, err)
 		}
