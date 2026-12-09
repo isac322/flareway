@@ -137,10 +137,10 @@ The fields that decide what is protected:
 Cloudflare Access checks the request at the edge, and the Access JWT is verified again at the origin: by `cloudflared` and Envoy for public hostnames, by Envoy for private ones. For this page's public hostname, Flareway:
 
 1. creates the Access application in Cloudflare, attaches the policies in order, and stores the application's AUD tag in a Secret, so you never copy it by hand;
-2. adds `originRequest.access` with the AUD, your team name, and `required: true` to the `cloudflared` ingress rule for the hostname;
-3. configures Envoy's `jwt_authn` filter to check the `Cf-Access-Jwt-Assertion` header or the `CF_Authorization` cookie against `https://<team-domain>/cdn-cgi/access/certs`.
+2. adds `originRequest.access` with the AUD, your team name, and `required: true` to the `cloudflared` ingress rule for the hostname (omitted when `optionsPreflightBypass: true` or FedRAMP `.fed.cloudflareaccess.com` delegates origin JWT validation to Envoy);
+3. configures Envoy's `jwt_authn` filter with separate `Cf-Access-Jwt-Assertion` header and `CF_Authorization` cookie providers (`RequiresAny`) validated against `https://<team-domain>/cdn-cgi/access/certs`.
 
-Until the AUD and the team domain are known, the hostname stays blocked and `cloudflared` answers `403`. Routes that no `AccessApplication` targets carry no JWT check. [Security model](../concepts/security-model.md#access-enforcement) explains the full mechanism.
+Until the initial AUD and team domain are known, the hostname stays blocked and `cloudflared` and Envoy answer `403`. Once converged, post-convergence typos (for example an unknown `policyRef`) or transient Cloudflare errors preserve last-known-good forwarding and surface `Accepted=False` plus a Warning Event rather than breaking live traffic. Routes that no `AccessApplication` targets carry no JWT check. [Security model](../concepts/security-model.md#access-enforcement) explains the full mechanism.
 
 `cloudflared` and Envoy verify the JWT without calling Cloudflare, so a revoked session stays valid at the origin until its token expires. [Limits](../concepts/limits.md#timing) gives the timing.
 
