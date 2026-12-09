@@ -22,16 +22,25 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Accepted")].status
       name: Accepted
       type: string
+    - jsonPath: .status.conditions[?(@.type=="Accepted")].reason
+      name: Reason
+      type: string
     - jsonPath: .spec.network
       name: Network
       type: string
     - jsonPath: .status.routeId
       name: Route
       type: string
+    - jsonPath: .status.conditions[?(@.type=="Accepted")].message
+      name: Message
+      priority: 1
+      type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: NetworkRoute manages one Cloudflare Tunnel CIDR route.
+        description: |-
+          NetworkRoute manages one Cloudflare Tunnel CIDR route.
+          Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
         properties:
           apiVersion:
             description: |-

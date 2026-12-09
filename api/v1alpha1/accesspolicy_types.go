@@ -206,9 +206,13 @@ type AccessPolicyStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=cfap,categories=flareway
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
 // +kubebuilder:printcolumn:name="Policy",type=string,JSONPath=`.status.policyId`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // AccessPolicy manages a reusable Cloudflare Access policy.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace
+// (accessPolicyRefs only permits cross-namespace references to existing policies).
 type AccessPolicy struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

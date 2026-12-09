@@ -319,8 +319,11 @@ type DeviceProfileStatus struct {
 // +kubebuilder:printcolumn:name="Kind",type=string,JSONPath=`.spec.profile.kind`
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=`.status.profileId`
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // DeviceProfile owns all mutable fields and whole lists for one Cloudflare device profile.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
 type DeviceProfile struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

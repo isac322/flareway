@@ -240,7 +240,7 @@ func authorizeAccessAccountNamespace(
 	}
 	decision := authz.Evaluate(account, namespace, operation)
 	if !decision.Allowed {
-		return privateInvalid(decision.Reason, "%s: %s", decision.Reason, decision.Message)
+		return privateInvalid(decision.Reason, "%s", decision.Message)
 	}
 	return nil
 }
@@ -540,9 +540,28 @@ func authorizeAccessReference(ctx context.Context, kube client.Client, sourceNam
 	}
 	decision := authz.Evaluate(account, namespace, request)
 	if !decision.Allowed {
-		return privateInvalid(decision.Reason, "%s: %s", decision.Reason, decision.Message)
+		return privateInvalid(decision.Reason, "%s", decision.Message)
 	}
 	return nil
+}
+
+func unacceptedDependencyError(base string, conditions []metav1.Condition, fallbackReason string) accessValidationError {
+	accepted := statusutil.FindCondition(conditions, "Accepted")
+	if accepted != nil && accepted.Status == metav1.ConditionFalse {
+		reason := accepted.Reason
+		if reason == "" {
+			reason = fallbackReason
+		}
+		switch {
+		case accepted.Reason != "" && accepted.Message != "":
+			return accessValidationError{reason: reason, message: fmt.Sprintf("%s: %s: %s", base, accepted.Reason, accepted.Message)}
+		case accepted.Message != "":
+			return accessValidationError{reason: reason, message: fmt.Sprintf("%s: %s", base, accepted.Message)}
+		case accepted.Reason != "":
+			return accessValidationError{reason: reason, message: fmt.Sprintf("%s: %s", base, accepted.Reason)}
+		}
+	}
+	return accessValidationError{reason: fallbackReason, message: base}
 }
 
 func validateAccessReference(_, _, kind, accountName string, deletionTimestamp *metav1.Time, conditions []metav1.Condition, referencedAccount string) error {
@@ -556,7 +575,7 @@ func validateAccessReference(_, _, kind, accountName string, deletionTimestamp *
 		if conditionPending(conditions, "Accepted") {
 			return accessReferencePendingError{message: fmt.Sprintf("referenced %s is pending", kind)}
 		}
-		return fmt.Errorf("referenced %s is not Accepted", kind)
+		return errors.New(unacceptedDependencyError(fmt.Sprintf("referenced %s is not Accepted", kind), conditions, authz.ReasonRefNotPermitted).message)
 	}
 	return nil
 }

@@ -144,9 +144,12 @@ type DevicePostureIntegrationStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=cfdpi,categories=flareway
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
 // +kubebuilder:printcolumn:name="Integration",type=string,JSONPath=`.status.integrationId`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // DevicePostureIntegration is a namespaced Cloudflare posture integration.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
 type DevicePostureIntegration struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

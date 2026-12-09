@@ -277,7 +277,7 @@ kubectl -n default get accessapplication demo-admin \
 kubectl -n default get gateway public
 ```
 
-A protected application reports `Accepted=True`, `Programmed=True`, and `OriginJWTEnforced=True` with reason `Enforced`, and the Gateway keeps `Programmed=True`. While a listener waits for its Access application, the Gateway reports `Programmed=False` with reason `Pending`, and the message names what is missing, such as a policy that is not accepted yet.
+A protected application reports `Accepted=True`, `Programmed=True`, `Ready=True`, and `OriginJWTEnforced=True` with reason `Enforced`, and the Gateway keeps `Programmed=True`. While a listener waits for its Access application, the Gateway reports `Programmed=False` with reason `Pending`, and the message names what is missing, such as a policy that is not accepted yet (carrying the policy's underlying rejection reason).
 
 Then request the hostname without signing in:
 
