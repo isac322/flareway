@@ -55,7 +55,7 @@ func listFailure(err error) error {
 		errors.Is(err, flarecloudflare.ErrRateLimitWait) {
 		return err
 	}
-	if status, ok := flarecloudflare.StatusCode(err); ok && status >= 400 && status < 500 {
+	if flarecloudflare.IsDefinitiveClientError(err) {
 		return err
 	}
 	return errIncompleteListing
@@ -483,25 +483,23 @@ func (as *AccountSweeper) clusterID(ctx context.Context) (string, error) {
 	return as.clusterIDCache, nil
 }
 
-// ownershipKey resolves the cluster HMAC key for ownership markers. Like
-// the reconcilers, failures degrade to a nil key (legacy plaintext
-// markers); only a successful resolution is cached so a transient error
-// does not pin the degraded mode.
-func (as *AccountSweeper) ownershipKey(ctx context.Context) []byte {
+// ownershipKey resolves the cluster HMAC key for ownership markers.
+// Callers abort the sweep pass cleanly on failure instead of degrading to
+// legacy plaintext checks that would misclassify HMAC-tagged objects as drifted.
+func (as *AccountSweeper) ownershipKey(ctx context.Context) ([]byte, error) {
 	as.mu.Lock()
 	defer as.mu.Unlock()
 	if as.ownershipKeyDone {
-		return as.ownershipKeyData
+		return as.ownershipKeyData, nil
 	}
 	provider := ownership.NewSecretKeyProvider(as.client, as.operatorNamespace)
 	key, err := provider.GetOrCreateKey(ctx)
 	if err != nil {
-		as.logger.Info("ownership key unavailable; using legacy ownership markers", "error", err.Error())
-		return nil
+		return nil, fmt.Errorf("resolve ownership key: %w", err)
 	}
 	as.ownershipKeyData = key
 	as.ownershipKeyDone = true
-	return key
+	return key, nil
 }
 
 // initialDelay draws the first-pass offset from [0, min(ttl, 60s)). The

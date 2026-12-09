@@ -319,11 +319,15 @@ func rewriteJWTFilter(listener *listenerv3.Listener, uri string) error {
 				if err := httpFilter.GetTypedConfig().UnmarshalTo(jwt); err != nil {
 					return fmt.Errorf("decode jwt_authn: %w", err)
 				}
-				provider := jwt.Providers["cloudflare-access"]
-				if provider == nil || provider.GetRemoteJwks() == nil {
-					return fmt.Errorf("cloudflare-access remote JWKS provider missing")
+				if len(jwt.Providers) == 0 {
+					return fmt.Errorf("jwt_authn providers missing")
 				}
-				provider.GetRemoteJwks().HttpUri.Uri = uri
+				for name, provider := range jwt.Providers {
+					if provider == nil || provider.GetRemoteJwks() == nil {
+						return fmt.Errorf("provider %q remote JWKS missing", name)
+					}
+					provider.GetRemoteJwks().HttpUri.Uri = uri
+				}
 				typedJWT, err := anypb.New(jwt)
 				if err != nil {
 					return fmt.Errorf("encode jwt_authn: %w", err)

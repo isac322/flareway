@@ -47,7 +47,8 @@ func sweepDeviceProfiles(ctx context.Context, as *AccountSweeper) ([]DriftItem, 
 	var refs []localRef
 	for i := range list.Items {
 		profile := &list.Items[i]
-		if profile.Spec.AccountRef.Name != as.accountName || deleting(profile) || observeOnly(profile.Spec.ManagementPolicy) {
+		if profile.Spec.AccountRef.Name != as.accountName || deleting(profile) || observeOnly(profile.Spec.ManagementPolicy) ||
+			profile.Spec.Profile.Kind != v1alpha1.DeviceProfileKindCustom {
 			continue
 		}
 		expectedName := ""

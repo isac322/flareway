@@ -67,6 +67,7 @@ type routeGroup struct {
 	key                string
 	name               string // first protection domain in the group; names it in bind collision errors
 	routeName          string
+	exposure           string
 	address            string
 	port               int32
 	tlsSecret          string
@@ -320,13 +321,14 @@ func groupDomains(gw *ir.Gateway, listeners map[string]ir.Listener) ([]routeGrou
 		if tlsSecret != "" {
 			isolationKey = listener.Name
 		}
-		key := bindAddress + "|" + tlsSecret + "|" + isolationKey + "|" + string(accessKey) + "|" + strconv.FormatBool(domain.Protected) + "|" + domain.Guard + "|" + strconv.FormatBool(domain.StripAccessHeaders)
+		key := listener.Exposure + "|" + bindAddress + "|" + tlsSecret + "|" + isolationKey + "|" + string(accessKey) + "|" + strconv.FormatBool(domain.Protected) + "|" + domain.Guard + "|" + strconv.FormatBool(domain.StripAccessHeaders)
 		group := byKey[key]
 		if group == nil {
 			group = &routeGroup{
 				key:                key,
 				name:               domain.Name,
 				routeName:          resourceName(domain.Name, "routes"),
+				exposure:           listener.Exposure,
 				address:            address,
 				port:               port,
 				tlsSecret:          tlsSecret,
@@ -398,11 +400,15 @@ func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*li
 		enforcesJWT := false
 		if guards == nil {
 			var jwksHost, jwksName string
-			filters, jwksHost, jwksName, err = buildHTTPFilters(group.access)
+			if group.guard != ir.GuardBlocked {
+				filters, jwksHost, jwksName, err = buildHTTPFilters(group.access)
+				enforcesJWT = group.access != nil
+			} else {
+				filters, err = httpFiltersWithJWT(nil)
+			}
 			if jwksHost != "" {
 				jwks = []jwksSource{{host: jwksHost, name: jwksName}}
 			}
-			enforcesJWT = group.access != nil
 		} else {
 			filters, jwks, err = guards.httpFilters()
 			enforcesJWT = len(guards.providers) > 0
@@ -685,27 +691,25 @@ func (guards *chainGuards) httpFilters() ([]*hcmv3.HttpFilter, []jwksSource, err
 	}
 	sort.Strings(names)
 	jwt := &jwtauthnv3.JwtAuthentication{
-		Providers:      make(map[string]*jwtauthnv3.JwtProvider, len(names)),
+		Providers:      make(map[string]*jwtauthnv3.JwtProvider, 2*len(names)),
 		RequirementMap: make(map[string]*jwtauthnv3.JwtRequirement, len(names)),
 		// Every virtual host names its requirement. A request that resolves
 		// none still has to present a JWT rather than pass unverified.
 		Rules: []*jwtauthnv3.RequirementRule{{
-			Match: &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}},
-			RequirementType: &jwtauthnv3.RequirementRule_Requires{Requires: &jwtauthnv3.JwtRequirement{
-				RequiresType: &jwtauthnv3.JwtRequirement_ProviderName{ProviderName: names[0]},
-			}},
+			Match:           &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}},
+			RequirementType: &jwtauthnv3.RequirementRule_Requires{Requires: jwtRequirementAny(names[0], names[0]+"-cookie")},
 		}},
 	}
 	sources := make([]jwksSource, 0, len(names))
 	for _, name := range names {
-		provider, jwksHost, jwksName, err := accessJWTProvider(guards.providers[name])
+		headerProvider, cookieProvider, jwksHost, jwksName, err := accessJWTProviders(guards.providers[name])
 		if err != nil {
 			return nil, nil, err
 		}
-		jwt.Providers[name] = provider
-		jwt.RequirementMap[name] = &jwtauthnv3.JwtRequirement{
-			RequiresType: &jwtauthnv3.JwtRequirement_ProviderName{ProviderName: name},
-		}
+		cookieName := name + "-cookie"
+		jwt.Providers[name] = headerProvider
+		jwt.Providers[cookieName] = cookieProvider
+		jwt.RequirementMap[name] = jwtRequirementAny(name, cookieName)
 		sources = append(sources, jwksSource{host: jwksHost, name: jwksName})
 	}
 	filters, err := httpFiltersWithJWT(jwt)
@@ -729,6 +733,19 @@ func (guards *chainGuards) enforce(virtualHost *routev3.VirtualHost, member rout
 	}
 	routes := make([]*routev3.Route, 0, 2*len(virtualHost.Routes))
 	for _, route := range virtualHost.Routes {
+		if routeHasMethodMatcher(route.Match) {
+			if routeMatchesExactMethod(route.Match, "OPTIONS") {
+				preflight := proto.Clone(route).(*routev3.Route)
+				preflight.Name = route.Name + "-options-preflight"
+				if err := setJWTRequirement(&preflight.TypedPerFilterConfig, ""); err != nil {
+					return err
+				}
+				routes = append(routes, preflight)
+			} else {
+				routes = append(routes, route)
+			}
+			continue
+		}
 		preflight := proto.Clone(route).(*routev3.Route)
 		preflight.Name = route.Name + "-options-preflight"
 		preflight.Match.Headers = append(preflight.Match.Headers, &routev3.HeaderMatcher{
@@ -742,6 +759,30 @@ func (guards *chainGuards) enforce(virtualHost *routev3.VirtualHost, member rout
 	}
 	virtualHost.Routes = routes
 	return nil
+}
+
+func routeHasMethodMatcher(match *routev3.RouteMatch) bool {
+	if match == nil {
+		return false
+	}
+	for _, header := range match.Headers {
+		if header.Name == ":method" {
+			return true
+		}
+	}
+	return false
+}
+
+func routeMatchesExactMethod(match *routev3.RouteMatch, method string) bool {
+	if match == nil {
+		return false
+	}
+	for _, header := range match.Headers {
+		if header.Name == ":method" && header.GetStringMatch().GetExact() == method {
+			return true
+		}
+	}
+	return false
 }
 
 // disable exempts a locally answered virtual host on a shared chain from JWT
@@ -793,12 +834,15 @@ func buildHTTPFilters(access *ir.AccessGuard) ([]*hcmv3.HttpFilter, string, stri
 		filters, err := httpFiltersWithJWT(nil)
 		return filters, "", "", err
 	}
-	provider, jwksHost, jwksName, err := accessJWTProvider(access)
+	headerProvider, cookieProvider, jwksHost, jwksName, err := accessJWTProviders(access)
 	if err != nil {
 		return nil, "", "", err
 	}
 	jwt := &jwtauthnv3.JwtAuthentication{
-		Providers: map[string]*jwtauthnv3.JwtProvider{"cloudflare-access": provider},
+		Providers: map[string]*jwtauthnv3.JwtProvider{
+			"cloudflare-access":        headerProvider,
+			"cloudflare-access-cookie": cookieProvider,
+		},
 	}
 	if access.OptionsPreflightBypass {
 		jwt.Rules = append(jwt.Rules, &jwtauthnv3.RequirementRule{Match: &routev3.RouteMatch{
@@ -810,10 +854,8 @@ func buildHTTPFilters(access *ir.AccessGuard) ([]*hcmv3.HttpFilter, string, stri
 		}})
 	}
 	jwt.Rules = append(jwt.Rules, &jwtauthnv3.RequirementRule{
-		Match: &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}},
-		RequirementType: &jwtauthnv3.RequirementRule_Requires{Requires: &jwtauthnv3.JwtRequirement{
-			RequiresType: &jwtauthnv3.JwtRequirement_ProviderName{ProviderName: "cloudflare-access"},
-		}},
+		Match:           &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}},
+		RequirementType: &jwtauthnv3.RequirementRule_Requires{Requires: jwtRequirementAny("cloudflare-access", "cloudflare-access-cookie")},
 	})
 	filters, err := httpFiltersWithJWT(jwt)
 	if err != nil {
@@ -822,31 +864,69 @@ func buildHTTPFilters(access *ir.AccessGuard) ([]*hcmv3.HttpFilter, string, stri
 	return filters, jwksHost, jwksName, nil
 }
 
-// accessJWTProvider returns the jwt_authn provider verifying access, the
-// Access team domain it fetches JWKS from, and that JWKS cluster's name.
-func accessJWTProvider(access *ir.AccessGuard) (*jwtauthnv3.JwtProvider, string, string, error) {
+func jwtRequirementAny(names ...string) *jwtauthnv3.JwtRequirement {
+	reqs := make([]*jwtauthnv3.JwtRequirement, 0, len(names))
+	for _, name := range names {
+		reqs = append(reqs, &jwtauthnv3.JwtRequirement{
+			RequiresType: &jwtauthnv3.JwtRequirement_ProviderName{ProviderName: name},
+		})
+	}
+	return &jwtauthnv3.JwtRequirement{
+		RequiresType: &jwtauthnv3.JwtRequirement_RequiresAny{
+			RequiresAny: &jwtauthnv3.JwtRequirementOrList{Requirements: reqs},
+		},
+	}
+}
+
+// accessJWTProviders returns separate header and cookie jwt_authn providers
+// sharing remote JWKS so a valid Cf-Access-Jwt-Assertion header (including
+// Service Token assertions) is never rejected because of an expired/unrelated
+// CF_Authorization cookie.
+func accessJWTProviders(access *ir.AccessGuard) (*jwtauthnv3.JwtProvider, *jwtauthnv3.JwtProvider, string, string, error) {
 	jwksHost := normalizeAuthDomain(access.AuthDomain)
 	audiences := access.AUDs
 	if jwksHost == "" || len(audiences) == 0 {
-		return nil, "", "", errors.New("protected domain requires authDomain and at least one AUD")
+		return nil, nil, "", "", errors.New("protected domain requires authDomain and at least one AUD")
 	}
 	jwksName := "flareway-jwks-" + shortHash(jwksHost)
-	return &jwtauthnv3.JwtProvider{
-		Issuer:    "https://" + jwksHost,
-		Audiences: audiences,
-		JwksSourceSpecifier: &jwtauthnv3.JwtProvider_RemoteJwks{RemoteJwks: &jwtauthnv3.RemoteJwks{
+	newRemoteJWKS := func() *jwtauthnv3.JwtProvider_RemoteJwks {
+		return &jwtauthnv3.JwtProvider_RemoteJwks{RemoteJwks: &jwtauthnv3.RemoteJwks{
 			HttpUri: &corev3.HttpUri{
 				Uri:              "https://" + jwksHost + "/cdn-cgi/access/certs",
 				HttpUpstreamType: &corev3.HttpUri_Cluster{Cluster: jwksName},
 				Timeout:          durationpb.New(10 * time.Second),
 			},
 			CacheDuration: durationpb.New(5 * time.Minute),
-		}},
+			AsyncFetch: &jwtauthnv3.JwksAsyncFetch{
+				FastListener:          true,
+				FailedRefetchDuration: durationpb.New(5 * time.Second),
+			},
+			RetryPolicy: &corev3.RetryPolicy{
+				RetryBackOff: &corev3.BackoffStrategy{
+					BaseInterval: durationpb.New(100 * time.Millisecond),
+					MaxInterval:  durationpb.New(time.Second),
+				},
+				NumRetries: wrapperspb.UInt32(2),
+			},
+		}}
+	}
+	headerProvider := &jwtauthnv3.JwtProvider{
+		Issuer:                 "https://" + jwksHost,
+		Audiences:              audiences,
+		JwksSourceSpecifier:    newRemoteJWKS(),
 		FromHeaders:            []*jwtauthnv3.JwtHeader{{Name: "Cf-Access-Jwt-Assertion"}},
+		Forward:                true,
+		FailedStatusInMetadata: "flareway_auth_failure",
+	}
+	cookieProvider := &jwtauthnv3.JwtProvider{
+		Issuer:                 "https://" + jwksHost,
+		Audiences:              audiences,
+		JwksSourceSpecifier:    newRemoteJWKS(),
 		FromCookies:            []string{"CF_Authorization"},
 		Forward:                true,
 		FailedStatusInMetadata: "flareway_auth_failure",
-	}, jwksHost, jwksName, nil
+	}
+	return headerProvider, cookieProvider, jwksHost, jwksName, nil
 }
 
 // httpFiltersWithJWT returns the HTTP filter chain: jwt_authn when jwt is
@@ -902,6 +982,9 @@ func protectedExactClaims(current routeGroup, groups []routeGroup) []string {
 		if !candidate.protected {
 			continue
 		}
+		if current.exposure != "" && candidate.exposure != "" && candidate.exposure != current.exposure {
+			continue
+		}
 		for _, virtualHost := range candidate.virtualHosts {
 			hostname := strings.ToLower(virtualHost.Hostname)
 			if hostname == "" || hostname == "*" || strings.HasPrefix(hostname, "*.") {
@@ -912,7 +995,7 @@ func protectedExactClaims(current routeGroup, groups []routeGroup) []string {
 				// Envoy's "*.example.com" matches any depth of subdomain,
 				// not only single-label prefixes.
 				prefix := strings.TrimSuffix(hostname, suffix)
-				if prefix != "" && strings.HasSuffix(hostname, suffix) {
+				if prefix != "" && strings.HasSuffix(hostname, suffix) && virtualHostsOverlapPaths(current.virtualHosts, wildcard, virtualHost) {
 					claims = appendUnique(claims, hostname)
 					break
 				}
@@ -921,6 +1004,54 @@ func protectedExactClaims(current routeGroup, groups []routeGroup) []string {
 	}
 	sort.Strings(claims)
 	return claims
+}
+
+func virtualHostsOverlapPaths(currentHosts []ir.VirtualHost, wildcard string, protectedHost ir.VirtualHost) bool {
+	var currentRoutes []ir.Route
+	for _, vh := range currentHosts {
+		if strings.EqualFold(vh.Hostname, wildcard) {
+			currentRoutes = append(currentRoutes, vh.Routes...)
+		}
+	}
+	if len(currentRoutes) == 0 || len(protectedHost.Routes) == 0 {
+		return true
+	}
+	for _, a := range currentRoutes {
+		for _, b := range protectedHost.Routes {
+			if pathsPossiblyOverlap(a.Match, b.Match) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pathsPossiblyOverlap(a, b ir.PathMatch) bool {
+	if a.Type == ir.PathMatchRegularExpression || b.Type == ir.PathMatchRegularExpression {
+		return true
+	}
+	aVal, bVal := a.Value, b.Value
+	if aVal == "" || aVal == "/" || bVal == "" || bVal == "/" {
+		return true
+	}
+	if a.Type == ir.PathMatchExact && b.Type == ir.PathMatchExact {
+		return aVal == bVal
+	}
+	if a.Type == ir.PathMatchExact {
+		return prefixMatchesPath(bVal, aVal)
+	}
+	if b.Type == ir.PathMatchExact {
+		return prefixMatchesPath(aVal, bVal)
+	}
+	return prefixMatchesPath(aVal, bVal) || prefixMatchesPath(bVal, aVal)
+}
+
+func prefixMatchesPath(prefix, path string) bool {
+	trimmed := strings.TrimRight(prefix, "/")
+	if trimmed == "" {
+		return true
+	}
+	return path == trimmed || strings.HasPrefix(path, trimmed+"/")
 }
 
 // otherTLSClaims returns the server names other filter chains on the bind of
