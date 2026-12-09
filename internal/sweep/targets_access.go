@@ -46,13 +46,19 @@ func (as *AccountSweeper) accessScopes(ctx context.Context) ([]flarecloudflare.A
 // scope ("") and non-isolatable failures abort fail-closed; isolatable zone
 // failures (403, 404, 5xx, transport) leave that zone unlisted and aggregate into
 // a *scopedListingError so account-scoped and permitted zones still converge.
+//
+// Cloudflare zone Access endpoints echo account-scoped resources whose domains
+// fall under that zone, so non-empty resource IDs are deduplicated keeping the
+// first scope in which each ID appeared (account scope "" precedes zone scopes).
 func listAccessScoped[T any](
 	ctx context.Context,
 	scopes []flarecloudflare.AccessScope,
 	wait func(context.Context) error,
+	idOf func(T) string,
 	list func(context.Context, flarecloudflare.AccessScope) ([]T, error),
 ) ([]T, map[string]bool, error) {
 	listed := make(map[string]bool, len(scopes))
+	seen := make(map[string]struct{})
 	var (
 		all      []T
 		failures []error
@@ -73,7 +79,17 @@ func listAccessScoped[T any](
 			continue
 		}
 		listed[scope.ZoneID] = true
-		all = append(all, items...)
+		for _, item := range items {
+			if idOf != nil {
+				if id := idOf(item); id != "" {
+					if _, dup := seen[id]; dup {
+						continue
+					}
+					seen[id] = struct{}{}
+				}
+			}
+			all = append(all, item)
+		}
 	}
 	return all, listed, scopedListingErr(failures)
 }
@@ -151,17 +167,19 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 	if err != nil {
 		return nil, err
 	}
-	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait, func(ctx context.Context, scope flarecloudflare.AccessScope) ([]scopedAccessApplication, error) {
-		items, err := api.ListAccessApplications(ctx, scope)
-		if err != nil {
-			return nil, err
-		}
-		wrapped := make([]scopedAccessApplication, 0, len(items))
-		for _, item := range items {
-			wrapped = append(wrapped, scopedAccessApplication{scope: scope.ZoneID, app: item})
-		}
-		return wrapped, nil
-	})
+	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait,
+		func(a scopedAccessApplication) string { return a.app.ID },
+		func(ctx context.Context, scope flarecloudflare.AccessScope) ([]scopedAccessApplication, error) {
+			items, err := api.ListAccessApplications(ctx, scope)
+			if err != nil {
+				return nil, err
+			}
+			wrapped := make([]scopedAccessApplication, 0, len(items))
+			for _, item := range items {
+				wrapped = append(wrapped, scopedAccessApplication{scope: scope.ZoneID, app: item})
+			}
+			return wrapped, nil
+		})
 	if listed == nil {
 		return nil, scopedErr
 	}
@@ -315,7 +333,9 @@ func sweepAccessStandaloneApplications(ctx context.Context, as *AccountSweeper) 
 	if err != nil {
 		return nil, err
 	}
-	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait, api.ListAccessApplications)
+	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait,
+		func(a flarecloudflare.AccessApplication) string { return a.ID },
+		api.ListAccessApplications)
 	if listed == nil {
 		return nil, scopedErr
 	}
@@ -446,9 +466,11 @@ func sweepAccessGroups(ctx context.Context, as *AccountSweeper) ([]DriftItem, er
 	if err != nil {
 		return nil, err
 	}
-	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait, func(ctx context.Context, scope flarecloudflare.AccessScope) ([]flarecloudflare.AccessGroup, error) {
-		return api.ListAccessGroups(ctx, flarecloudflare.AccessGroupListOptions{Scope: scope})
-	})
+	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait,
+		func(g flarecloudflare.AccessGroup) string { return g.ID },
+		func(ctx context.Context, scope flarecloudflare.AccessScope) ([]flarecloudflare.AccessGroup, error) {
+			return api.ListAccessGroups(ctx, flarecloudflare.AccessGroupListOptions{Scope: scope})
+		})
 	if listed == nil {
 		return nil, scopedErr
 	}
@@ -502,7 +524,9 @@ func sweepServiceTokens(ctx context.Context, as *AccountSweeper) ([]DriftItem, e
 	if err != nil {
 		return nil, err
 	}
-	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait, api.ListServiceTokens)
+	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait,
+		func(t flarecloudflare.ServiceToken) string { return t.ID },
+		api.ListServiceTokens)
 	if listed == nil {
 		return nil, scopedErr
 	}
