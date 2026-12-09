@@ -112,9 +112,12 @@ type AccessGroupStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=cfag,categories=flareway
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
 // +kubebuilder:printcolumn:name="Group",type=string,JSONPath=`.status.groupId`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // AccessGroup is a namespaced Cloudflare Access group resource.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
 type AccessGroup struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

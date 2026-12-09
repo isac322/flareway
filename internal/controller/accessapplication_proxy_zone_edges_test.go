@@ -40,6 +40,7 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/gatewayapi"
@@ -1198,11 +1199,11 @@ func TestProxyEndpointSignedCleanupEmptyStatusZone(t *testing.T) {
 		})
 		w.signCheckpoint(t, "old-app", proxyZoneA)
 
-		if err := w.reconciler.revokeApplicationTokensAfterHandoff(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "RefNotPermitted") {
-			t.Fatalf("revoke unverified grant revoked err = %v", err)
+		if err := w.reconciler.revokeApplicationTokensAfterHandoff(ctx, w.stored(t)); err == nil || privateErrorReason(err) != authz.ReasonRefNotPermitted {
+			t.Fatalf("revoke unverified grant revoked err = %v (reason=%q)", err, privateErrorReason(err))
 		}
-		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err == nil || !strings.Contains(err.Error(), "RefNotPermitted") {
-			t.Fatalf("delete unverified grant revoked err = %v", err)
+		if err := w.reconciler.deleteManagedRemoteApplications(ctx, w.stored(t)); err == nil || privateErrorReason(err) != authz.ReasonRefNotPermitted {
+			t.Fatalf("delete unverified grant revoked err = %v (reason=%q)", err, privateErrorReason(err))
 		}
 		if w.cfClientCalls.Load() != 0 {
 			t.Fatalf("NewCloudflareClient invoked %d times despite unverified grant revocation", w.cfClientCalls.Load())

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- Add `Reason` (`priority=0`) and `Message` (`priority=1`) CRD `additionalPrinterColumns` across all 21 status-bearing Flareway CRDs, plus `Ready` printcolumns and `kstatus`-compatible `Ready` conditions on `CloudflareAccount` (alongside non-blocking `GrantsValid` for malformed `spec.grants[]` selectors) and `AccessApplication`.
+- Document Flux `kstatus` readiness behavior and Argo CD `argocd-cm` custom Lua health check configuration in [Troubleshooting](docs/operations/troubleshooting.md#gitops-health-checks-flux-and-argo-cd).
+
+### Changed
+
+- Enrich `authz.Evaluate` denial messages (`RefNotPermitted` and `UnsupportedValue`) to name the `CloudflareAccount`, namespace, and required `spec.grants[]` field without leaking grant indices or non-matching tenant grants, report all missing gates per matching grant and the closest matching grant when multiple grants match without combining permissions, unify hand-rolled cross-namespace `AccessPolicy` grant loops (`resolvePolicies` and `resolveBypassPolicyReference`), remove duplicate `RefNotPermitted:` prefixes on Access status messages, propagate underlying `Accepted=False` dependency denial reasons onto `AccessApplication`, and propagate `CloudflareTunnel` `Accepted=False` reason and message onto `Ready=False` (#273).
+
 ## v0.7.1 - 2026-12-05
 
 ### Fixed

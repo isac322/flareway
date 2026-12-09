@@ -81,6 +81,12 @@ type Decision struct {
 	GrantIndex int
 }
 
+type gateFailure struct {
+	order   int
+	reason  string
+	message string
+}
+
 // Evaluate always requires a namespace-matching grant, including when no
 // operation-specific gates are activated. One matching grant must permit every
 // activated gate; combining permissions across grants is forbidden.
@@ -92,125 +98,224 @@ func Evaluate(account *v1alpha1.CloudflareAccount, namespace *corev1.Namespace, 
 		return denied(ReasonRefNotPermitted, "request namespace is required")
 	}
 
-	matchedNamespace := false
-	lastDenial := denied(ReasonRefNotPermitted, fmt.Sprintf("namespace %q is not granted by CloudflareAccount %q", namespace.Name, account.Name))
+	var matchedFailures [][]gateFailure
 	for index := range account.Spec.Grants {
 		grant := &account.Spec.Grants[index]
 		matches, err := selectorMatches(grant.NamespaceSelector, namespace.Labels)
-		if err != nil {
-			lastDenial = denied(ReasonRefNotPermitted, fmt.Sprintf("grant %d has an invalid namespace selector: %v", index, err))
+		if err != nil || !matches {
+			// Invalid selectors fail closed as non-matching without overwriting
+			// real denials or leaking grant indices across tenant namespaces.
 			continue
 		}
-		if !matches {
-			continue
-		}
-		matchedNamespace = true
 
-		decision := evaluateGrant(grant, namespace, request)
-		decision.GrantIndex = index
-		if decision.Allowed {
-			return decision
+		failures := evaluateGrant(grant, namespace, request)
+		if len(failures) == 0 {
+			return Decision{Allowed: true, Reason: ReasonAllowed, Message: "request is allowed", GrantIndex: index}
 		}
-		lastDenial = decision
+		matchedFailures = append(matchedFailures, failures)
 	}
 
-	if !matchedNamespace {
-		return denied(ReasonRefNotPermitted, fmt.Sprintf("namespace %q is not granted by CloudflareAccount %q", namespace.Name, account.Name))
+	if len(matchedFailures) == 0 {
+		return denied(ReasonRefNotPermitted, fmt.Sprintf(
+			"namespace %q is not granted by CloudflareAccount %q (requires a matching entry in spec.grants)",
+			namespace.Name, account.Name,
+		))
 	}
-	return lastDenial
+
+	closest := selectClosestGrantFailure(matchedFailures)
+	detail := joinGateFailureMessages(closest)
+	if len(matchedFailures) == 1 {
+		return denied(closest[0].reason, fmt.Sprintf("%s for namespace %q on CloudflareAccount %q", detail, namespace.Name, account.Name))
+	}
+	return denied(closest[0].reason, fmt.Sprintf(
+		"no single grant in CloudflareAccount %q for namespace %q permits all required gates (grants cannot be combined); closest matching grant: %s",
+		account.Name, namespace.Name, detail,
+	))
 }
 
-func evaluateGrant(grant *v1alpha1.CloudflareAccountGrant, namespace *corev1.Namespace, request Request) Decision {
+func evaluateGrant(grant *v1alpha1.CloudflareAccountGrant, namespace *corev1.Namespace, request Request) []gateFailure {
+	var failures []gateFailure
 	if request.Hostname != "" && !matchesHostnameSet(grant.Hostnames, request.Hostname) {
-		return denied(ReasonUnsupportedValue, fmt.Sprintf("hostname %q is not granted", request.Hostname))
+		failures = append(failures, gateFailure{
+			order:   0,
+			reason:  ReasonUnsupportedValue,
+			message: fmt.Sprintf("hostname %q is not granted (requires spec.grants[].hostnames)", request.Hostname),
+		})
 	}
 	if request.Zone != "" && !ZoneMatches(grant.Zones, request.Zone) {
-		return denied(ReasonUnsupportedValue, fmt.Sprintf("zone %q is not granted", request.Zone))
+		failures = append(failures, gateFailure{
+			order:   1,
+			reason:  ReasonUnsupportedValue,
+			message: fmt.Sprintf("zone %q is not granted (requires spec.grants[].zones)", request.Zone),
+		})
 	}
 	if request.Exposure != "" && !containsExposure(grant.Exposures, request.Exposure) {
-		return denied(ReasonUnsupportedValue, fmt.Sprintf("exposure %q is not granted", request.Exposure))
+		failures = append(failures, gateFailure{
+			order:   2,
+			reason:  ReasonUnsupportedValue,
+			message: fmt.Sprintf("exposure %q is not granted (requires spec.grants[].exposures)", request.Exposure),
+		})
 	}
 	if request.Unprotected && !matchesHostnameSet(grant.UnprotectedHostnames, request.Hostname) {
-		return denied(ReasonRefNotPermitted, fmt.Sprintf("unprotected hostname %q is not granted", request.Hostname))
+		failures = append(failures, gateFailure{
+			order:   3,
+			reason:  ReasonRefNotPermitted,
+			message: fmt.Sprintf("unprotected hostname %q is not granted (requires spec.grants[].unprotectedHostnames)", request.Hostname),
+		})
 	}
 	if request.AccessPolicyRef && grant.AccessPolicyRefs != v1alpha1.GrantPermissionAllowed {
-		return denied(ReasonRefNotPermitted, "platform Access policy references are not granted")
+		failures = append(failures, gateFailure{
+			order:   4,
+			reason:  ReasonRefNotPermitted,
+			message: "platform Access policy references are not granted (requires spec.grants[].accessPolicyRefs: Allowed)",
+		})
 	}
 	if request.AccessCustomPageRef && grant.AccessCustomPageRefs != v1alpha1.GrantPermissionAllowed {
-		return denied(ReasonRefNotPermitted, "managed Access custom page references are not granted")
+		failures = append(failures, gateFailure{
+			order:   5,
+			reason:  ReasonRefNotPermitted,
+			message: "managed Access custom page references are not granted (requires spec.grants[].accessCustomPageRefs: Allowed)",
+		})
 	}
 	if request.DevicePostureIntegrationRef && grant.DevicePostureIntegrationRefs != v1alpha1.GrantPermissionAllowed {
-		return denied(ReasonRefNotPermitted, "managed device posture integration references are not granted")
+		failures = append(failures, gateFailure{
+			order:   6,
+			reason:  ReasonRefNotPermitted,
+			message: "managed device posture integration references are not granted (requires spec.grants[].devicePostureIntegrationRefs: Allowed)",
+		})
 	}
 	if request.PlatformObject && grant.PlatformObjects != v1alpha1.GrantPermissionAllowed {
-		return denied(ReasonRefNotPermitted, "platform object management is not granted")
+		failures = append(failures, gateFailure{
+			order:   7,
+			reason:  ReasonRefNotPermitted,
+			message: "platform object management is not granted (requires spec.grants[].platformObjects: Allowed)",
+		})
 	}
 	if request.PrivateRoute != nil {
 		if decision := evaluatePrivateRoute(grant.PrivateRoutes, request.PrivateRoute); !decision.Allowed {
-			return decision
+			failures = append(failures, gateFailure{order: 8, reason: decision.Reason, message: decision.Message})
 		}
 	}
 	if request.Backend != nil {
 		if decision := evaluateBackend(grant.Backends, namespace, request.Backend); !decision.Allowed {
-			return decision
+			failures = append(failures, gateFailure{order: 9, reason: decision.Reason, message: decision.Message})
 		}
 	}
-	return Decision{Allowed: true, Reason: ReasonAllowed, Message: "request is allowed", GrantIndex: -1}
+	return failures
+}
+
+func selectClosestGrantFailure(candidates [][]gateFailure) []gateFailure {
+	best := candidates[0]
+	for _, candidate := range candidates[1:] {
+		if compareGateFailureSlices(candidate, best) < 0 {
+			best = candidate
+		}
+	}
+	return best
+}
+
+func compareGateFailureSlices(left, right []gateFailure) int {
+	if len(left) != len(right) {
+		if len(left) < len(right) {
+			return -1
+		}
+		return 1
+	}
+	if len(left) > 0 {
+		leftRank, rightRank := denialReasonRank(left[0].reason), denialReasonRank(right[0].reason)
+		if leftRank != rightRank {
+			if leftRank < rightRank {
+				return -1
+			}
+			return 1
+		}
+	}
+	for i := range left {
+		if left[i].order != right[i].order {
+			if left[i].order < right[i].order {
+				return -1
+			}
+			return 1
+		}
+	}
+	return strings.Compare(joinGateFailureMessages(left), joinGateFailureMessages(right))
+}
+
+func denialReasonRank(reason string) int {
+	switch reason {
+	case ReasonRefNotPermitted:
+		return 0
+	case ReasonUnsupportedValue:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func joinGateFailureMessages(failures []gateFailure) string {
+	messages := make([]string, len(failures))
+	for i, failure := range failures {
+		messages[i] = failure.message
+	}
+	return strings.Join(messages, "; ")
 }
 
 func evaluatePrivateRoute(grant *v1alpha1.CloudflarePrivateRouteGrant, request *PrivateRouteRequest) Decision {
 	if grant == nil {
-		return denied(ReasonRefNotPermitted, fmt.Sprintf("%s references are not granted", request.Kind))
+		return denied(ReasonRefNotPermitted, fmt.Sprintf("%s references are not granted (requires spec.grants[].privateRoutes)", request.Kind))
 	}
 
 	var selector *metav1.LabelSelector
+	var selectorField string
 	switch request.Kind {
 	case PrivateRouteNetwork:
 		selector = grant.NetworkRouteSelector
+		selectorField = "networkRouteSelector"
 	case PrivateRouteHostname:
 		selector = grant.HostnameRouteSelector
+		selectorField = "hostnameRouteSelector"
 	default:
 		return denied(ReasonRefNotPermitted, fmt.Sprintf("private route kind %q is not supported", request.Kind))
 	}
 	if selector == nil {
-		return denied(ReasonRefNotPermitted, fmt.Sprintf("%s references are not granted", request.Kind))
+		return denied(ReasonRefNotPermitted, fmt.Sprintf("%s references are not granted (requires spec.grants[].privateRoutes.%s)", request.Kind, selectorField))
 	}
 	matches, err := selectorMatches(*selector, request.Labels)
 	if err != nil {
-		return denied(ReasonRefNotPermitted, fmt.Sprintf("invalid %s selector: %v", request.Kind, err))
+		return denied(ReasonRefNotPermitted, fmt.Sprintf("%s selector is not granted (invalid spec.grants[].privateRoutes.%s)", request.Kind, selectorField))
 	}
 	if !matches {
-		return denied(ReasonRefNotPermitted, fmt.Sprintf("%s labels are not granted", request.Kind))
+		return denied(ReasonRefNotPermitted, fmt.Sprintf("%s labels are not granted (requires spec.grants[].privateRoutes.%s)", request.Kind, selectorField))
 	}
 	return Decision{Allowed: true}
 }
 
 func evaluateBackend(grant *v1alpha1.CloudflareBackendGrant, sourceNamespace *corev1.Namespace, request *BackendRequest) Decision {
 	if grant == nil || request.Namespace == nil {
-		return denied(ReasonRefNotPermitted, "backend namespace is not granted")
+		return denied(ReasonRefNotPermitted, "backend namespace is not granted (requires spec.grants[].backends)")
 	}
 	if !containsBackendKind(grant.Kinds, request.Kind) {
-		return denied(ReasonRefNotPermitted, fmt.Sprintf("backend kind %q is not granted", request.Kind))
+		return denied(ReasonRefNotPermitted, fmt.Sprintf("backend kind %q is not granted (requires spec.grants[].backends.kinds)", request.Kind))
 	}
 
 	switch grant.Namespaces {
 	case "", v1alpha1.BackendNamespaceSame:
 		if request.Namespace.Name != sourceNamespace.Name {
-			return denied(ReasonRefNotPermitted, fmt.Sprintf("backend namespace %q is not the source namespace", request.Namespace.Name))
+			return denied(ReasonRefNotPermitted, fmt.Sprintf("backend namespace %q is not the source namespace (requires spec.grants[].backends.namespaces: Selector)", request.Namespace.Name))
 		}
 	case v1alpha1.BackendNamespaceSelector:
 		if grant.Selector == nil {
-			return denied(ReasonRefNotPermitted, "backend namespace selector is required")
+			return denied(ReasonRefNotPermitted, "backend namespace selector is required (requires spec.grants[].backends.selector)")
 		}
 		matches, err := selectorMatches(*grant.Selector, request.Namespace.Labels)
 		if err != nil {
-			return denied(ReasonRefNotPermitted, fmt.Sprintf("invalid backend namespace selector: %v", err))
+			return denied(ReasonRefNotPermitted, "backend namespace selector is not granted (invalid spec.grants[].backends.selector)")
 		}
 		if !matches {
-			return denied(ReasonRefNotPermitted, fmt.Sprintf("backend namespace %q is not granted", request.Namespace.Name))
+			return denied(ReasonRefNotPermitted, fmt.Sprintf("backend namespace %q is not granted (requires spec.grants[].backends.selector)", request.Namespace.Name))
 		}
 	default:
-		return denied(ReasonRefNotPermitted, fmt.Sprintf("backend namespace mode %q is not supported", grant.Namespaces))
+		return denied(ReasonRefNotPermitted, fmt.Sprintf("backend namespace mode %q is not supported (requires spec.grants[].backends.namespaces)", grant.Namespaces))
 	}
 	return Decision{Allowed: true}
 }

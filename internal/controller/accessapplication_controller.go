@@ -90,6 +90,7 @@ const (
 	accessApplicationConditionAccepted       = "Accepted"
 	accessApplicationConditionProgrammed     = "Programmed"
 	accessApplicationConditionCleanupBlocked = "CleanupBlocked"
+	accessApplicationConditionReady          = v1alpha1.AccessApplicationConditionReady
 )
 
 var errAccessApplicationStaleGeneration = errors.New("AccessApplication generation changed during reconcile")
@@ -703,7 +704,7 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 			return r.waitForCloudflareAccount(ctx, application, status, account)
 		}
 		// Replace a stale wait reason such as AccountNotReady with the failure.
-		setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), r.now())
+		setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", cleanupBlockedErrorMessage(err), r.now())
 		return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
 	}
 	if application.Status.Revocation != nil {
@@ -724,7 +725,7 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 				return r.waitForCloudflareAccount(ctx, application, status, account)
 			}
 			status.BypassApplications = application.Status.BypassApplications
-			setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", err.Error(), r.now())
+			setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", cleanupBlockedErrorMessage(err), r.now())
 			return ctrl.Result{}, errors.Join(err, r.patchStatus(ctx, application, status))
 		}
 		if err := r.deletePrivateTunnelLedger(ctx, application); err != nil {
@@ -866,6 +867,61 @@ func setApplicationStatusCondition(status *v1alpha1.AccessApplicationStatus, app
 	status.Conditions = gatewaystatus.SetCondition(status.Conditions, transition, gatewaystatus.NewCondition(
 		conditionType, conditionStatus, reason, message, application.Generation, transition,
 	))
+	syncAccessApplicationReadyCondition(status, application, now)
+}
+
+func syncAccessApplicationReadyCondition(status *v1alpha1.AccessApplicationStatus, application *v1alpha1.AccessApplication, now time.Time) {
+	readyStatus := metav1.ConditionTrue
+	readyReason := "Ready"
+	readyMessage := "Access application is ready"
+
+	cleanup := gatewaystatus.FindCondition(status.Conditions, accessApplicationConditionCleanupBlocked)
+	accepted := gatewaystatus.FindCondition(status.Conditions, accessApplicationConditionAccepted)
+	programmed := gatewaystatus.FindCondition(status.Conditions, accessApplicationConditionProgrammed)
+
+	switch {
+	case cleanup != nil && cleanup.Status == metav1.ConditionTrue:
+		readyStatus = metav1.ConditionFalse
+		readyReason = cleanup.Reason
+		readyMessage = cleanup.Message
+	case accepted == nil || accepted.Status != metav1.ConditionTrue:
+		readyStatus = metav1.ConditionFalse
+		if accepted != nil && accepted.Reason != "" {
+			readyReason = accepted.Reason
+			readyMessage = accepted.Message
+		} else {
+			readyReason = "Pending"
+			readyMessage = "Access application is not accepted"
+		}
+	case programmed == nil || programmed.Status != metav1.ConditionTrue:
+		readyStatus = metav1.ConditionFalse
+		if programmed != nil && programmed.Reason != "" {
+			readyReason = programmed.Reason
+			readyMessage = programmed.Message
+		} else {
+			readyReason = "Pending"
+			readyMessage = "Access application is not programmed"
+		}
+	}
+
+	transition := metav1.NewTime(now)
+	if persisted := gatewaystatus.FindCondition(application.Status.Conditions, accessApplicationConditionReady); persisted != nil && persisted.Status == readyStatus {
+		transition = persisted.LastTransitionTime
+	}
+	status.Conditions = gatewaystatus.SetCondition(status.Conditions, transition, gatewaystatus.NewCondition(
+		accessApplicationConditionReady, readyStatus, readyReason, readyMessage, application.Generation, transition,
+	))
+}
+
+func cleanupBlockedErrorMessage(cause error) string {
+	reason := privateErrorReason(cause)
+	if reason != "" && reason != "Pending" {
+		msg := cause.Error()
+		if !strings.HasPrefix(msg, reason+":") {
+			return fmt.Sprintf("%s: %s", reason, msg)
+		}
+	}
+	return cause.Error()
 }
 func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, application *v1alpha1.AccessApplication) (accessApplicationContext, error) {
 	var applications v1alpha1.AccessApplicationList
@@ -3772,7 +3828,7 @@ func (r *AccessApplicationReconciler) finishDeleteError(ctx context.Context, app
 		setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "CleanupBlocked", "Access application deletion is blocked", now)
 		return r.waitForCloudflareAccount(ctx, application, status, account)
 	}
-	setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", cause.Error(), now)
+	setApplicationStatusCondition(&status, application, accessApplicationConditionCleanupBlocked, metav1.ConditionTrue, "RemoteError", cleanupBlockedErrorMessage(cause), now)
 	setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "CleanupBlocked", "Access application deletion is blocked", now)
 	return ctrl.Result{}, errors.Join(cause, r.patchStatus(ctx, application, status))
 }
@@ -4959,13 +5015,13 @@ func (r *AccessApplicationReconciler) desiredStatus(application *v1alpha1.Access
 			originReason = "Pending"
 		}
 	}
-	conditions := []metav1.Condition{
-		gatewaystatus.NewCondition(accessApplicationConditionAccepted, acceptedStatus, acceptedReason, message, application.Generation, now),
-		gatewaystatus.NewCondition(accessApplicationConditionProgrammed, programmedStatus, programmedReason, message, application.Generation, now),
-		gatewaystatus.NewCondition(v1alpha1.AccessApplicationConditionOriginJWTEnforced, originStatus, originReason, originConditionMessage(compilation), application.Generation, now),
-		gatewaystatus.NewCondition(accessApplicationConditionCleanupBlocked, metav1.ConditionFalse, "NotBlocked", "No cleanup is pending", application.Generation, now),
-	}
-	status.Conditions = gatewaystatus.MergeConditions(status.Conditions, now, conditions...)
+	acceptedCond := gatewaystatus.NewCondition(accessApplicationConditionAccepted, acceptedStatus, acceptedReason, message, application.Generation, now)
+	programmedCond := gatewaystatus.NewCondition(accessApplicationConditionProgrammed, programmedStatus, programmedReason, message, application.Generation, now)
+	originCond := gatewaystatus.NewCondition(v1alpha1.AccessApplicationConditionOriginJWTEnforced, originStatus, originReason, originConditionMessage(compilation), application.Generation, now)
+	cleanupCond := gatewaystatus.NewCondition(accessApplicationConditionCleanupBlocked, metav1.ConditionFalse, "NotBlocked", "No cleanup is pending", application.Generation, now)
+	ancestorConditions := []metav1.Condition{acceptedCond, programmedCond, originCond}
+	status.Conditions = gatewaystatus.MergeConditions(status.Conditions, now, acceptedCond, programmedCond, originCond, cleanupCond)
+	syncAccessApplicationReadyCondition(&status, application, now.Time)
 	ancestors := make([]gatewayv1.PolicyAncestorStatus, 0, len(compilation.Ancestors))
 	for _, ancestor := range compilation.Ancestors {
 		group := gatewayv1.Group(ancestor.Group)
@@ -4974,7 +5030,7 @@ func (r *AccessApplicationReconciler) desiredStatus(application *v1alpha1.Access
 		ancestors = append(ancestors, gatewayv1.PolicyAncestorStatus{
 			AncestorRef:    gatewayv1.ParentReference{Group: &group, Kind: &kind, Namespace: &namespace, Name: gatewayv1.ObjectName(ancestor.Name)},
 			ControllerName: gatewayapi.ControllerName,
-			Conditions:     slices.Clone(conditions[:3]),
+			Conditions:     slices.Clone(ancestorConditions),
 		})
 	}
 	status.Ancestors = gatewaystatus.ReplacePolicyAncestorStatuses(status.Ancestors, gatewayapi.ControllerName, now, ancestors...)

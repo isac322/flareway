@@ -248,8 +248,11 @@ type WARPConnectorStatus struct {
 // +kubebuilder:printcolumn:name="Tunnel",type=string,JSONPath=`.status.tunnelId`
 // +kubebuilder:printcolumn:name="HA",type=string,JSONPath=`.status.configuration.mode`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Ready")].message`
 
 // WARPConnector manages one Cloudflare WARP Connector tunnel.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
 type WARPConnector struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

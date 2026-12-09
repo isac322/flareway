@@ -26,7 +26,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -457,20 +456,18 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 			return nil, fmt.Errorf("the AccessPolicy %s/%s uses CloudflareAccount %q, want %q", policyNamespace, policy.Name, policy.Spec.AccountRef.Name, account.Name)
 		}
 		if policyNamespace != application.Namespace {
-			allowed := false
-			for _, grant := range account.Spec.Grants {
-				selector, err := metav1.LabelSelectorAsSelector(&grant.NamespaceSelector)
-				if err == nil && selector.Matches(labels.Set(namespace.Labels)) && grant.AccessPolicyRefs == v1alpha1.GrantPermissionAllowed {
-					allowed = true
-					break
+			if decision := authz.Evaluate(account, &namespace, authz.Request{AccessPolicyRef: true}); !decision.Allowed {
+				return nil, accessValidationError{
+					reason:  decision.Reason,
+					message: fmt.Sprintf("the AccessPolicy %s/%s: %s", policyNamespace, policy.Name, decision.Message),
 				}
 			}
-			if !allowed {
-				return nil, fmt.Errorf("the AccessPolicy %s/%s is not permitted by CloudflareAccount grants", policyNamespace, policy.Name)
-			}
 		}
-		if policy.Status.PolicyID == "" || !policy.DeletionTimestamp.IsZero() {
-			return nil, fmt.Errorf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name)
+		if !policy.DeletionTimestamp.IsZero() {
+			return nil, fmt.Errorf("the AccessPolicy %s/%s is deleting", policyNamespace, policy.Name)
+		}
+		if policy.Status.PolicyID == "" {
+			return nil, unacceptedDependencyError(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name), policy.Status.Conditions, authz.ReasonRefNotPermitted)
 		}
 		statusErr := r.verifyAccessDependencyStatus(
 			ctx, policyNamespace, account, authz.Request{PlatformObject: true},
@@ -554,7 +551,7 @@ func (r *AccessApplicationReconciler) resolveIdentityProviderReference(
 		return "", fmt.Errorf("the IdentityProvider %s/%s uses CloudflareAccount %q, want %q", namespace, provider.Name, provider.Spec.AccountRef.Name, account.Name)
 	}
 	if provider.Status.IDPID == "" {
-		return "", fmt.Errorf("the IdentityProvider %s/%s is not accepted", namespace, provider.Name)
+		return "", unacceptedDependencyError(fmt.Sprintf("the IdentityProvider %s/%s is not accepted", namespace, provider.Name), provider.Status.Conditions, authz.ReasonRefNotPermitted)
 	}
 	if err := r.verifyAccessDependencyStatus(
 		ctx, namespace, account, authz.Request{PlatformObject: true},

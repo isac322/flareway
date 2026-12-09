@@ -2,12 +2,12 @@
 
 Start with status conditions and Events: `Programmed=False`, `Conflict`, `CleanupBlocked`, and `CredentialsValid=False` each name the gate that blocks traffic.
 
-Flareway blocks traffic when it cannot prove that the requested security and routing state has reached the data plane. These commands show where each object stopped:
+Flareway blocks traffic when it cannot prove that the requested security and routing state has reached the data plane. All condition-bearing Flareway CRDs expose a `REASON` column in `kubectl get` output and a full `MESSAGE` column with `-o wide`, so you can spot denials before running `kubectl describe`:
 
 ```sh
 kubectl get gateway,httproute -A
 kubectl get cloudflareaccount,cloudflaretunnel -A
-kubectl get accessapplication -A
+kubectl get accessapplication,accesspolicy -A -o wide
 kubectl describe gateway -n <namespace> <name>
 kubectl describe cloudflaretunnel -n <namespace> <name>
 kubectl describe accessapplication -n <namespace> <name>
@@ -18,8 +18,9 @@ kubectl describe accessapplication -n <namespace> <name>
 | Observation | Meaning and action |
 |---|---|
 | `CloudflareAccount` `CredentialsValid=False` | The Secret is absent, the token is invalid, or the token lacks verification permission. Fix the Secret reference or token scope. Already-converged workloads keep serving last-known-good rules if `status.verified.accountId` matches; new workloads, grant revocations, spec changes, and remote deletions stay blocked until verification recovers. |
+| `CloudflareAccount` `GrantsValid=False`, reason `InvalidGrants` | One or more label selectors in `spec.grants[]` (`namespaceSelector`, `privateRoutes`, or `backends.selector`) failed to parse. `Ready` becomes `False` (`InvalidGrants`), while `Accepted` and `CredentialsValid` stay `True` so valid grants for other namespaces do not enter an account outage. Fix the named `spec.grants[i]` selector. |
 | `Accepted=False` or `Programmed=False`, reason `AccountUnavailable` | The referenced `CloudflareAccount` is not accepted with valid credentials. Already-converged `AccessApplication`s and Gateway tunnels keep last-known-good data-plane enforcement with zero Cloudflare API calls; unprovisioned applications report `403`, and pending deletions report `CleanupBlocked=True` with `AccountNotReady` for `AccessApplication` token revocation or remote cleanup (`AccountUnavailable` while waiting for tunnel acknowledgment, `CredentialsUnavailable` on `CloudflareTunnel`) until the account recovers. |
-| `Accepted=False`, reason `RefNotPermitted` | A namespace grant, `ReferenceGrant`, backend grant, policy reference grant, or private-route namespace rule denied the reference. Fix authorization; do not widen unrelated grants. |
+| `Accepted=False` or `Ready=False`, reason `RefNotPermitted` | A namespace grant, `ReferenceGrant`, backend grant, policy reference grant, or private-route namespace rule denied the reference. The condition message names the `CloudflareAccount`, namespace, and required `spec.grants[]` field (for example, `spec.grants[].platformObjects: Allowed` when creating an `AccessPolicy`). Fix authorization; do not widen unrelated grants. |
 | `Accepted=False`, reason `Conflict` | The remote object's ownership marker, expected adoption attributes, DNS record owner, or another policy writer conflicts. Identify the current owner before changing `managementPolicy` or adoption. |
 | `Programmed=False`, reason `Pending` | xDS has not been acknowledged, the data plane is not ready, cloudflared has not applied the desired version, DNS is absent, an Access AUD is unavailable, or a private prerequisite is missing. Read the condition message for the exact gate. |
 | Listener `Programmed=False`, reason `DNSConflict` | This listener's required managed DNS record is conflicted. Flareway blocks its hostname configuration and leaves the foreign record alone. Other listeners with ready records can continue forwarding after data-plane convergence. |
@@ -217,3 +218,46 @@ Cloudflare response envelopes (`success`, `errors`, `messages`, `result`, pagina
 - A private hostname does not resolve or connect over WARP, or a `WARPConnector` HA or route setting is rejected: see [Private services over WARP](../get-started/private-services-over-warp.md).
 - Long streams end early at the edge: Cloudflare edge limits still apply, and their behavior with long streams has not been measured live. See [Limits and boundaries](../concepts/limits.md).
 - Running the end-to-end suite: see [End-to-end test prerequisites](../CONTRIBUTING.md#end-to-end-test-prerequisites).
+
+## GitOps health checks (Flux and Argo CD)
+
+### Flux (`kstatus`)
+All status-bearing Flareway CRDs publish a `Ready` condition (`Accepted`, `Programmed`, and `CleanupBlocked` roll up into `Ready` on `AccessApplication`; `Accepted` and `GrantsValid` roll up into `Ready` on `CloudflareAccount`; and `CloudflareTunnel` propagates `Accepted=False` reason and message onto `Ready=False`). Flux `Kustomization` and `HelmRelease` health checks (`kstatus`) treat `Ready=False` as `InProgress` until the denial or pending dependency clears or the wait timeout fails the sync.
+
+### Argo CD
+Argo CD ships built-in health checks for `gateway.networking.k8s.io/Gateway` and `HTTPRoute`, but does not assess third-party CRDs without a custom health script in `argocd-cm`. To surface `RefNotPermitted`, `InvalidGrants`, and pending failures as `Degraded` or `Progressing` in Argo CD (for example, via a wildcard or per-kind `resource.customizations.health` entry):
+
+```yaml
+data:
+  resource.customizations.health.flareway.bhyoo.com_*: |
+    hs = {}
+    if obj.status ~= nil and obj.status.conditions ~= nil then
+      local byType = {}
+      for _, c in ipairs(obj.status.conditions) do
+        byType[c.type] = c
+      end
+      local cond = byType["Ready"] or byType["Accepted"]
+      if cond ~= nil then
+        if cond.observedGeneration ~= nil and obj.metadata.generation ~= nil and cond.observedGeneration < obj.metadata.generation then
+          hs.status = "Progressing"
+          hs.message = "Waiting for controller to reconcile generation " .. tostring(obj.metadata.generation)
+          return hs
+        end
+        if cond.status == "True" then
+          hs.status = "Healthy"
+          hs.message = cond.message or ""
+          return hs
+        end
+        if cond.reason == "Pending" or cond.reason == "RecoveryPending" or cond.reason == "Applying" then
+          hs.status = "Progressing"
+        else
+          hs.status = "Degraded"
+        end
+        hs.message = (cond.reason or "NotReady") .. ": " .. (cond.message or "")
+        return hs
+      end
+    end
+    hs.status = "Progressing"
+    hs.message = "Waiting for status conditions"
+    return hs
+```

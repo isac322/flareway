@@ -236,8 +236,11 @@ type ZeroTrustOrganizationStatus struct {
 // +kubebuilder:validation:XValidation:rule="self.metadata.name == 'default'",message="ZeroTrustOrganization must be named default"
 // +kubebuilder:printcolumn:name="Auth Domain",type=string,JSONPath=`.status.authDomain`
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // ZeroTrustOrganization manages the Cloudflare Zero Trust organization singleton.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
 type ZeroTrustOrganization struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

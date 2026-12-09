@@ -26,6 +26,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -37,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/authz"
 )
 
 func TestMetricsUpdateAndGatewayDeletion(t *testing.T) {
@@ -203,6 +205,59 @@ func TestEventingClientStatusApplyEmitsTransitionEvent(t *testing.T) {
 	}
 	if event := receiveEvent(t, recorder); !strings.Contains(event, EventReasonCleanupBlocked) {
 		t.Fatalf("status apply event = %q", event)
+	}
+}
+
+func TestAuthzDenialsAlwaysEmitSanitizedSecurityBlockedEvent(t *testing.T) {
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-a", Labels: map[string]string{"tenant": "a"}}}
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod-acct"},
+		Spec: v1alpha1.CloudflareAccountSpec{Grants: []v1alpha1.CloudflareAccountGrant{{
+			NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "a"}},
+			Hostnames:         []string{"allowed.example.com"},
+			Zones:             []string{"allowed.example"},
+			Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+			PlatformObjects:   v1alpha1.GrantPermissionDenied,
+		}}},
+	}
+
+	requests := []struct {
+		name string
+		req  authz.Request
+	}{
+		{name: "hostname", req: authz.Request{Hostname: "denied.example.com"}},
+		{name: "zone", req: authz.Request{Zone: "denied.example"}},
+		{name: "exposure", req: authz.Request{Exposure: v1alpha1.ExposurePrivate}},
+		{name: "unprotected", req: authz.Request{Hostname: "allowed.example.com", Unprotected: true}},
+		{name: "platformObjects", req: authz.Request{PlatformObject: true}},
+		{name: "accessPolicyRefs", req: authz.Request{AccessPolicyRef: true}},
+		{name: "backends", req: authz.Request{Backend: &authz.BackendRequest{Namespace: namespace, Kind: v1alpha1.BackendKindService}}},
+	}
+
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			decision := authz.Evaluate(account, namespace, tc.req)
+			if decision.Allowed {
+				t.Fatalf("expected denial for %s", tc.name)
+			}
+			recorder := record.NewFakeRecorder(4)
+			before := &v1alpha1.AccessPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-a", Name: "pol"}}
+			after := before.DeepCopy()
+			after.Status.Conditions = []metav1.Condition{{
+				Type: "Accepted", Status: metav1.ConditionFalse,
+				Reason: decision.Reason, Message: decision.Message,
+			}}
+			EmitConditionTransitions(recorder, after, before, after)
+			event := receiveEvent(t, recorder)
+			if !strings.Contains(event, EventReasonSecurityBlocked) {
+				t.Fatalf("expected SecurityBlocked event for %s (%s: %s), got %q", tc.name, decision.Reason, decision.Message, event)
+			}
+			for _, sensitive := range []string{"prod-acct", "tenant-a", "denied.example", "spec.grants"} {
+				if strings.Contains(event, sensitive) {
+					t.Errorf("SecurityBlocked event leaked %q: %q", sensitive, event)
+				}
+			}
+		})
 	}
 }
 

@@ -29,8 +29,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -658,20 +656,18 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 			}
 			account = loaded
 		}
-		allowed := false
-		for _, grant := range account.Spec.Grants {
-			selector, err := metav1.LabelSelectorAsSelector(&grant.NamespaceSelector)
-			if err == nil && selector.Matches(labels.Set(applicationNamespace.Labels)) && grant.AccessPolicyRefs == v1alpha1.GrantPermissionAllowed {
-				allowed = true
-				break
+		if decision := authz.Evaluate(account, &applicationNamespace, authz.Request{AccessPolicyRef: true}); !decision.Allowed {
+			return "", accessValidationError{
+				reason:  decision.Reason,
+				message: fmt.Sprintf("the AccessPolicy %s/%s: %s", namespace, policy.Name, decision.Message),
 			}
 		}
-		if !allowed {
-			return "", fmt.Errorf("the AccessPolicy %s/%s is not permitted by CloudflareAccount grants", namespace, policy.Name)
-		}
 	}
-	if policy.Status.PolicyID == "" || !policy.DeletionTimestamp.IsZero() {
-		return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name)}
+	if !policy.DeletionTimestamp.IsZero() {
+		return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is deleting", namespace, policy.Name)}
+	}
+	if policy.Status.PolicyID == "" {
+		return "", unacceptedDependencyError(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name), policy.Status.Conditions, "TargetNotFound")
 	}
 	var pendingErr error
 	statusErr := r.verifyAccessDependencyStatus(

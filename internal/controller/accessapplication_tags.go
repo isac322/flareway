@@ -193,7 +193,7 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 			return nil, accessValidationError{reason: "RefNotPermitted", message: fmt.Sprintf("the AccessCustomPage %s uses CloudflareAccount %q, want %q", key, object.Spec.AccountRef.Name, account.Name)}
 		}
 		if object.Status.CustomPageID == "" {
-			return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is not accepted", key)}
+			return nil, unacceptedDependencyError(fmt.Sprintf("the AccessCustomPage %s is not accepted", key), object.Status.Conditions, "TargetNotFound")
 		}
 		statusErr := r.verifyAccessDependencyStatus(
 			ctx, object.Namespace, account, authz.Request{PlatformObject: true},

@@ -137,9 +137,12 @@ type VirtualNetworkStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=vnet,categories=flareway
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
 // +kubebuilder:printcolumn:name="Virtual Network",type=string,JSONPath=`.status.virtualNetworkId`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // VirtualNetwork manages a Cloudflare Zero Trust virtual network.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
 type VirtualNetwork struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -266,10 +269,13 @@ type NetworkRouteStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=nroute,categories=flareway
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
 // +kubebuilder:printcolumn:name="Network",type=string,JSONPath=`.spec.network`
 // +kubebuilder:printcolumn:name="Route",type=string,JSONPath=`.status.routeId`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // NetworkRoute manages one Cloudflare Tunnel CIDR route.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
 type NetworkRoute struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
@@ -355,10 +361,13 @@ type HostnameRouteStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=hroute,categories=flareway
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
 // +kubebuilder:printcolumn:name="Hostname",type=string,JSONPath=`.spec.hostname`
 // +kubebuilder:printcolumn:name="Route",type=string,JSONPath=`.status.routeId`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // HostnameRoute manages one Cloudflare private hostname route.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
 type HostnameRoute struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
