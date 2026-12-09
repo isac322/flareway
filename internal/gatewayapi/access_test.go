@@ -481,7 +481,7 @@ func TestConflictedNonOverlappingClaimRemainsBlocked(t *testing.T) {
 	})
 	in.AccessApplications = []v1alpha1.AccessApplication{winner, loser}
 	in.AUDSecrets = map[types.NamespacedName]AUDSecret{
-		{Namespace: "default", Name: "app1-admin"}: {AUD: "aud-1", Ready: true},
+		{Namespace: "default", Name: "app1-admin"}: {AUD: "aud-1", ApplicationID: "app-1", Ready: true},
 	}
 
 	gateway, statuses := Translate(in)
@@ -505,6 +505,61 @@ func TestConflictedNonOverlappingClaimRemainsBlocked(t *testing.T) {
 	}
 	if unprotectedHasSecret || !blockedHasSecret {
 		t.Fatalf("secret route on Conflicted claim must fail closed (blocked=%t, unprotected=%t)", blockedHasSecret, unprotectedHasSecret)
+	}
+}
+
+func TestConflictedNarrowerRouteBeneathProtectedPrefixRemainsBlocked(t *testing.T) {
+	in := accessInputs(true)
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Rules: []gatewayv1.HTTPRouteRule{
+				namedRouteRule("admin", "/admin", "backend"),
+				namedRouteRule("secret", "/admin/secret", "backend"),
+			},
+		},
+	}}
+	winner := accessApplication("app1-admin", "HTTPRoute", "web", "admin")
+	winner.CreationTimestamp = metav1.NewTime(time.Unix(10, 0))
+	loser := accessApplication("app2-secret", "HTTPRoute", "web", "secret")
+	loser.CreationTimestamp = metav1.NewTime(time.Unix(20, 0))
+	in.AccessApplications = []v1alpha1.AccessApplication{winner, loser}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+		{Namespace: "default", Name: "app1-admin"}: {AUD: "aud-1", ApplicationID: "app-1", Ready: true},
+	}
+
+	gateway, statuses := Translate(in)
+	winnerStatus := statuses.AccessApplications[types.NamespacedName{Namespace: "default", Name: "app1-admin"}]
+	if !winnerStatus.Accepted || len(winnerStatus.Bypass) != 0 {
+		t.Fatalf("winner status = %+v, want Accepted=true with no Bypass carve-outs", winnerStatus)
+	}
+	loserStatus := statuses.AccessApplications[types.NamespacedName{Namespace: "default", Name: "app2-secret"}]
+	if loserStatus.Accepted || loserStatus.Reason != "Conflicted" {
+		t.Fatalf("loser status = %+v, want Accepted=false Reason=Conflicted", loserStatus)
+	}
+	var adminForwarding, secretBlocked, anyUnprotected bool
+	for _, domain := range gateway.Domains {
+		if domain.Guard == ir.GuardUnprotected {
+			anyUnprotected = true
+		}
+		for _, vh := range domain.VirtualHosts {
+			for _, route := range vh.Routes {
+				switch route.Match.Value {
+				case "/admin":
+					if domain.Guard == ir.GuardForwarding {
+						adminForwarding = true
+					}
+				case "/admin/secret":
+					if domain.Guard == ir.GuardBlocked {
+						secretBlocked = true
+					}
+				}
+			}
+		}
+	}
+	if !adminForwarding || !secretBlocked || anyUnprotected {
+		t.Fatalf("expected /admin forwarding and /admin/secret fail-closed blocked without unprotected carve-out (adminForwarding=%t, secretBlocked=%t, anyUnprotected=%t)", adminForwarding, secretBlocked, anyUnprotected)
 	}
 }
 

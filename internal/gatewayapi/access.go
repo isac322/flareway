@@ -521,7 +521,7 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 			}
 			if !compiled.Accepted {
 				for _, claim := range priorClaims {
-					if compiled.Reason == "Conflicted" && claimOverlapsAccepted(acceptedClaims, gateway, claim) {
+					if compiled.Reason == "Conflicted" && claimCoveredByAccepted(acceptedClaims, gateway, claim) {
 						continue
 					}
 					rejectedClaims = append(rejectedClaims, claim)
@@ -1261,36 +1261,26 @@ func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey type
 	return audiences, len(audiences) > 0
 }
 
-func claimOverlapsAccepted(acceptedClaims map[string][]accessClaim, gateway *ir.Gateway, claim accessClaim) bool {
-	if isPrivateHTTPSListener(gateway, claim.listener) {
-		return hasAcceptedListenerHostClaim(acceptedClaims, claim.listener, claim.hostname)
-	}
+func claimCoveredByAccepted(acceptedClaims map[string][]accessClaim, gateway *ir.Gateway, claim accessClaim) bool {
 	normalizedHost := strings.ToLower(strings.TrimSuffix(claim.hostname, "."))
 	for _, key := range []string{claim.hostname, normalizedHost} {
 		for _, existing := range acceptedClaims[key] {
-			if existing.listener == claim.listener && existing.specificity == claim.specificity && accessRegionsOverlap(existing.region, claim.region) {
+			if existing.listener != claim.listener {
+				continue
+			}
+			routeOwned := existing.wholeHost || (!claim.wholeHost && existing.routeName != "" && existing.routeName == claim.routeName)
+			if isPrivateHTTPSListener(gateway, claim.listener) {
+				if routeOwned {
+					return true
+				}
+				continue
+			}
+			if routeOwned && accessRegionContains(existing.region, claim.region) {
 				return true
 			}
 		}
 		if normalizedHost == claim.hostname {
 			break
-		}
-	}
-	return false
-}
-
-func hasAcceptedListenerHostClaim(acceptedClaims map[string][]accessClaim, listener, hostname string) bool {
-	normalizedHost := strings.ToLower(strings.TrimSuffix(hostname, "."))
-	for _, existing := range acceptedClaims[hostname] {
-		if existing.listener == listener {
-			return true
-		}
-	}
-	if normalizedHost != hostname {
-		for _, existing := range acceptedClaims[normalizedHost] {
-			if existing.listener == listener {
-				return true
-			}
 		}
 	}
 	return false
