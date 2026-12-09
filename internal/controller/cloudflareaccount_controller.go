@@ -215,14 +215,21 @@ func accountGrantAndReadyConditions(account *v1alpha1.CloudflareAccount) (metav1
 		accountCondition(account, v1alpha1.CloudflareAccountConditionReady, metav1.ConditionTrue, "Ready", "Cloudflare account is ready")
 }
 
+const maxGrantSelectorDiagnostics = 10
+
 func validateAccountGrantSelectors(grants []v1alpha1.CloudflareAccountGrant) string {
 	var invalid []string
+	omitted := 0
 	check := func(path string, selector *metav1.LabelSelector) {
 		if selector == nil {
 			return
 		}
 		if _, err := metav1.LabelSelectorAsSelector(selector); err != nil {
-			invalid = append(invalid, fmt.Sprintf("%s: %v", path, err))
+			if len(invalid) < maxGrantSelectorDiagnostics {
+				invalid = append(invalid, fmt.Sprintf("%s: %v", path, err))
+			} else {
+				omitted++
+			}
 		}
 	}
 	for i := range grants {
@@ -236,7 +243,17 @@ func validateAccountGrantSelectors(grants []v1alpha1.CloudflareAccountGrant) str
 			check(prefix+".backends.selector", grants[i].Backends.Selector)
 		}
 	}
-	return strings.Join(invalid, "; ")
+	if len(invalid) == 0 {
+		return ""
+	}
+	summary := strings.Join(invalid, "; ")
+	if omitted > 0 {
+		summary = fmt.Sprintf("%s; (+%d more invalid grant selectors)", summary, omitted)
+	}
+	if len(summary) > statusutil.MaxConditionMessageLength {
+		return summary[:statusutil.MaxConditionMessageLength-3] + "..."
+	}
+	return summary
 }
 
 func verifiedStatusMatchesAccount(account *v1alpha1.CloudflareAccount) bool {

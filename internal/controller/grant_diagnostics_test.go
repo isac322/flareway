@@ -39,6 +39,7 @@ import (
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/gatewayapi"
+	statusutil "github.com/isac322/flareway/internal/gatewayapi/status"
 	"github.com/isac322/flareway/test/cfstub"
 )
 
@@ -561,5 +562,34 @@ func TestIssue273DeviceProfileEligibleWriterAndSteadyStateZeroChurn(t *testing.T
 	}
 	if counted.statusCalls.Load() != writesAfterFirst {
 		t.Fatalf("steady-state account reconcile wrote status (%d -> %d), want 0 extra writes", writesAfterFirst, counted.statusCalls.Load())
+	}
+}
+
+func TestIssue273ValidateAccountGrantSelectorsBoundsLargeInvalidLists(t *testing.T) {
+	grants := make([]v1alpha1.CloudflareAccountGrant, 25)
+	for i := range grants {
+		grants[i] = v1alpha1.CloudflareAccountGrant{
+			NamespaceSelector: metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key:      "tenant",
+					Operator: metav1.LabelSelectorOperator("BogusOp"),
+					Values:   []string{"x"},
+				}},
+			},
+		}
+	}
+
+	msg := validateAccountGrantSelectors(grants)
+	if len(msg) == 0 || len(msg) > statusutil.MaxConditionMessageLength {
+		t.Fatalf("diagnostic length = %d, want in (0, %d]", len(msg), statusutil.MaxConditionMessageLength)
+	}
+	if !strings.Contains(msg, "spec.grants[0].namespaceSelector") {
+		t.Fatalf("diagnostic %q missing first invalid grant", msg)
+	}
+	if strings.Contains(msg, "spec.grants[10].namespaceSelector") {
+		t.Fatalf("diagnostic %q should summarize grants past cap instead of concatenating unbounded list", msg)
+	}
+	if !strings.Contains(msg, "(+15 more invalid grant selectors)") {
+		t.Fatalf("diagnostic %q missing omitted selector summary", msg)
 	}
 }
