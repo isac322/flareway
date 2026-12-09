@@ -215,6 +215,60 @@ func TestAccessApplicationNonSecurityEditsAndOutagesPreserveLKG(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("Editing active app to reference unready or deleting AccessPolicy preserves LKG (F1)", func(t *testing.T) {
+		ctx := context.Background()
+		deletingPol := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       "deleting-pol",
+				Namespace:  "tenant",
+				UID:        "deleting-uid",
+				Generation: 1,
+				Finalizers: []string{"flareway.bhyoo.com/test-hold"},
+			},
+			Spec: v1alpha1.AccessPolicySpec{
+				AccountRef: corev1.LocalObjectReference{Name: "account"},
+				Name:       "deleting-pol",
+				Decision:   v1alpha1.AccessPolicyDecisionAllow,
+				Include:    []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+			},
+			Status: v1alpha1.AccessPolicyStatus{
+				PolicyID:           "pol-deleting-1",
+				AppliedGeneration:  1,
+				AppliedAccountID:   "0123456789abcdef0123456789abcdef",
+				ObservedGeneration: 1,
+				Conditions:         []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+			},
+		}
+		world := newBlacklistWorld(t)
+		app := world.converge(t)
+		initialID := app.Status.ApplicationID
+		if err := world.kube.Create(ctx, deletingPol); err != nil {
+			t.Fatal(err)
+		}
+		if err := world.kube.Delete(ctx, deletingPol); err != nil {
+			t.Fatal(err)
+		}
+
+		// User edits an already-converged AccessApplication (generation bump) to reference a deleting AccessPolicy.
+		// Because the new generation is not yet bound, B7 must NOT fire and LKG must stay intact.
+		world.updateSpec(t, func(spec *v1alpha1.AccessApplicationSpec) {
+			spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{
+				PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "deleting-pol"},
+			}}
+		})
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatalf("reconcile with deleting AccessPolicy on edited generation: %v", err)
+		}
+		updated := world.stored(t)
+		acc := meta.FindStatusCondition(updated.Status.Conditions, accessApplicationConditionAccepted)
+		if acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != "TargetNotFound" {
+			t.Fatalf("Accepted condition = %#v, want False(TargetNotFound)", acc)
+		}
+		if !hasActiveAUDSecret(t, world.reconciler, &updated) || countAUDRevokeCalls(world.remote.Calls()) != 0 || !world.remote.Has(initialID) {
+			t.Fatal("deleting AccessPolicy on edited generation wrongly revoked LKG")
+		}
+	})
 }
 
 // TestAccessBindingV2SecurityBlacklistVsNonWeakening covers B9 security-weakening
@@ -720,7 +774,7 @@ func TestSecurityBlacklistB1ThroughB8AndB10FailClosed(t *testing.T) {
 		if _, err := world.reconcile(t); err != nil {
 			t.Fatalf("reconcile with unready AccessPolicy: %v", err)
 		}
-		if !hasActiveAUDSecret(t, world.reconciler, &app) || countAUDRevokeCalls(world.remote.Calls()) != 0 {
+		if !hasActiveAUDSecret(t, world.reconciler, &app) || countAUDRevokeCalls(world.remote.Calls()) != 0 || !world.remote.Has(app.Status.ApplicationID) {
 			t.Fatal("unready AccessPolicy (PolicyID == \"\") wrongly revoked active LKG")
 		}
 

@@ -892,7 +892,7 @@ func accessValidationReason(err error) string {
 	if reason := privateErrorReason(err); reason != "" && reason != "Pending" {
 		return reason
 	}
-	if apierrors.IsNotFound(err) {
+	if apierrors.IsNotFound(err) || isAccessDependencyDeleted(err) {
 		return "TargetNotFound"
 	}
 	return "Invalid"

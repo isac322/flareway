@@ -94,7 +94,7 @@ helm history flareway --namespace flareway-system
 helm rollback flareway <revision> --namespace flareway-system
 ```
 
-If the older controller cannot reconcile the current objects, upgrade to the newer controller again instead of removing fields by hand. Flareway keeps traffic blocked when it cannot prove that Access, xDS, tunnel configuration, DNS, or private-network prerequisites are applied.
+If the older controller cannot reconcile the current objects, upgrade to the newer controller again instead of removing fields by hand. Flareway keeps traffic blocked when it cannot prove that Access, xDS, tunnel configuration, or private-network prerequisites are applied.
 
 Releases before `v0.6.1` verify every Cloudflare API token through the user-token endpoint and mark account-owned API tokens (`cfat_...`) as `CredentialsInvalid`, which makes dependent `AccessApplication` hostnames return `403`. Before rolling back to `v0.6.0` or earlier, switch each `CloudflareAccount` that uses an account-owned token to an active, appropriately scoped user API token.
 
