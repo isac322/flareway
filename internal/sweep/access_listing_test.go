@@ -911,7 +911,9 @@ func TestListAccessScopedClassification(t *testing.T) {
 			{ZoneID: "z-net"},
 			{ZoneID: "z-ok"},
 		}
-		_, listed, err := listAccessScoped(context.Background(), scopes, func(context.Context) error { return nil },
+		listed := make([]string, 0)
+		items, listedMap, err := listAccessScoped(context.Background(), scopes, func(context.Context) error { return nil },
+			func(s string) string { return s },
 			func(_ context.Context, scope flarecloudflare.AccessScope) ([]string, error) {
 				switch scope.ZoneID {
 				case "z-404":
@@ -921,15 +923,19 @@ func TestListAccessScopedClassification(t *testing.T) {
 				case "z-net":
 					return nil, errors.New("connection reset by peer")
 				default:
-					return []string{scope.ZoneID}, nil
+					listed = append(listed, scope.ZoneID)
+					return []string{scope.ZoneID, "shared-id"}, nil
 				}
 			})
 		var scoped *scopedListingError
 		if !errors.As(err, &scoped) {
 			t.Fatalf("err = %v, want *scopedListingError", err)
 		}
-		if !listed[""] || !listed["z-ok"] || listed["z-404"] || listed["z-500"] || listed["z-net"] {
-			t.Fatalf("unexpected listed scope map: %#v", listed)
+		if !listedMap[""] || !listedMap["z-ok"] || listedMap["z-404"] || listedMap["z-500"] || listedMap["z-net"] {
+			t.Fatalf("unexpected listed scope map: %#v", listedMap)
+		}
+		if len(listed) != 2 || len(items) != 3 {
+			t.Fatalf("expected deduplicated shared-id across 2 listed scopes (len=3), got items=%v", items)
 		}
 	})
 
@@ -953,6 +959,7 @@ func TestListAccessScopedClassification(t *testing.T) {
 				SweepFunc: func(ctx context.Context, _ *AccountSweeper) ([]DriftItem, error) {
 					_, _, listErr := listAccessScoped(ctx, []flarecloudflare.AccessScope{{}, {ZoneID: "z-1"}},
 						func(context.Context) error { return nil },
+						func(s string) string { return s },
 						func(_ context.Context, scope flarecloudflare.AccessScope) ([]string, error) {
 							if scope.ZoneID == "z-1" {
 								return nil, injectErr
@@ -1126,6 +1133,368 @@ func TestAccessApplicationCrossZoneDriftMismatchAndNeverConfirms(t *testing.T) {
 		}
 		if len(items) != 1 || items[0].Case != DriftCaseMismatch || !strings.Contains(items[0].Reason, `lives in zone "zone-a", want "zone-b"`) {
 			t.Fatalf("drift items = %#v, want single bypass mismatch naming zone-a vs zone-b", items)
+		}
+	})
+}
+
+func newAccountEchoZoneProxy(t *testing.T, upstreamURL string, accountID, echoZoneID string) string {
+	t.Helper()
+	parsed, err := url.Parse(upstreamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(parsed)
+	zonePrefix := "/zones/" + echoZoneID + "/access/"
+	accountPrefix := "/accounts/" + accountID + "/access/"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, zonePrefix) {
+			cloned := r.Clone(r.Context())
+			urlCopy := *r.URL
+			urlCopy.Path = accountPrefix + strings.TrimPrefix(r.URL.Path, zonePrefix)
+			cloned.URL = &urlCopy
+			proxy.ServeHTTP(w, cloned)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func TestAccessSweepPreservesAccountScopeWhenZoneEchoes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("account_app_and_bypass_echoed_under_zone_produce_zero_drift_and_confirm", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		stub := cfstub.New(t)
+		stub.State.AddZone(cfstub.Zone{ID: "zone-echo", Name: "example.com", AccountID: "account-1"})
+		frontURL := newAccountEchoZoneProxy(t, stub.URL, "account-1", "zone-echo")
+		api := flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(stub.URL)).Client("token", "account-1")
+
+		key := types.NamespacedName{Namespace: "tenant", Name: "app"}
+		const uid = "app-uid"
+		markers := accessOwnerMarkers(probeOwnershipKey, probeClusterID, key.Namespace, key.Name, uid)
+		bypassTag := "flareway-bypass-test"
+		for _, tagName := range []string{accessManagedTag, markers[0], bypassTag} {
+			if _, err := api.CreateAccessTag(ctx, tagName); err != nil {
+				t.Fatalf("create tag %q: %v", tagName, err)
+			}
+		}
+		parent, err := api.CreateAccessApplication(ctx, flarecloudflare.AccessScope{}, flarecloudflare.AccessApplicationInput{
+			Type:   flarecloudflare.AccessApplicationTypeSelfHosted,
+			Name:   "tenant/app",
+			Domain: "app.example.com",
+			Tags:   []string{accessManagedTag, markers[0]},
+		})
+		if err != nil {
+			t.Fatalf("seed account parent: %v", err)
+		}
+		child, err := api.CreateAccessApplication(ctx, flarecloudflare.AccessScope{}, flarecloudflare.AccessApplicationInput{
+			Type:   flarecloudflare.AccessApplicationTypeSelfHosted,
+			Name:   "tenant/app/bypass/public",
+			Domain: "app.example.com/public",
+			Tags:   []string{accessManagedTag, markers[0], bypassTag},
+		})
+		if err != nil {
+			t.Fatalf("seed account bypass child: %v", err)
+		}
+		// Unmanaged orphan account-scoped app should also appear once, not once per echoing zone.
+		if _, err := api.CreateAccessApplication(ctx, flarecloudflare.AccessScope{}, flarecloudflare.AccessApplicationInput{
+			Type:   flarecloudflare.AccessApplicationTypeSelfHosted,
+			Name:   "tenant/orphan",
+			Domain: "orphan.example.com",
+			Tags:   []string{accessManagedTag, markers[0]},
+		}); err != nil {
+			t.Fatalf("seed account orphan: %v", err)
+		}
+
+		application := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: uid},
+			Spec: v1alpha1.AccessApplicationSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: probeAccountName},
+				Type:             v1alpha1.AccessApplicationTypeSelfHosted,
+				Application:      v1alpha1.AccessApplicationSettings{Name: "tenant/app"},
+				ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			},
+			Status: v1alpha1.AccessApplicationStatus{
+				ApplicationID: parent.Application.ID,
+				BypassApplications: []v1alpha1.AccessBypassApplicationStatus{{
+					Hostname:      "app.example.com",
+					Path:          "/public",
+					ApplicationID: child.Application.ID,
+				}},
+			},
+		}
+		fixture := newDNSProbeFixture(t, dnsProbeConfig{objects: []client.Object{application, probeAccount([]string{"*"})}})
+		latch := freshness.NewLatch()
+		latch.SetBaseline("AccessApplication", key, "h1", func(any) bool { return true })
+		sweeper := NewAccountSweeper(AccountSweeperOptions{
+			AccountName:       probeAccountName,
+			AccountID:         "account-1",
+			Token:             "token",
+			Factory:           flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(frontURL)),
+			Client:            fixture.kube,
+			APIReader:         fixture.kube,
+			Invalidator:       latch,
+			OperatorNamespace: probeOperatorNamespace,
+			RateLimit:         1e9,
+			RateBurst:         1,
+			Logger:            logr.Discard(),
+		})
+
+		items, result, err := sweeper.RunTargetOnce(ctx, accessApplicationTarget())
+		if err != nil || result != observability.SweepResultOK {
+			t.Fatalf("RunTargetOnce = (%q, %v), want ok/nil", result, err)
+		}
+		if _, confirmed := latch.ConfirmedAt("AccessApplication", key, "h1"); !confirmed {
+			t.Fatal("account-scoped AccessApplication echoed under a zone must confirm its freshness gate")
+		}
+		if len(items) != 1 || items[0].Case != DriftCaseOrphan {
+			t.Fatalf("drift items = %#v, want zero mismatch on managed app and exactly 1 orphan item", items)
+		}
+	})
+
+	t.Run("scope_mismatches_in_both_directions_still_detected", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		stub := cfstub.New(t)
+		stub.State.AddZone(cfstub.Zone{ID: "zone-echo", Name: "echo.example.com", AccountID: "account-1"})
+		stub.State.AddZone(cfstub.Zone{ID: "zone-only", Name: "only.example.com", AccountID: "account-1"})
+		frontURL := newAccountEchoZoneProxy(t, stub.URL, "account-1", "zone-echo")
+		api := flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(stub.URL)).Client("token", "account-1")
+
+		acctKey := types.NamespacedName{Namespace: "tenant", Name: "wants-zone"}
+		zoneKey := types.NamespacedName{Namespace: "tenant", Name: "wants-account"}
+		acctMarkers := accessOwnerMarkers(probeOwnershipKey, probeClusterID, acctKey.Namespace, acctKey.Name, "uid-1")
+		zoneMarkers := accessOwnerMarkers(probeOwnershipKey, probeClusterID, zoneKey.Namespace, zoneKey.Name, "uid-2")
+		for _, tagName := range []string{accessManagedTag, acctMarkers[0], zoneMarkers[0]} {
+			if _, err := api.CreateAccessTag(ctx, tagName); err != nil {
+				t.Fatalf("create tag %q: %v", tagName, err)
+			}
+		}
+		// Seed account-scoped remote (also echoed under zone-echo) while CR demands zone-echo.
+		acctRemote, err := api.CreateAccessApplication(ctx, flarecloudflare.AccessScope{}, flarecloudflare.AccessApplicationInput{
+			Type:   flarecloudflare.AccessApplicationTypeSelfHosted,
+			Name:   "tenant/wants-zone",
+			Domain: "wz.echo.example.com",
+			Tags:   []string{accessManagedTag, acctMarkers[0]},
+		})
+		if err != nil {
+			t.Fatalf("seed acctRemote: %v", err)
+		}
+		// Seed zone-only remote while CR demands account scope "".
+		zoneRemote, err := api.CreateAccessApplication(ctx, flarecloudflare.AccessScope{ZoneID: "zone-only"}, flarecloudflare.AccessApplicationInput{
+			Type:   flarecloudflare.AccessApplicationTypeSelfHosted,
+			Name:   "tenant/wants-account",
+			Domain: "wa.only.example.com",
+			Tags:   []string{accessManagedTag, zoneMarkers[0]},
+		})
+		if err != nil {
+			t.Fatalf("seed zoneRemote: %v", err)
+		}
+
+		objs := []client.Object{
+			probeAccount([]string{"*"}),
+			&v1alpha1.AccessApplication{
+				ObjectMeta: metav1.ObjectMeta{Namespace: acctKey.Namespace, Name: acctKey.Name, UID: "uid-1"},
+				Spec: v1alpha1.AccessApplicationSpec{
+					AccountRef:       corev1.LocalObjectReference{Name: probeAccountName},
+					Zone:             "echo.example.com",
+					Type:             v1alpha1.AccessApplicationTypeSelfHosted,
+					Application:      v1alpha1.AccessApplicationSettings{Name: "tenant/wants-zone"},
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				},
+				Status: v1alpha1.AccessApplicationStatus{ApplicationID: acctRemote.Application.ID, ZoneID: "zone-echo"},
+			},
+			&v1alpha1.AccessApplication{
+				ObjectMeta: metav1.ObjectMeta{Namespace: zoneKey.Namespace, Name: zoneKey.Name, UID: "uid-2"},
+				Spec: v1alpha1.AccessApplicationSpec{
+					AccountRef:       corev1.LocalObjectReference{Name: probeAccountName},
+					Type:             v1alpha1.AccessApplicationTypeSelfHosted,
+					Application:      v1alpha1.AccessApplicationSettings{Name: "tenant/wants-account"},
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				},
+				Status: v1alpha1.AccessApplicationStatus{ApplicationID: zoneRemote.Application.ID},
+			},
+		}
+		fixture := newDNSProbeFixture(t, dnsProbeConfig{objects: objs})
+		sweeper := NewAccountSweeper(AccountSweeperOptions{
+			AccountName:       probeAccountName,
+			AccountID:         "account-1",
+			Token:             "token",
+			Factory:           flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(frontURL)),
+			Client:            fixture.kube,
+			APIReader:         fixture.kube,
+			OperatorNamespace: probeOperatorNamespace,
+			RateLimit:         1e9,
+			RateBurst:         1,
+			Logger:            logr.Discard(),
+		})
+
+		items, result, err := sweeper.RunTargetOnce(ctx, accessApplicationTarget())
+		if err != nil || result != observability.SweepResultOK {
+			t.Fatalf("RunTargetOnce = (%q, %v), want ok/nil", result, err)
+		}
+		if len(items) != 2 {
+			t.Fatalf("drift items = %#v, want 2 mismatches", items)
+		}
+		byName := map[types.NamespacedName]DriftItem{}
+		for _, it := range items {
+			byName[it.NamespacedName] = it
+		}
+		if it := byName[acctKey]; it.Case != DriftCaseMismatch || !strings.Contains(it.Reason, `lives in zone "", want "zone-echo"`) {
+			t.Fatalf("acctKey drift = %#v, want lives in zone \"\" want zone-echo", it)
+		}
+		if it := byName[zoneKey]; it.Case != DriftCaseMismatch || !strings.Contains(it.Reason, `lives in zone "zone-only", want ""`) {
+			t.Fatalf("zoneKey drift = %#v, want lives in zone zone-only want \"\"", it)
+		}
+	})
+
+	t.Run("sibling_access_sweepers_deduplicate_echoed_orphans_and_confirm_account_crs", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		stub := cfstub.New(t)
+		stub.State.AddZone(cfstub.Zone{ID: "zone-echo", Name: "example.com", AccountID: "account-1"})
+		frontURL := newAccountEchoZoneProxy(t, stub.URL, "account-1", "zone-echo")
+		api := flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(stub.URL)).Client("token", "account-1")
+
+		sa, err := api.CreateAccessApplication(ctx, flarecloudflare.AccessScope{}, flarecloudflare.AccessApplicationInput{
+			Type:   flarecloudflare.AccessApplicationTypeBookmark,
+			Name:   accessRemoteNameValue(probeClusterID, "tenant", "sa-managed"),
+			Domain: "sa.example.com",
+		})
+		if err != nil {
+			t.Fatalf("seed standalone app: %v", err)
+		}
+		if _, err := api.CreateAccessApplication(ctx, flarecloudflare.AccessScope{}, flarecloudflare.AccessApplicationInput{
+			Type:   flarecloudflare.AccessApplicationTypeBookmark,
+			Name:   accessRemoteNameValue(probeClusterID, "tenant", "sa-orphan"),
+			Domain: "sa-orphan.example.com",
+		}); err != nil {
+			t.Fatalf("seed standalone orphan: %v", err)
+		}
+
+		grp, err := api.CreateAccessGroup(ctx, flarecloudflare.AccessScope{}, flarecloudflare.AccessGroupInput{
+			Name: accessRemoteNameValue(probeClusterID, "tenant", "grp-managed"),
+		})
+		if err != nil {
+			t.Fatalf("seed group: %v", err)
+		}
+		if _, err := api.CreateAccessGroup(ctx, flarecloudflare.AccessScope{}, flarecloudflare.AccessGroupInput{
+			Name: accessRemoteNameValue(probeClusterID, "tenant", "grp-orphan"),
+		}); err != nil {
+			t.Fatalf("seed group orphan: %v", err)
+		}
+
+		tok, err := api.CreateServiceToken(ctx, flarecloudflare.AccessScope{}, flarecloudflare.ServiceTokenInput{
+			Name: accessRemoteNameValue(probeClusterID, "tenant", "tok-managed"),
+		})
+		if err != nil {
+			t.Fatalf("seed service token: %v", err)
+		}
+		if _, err := api.CreateServiceToken(ctx, flarecloudflare.AccessScope{}, flarecloudflare.ServiceTokenInput{
+			Name: accessRemoteNameValue(probeClusterID, "tenant", "tok-orphan"),
+		}); err != nil {
+			t.Fatalf("seed service token orphan: %v", err)
+		}
+
+		objs := []client.Object{
+			probeAccount([]string{"*"}),
+			&v1alpha1.AccessStandaloneApplication{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "sa-managed", UID: "uid-sa"},
+				Spec: v1alpha1.AccessStandaloneApplicationSpec{
+					AccountRef:       corev1.LocalObjectReference{Name: probeAccountName},
+					Type:             v1alpha1.AccessStandaloneApplicationTypeBookmark,
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				},
+				Status: v1alpha1.AccessStandaloneApplicationStatus{ApplicationID: sa.Application.ID},
+			},
+			&v1alpha1.AccessGroup{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "grp-managed", UID: "uid-grp"},
+				Spec: v1alpha1.AccessGroupSpec{
+					AccountRef:       corev1.LocalObjectReference{Name: probeAccountName},
+					Name:             "grp-managed",
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				},
+				Status: v1alpha1.AccessGroupStatus{
+					GroupID: grp.ID,
+					Conditions: []metav1.Condition{
+						{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Ready"},
+						{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready"},
+					},
+				},
+			},
+			&v1alpha1.ServiceToken{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "tok-managed", UID: "uid-tok"},
+				Spec: v1alpha1.ServiceTokenSpec{
+					AccountRef:       corev1.LocalObjectReference{Name: probeAccountName},
+					Name:             "tok-managed",
+					SecretRef:        corev1.LocalObjectReference{Name: "tok-secret"},
+					ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+				},
+				Status: v1alpha1.ServiceTokenStatus{TokenID: tok.ID},
+			},
+		}
+		fixture := newDNSProbeFixture(t, dnsProbeConfig{objects: objs})
+		latch := freshness.NewLatch()
+		for _, tc := range []struct {
+			kind string
+			key  types.NamespacedName
+			fn   TargetDescriptor
+		}{
+			{
+				kind: "AccessStandaloneApplication",
+				key:  types.NamespacedName{Namespace: "tenant", Name: "sa-managed"},
+				fn: TargetDescriptor{
+					Kind:      "AccessStandaloneApplication",
+					Grade:     freshness.GradeAuthz,
+					SweepFunc: sweepAccessStandaloneApplications,
+				},
+			},
+			{
+				kind: "AccessGroup",
+				key:  types.NamespacedName{Namespace: "tenant", Name: "grp-managed"},
+				fn: TargetDescriptor{
+					Kind:      "AccessGroup",
+					Grade:     freshness.GradeAuthz,
+					SweepFunc: sweepAccessGroups,
+				},
+			},
+			{
+				kind: "ServiceToken",
+				key:  types.NamespacedName{Namespace: "tenant", Name: "tok-managed"},
+				fn: TargetDescriptor{
+					Kind:      "ServiceToken",
+					Grade:     freshness.GradeAuthz,
+					SweepFunc: sweepServiceTokens,
+				},
+			},
+		} {
+			latch.SetBaseline(tc.kind, tc.key, "h1", func(any) bool { return true })
+			sweeper := NewAccountSweeper(AccountSweeperOptions{
+				AccountName:       probeAccountName,
+				AccountID:         "account-1",
+				Token:             "token",
+				Factory:           flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(frontURL)),
+				Client:            fixture.kube,
+				APIReader:         fixture.kube,
+				Invalidator:       latch,
+				OperatorNamespace: probeOperatorNamespace,
+				RateLimit:         1e9,
+				RateBurst:         1,
+				Logger:            logr.Discard(),
+			})
+			items, result, sweepErr := sweeper.RunTargetOnce(ctx, tc.fn)
+			if sweepErr != nil || result != observability.SweepResultOK {
+				t.Fatalf("%s RunTargetOnce = (%q, %v), want ok/nil", tc.kind, result, sweepErr)
+			}
+			if _, confirmed := latch.ConfirmedAt(tc.kind, tc.key, "h1"); !confirmed {
+				t.Fatalf("%s managed account CR did not confirm", tc.kind)
+			}
+			if len(items) != 1 || items[0].Case != DriftCaseOrphan {
+				t.Fatalf("%s drift items = %#v, want exactly 1 orphan (deduplicated across zone echo)", tc.kind, items)
+			}
 		}
 	})
 }
