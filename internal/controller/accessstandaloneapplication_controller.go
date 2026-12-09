@@ -102,7 +102,11 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 	operation := authz.Request{Zone: object.Spec.Zone, PlatformObject: true}
 	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, operation, r.NewCloudflareClient)
 	if err != nil {
-		return r.finishError(ctx, object, privateErrorReason(err), err)
+		res, finishErr := r.finishError(ctx, object, privateErrorReason(err), err)
+		if _, waiting := cloudflareAccountNotReady(err); waiting && finishErr != nil {
+			return ctrl.Result{}, nil
+		}
+		return res, finishErr
 	}
 	scope, err := accessStandaloneScope(account, object.Spec.Zone)
 	if err != nil {
@@ -1053,7 +1057,11 @@ func (r *AccessStandaloneApplicationReconciler) finishError(ctx context.Context,
 }
 
 func (r *AccessStandaloneApplicationReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+	accepted := metav1.ConditionFalse
+	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, "Accepted") {
+		accepted = metav1.ConditionTrue
+	}
+	if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), accepted, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
@@ -1288,7 +1296,7 @@ func (r *AccessStandaloneApplicationReconciler) SetupWithManager(manager ctrl.Ma
 	}); err != nil {
 		return fmt.Errorf("index AccessStandaloneApplication policy refs: %w", err)
 	}
-	appBuilder := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessStandaloneApplication{}).Owns(&corev1.Secret{}).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForAccount)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForPolicy)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications))
+	appBuilder := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessStandaloneApplication{}).Owns(&corev1.Secret{}).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForAccount)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForPolicy)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications))
 	if r.SweepEvents != nil {
 		appBuilder = appBuilder.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}

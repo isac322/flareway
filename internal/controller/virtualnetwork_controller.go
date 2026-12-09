@@ -375,6 +375,16 @@ func (r *VirtualNetworkReconciler) finishError(ctx context.Context, object *v1al
 }
 
 func (r *VirtualNetworkReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.VirtualNetwork, err error) (ctrl.Result, error) {
+	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted) {
+		forgetGate(r.Invalidator, "VirtualNetwork", client.ObjectKeyFromObject(object))
+		base := client.MergeFrom(object.DeepCopy())
+		object.Status.ObservedGeneration = object.Generation
+		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.PrivateNetworkConditionAccepted, v1alpha1.PrivateNetworkConditionReady, "CloudflareError", err.Error(), err, r.now())
+		if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{}, err
+	}
 	if patchErr := r.patchStatus(ctx, object, "", virtualNetworkFromStatus(object), object.Status.OwnershipVerified, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}

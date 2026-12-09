@@ -153,7 +153,7 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 				return r.finishRemoteError(ctx, object, err)
 			}
 			if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
-				return ctrl.Result{}, r.patchStatus(ctx, object, "", &remote, id, metav1.ConditionFalse, "Conflict", "remote device posture integration name does not match adoption expectation")
+				return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, "", metav1.ConditionFalse, "Conflict", "remote device posture integration name does not match adoption expectation")
 			}
 			if !devicePostureIntegrationMatches(input, remote) || credentialsChanged {
 				remote, err = api.UpdateDevicePostureIntegration(ctx, id, input)
@@ -360,7 +360,9 @@ func (r *DevicePostureIntegrationReconciler) patchStatus(ctx context.Context, ob
 	baseObject := object.DeepCopy()
 	if remote != nil {
 		object.Status.IntegrationID = id
-		object.Status.OwnershipVerified = object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly
+		if status == metav1.ConditionTrue {
+			object.Status.OwnershipVerified = object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly
+		}
 		object.Status.Observed = &v1alpha1.DevicePostureIntegrationObservedState{Name: remote.Name, Type: remote.Type, Interval: remote.Interval, Config: remote.Config}
 	}
 	object.Status.ObservedGeneration = object.Generation

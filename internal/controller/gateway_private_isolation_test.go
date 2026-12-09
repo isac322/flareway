@@ -39,6 +39,9 @@ func TestPrivatePrerequisitesIsolateListeners(t *testing.T) {
 			gateway := listenerConvergenceGateway()
 			for i := range gateway.Listeners {
 				gateway.Listeners[i].Exposure = ir.ExposurePrivate
+				if failure == "TLS" {
+					gateway.Listeners[i].TLS = &ir.TLSRef{Secret: "tls"}
+				}
 			}
 			tunnel := persistListenerConvergence(t, gateway)
 			tunnel.Name, tunnel.Namespace = "tunnel", "tenant"
@@ -123,6 +126,9 @@ func TestPrivatePrerequisitesIsolateListeners(t *testing.T) {
 			desired := listenerConvergenceGateway()
 			for i := range desired.Listeners {
 				desired.Listeners[i].Exposure = ir.ExposurePrivate
+				if failure == "TLS" {
+					desired.Listeners[i].TLS = &ir.TLSRef{Secret: "tls"}
+				}
 			}
 			settings.GatewayProxyEnabled = true
 			released, transitioning, err := accessBlockFirstGateway(desired, tunnel)

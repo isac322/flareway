@@ -375,10 +375,17 @@ func TestTranslateMixedAndPrivateAccountOutageLKG(t *testing.T) {
 
 	mixedInputs.AccessApplications[0].Spec.OriginJWT.AudienceScope = v1alpha1.AccessOriginJWTAudienceScopeHostname
 	gwHostScope, _ := Translate(mixedInputs)
+	var hostScopeActiveGuard, hostScopeNewGuard string
 	for _, d := range gwHostScope.Domains {
-		if d.AccessApplication == "apps/app-a" && d.Guard != ir.GuardBlocked {
-			t.Fatalf("Hostname scope with unprovisioned peer must fail closed, got %v", d.Guard)
+		if d.AccessApplication == "apps/app-a" {
+			hostScopeActiveGuard = d.Guard
 		}
+		if d.AccessApplication == "apps/app-b" {
+			hostScopeNewGuard = d.Guard
+		}
+	}
+	if hostScopeActiveGuard != ir.GuardForwarding || hostScopeNewGuard != ir.GuardBlocked {
+		t.Fatalf("Hostname scope with unprovisioned peer = (active=%v, new=%v), want (Forwarding, Blocked)", hostScopeActiveGuard, hostScopeNewGuard)
 	}
 }
 

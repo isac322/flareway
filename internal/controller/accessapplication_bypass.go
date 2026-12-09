@@ -615,7 +615,10 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		}
 		policy, err := remote.GetAccessPolicy(ctx, reference.ExternalRef.PolicyID)
 		if err != nil {
-			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err)}
+			if isRemoteNotFound(err) {
+				return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err)}
+			}
+			return "", fmt.Errorf("resolve external bypass Access policy %q: %w", reference.ExternalRef.PolicyID, err)
 		}
 		if policy.Decision != string(v1alpha1.AccessPolicyDecisionBypass) {
 			return "", accessValidationError{reason: "Invalid", message: fmt.Sprintf("external Access policy %q has decision %q, want Bypass", policy.ID, policy.Decision)}
@@ -644,7 +647,10 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		accountName = account.Name
 	}
 	if policy.Spec.AccountRef.Name != accountName {
-		return "", fmt.Errorf("the AccessPolicy %s/%s uses CloudflareAccount %q, want %q", namespace, policy.Name, policy.Spec.AccountRef.Name, accountName)
+		return "", accessSecurityFailureError{
+			reason: authz.ReasonRefNotPermitted,
+			err:    fmt.Errorf("the AccessPolicy %s/%s uses CloudflareAccount %q, want %q", namespace, policy.Name, policy.Spec.AccountRef.Name, accountName),
+		}
 	}
 	if namespace != application.Namespace {
 		var applicationNamespace corev1.Namespace
@@ -667,10 +673,16 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 			}
 		}
 		if !allowed {
-			return "", fmt.Errorf("the AccessPolicy %s/%s is not permitted by CloudflareAccount grants", namespace, policy.Name)
+			return "", accessSecurityFailureError{
+				reason: authz.ReasonRefNotPermitted,
+				err:    fmt.Errorf("the AccessPolicy %s/%s is not permitted by CloudflareAccount grants", namespace, policy.Name),
+			}
 		}
 	}
-	if policy.Status.PolicyID == "" || !policy.DeletionTimestamp.IsZero() {
+	if !policy.DeletionTimestamp.IsZero() {
+		return "", accessDependencyDeletedError{err: accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is deleting", namespace, policy.Name)}}
+	}
+	if policy.Status.PolicyID == "" {
 		return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name)}
 	}
 	var pendingErr error
@@ -694,7 +706,10 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		observed, err := remote.GetAccessPolicy(ctx, policyID)
 		if err != nil {
-			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err)}
+			if isRemoteNotFound(err) {
+				return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err)}
+			}
+			return "", fmt.Errorf("resolve AccessPolicy %s/%s remote policy: %w", namespace, policy.Name, err)
 		}
 		if observed.Decision != string(v1alpha1.AccessPolicyDecisionBypass) {
 			return "", accessValidationError{reason: "Invalid", message: fmt.Sprintf("the AccessPolicy %s/%s remote decision is %q, want Bypass", namespace, policy.Name, observed.Decision)}

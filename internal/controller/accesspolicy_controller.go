@@ -241,7 +241,10 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				}
 				observability.ObserveDrift("AccessPolicy", observability.DriftCaseMismatch)
 				if r.DriftPolicy == DriftPolicyHold {
-					return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, owned, nil, metav1.ConditionFalse, "DriftHold", message)
+					if err := r.patchAccessPolicyDriftHold(ctx, object, owned, message); err != nil {
+						return ctrl.Result{}, err
+					}
+					return ctrl.Result{}, nil
 				}
 			} else if r.DriftPolicy == DriftPolicyHold {
 				// A DriftHold latched at this generation keeps holding until the
@@ -510,13 +513,67 @@ func (r *AccessPolicyReconciler) finishAccessPolicyError(ctx context.Context, ob
 	if accessPolicyErrorReason(err) == "Unsupported" {
 		reason = "Unsupported"
 	}
+	if reason == "CloudflareError" && metaConditionTrue(object.Status.Conditions, "Accepted") && !flarecloudflare.IsNotFound(err) {
+		if patchErr := r.patchAccessPolicyReadyError(ctx, object, reason, err.Error()); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{}, err
+	}
 	if patchErr := r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, reason, err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
+	}
+	if _, waiting := cloudflareAccountNotReady(err); waiting {
+		return ctrl.Result{}, nil
 	}
 	if reason == "Unsupported" || reason == "Invalid" || reason == "Conflict" {
 		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{}, err
+}
+
+func (r *AccessPolicyReconciler) patchAccessPolicyReadyError(ctx context.Context, object *v1alpha1.AccessPolicy, reason, message string) error {
+	forgetGate(r.Invalidator, "AccessPolicy", client.ObjectKeyFromObject(object))
+	generation := object.Generation
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		current := new(v1alpha1.AccessPolicy)
+		if err := r.Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+			return err
+		}
+		if current.Generation != generation {
+			return nil
+		}
+		base := client.MergeFrom(current.DeepCopy())
+		current.Status.ObservedGeneration = generation
+		current.Status.Conditions = preserveAcceptedCondition(current.Status.Conditions, generation, "Accepted", "Ready", reason, message, nil, r.now())
+		if err := r.Status().Patch(ctx, current, base); err != nil {
+			return err
+		}
+		*object = *current
+		return nil
+	})
+}
+
+func (r *AccessPolicyReconciler) patchAccessPolicyDriftHold(ctx context.Context, object *v1alpha1.AccessPolicy, owned bool, message string) error {
+	forgetGate(r.Invalidator, "AccessPolicy", client.ObjectKeyFromObject(object))
+	generation := object.Generation
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		current := new(v1alpha1.AccessPolicy)
+		if err := r.Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+			return err
+		}
+		if current.Generation != generation {
+			return nil
+		}
+		base := client.MergeFrom(current.DeepCopy())
+		current.Status.OwnershipVerified = owned
+		current.Status.ObservedGeneration = generation
+		current.Status.Conditions = preserveAcceptedCondition(current.Status.Conditions, generation, "Accepted", "Ready", "DriftHold", message, nil, r.now())
+		if err := r.Status().Patch(ctx, current, base); err != nil {
+			return err
+		}
+		*object = *current
+		return nil
+	})
 }
 
 func accessPolicyErrorReason(err error) string {
@@ -651,7 +708,7 @@ func (r *AccessPolicyReconciler) SetupWithManager(manager ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index AccessPolicy accounts: %w", err)
 	}
-	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessPolicy{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.policiesForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.policiesForNamespace))
+	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessPolicy{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.policiesForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.policiesForNamespace))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}

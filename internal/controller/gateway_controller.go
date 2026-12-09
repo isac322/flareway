@@ -64,6 +64,7 @@ import (
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	cloudflaredconfig "github.com/isac322/flareway/internal/cloudflared"
 	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/gatewayapi"
@@ -215,9 +216,15 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	cfg, err := r.loadGatewayClassConfig(ctx, &gatewayClass)
 	if err != nil {
 		if isGatewayClassConfigInvalid(err) {
-			r.clearSnapshot(req.NamespacedName)
-			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
-				return ctrl.Result{}, err
+			hasLiveDeployment, depErr := r.gatewayHasLiveDeployment(ctx, &gateway)
+			if depErr != nil {
+				return ctrl.Result{}, depErr
+			}
+			if !hasLiveDeployment {
+				r.clearSnapshot(req.NamespacedName)
+				if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
+					return ctrl.Result{}, err
+				}
 			}
 			if err := r.rejectGatewayAdmission(ctx, &gateway, string(gatewayv1.GatewayReasonInvalidParameters), err.Error(), "GatewayClass parametersRef cannot be resolved"); err != nil {
 				return ctrl.Result{}, err
@@ -257,6 +264,8 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		case errors.As(err, &missingTunnel):
 			r.Invalidator.Remove("CloudflareTunnelConfig", missingTunnel.key)
 			r.Invalidator.Remove("CloudflareTunnel", missingTunnel.key)
+			// B8 TargetLoss: an explicitly referenced CloudflareTunnel disappearing
+			// retracts publication and scales the owned dataplane to zero.
 			r.clearSnapshot(req.NamespacedName)
 			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 				return ctrl.Result{}, err
@@ -393,8 +402,17 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			programmedMessage += "; " + block.message
 		}
-		r.clearSnapshot(req.NamespacedName)
-		statuses.Gateway.Addresses = nil
+		hasLiveDeployment, depErr := r.gatewayHasLiveDeployment(ctx, &gateway)
+		if depErr != nil {
+			return ctrl.Result{}, depErr
+		}
+		retractDataplane := compiled.ConformanceMode || !hasLiveDeployment || (block != nil && block.retractDataplane)
+		if retractDataplane {
+			r.clearSnapshot(req.NamespacedName)
+			statuses.Gateway.Addresses = nil
+		} else if len(statuses.Gateway.Addresses) == 0 && len(gateway.Status.Addresses) > 0 {
+			statuses.Gateway.Addresses = slices.Clone(gateway.Status.Addresses)
+		}
 		now := metav1.Now()
 		if r.Now != nil {
 			now = metav1.NewTime(r.Now())
@@ -417,8 +435,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				LastTransitionTime: now,
 			})
 		}
-		if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
-			return ctrl.Result{}, err
+		if retractDataplane {
+			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		if stale, err := r.patchGatewayStatusChecked(ctx, &gateway, statuses.Gateway); err != nil {
 			return ctrl.Result{}, err
@@ -492,6 +512,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		tunnel = currentTunnel
 		if tunnel != nil && privateState.ObservedDeviceSettings != nil {
 			tunnel.Status.ObservedDeviceSettings = privateState.ObservedDeviceSettings.DeepCopy()
+		}
+		if _, _, compileErr := cloudflaredconfig.Compile(compiled); compileErr != nil {
+			return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, &cloudflaredConfigCompileError{err: compileErr})
 		}
 	}
 
@@ -1548,6 +1571,33 @@ func (r *GatewayReconciler) clearSnapshot(key types.NamespacedName) {
 		r.Snapshots.ClearSnapshot(key.String())
 	}
 	observability.Default.DeleteGateway(key.String())
+}
+
+// gatewayHasLiveDeployment reports whether an owned, non-deleting dataplane
+// Deployment currently has active replicas (> 0), so non-security config errors
+// preserve the LKG dataplane instead of scaling traffic to zero.
+func (r *GatewayReconciler) gatewayHasLiveDeployment(ctx context.Context, gateway *gatewayv1.Gateway) (bool, error) {
+	if gateway == nil || gateway.UID == "" || r.Client == nil {
+		return false, nil
+	}
+	key := types.NamespacedName{
+		Namespace: gateway.Namespace,
+		Name:      dataplane.ResourceName(&ir.Gateway{Key: client.ObjectKeyFromObject(gateway)}),
+	}
+	var deployment appsv1.Deployment
+	if err := r.Get(ctx, key, &deployment); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !deployment.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+	if deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 0 {
+		return false, nil
+	}
+	return true, nil
 }
 
 // retractGatewayDataplane scales the dataplane Deployment of a retracted
@@ -2868,8 +2918,10 @@ func (r *GatewayReconciler) secretEventHandler() handler.EventHandler {
 		},
 		DeleteFunc: func(ctx context.Context, event event.DeleteEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			if secret, ok := event.Object.(*corev1.Secret); ok {
-				if err := r.latchAUDRevocation(ctx, secret); err != nil {
-					ctrl.LoggerFrom(ctx).Error(err, "Unable to persist AUD revocation latch", "secret", client.ObjectKeyFromObject(secret))
+				if string(secret.Data[accessApplicationAUDReadyKey]) == "true" {
+					if err := r.latchAUDRevocation(ctx, secret); err != nil {
+						ctrl.LoggerFrom(ctx).Error(err, "Unable to persist AUD revocation latch", "secret", client.ObjectKeyFromObject(secret))
+					}
 				}
 			}
 			enqueue(ctx, event.Object, queue)
@@ -2928,6 +2980,16 @@ func (r *GatewayReconciler) latchAUDRevocation(ctx context.Context, secret *core
 	applicationKey := client.ObjectKeyFromObject(application).String()
 	return r.updateAUDRevocationsWithGuard(ctx, tunnel, gateway, func(current *v1alpha1.CloudflareTunnel) {
 		baselineVersion := current.Status.ConfigVersion.Applied
+		hasForwarding := false
+		for _, host := range current.Status.Hostnames {
+			if host.AccessApplication == applicationKey && host.Guard == v1alpha1.HostnameGuardForwarding {
+				hasForwarding = true
+				break
+			}
+		}
+		if !hasForwarding && baselineVersion > 0 {
+			baselineVersion--
+		}
 		privateOnly := audApplicationPrivateOnly(current, applicationKey)
 		current.Status.AUDRevocationSequence++
 		token := current.Status.AUDRevocationSequence
@@ -3452,7 +3514,7 @@ func (r *GatewayReconciler) clearAUDRevocationsForGateway(ctx context.Context, k
 			}
 			var liveGW gatewayv1.Gateway
 			if getErr := reader.Get(ctx, key, &liveGW); getErr == nil {
-				if liveGW.UID == live.Status.GatewayUID {
+				if liveGW.UID == live.Status.GatewayUID && liveGW.DeletionTimestamp.IsZero() {
 					return errAUDRevocationGuardAborted
 				}
 			} else if !apierrors.IsNotFound(getErr) {

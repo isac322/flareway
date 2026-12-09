@@ -1134,22 +1134,23 @@ func TestAccessApplicationDeletionAndTargetLossAfterZoneChange(t *testing.T) {
 			childID := converged.Status.BypassApplications[0].ApplicationID
 
 			if tc.toName == "unverified.example.test" {
-				// Changing spec.zone to an unverified zone returns RefNotPermitted before TargetLoss.
-				// Verify RefNotPermitted latches and revokes tokens in the recorded scope, then verify direct
-				// TargetLoss invalidation cleans up remote apps in the recorded scope.
+				// Changing spec.zone to an unverified zone preserves LKG (no false 403/revocation)
+				// while direct TargetLoss invalidation still revokes and cleans up remote apps
+				// in the recorded scope.
 				w.updateSpec(t, func(spec *v1alpha1.AccessApplicationSpec) { spec.Zone = tc.toName })
 				if _, err := w.reconcile(t); err != nil {
-					t.Fatalf("RefNotPermitted latch reconcile: %v", err)
+					t.Fatalf("unverified zone LKG reconcile: %v", err)
 				}
-				w.setTunnelGuard(t, v1alpha1.HostnameGuardBlocked, converged.Status.DataPlanes[0].ProtectionDomain, 2)
-				if _, err := w.reconcile(t); err != nil {
-					t.Fatalf("RefNotPermitted revoke reconcile: %v", err)
-				}
-				if got := countAccessCallsWithPrefix(w.remote.zoneFake(tc.fromID).Calls(), "Revoke:"); got != 2 {
-					t.Fatalf("expected 2 RefNotPermitted Revoke calls in %q, got %v", tc.fromID, w.remote.zoneFake(tc.fromID).Calls())
+				if got := countAccessCallsWithPrefix(w.remote.zoneFake(tc.fromID).Calls(), "Revoke:"); got != 0 {
+					t.Fatalf("expected 0 Revoke calls on unverified zone typo in %q, got %v", tc.fromID, w.remote.zoneFake(tc.fromID).Calls())
 				}
 				current := w.stored(t)
 				loss := rejectedCompilationLoss("Gateway tenant/gw was not found", gatewayapi.AccessTargetLossGateway)
+				if _, err := w.reconciler.reconcileInvalidation(ctx, &current, loss); err != nil {
+					t.Fatalf("unverified TargetLoss latch reconcile: %v", err)
+				}
+				w.setTunnelGuard(t, v1alpha1.HostnameGuardBlocked, converged.Status.DataPlanes[0].ProtectionDomain, 2)
+				current = w.stored(t)
 				if _, err := w.reconciler.reconcileInvalidation(ctx, &current, loss); err != nil {
 					t.Fatalf("unverified TargetLoss cleanup reconcile: %v", err)
 				}

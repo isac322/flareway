@@ -263,7 +263,8 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 		}
 		for i := range routes.Items {
 			route := &routes.Items[i]
-			if route.DeletionTimestamp != nil || route.Spec.AccountRef.Name != account.Name || !selector.Matches(labels.Set(route.Labels)) || !metaConditionTrue(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted) {
+			if route.DeletionTimestamp != nil || route.Spec.AccountRef.Name != account.Name || !selector.Matches(labels.Set(route.Labels)) ||
+				!privateConditionAdmissibleForSplitTunnel(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, route.Status.Applied.Network != "") {
 				continue
 			}
 			allowed, err := privateRouteAllowsNamespace(route.Namespace, route.Spec.AllowedNamespaces, namespace)
@@ -295,7 +296,8 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 		}
 		for i := range routes.Items {
 			route := &routes.Items[i]
-			if route.DeletionTimestamp != nil || route.Spec.AccountRef.Name != account.Name || !selector.Matches(labels.Set(route.Labels)) || !metaConditionTrue(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted) {
+			if route.DeletionTimestamp != nil || route.Spec.AccountRef.Name != account.Name || !selector.Matches(labels.Set(route.Labels)) ||
+				!privateConditionAdmissibleForSplitTunnel(route.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted, route.Status.Applied.Hostname != "") {
 				continue
 			}
 			allowed, err := privateRouteAllowsNamespace(route.Namespace, route.Spec.AllowedNamespaces, namespace)
@@ -345,7 +347,8 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 			}
 			for j := range applications.Items {
 				application := &applications.Items[j]
-				if application.DeletionTimestamp != nil || application.Spec.AccountRef.Name != account.Name || !metaConditionTrue(application.Status.Conditions, "Accepted") {
+				if application.DeletionTimestamp != nil || application.Spec.AccountRef.Name != account.Name ||
+					!privateConditionAdmissibleForSplitTunnel(application.Status.Conditions, "Accepted", application.Status.ApplicationID != "" && len(application.Status.Destinations) > 0) {
 					continue
 				}
 				for _, destination := range application.Status.Destinations {
@@ -1242,8 +1245,30 @@ func (r *DeviceProfileReconciler) finishError(ctx context.Context, object *v1alp
 
 func (r *DeviceProfileReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.DeviceProfile, err error) (ctrl.Result, error) {
 	status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, "Pending", err.Error())
+	if flarecloudflare.IsTransient(err) && object.Generation == object.Status.ObservedGeneration {
+		status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.DeviceProfileConditionAccepted, v1alpha1.DeviceProfileConditionReady, "Pending", err.Error(), err, metav1.Now().Time)
+	}
 	_ = r.patchStatus(ctx, object, status)
 	return ctrl.Result{}, err
+}
+
+func privateConditionAdmissibleForSplitTunnel(conditions []metav1.Condition, condType string, hasApplied bool) bool {
+	if metaConditionTrue(conditions, condType) {
+		return true
+	}
+	if !hasApplied {
+		return false
+	}
+	cond := meta.FindStatusCondition(conditions, condType)
+	if cond == nil {
+		return false
+	}
+	switch cond.Reason {
+	case "Pending", "CloudflareError", "RemoteError", "DriftHold", "AccountUnavailable":
+		return true
+	default:
+		return false
+	}
 }
 
 func (r *DeviceProfileReconciler) finishConflict(ctx context.Context, object *v1alpha1.DeviceProfile, profileID string, conflicts []string) (ctrl.Result, error) {

@@ -347,6 +347,9 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 
 	if identityProviderSCIMEnabled(input.SCIMConfig) {
 		if err = r.requireSCIMSecret(ctx, object, remote.ID); err != nil {
+			if !apierrors.IsNotFound(err) && !errors.Is(err, errSCIMSecretMissingOrInvalid) {
+				return ctrl.Result{}, err
+			}
 			if identityProviderRemoteSCIMEnabled(remote.SCIMConfig) {
 				if prepareErr := r.prepareSCIMSecretForEnable(ctx, object, remote.ID); prepareErr == nil {
 					if _, disableErr := api.UpdateIdentityProvider(ctx, id, identityProviderInputWithSCIMEnabled(input, false)); disableErr != nil {
@@ -360,8 +363,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 	}
 	directory, err := r.readSCIMDirectory(ctx, api, remote)
 	if err != nil {
-		_ = r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "Pending", err.Error())
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
 	}
 	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, directory, metav1.ConditionTrue, "Ready", "Identity provider is synchronized"); err != nil {
 		return ctrl.Result{}, err
@@ -785,22 +787,24 @@ func (r *IdentityProviderReconciler) recoverSCIMProviderIDForDeletion(ctx contex
 	return secret.Annotations[v1alpha1.IdentityProviderIDAnnotation], nil
 }
 
+var errSCIMSecretMissingOrInvalid = errors.New("SCIM secret missing or invalid")
+
 func (r *IdentityProviderReconciler) requireSCIMSecret(ctx context.Context, object *v1alpha1.IdentityProvider, id string) error {
 	if object.Spec.SCIMConfig == nil || object.Spec.SCIMConfig.SecretRef == nil {
-		return fmt.Errorf("the SCIM secretRef is not configured")
+		return fmt.Errorf("%w: the SCIM secretRef is not configured", errSCIMSecretMissingOrInvalid)
 	}
 	var secret corev1.Secret
-	if err := r.Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: object.Spec.SCIMConfig.SecretRef.Name}, &secret); err != nil {
+	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: object.Spec.SCIMConfig.SecretRef.Name}, &secret); err != nil {
 		return err
 	}
 	if !metav1.IsControlledBy(&secret, object) {
-		return fmt.Errorf("the SCIM Secret %s/%s is not owned by this IdentityProvider", object.Namespace, secret.Name)
+		return fmt.Errorf("%w: the SCIM Secret %s/%s is not owned by this IdentityProvider", errSCIMSecretMissingOrInvalid, object.Namespace, secret.Name)
 	}
 	if len(secret.Data[v1alpha1.IdentityProviderSCIMSecretKey]) == 0 {
-		return fmt.Errorf("the SCIM Secret %s/%s has no non-empty %q key", object.Namespace, secret.Name, v1alpha1.IdentityProviderSCIMSecretKey)
+		return fmt.Errorf("%w: the SCIM Secret %s/%s has no non-empty %q key", errSCIMSecretMissingOrInvalid, object.Namespace, secret.Name, v1alpha1.IdentityProviderSCIMSecretKey)
 	}
 	if id == "" || secret.Annotations[v1alpha1.IdentityProviderIDAnnotation] != id {
-		return fmt.Errorf("the SCIM Secret %s/%s is not bound to remote IdentityProvider %q", object.Namespace, secret.Name, id)
+		return fmt.Errorf("%w: the SCIM Secret %s/%s is not bound to remote IdentityProvider %q", errSCIMSecretMissingOrInvalid, object.Namespace, secret.Name, id)
 	}
 	return nil
 }

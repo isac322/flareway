@@ -70,6 +70,9 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 		}
 		observed, err := remote.GetAccessApplication(ctx, scope, application.Spec.ExternalRef.ApplicationID)
 		if err != nil {
+			if isRemoteNotFound(err) {
+				return flarecloudflare.AccessApplication{}, accessSecurityFailureError{reason: "TargetNotFound", err: err}
+			}
 			return flarecloudflare.AccessApplication{}, err
 		}
 		if err := verifyAccessApplicationExpectation(observed, application.Spec.Adoption.Expect); err != nil {
@@ -115,6 +118,9 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 		}
 		observed, err := remote.GetAccessApplication(ctx, scope, application.Spec.ExternalRef.ApplicationID)
 		if err != nil {
+			if isRemoteNotFound(err) {
+				return flarecloudflare.AccessApplication{}, accessSecurityFailureError{reason: "TargetNotFound", err: err}
+			}
 			return flarecloudflare.AccessApplication{}, err
 		}
 		managedRecovery := observed.Name == input.Name &&

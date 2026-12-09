@@ -49,7 +49,9 @@ func TestBlockPrivateDomainsPreservesPublicForwarding(t *testing.T) {
 }
 
 func TestPrivateOriginJWTRequiresExplicitTLSDecryptionContract(t *testing.T) {
-	gateway := &ir.Gateway{
+	// Cleartext HTTP private listeners do not require Gateway TLS decryption per
+	// Cloudflare self-hosted private app docs.
+	cleartextGateway := &ir.Gateway{
 		Listeners: []ir.Listener{{Name: "private", Exposure: ir.ExposurePrivate}},
 		Domains:   []ir.ProtectionDomain{{ListenerName: "private", AccessApplication: "tenant/access"}},
 	}
@@ -57,11 +59,19 @@ func TestPrivateOriginJWTRequiresExplicitTLSDecryptionContract(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "access", Namespace: "tenant"},
 		Spec:       v1alpha1.AccessApplicationSpec{OriginJWT: v1alpha1.AccessOriginJWTSpec{Mode: v1alpha1.AccessOriginJWTModeRequired}},
 	}
-	if got := privateOriginJWTWithoutTLSContract(gateway, []v1alpha1.AccessApplication{application}); got != "tenant/access" {
-		t.Fatalf("missing contract result = %q", got)
+	if got := privateOriginJWTWithoutTLSContract(cleartextGateway, []v1alpha1.AccessApplication{application}); got != "" {
+		t.Fatalf("cleartext private listener unexpectedly blocked: %q", got)
+	}
+
+	tlsGateway := &ir.Gateway{
+		Listeners: []ir.Listener{{Name: "private", Exposure: ir.ExposurePrivate, TLS: &ir.TLSRef{Secret: "tls"}}},
+		Domains:   []ir.ProtectionDomain{{ListenerName: "private", AccessApplication: "tenant/access"}},
+	}
+	if got := privateOriginJWTWithoutTLSContract(tlsGateway, []v1alpha1.AccessApplication{application}); got != "tenant/access" {
+		t.Fatalf("missing contract result on TLS listener = %q", got)
 	}
 	application.Spec.OriginJWT.AssumeGatewayTLSDecryption = true
-	if got := privateOriginJWTWithoutTLSContract(gateway, []v1alpha1.AccessApplication{application}); got != "" {
+	if got := privateOriginJWTWithoutTLSContract(tlsGateway, []v1alpha1.AccessApplication{application}); got != "" {
 		t.Fatalf("explicit contract remained blocked: %q", got)
 	}
 }

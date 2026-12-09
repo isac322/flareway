@@ -122,6 +122,9 @@ func (r *DevicePostureRuleReconciler) Reconcile(ctx context.Context, request ctr
 	connectionID, err := r.resolveIntegrationID(ctx, object, account, api)
 	if err != nil {
 		reason := accessReferenceErrorReason(err)
+		if reason == "CloudflareError" {
+			return r.finishRemoteError(ctx, object, err)
+		}
 		if patchErr := r.patchStatus(ctx, object, "", nil, object.Status.RuleID, metav1.ConditionFalse, reason, err.Error()); patchErr != nil {
 			return ctrl.Result{}, patchErr
 		}
@@ -159,7 +162,7 @@ func (r *DevicePostureRuleReconciler) Reconcile(ctx context.Context, request ctr
 				return r.finishRemoteError(ctx, object, err)
 			}
 			if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
-				return ctrl.Result{}, r.patchStatus(ctx, object, "", &remote, id, metav1.ConditionFalse, "Conflict", "remote device posture rule name does not match adoption expectation")
+				return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, "", metav1.ConditionFalse, "Conflict", "remote device posture rule name does not match adoption expectation")
 			}
 			if !devicePostureRuleMatches(input, remote) {
 				remote, err = api.UpdateDevicePostureRule(ctx, id, input)
@@ -564,7 +567,9 @@ func (r *DevicePostureRuleReconciler) patchStatus(ctx context.Context, object *v
 	baseObject := object.DeepCopy()
 	if remote != nil {
 		object.Status.RuleID = id
-		object.Status.OwnershipVerified = object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly
+		if status == metav1.ConditionTrue {
+			object.Status.OwnershipVerified = object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly
+		}
 		object.Status.Observed = &v1alpha1.DevicePostureRuleObservedState{Name: remote.Name, Type: remote.Type, Description: remote.Description, Enabled: remote.Enabled, Schedule: remote.Schedule, Expiration: remote.Expiration, Match: remote.Match, Input: remote.Input}
 	}
 	if status == metav1.ConditionTrue {

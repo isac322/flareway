@@ -60,11 +60,11 @@ func TestManagedDNSRequiresUniqueExplicitReadyRecord(t *testing.T) {
 			if firstEdgeService(t, gateway, "a.example.com") == "http_status:403" {
 				t.Fatal("unrelated healthy listener was blocked")
 			}
-			if denied := firstEdgeService(t, gateway, "b.example.com") == "http_status:403"; denied == test.ready {
-				t.Fatalf("affected listener denied=%t, want ready=%t", denied, test.ready)
+			if firstEdgeService(t, gateway, "b.example.com") == "http_status:403" {
+				t.Fatal("unready DNS injected unexpected 403 into data plane")
 			}
 			if publicDNSReady(gateway, tunnel) != test.ready {
-				t.Fatal("aggregate DNS gate disagrees with actual listener denial")
+				t.Fatal("aggregate DNS gate disagrees with expected readiness")
 			}
 			status := gatewayv1.GatewayStatus{Listeners: []gatewayv1.ListenerStatus{{Name: "a"}, {Name: "b"}}}
 			new(GatewayReconciler).setCloudflareDNSProgrammedStatus(&status, &gatewayv1.Gateway{}, gateway, tunnel, true, "Waiting for DNS", privatePrerequisiteResult{})

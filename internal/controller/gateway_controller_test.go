@@ -1102,21 +1102,39 @@ var _ = ginkgo.Describe("Gateway dependency loss", func() {
 				expectTerminalRejection(kube, f, snapshots, result, err)
 				expectDataplanePreserved(kube, f)
 			}),
-		ginkgo.Entry("rejects a Gateway whose GatewayClassConfig is missing and scales its owned dataplane to zero",
+		ginkgo.Entry("rejects a Gateway whose GatewayClassConfig is missing and preserves a live non-conformance dataplane LKG",
 			func(f *dependencyFixture) { f.config = nil },
 			func(kube client.Client, f *dependencyFixture, snapshots *fakeSnapshotPublisher, result ctrl.Result, err error) {
-				expectTerminalRejection(kube, f, snapshots, result, err)
-				expectDataplaneScaledToZero(kube, f)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(result).To(gomega.Equal(ctrl.Result{}))
+				gomega.Expect(snapshots.Version(client.ObjectKeyFromObject(f.gateway).String())).To(gomega.Equal("stale"))
+
+				var observed gatewayv1.Gateway
+				gomega.Expect(kube.Get(context.Background(), client.ObjectKeyFromObject(f.gateway), &observed)).To(gomega.Succeed())
+				accepted := findCondition(observed.Status.Conditions, string(gatewayv1.GatewayConditionAccepted))
+				gomega.Expect(accepted).NotTo(gomega.BeNil())
+				gomega.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
+				gomega.Expect(accepted.Reason).To(gomega.Equal(string(gatewayv1.GatewayReasonInvalidParameters)))
+				expectDataplanePreserved(kube, f)
 			}),
-		ginkgo.Entry("rejects a Gateway whose GatewayClass parametersRef is unsupported and scales its owned dataplane to zero",
+		ginkgo.Entry("rejects a Gateway whose GatewayClass parametersRef is unsupported and preserves a live non-conformance dataplane LKG",
 			func(f *dependencyFixture) {
 				f.class.Spec.ParametersRef = &gatewayv1.ParametersReference{
 					Group: "example.net", Kind: "OtherConfig", Name: "other",
 				}
 			},
 			func(kube client.Client, f *dependencyFixture, snapshots *fakeSnapshotPublisher, result ctrl.Result, err error) {
-				expectTerminalRejection(kube, f, snapshots, result, err)
-				expectDataplaneScaledToZero(kube, f)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(result).To(gomega.Equal(ctrl.Result{}))
+				gomega.Expect(snapshots.Version(client.ObjectKeyFromObject(f.gateway).String())).To(gomega.Equal("stale"))
+
+				var observed gatewayv1.Gateway
+				gomega.Expect(kube.Get(context.Background(), client.ObjectKeyFromObject(f.gateway), &observed)).To(gomega.Succeed())
+				accepted := findCondition(observed.Status.Conditions, string(gatewayv1.GatewayConditionAccepted))
+				gomega.Expect(accepted).NotTo(gomega.BeNil())
+				gomega.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
+				gomega.Expect(accepted.Reason).To(gomega.Equal(string(gatewayv1.GatewayReasonInvalidParameters)))
+				expectDataplanePreserved(kube, f)
 			}),
 		ginkgo.Entry("keeps a valid Gateway Accepted but unprogrammed and stops polling while its CloudflareAccount is missing",
 			func(_ *dependencyFixture) {},
@@ -1136,7 +1154,7 @@ var _ = ginkgo.Describe("Gateway dependency loss", func() {
 
 				expectDataplaneScaledToZero(kube, f)
 			}),
-		ginkgo.Entry("terminally rejects a Gateway whose infrastructure parametersRef is unsupported and scales its owned dataplane to zero",
+		ginkgo.Entry("terminally rejects a Gateway whose infrastructure parametersRef is unsupported while preserving a live non-conformance dataplane LKG",
 			func(f *dependencyFixture) {
 				f.gateway.Spec.Infrastructure.ParametersRef = &gatewayv1.LocalParametersReference{
 					Group: "example.net", Kind: "OtherTunnel", Name: "other",
@@ -1145,7 +1163,7 @@ var _ = ginkgo.Describe("Gateway dependency loss", func() {
 			func(kube client.Client, f *dependencyFixture, snapshots *fakeSnapshotPublisher, result ctrl.Result, err error) {
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Expect(result).To(gomega.Equal(ctrl.Result{}))
-				gomega.Expect(snapshots.Version(client.ObjectKeyFromObject(f.gateway).String())).To(gomega.BeEmpty())
+				gomega.Expect(snapshots.Version(client.ObjectKeyFromObject(f.gateway).String())).To(gomega.Equal("stale"))
 
 				var observed gatewayv1.Gateway
 				gomega.Expect(kube.Get(context.Background(), client.ObjectKeyFromObject(f.gateway), &observed)).To(gomega.Succeed())
@@ -1158,7 +1176,7 @@ var _ = ginkgo.Describe("Gateway dependency loss", func() {
 				gomega.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionFalse))
 				gomega.Expect(programmed.Reason).To(gomega.Equal(string(gatewayv1.GatewayReasonInvalid)))
 
-				expectDataplaneScaledToZero(kube, f)
+				expectDataplanePreserved(kube, f)
 			}),
 		ginkgo.Entry("clears publication but keeps the owned dataplane running while the verified Tunnel waits for connector credentials",
 			func(f *dependencyFixture) {
@@ -1280,12 +1298,14 @@ var _ = ginkgo.Describe("Gateway dependency loss", func() {
 		kube := fakeclient.NewClientBuilder().
 			WithScheme(scheme).
 			WithStatusSubresource(&gatewayv1.Gateway{}).
-			WithObjects(class, gateway, deployment).
+			WithObjects(class, config, gateway, deployment).
 			Build()
 		reconciler := &GatewayReconciler{Client: kube, Scheme: scheme, Snapshots: snapshots}
 
-		// The referenced GatewayClassConfig is confirmed missing: the Gateway is
-		// terminally rejected and its owned dataplane scales to zero.
+		// When the GatewayClass stops targeting Flareway, the owned dataplane scales to zero.
+		beforeClass := class.DeepCopy()
+		class.Spec.ControllerName = "example.net/other-controller"
+		gomega.Expect(kube.Patch(context.Background(), class, client.MergeFrom(beforeClass))).To(gomega.Succeed())
 		result, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: gatewayKey})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(result).To(gomega.Equal(ctrl.Result{}))
@@ -1294,9 +1314,11 @@ var _ = ginkgo.Describe("Gateway dependency loss", func() {
 		gomega.Expect(retracted.Spec.Replicas).NotTo(gomega.BeNil())
 		gomega.Expect(*retracted.Spec.Replicas).To(gomega.Equal(int32(0)))
 
-		// Recreating the config lets the next reconcile restore the desired
-		// replicas through the normal owned-object path.
-		gomega.Expect(kube.Create(context.Background(), config)).To(gomega.Succeed())
+		// Returning ControllerName to Flareway lets the next reconcile restore the
+		// desired replicas through the normal owned-object path.
+		beforeClass = class.DeepCopy()
+		class.Spec.ControllerName = gatewayapi.ControllerName
+		gomega.Expect(kube.Patch(context.Background(), class, client.MergeFrom(beforeClass))).To(gomega.Succeed())
 		result, err = reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: gatewayKey})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(result.RequeueAfter).To(gomega.Equal(programmedRequeue))

@@ -151,16 +151,27 @@ func assertHostForwardsBehindAUD(t *testing.T, hosts map[string]*routev3.Virtual
 	if jwt == nil {
 		t.Fatalf("%s forwards on a chain without jwt_authn", host)
 	}
-	audiences := func(provider string) []string { return jwt.Providers[provider].GetAudiences() }
+	requirementAudiences := func(req *jwtauthnv3.JwtRequirement) []string {
+		if req == nil {
+			return nil
+		}
+		if name := req.GetProviderName(); name != "" {
+			return jwt.Providers[name].GetAudiences()
+		}
+		if anyReq := req.GetRequiresAny(); anyReq != nil && len(anyReq.GetRequirements()) > 0 {
+			return jwt.Providers[anyReq.GetRequirements()[0].GetProviderName()].GetAudiences()
+		}
+		return nil
+	}
 	var got []string
 	if typed := virtualHost.TypedPerFilterConfig["envoy.filters.http.jwt_authn"]; typed != nil {
 		config := &jwtauthnv3.PerRouteConfig{}
 		if err := typed.UnmarshalTo(config); err != nil {
 			t.Fatal(err)
 		}
-		got = audiences(jwt.RequirementMap[config.GetRequirementName()].GetProviderName())
+		got = requirementAudiences(jwt.RequirementMap[config.GetRequirementName()])
 	} else {
-		got = audiences(jwt.Rules[len(jwt.Rules)-1].GetRequires().GetProviderName())
+		got = requirementAudiences(jwt.Rules[len(jwt.Rules)-1].GetRequires())
 	}
 	if len(got) != 1 || got[0] != aud {
 		t.Fatalf("%s JWT audiences = %v, want [%s]", host, got, aud)
@@ -220,8 +231,8 @@ func TestPrivateWildcardListenerEnforcesEachApplicationAudience(t *testing.T) {
 	assertHostOnlyBlocked(t, hosts, "*.example.com")
 	assertHostForwardsBehindAUD(t, hosts, jwt, "b.example.com", "aud-b")
 	assertHostForwardsBehindAUD(t, hosts, jwt, "c.example.com", "aud-c")
-	if jwt != nil && len(jwt.Providers) != 2 {
-		t.Fatalf("shared chain JWT providers = %d, want one per application", len(jwt.Providers))
+	if jwt != nil && (len(jwt.Providers) != 4 || len(jwt.RequirementMap) != 2) {
+		t.Fatalf("shared chain JWT providers=%d requirements=%d, want 4 providers (header+cookie per app) and 2 requirements", len(jwt.Providers), len(jwt.RequirementMap))
 	}
 }
 

@@ -174,6 +174,11 @@ func CompileAccessApplication(in Inputs, application *v1alpha1.AccessApplication
 		return CompileDeclaredAccessDestinations(in, application)
 	}
 	compiled := compileAccessApplicationAgainstIR(in, gateway, application)
+	if !compiled.Accepted && compiled.Reason == "TargetNotFound" {
+		if msg := targetGrantDenialMessage(in, application); msg != "" {
+			return accessFailure(authz.ReasonRefNotPermitted, msg)
+		}
+	}
 	if compiled.NoTargetsResolved && targetAttachmentRejected(in, gateway, &baseStatuses, application) {
 		compiled.NoTargetsResolved = false
 	}
@@ -488,6 +493,11 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 		application := &applications[index]
 		key := types.NamespacedName{Namespace: application.Namespace, Name: application.Name}
 		compiled := compileAccessApplicationAgainstIR(in, gateway, application)
+		if !compiled.Accepted && compiled.Reason == "TargetNotFound" {
+			if msg := targetGrantDenialMessage(in, application); msg != "" {
+				compiled = rejectedAccessCompilation(compiled, authz.ReasonRefNotPermitted, msg)
+			}
+		}
 		rejectedClaims = append(rejectedClaims, compiled.rejectedClaims...)
 		if compiled.NoTargetsResolved && targetAttachmentRejected(in, gateway, statuses, application) {
 			compiled.NoTargetsResolved = false
@@ -510,7 +520,12 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 				}
 			}
 			if !compiled.Accepted {
-				rejectedClaims = append(rejectedClaims, priorClaims...)
+				for _, claim := range priorClaims {
+					if compiled.Reason == "Conflicted" && hasAcceptedListenerHostClaim(acceptedClaims, claim.listener, claim.hostname) {
+						continue
+					}
+					rejectedClaims = append(rejectedClaims, claim)
+				}
 			}
 		}
 		if compiled.Accepted {
@@ -636,6 +651,7 @@ func partitionAccessVirtualHost(
 	droppedOnListener map[string]map[types.NamespacedName]struct{},
 	remainingByListener map[string]map[types.NamespacedName]int,
 ) {
+	normalizedHost := strings.ToLower(strings.TrimSuffix(host.Hostname, "."))
 	claimed := make(map[string][]ir.Route)
 	unclaimed := make([]ir.Route, 0, len(host.Routes))
 	wholeHost := make(map[string]bool)
@@ -648,7 +664,7 @@ func partitionAccessVirtualHost(
 			}
 			owner := key.String()
 			for _, claim := range compilation.claims {
-				if claim.listener != base.ListenerName || claim.hostname != host.Hostname ||
+				if claim.listener != base.ListenerName || strings.ToLower(strings.TrimSuffix(claim.hostname, ".")) != normalizedHost ||
 					claim.routeName != route.Name && !claim.wholeHost {
 					continue
 				}
@@ -683,7 +699,7 @@ func partitionAccessVirtualHost(
 				continue
 			}
 			for _, claim := range compilation.claims {
-				if claim.listener == base.ListenerName && claim.hostname == host.Hostname && claim.wholeHost {
+				if claim.listener == base.ListenerName && strings.ToLower(strings.TrimSuffix(claim.hostname, ".")) == normalizedHost && claim.wholeHost {
 					owner := key.String()
 					wholeHost[owner] = true
 					regions[owner] = appendUniqueAccessRegion(regions[owner], claim.region)
@@ -702,7 +718,6 @@ func partitionAccessVirtualHost(
 	var rejectedRoutes []ir.Route
 	var rejectedRegions []accessRegion
 	rejectedWholeHost := false
-	normalizedHost := strings.ToLower(strings.TrimSuffix(host.Hostname, "."))
 	if isPrivate && isPrivateHTTPSListener(gateway, base.ListenerName) && len(claimed) == 0 && len(wholeHost) == 0 {
 		for _, claim := range rejectedClaims {
 			if claim.listener == base.ListenerName && claim.hostname == normalizedHost {
@@ -1051,10 +1066,10 @@ func injectAccessDeniedRoutes(publicDomain *ir.ProtectionDomain, blockedMatches 
 	slices.SortStableFunc(denied, func(a, b ir.Route) int {
 		aLen, aRank := a.Match.Specificity()
 		bLen, bRank := b.Match.Specificity()
-		if aLen != bLen {
-			return bLen - aLen
+		if aRank != bRank {
+			return bRank - aRank
 		}
-		return bRank - aRank
+		return bLen - aLen
 	})
 	// Preserve existing Gateway API route precedence (hostname > path > header/method/timestamp)
 	// while inserting each denied route immediately ahead of the first existing route
@@ -1071,7 +1086,7 @@ func injectAccessDeniedRoutes(publicDomain *ir.ProtectionDomain, blockedMatches 
 				continue
 			}
 			rLen, rRank := route.Match.Specificity()
-			if dLen > rLen || (dLen == rLen && dRank >= rRank) {
+			if dRank > rRank || (dRank == rRank && dLen >= rLen) {
 				slot = i
 				break
 			}
@@ -1224,14 +1239,20 @@ func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey type
 		}
 		return []string{handoff.AUD}, true
 	}
-	audiences := make([]string, 0)
+	ownHandoff := in.AUDSecrets[applicationKey]
+	if !accessApplicationReady(in, applicationKey) || ownHandoff.AUD == "" {
+		return nil, false
+	}
+	audiences := []string{ownHandoff.AUD}
 	for key, compilation := range statuses.AccessApplications {
 		if !compilation.Accepted || !compilationClaimsHostname(compilation, listener, hostname) {
 			continue
 		}
 		handoff := in.AUDSecrets[key]
 		if !accessApplicationReady(in, key) || handoff.AUD == "" {
-			return nil, false
+			// Skip unready siblings so an unrelated pending AccessApplication cannot
+			// force a false 403 on already-ready apps sharing this hostname.
+			continue
 		}
 		audiences = append(audiences, handoff.AUD)
 	}
@@ -1240,9 +1261,27 @@ func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey type
 	return audiences, len(audiences) > 0
 }
 
+func hasAcceptedListenerHostClaim(acceptedClaims map[string][]accessClaim, listener, hostname string) bool {
+	normalizedHost := strings.ToLower(strings.TrimSuffix(hostname, "."))
+	for _, existing := range acceptedClaims[hostname] {
+		if existing.listener == listener {
+			return true
+		}
+	}
+	if normalizedHost != hostname {
+		for _, existing := range acceptedClaims[normalizedHost] {
+			if existing.listener == listener {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func compilationClaimsHostname(compilation AccessApplicationCompilation, listener, hostname string) bool {
+	normalizedHost := strings.ToLower(strings.TrimSuffix(hostname, "."))
 	for _, claim := range compilation.claims {
-		if claim.listener == listener && claim.hostname == hostname {
+		if claim.listener == listener && strings.ToLower(strings.TrimSuffix(claim.hostname, ".")) == normalizedHost {
 			return true
 		}
 	}
@@ -1514,6 +1553,74 @@ func accessFailure(reason, message string) AccessApplicationCompilation {
 // permanently unusable; TargetLoss carries the structured discriminator.
 func accessLossFailure(message string, loss AccessTargetLoss) AccessApplicationCompilation {
 	return AccessApplicationCompilation{Accepted: false, Reason: "TargetNotFound", Message: message, TargetLoss: loss}
+}
+
+func targetGrantDenialMessage(in Inputs, application *v1alpha1.AccessApplication) string {
+	if in.CloudflareAccount == nil || in.Gateway == nil || application == nil {
+		return ""
+	}
+	gwNS := namespaceByName(in.Namespaces, in.Gateway.Namespace)
+	checkListener := func(listener gatewayv1.Listener) string {
+		if listener.Hostname == nil || *listener.Hostname == "" {
+			return ""
+		}
+		decision := authz.Evaluate(in.CloudflareAccount, gwNS, authz.Request{
+			Hostname: string(*listener.Hostname),
+			Exposure: listenerExposure(in.CloudflareTunnel, listener.Name),
+		})
+		if !decision.Allowed {
+			return decision.Message
+		}
+		return ""
+	}
+	for _, target := range application.Spec.TargetRefs {
+		group := string(target.Group)
+		if group == "" {
+			group = gatewayGroup
+		}
+		kind := string(target.Kind)
+		if kind == "" {
+			kind = "Gateway"
+		}
+		switch {
+		case group == gatewayGroup && kind == "Gateway":
+			if string(target.Name) != in.Gateway.Name {
+				continue
+			}
+			for _, listener := range in.Gateway.Spec.Listeners {
+				if target.SectionName != nil && listener.Name != *target.SectionName {
+					continue
+				}
+				if msg := checkListener(listener); msg != "" {
+					return msg
+				}
+			}
+		case group == gatewayGroup && kind == "HTTPRoute":
+			for i := range in.HTTPRoutes {
+				route := &in.HTTPRoutes[i]
+				if route.Namespace != application.Namespace || route.Name != string(target.Name) {
+					continue
+				}
+				for _, parentRef := range route.Spec.ParentRefs {
+					if !parentTargetsGateway(parentRef, route.Namespace, in.Gateway) {
+						continue
+					}
+					for _, listener := range in.Gateway.Spec.Listeners {
+						if parentRef.SectionName != nil && listener.Name != *parentRef.SectionName {
+							continue
+						}
+						if parentRef.Port != nil && listener.Port != *parentRef.Port {
+							continue
+						}
+						if msg := checkListener(listener); msg != "" {
+							return msg
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func targetAttachmentRejected(in Inputs, gateway *ir.Gateway, statuses *Statuses, application *v1alpha1.AccessApplication) bool {
