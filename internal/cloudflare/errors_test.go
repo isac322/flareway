@@ -18,8 +18,10 @@ package cloudflare
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -400,6 +402,76 @@ func TestCreateAccessApplicationNeverRetries(t *testing.T) {
 		}
 		if calls := stub.Journal(); len(calls) != 0 {
 			t.Fatalf("expected 0 HTTP calls on canceled CreateAccessApplication, got %#v", calls)
+		}
+	})
+}
+
+func TestErrorClassificationAndAccessPreflightSpec(t *testing.T) {
+	t.Parallel()
+
+	t.Run("IsTransient and IsDefinitiveClientError classify HTTP and transport errors accurately", func(t *testing.T) {
+		transient := []error{
+			ErrRateLimitWait,
+			context.DeadlineExceeded,
+			context.Canceled,
+			io.EOF,
+			io.ErrUnexpectedEOF,
+			&cloudflaresdk.Error{StatusCode: http.StatusRequestTimeout},
+			&cloudflaresdk.Error{StatusCode: http.StatusTooManyRequests},
+			&cloudflaresdk.Error{StatusCode: 499},
+			&cloudflaresdk.Error{StatusCode: http.StatusInternalServerError},
+			&cloudflaresdk.Error{StatusCode: 522},
+			&cloudflaresdk.Error{StatusCode: 530},
+			&json.SyntaxError{},
+		}
+		for _, err := range transient {
+			if !IsTransient(err) {
+				t.Fatalf("IsTransient(%T %v) = false, want true", err, err)
+			}
+			if IsDefinitiveClientError(err) {
+				t.Fatalf("IsDefinitiveClientError(%T %v) = true, want false", err, err)
+			}
+		}
+
+		nonTransient := []error{
+			ErrIdentityProviderPreSend,
+			&UnsupportedAccessPolicyFieldError{Field: "unsupported", Value: "test"},
+			&cloudflaresdk.Error{StatusCode: http.StatusBadRequest},
+			&cloudflaresdk.Error{StatusCode: http.StatusUnauthorized},
+			&cloudflaresdk.Error{StatusCode: http.StatusForbidden},
+			&cloudflaresdk.Error{StatusCode: http.StatusNotFound},
+			&cloudflaresdk.Error{StatusCode: http.StatusUnprocessableEntity},
+		}
+		for _, err := range nonTransient {
+			if IsTransient(err) {
+				t.Fatalf("IsTransient(%T %v) = true, want false", err, err)
+			}
+		}
+		for _, code := range []int{http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound, http.StatusConflict} {
+			if !IsDefinitiveClientError(&cloudflaresdk.Error{StatusCode: code}) {
+				t.Fatalf("IsDefinitiveClientError(%d) = false, want true", code)
+			}
+		}
+	})
+
+	t.Run("AccessApplicationMatchesInput defaults omitted options_preflight_bypass to false", func(t *testing.T) {
+		input := AccessApplicationInput{
+			Type:   AccessApplicationTypeSelfHosted,
+			Name:   "app",
+			Domain: "app.example.test",
+		}
+		observed := AccessApplication{
+			Type:   AccessApplicationTypeSelfHosted,
+			Name:   "app",
+			Domain: "app.example.test",
+		}
+		if !AccessApplicationMatchesInput(observed, input) {
+			t.Fatal("expected omitted observed options_preflight_bypass to match nil input")
+		}
+		enable := true
+		input.OptionsPreflightBypass = &enable
+		if AccessApplicationMatchesInput(observed, input) {
+			t.Fatal("expected omitted observed options_preflight_bypass not to match true input")
 		}
 	})
 }

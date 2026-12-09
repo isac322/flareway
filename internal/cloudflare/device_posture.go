@@ -227,7 +227,10 @@ func devicePostureQuantityFromFloat64(value *float64) *resource.Quantity {
 	if value == nil {
 		return nil
 	}
-	result := resource.MustParse(strconv.FormatFloat(*value, 'f', -1, 64))
+	result, err := resource.ParseQuantity(strconv.FormatFloat(*value, 'f', -1, 64))
+	if err != nil {
+		return nil
+	}
 	return &result
 }
 
