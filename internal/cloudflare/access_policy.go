@@ -1002,13 +1002,18 @@ func (client *Client) EnsureBypassPolicy(ctx context.Context, name string) (Acce
 	if err != nil {
 		return AccessPolicy{}, err
 	}
+	desired := AccessPolicyInput{Name: name, Decision: "Bypass", Include: []ResolvedAccessRule{{Kind: "everyone"}}}
 	for _, policy := range policies {
 		if policy.Name == name {
 			if policy.Decision != "Bypass" {
 				return AccessPolicy{}, fmt.Errorf("access policy %q exists with decision %q", name, policy.Decision)
 			}
-			return policy, nil
+			if len(policy.Include) == 1 && policy.Include[0].Kind == "everyone" &&
+				len(policy.Require) == 0 && len(policy.Exclude) == 0 {
+				return policy, nil
+			}
+			return client.UpdateAccessPolicy(ctx, policy.ID, desired)
 		}
 	}
-	return client.CreateAccessPolicy(ctx, AccessPolicyInput{Name: name, Decision: "Bypass", Include: []ResolvedAccessRule{{Kind: "everyone"}}})
+	return client.CreateAccessPolicy(ctx, desired)
 }

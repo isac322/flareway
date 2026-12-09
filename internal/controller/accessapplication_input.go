@@ -92,7 +92,7 @@ func authorizeAccessNamespacePlatformObject(ctx context.Context, kube client.Cli
 	}
 	decision := authz.Evaluate(account, &namespace, request)
 	if !decision.Allowed {
-		return accessValidationError{reason: decision.Reason, message: decision.Message}
+		return accessSecurityFailureError{reason: decision.Reason, err: accessValidationError{reason: decision.Reason, message: decision.Message}}
 	}
 	return nil
 }
@@ -164,7 +164,7 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 		return r.verifyAccessDependencyStatus(
 			ctx, targetNamespace, account, authzReq,
 			generation, appliedGeneration, appliedAccountID, conditions, "Accepted",
-			fmt.Errorf("referenced %s is not Accepted", kind),
+			accessValidationError{reason: "Pending", message: fmt.Sprintf("referenced %s is not Accepted", kind)},
 			accessDependencyPendingError{message: fmt.Sprintf("referenced %s is recovering after account verification", kind)},
 			accountReady,
 		)
@@ -184,10 +184,19 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 		}
 		var obj v1alpha1.AccessGroup
 		if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: rule.Group.GroupRef.Name}, &obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				return accessDependencyDeletedError{err: fmt.Errorf("referenced AccessGroup %s/%s was not found", targetNamespace, rule.Group.GroupRef.Name)}
+			}
 			return err
 		}
-		if !obj.DeletionTimestamp.IsZero() || obj.Spec.AccountRef.Name != account.Name || obj.Status.GroupID == "" {
-			return errors.New("referenced AccessGroup is not ready")
+		if !obj.DeletionTimestamp.IsZero() {
+			return accessDependencyDeletedError{err: errors.New("referenced AccessGroup is deleting")}
+		}
+		if obj.Spec.AccountRef.Name != account.Name {
+			return accessSecurityFailureError{reason: authz.ReasonRefNotPermitted, err: fmt.Errorf("referenced AccessGroup uses CloudflareAccount %q, want %q", obj.Spec.AccountRef.Name, account.Name)}
+		}
+		if obj.Status.GroupID == "" {
+			return accessValidationError{reason: "Pending", message: "referenced AccessGroup is not ready"}
 		}
 		var pendingErr error
 		if hardErr := capturePendingError(&pendingErr, checkStatus(targetNamespace, "AccessGroup", obj.Generation, obj.Status.AppliedGeneration, obj.Status.AppliedAccountID, obj.Status.Conditions, authz.Request{PlatformObject: true})); hardErr != nil {
@@ -230,10 +239,19 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 		}
 		var obj v1alpha1.IdentityProvider
 		if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.Name}, &obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				return accessDependencyDeletedError{err: fmt.Errorf("referenced IdentityProvider %s/%s was not found", targetNamespace, ref.Name)}
+			}
 			return err
 		}
-		if !obj.DeletionTimestamp.IsZero() || obj.Spec.AccountRef.Name != account.Name || obj.Status.IDPID == "" {
-			return errors.New("referenced IdentityProvider is not ready")
+		if !obj.DeletionTimestamp.IsZero() {
+			return accessDependencyDeletedError{err: errors.New("referenced IdentityProvider is deleting")}
+		}
+		if obj.Spec.AccountRef.Name != account.Name {
+			return accessSecurityFailureError{reason: authz.ReasonRefNotPermitted, err: fmt.Errorf("referenced IdentityProvider uses CloudflareAccount %q, want %q", obj.Spec.AccountRef.Name, account.Name)}
+		}
+		if obj.Status.IDPID == "" {
+			return accessValidationError{reason: "Pending", message: "referenced IdentityProvider is not ready"}
 		}
 		return checkStatus(targetNamespace, "IdentityProvider", obj.Generation, obj.Status.AppliedGeneration, obj.Status.AppliedAccountID, obj.Status.Conditions, authz.Request{PlatformObject: true})
 	case rule.ServiceToken != nil:
@@ -246,10 +264,19 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 		}
 		var obj v1alpha1.ServiceToken
 		if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: rule.ServiceToken.TokenRef.Name}, &obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				return accessDependencyDeletedError{err: fmt.Errorf("referenced ServiceToken %s/%s was not found", targetNamespace, rule.ServiceToken.TokenRef.Name)}
+			}
 			return err
 		}
-		if !obj.DeletionTimestamp.IsZero() || obj.Spec.AccountRef.Name != account.Name || obj.Status.TokenID == "" {
-			return errors.New("referenced ServiceToken is not ready")
+		if !obj.DeletionTimestamp.IsZero() {
+			return accessDependencyDeletedError{err: errors.New("referenced ServiceToken is deleting")}
+		}
+		if obj.Spec.AccountRef.Name != account.Name {
+			return accessSecurityFailureError{reason: authz.ReasonRefNotPermitted, err: fmt.Errorf("referenced ServiceToken uses CloudflareAccount %q, want %q", obj.Spec.AccountRef.Name, account.Name)}
+		}
+		if obj.Status.TokenID == "" {
+			return accessValidationError{reason: "Pending", message: "referenced ServiceToken is not ready"}
 		}
 		return checkStatus(targetNamespace, "ServiceToken", obj.Generation, obj.Status.AppliedGeneration, obj.Status.AppliedAccountID, obj.Status.Conditions, authz.Request{Zone: obj.Spec.Zone, PlatformObject: true})
 	case rule.DevicePosture != nil:
@@ -262,10 +289,19 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 		}
 		var obj v1alpha1.DevicePostureRule
 		if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: rule.DevicePosture.RuleRef.Name}, &obj); err != nil {
+			if apierrors.IsNotFound(err) {
+				return accessDependencyDeletedError{err: fmt.Errorf("referenced DevicePostureRule %s/%s was not found", targetNamespace, rule.DevicePosture.RuleRef.Name)}
+			}
 			return err
 		}
-		if !obj.DeletionTimestamp.IsZero() || obj.Spec.AccountRef.Name != account.Name || obj.Status.RuleID == "" {
-			return errors.New("referenced DevicePostureRule is not ready")
+		if !obj.DeletionTimestamp.IsZero() {
+			return accessDependencyDeletedError{err: errors.New("referenced DevicePostureRule is deleting")}
+		}
+		if obj.Spec.AccountRef.Name != account.Name {
+			return accessSecurityFailureError{reason: authz.ReasonRefNotPermitted, err: fmt.Errorf("referenced DevicePostureRule uses CloudflareAccount %q, want %q", obj.Spec.AccountRef.Name, account.Name)}
+		}
+		if obj.Status.RuleID == "" {
+			return accessValidationError{reason: "Pending", message: "referenced DevicePostureRule is not ready"}
 		}
 		var pendingErr error
 		if hardErr := capturePendingError(&pendingErr, checkStatus(targetNamespace, "DevicePostureRule", obj.Generation, obj.Status.AppliedGeneration, obj.Status.AppliedAccountID, obj.Status.Conditions, authz.Request{PlatformObject: true})); hardErr != nil {
@@ -273,7 +309,7 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 		}
 		if intRef := obj.Spec.Input.IntegrationRef; intRef != nil && intRef.ExternalID == "" {
 			if intRef.ObjectRef == nil {
-				return errors.New("referenced DevicePostureRule has empty integration objectRef")
+				return accessValidationError{reason: "Invalid", message: "referenced DevicePostureRule has empty integration objectRef"}
 			}
 			integrationNamespace := targetNamespace
 			if intRef.ObjectRef.Namespace != "" {
@@ -284,13 +320,22 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 			}
 			var integration v1alpha1.DevicePostureIntegration
 			if err := r.Get(ctx, types.NamespacedName{Namespace: integrationNamespace, Name: intRef.ObjectRef.Name}, &integration); err != nil {
+				if apierrors.IsNotFound(err) {
+					return accessDependencyDeletedError{err: fmt.Errorf("referenced DevicePostureIntegration %s/%s was not found", integrationNamespace, intRef.ObjectRef.Name)}
+				}
 				return err
 			}
-			if !integration.DeletionTimestamp.IsZero() || integration.Spec.AccountRef.Name != account.Name || integration.Status.IntegrationID == "" {
-				return errors.New("referenced DevicePostureIntegration is not ready")
+			if !integration.DeletionTimestamp.IsZero() {
+				return accessDependencyDeletedError{err: errors.New("referenced DevicePostureIntegration is deleting")}
+			}
+			if integration.Spec.AccountRef.Name != account.Name {
+				return accessSecurityFailureError{reason: authz.ReasonRefNotPermitted, err: fmt.Errorf("referenced DevicePostureIntegration uses CloudflareAccount %q, want %q", integration.Spec.AccountRef.Name, account.Name)}
+			}
+			if integration.Status.IntegrationID == "" {
+				return accessValidationError{reason: "Pending", message: "referenced DevicePostureIntegration is not ready"}
 			}
 			if expected, ok := devicePostureIntegrationTypeForRule(obj.Spec.Type); ok && integration.Spec.Type != expected {
-				return fmt.Errorf("referenced DevicePostureIntegration type %q is not valid for %s; want %q", integration.Spec.Type, obj.Spec.Type, expected)
+				return accessValidationError{reason: "Invalid", message: fmt.Sprintf("referenced DevicePostureIntegration type %q is not valid for %s; want %q", integration.Spec.Type, obj.Spec.Type, expected)}
 			}
 			if hardErr := capturePendingError(&pendingErr, checkStatus(integrationNamespace, "DevicePostureIntegration", integration.Generation, integration.Status.AppliedGeneration, integration.Status.AppliedAccountID, integration.Status.Conditions, authz.Request{PlatformObject: true})); hardErr != nil {
 				return hardErr
@@ -314,15 +359,24 @@ func (r *AccessApplicationReconciler) validateLocalAccessListRule(ctx context.Co
 	}
 	var obj v1alpha1.ZeroTrustList
 	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: rule.ListRef.Name}, &obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return accessDependencyDeletedError{err: fmt.Errorf("referenced ZeroTrustList %s/%s was not found", targetNamespace, rule.ListRef.Name)}
+		}
 		return err
 	}
-	if !obj.DeletionTimestamp.IsZero() || obj.Spec.AccountRef.Name != account.Name || obj.Status.ListID == "" {
-		return errors.New("referenced ZeroTrustList is not ready")
+	if !obj.DeletionTimestamp.IsZero() {
+		return accessDependencyDeletedError{err: errors.New("referenced ZeroTrustList is deleting")}
+	}
+	if obj.Spec.AccountRef.Name != account.Name {
+		return accessSecurityFailureError{reason: authz.ReasonRefNotPermitted, err: fmt.Errorf("referenced ZeroTrustList uses CloudflareAccount %q, want %q", obj.Spec.AccountRef.Name, account.Name)}
+	}
+	if obj.Status.ListID == "" {
+		return accessValidationError{reason: "Pending", message: "referenced ZeroTrustList is not ready"}
 	}
 	return r.verifyAccessDependencyStatus(
 		ctx, targetNamespace, account, authz.Request{PlatformObject: true},
 		obj.Generation, obj.Status.AppliedGeneration, obj.Status.AppliedAccountID, obj.Status.Conditions, "Accepted",
-		errors.New("referenced ZeroTrustList is not Accepted"),
+		accessValidationError{reason: "Pending", message: "referenced ZeroTrustList is not Accepted"},
 		accessDependencyPendingError{message: "referenced ZeroTrustList is recovering after account verification"},
 		accountReady,
 	)
@@ -430,7 +484,13 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 				checks.add(func(ctx context.Context) error {
 					policy, err := remote.GetAccessPolicy(ctx, policyID)
 					if err != nil {
-						return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external Access policy %q could not be resolved: %v", policyID, err)}
+						if isRemoteNotFound(err) {
+							return accessSecurityFailureError{
+								reason: "TargetNotFound",
+								err:    accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external Access policy %q could not be resolved: %v", policyID, err)},
+							}
+						}
+						return fmt.Errorf("resolve external Access policy %q: %w", policyID, err)
 					}
 					return confirmResolvedID("external Access policy", policyID, policy.ID)
 				})
@@ -448,31 +508,41 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 		var policy v1alpha1.AccessPolicy
 		if err := r.Get(ctx, types.NamespacedName{Namespace: policyNamespace, Name: reference.PolicyRef.Name}, &policy); err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s was not found", policyNamespace, reference.PolicyRef.Name)}
+				return nil, accessDependencyDeletedError{
+					err: accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s was not found", policyNamespace, reference.PolicyRef.Name)},
+				}
 			}
 			return nil, fmt.Errorf("get AccessPolicy %s/%s: %w", policyNamespace, reference.PolicyRef.Name, err)
 		}
 		if policy.Spec.AccountRef.Name != account.Name {
-			return nil, fmt.Errorf("the AccessPolicy %s/%s uses CloudflareAccount %q, want %q", policyNamespace, policy.Name, policy.Spec.AccountRef.Name, account.Name)
+			return nil, accessSecurityFailureError{
+				reason: authz.ReasonRefNotPermitted,
+				err:    fmt.Errorf("the AccessPolicy %s/%s uses CloudflareAccount %q, want %q", policyNamespace, policy.Name, policy.Spec.AccountRef.Name, account.Name),
+			}
 		}
 		if policyNamespace != application.Namespace {
 			if decision := authz.Evaluate(account, &namespace, authz.Request{AccessPolicyRef: true}); !decision.Allowed {
-				return nil, accessValidationError{
-					reason:  decision.Reason,
-					message: fmt.Sprintf("the AccessPolicy %s/%s: %s", policyNamespace, policy.Name, decision.Message),
+				return nil, accessSecurityFailureError{
+					reason: decision.Reason,
+					err: accessValidationError{
+						reason:  decision.Reason,
+						message: fmt.Sprintf("the AccessPolicy %s/%s: %s", policyNamespace, policy.Name, decision.Message),
+					},
 				}
 			}
 		}
 		if !policy.DeletionTimestamp.IsZero() {
-			return nil, fmt.Errorf("the AccessPolicy %s/%s is deleting", policyNamespace, policy.Name)
+			return nil, accessDependencyDeletedError{
+				err: fmt.Errorf("the AccessPolicy %s/%s is deleting", policyNamespace, policy.Name),
+			}
 		}
 		if policy.Status.PolicyID == "" {
-			return nil, unacceptedDependencyError(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name), policy.Status.Conditions, authz.ReasonRefNotPermitted)
+			return nil, unacceptedDependencyError(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name), policy.Status.Conditions, "Pending")
 		}
 		statusErr := r.verifyAccessDependencyStatus(
 			ctx, policyNamespace, account, authz.Request{PlatformObject: true},
 			policy.Generation, policy.Status.AppliedGeneration, policy.Status.AppliedAccountID, policy.Status.Conditions, accessApplicationConditionAccepted,
-			fmt.Errorf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name),
+			accessValidationError{reason: "Pending", message: fmt.Sprintf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name)},
 			accessDependencyPendingError{message: fmt.Sprintf("the AccessPolicy %s/%s is recovering after account verification", policyNamespace, policy.Name)},
 			remote != nil,
 		)
@@ -488,7 +558,13 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 			checks.add(func(ctx context.Context) error {
 				observed, err := remote.GetAccessPolicy(ctx, policyID)
 				if err != nil {
-					return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", policyNamespace, policyName, err)}
+					if isRemoteNotFound(err) {
+						return accessSecurityFailureError{
+							reason: "TargetNotFound",
+							err:    accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", policyNamespace, policyName, err)},
+						}
+					}
+					return fmt.Errorf("resolve AccessPolicy %s/%s remote policy: %w", policyNamespace, policyName, err)
 				}
 				return confirmResolvedID("AccessPolicy "+policyNamespace+"/"+policyName, policyID, observed.ID)
 			})
@@ -530,7 +606,10 @@ func (r *AccessApplicationReconciler) resolveIdentityProviderReference(
 			checks.add(func(ctx context.Context) error {
 				provider, err := remote.GetIdentityProvider(ctx, providerID)
 				if err != nil {
-					return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external IdentityProvider %q could not be resolved: %v", providerID, err)}
+					if isRemoteNotFound(err) {
+						return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external IdentityProvider %q could not be resolved: %v", providerID, err)}
+					}
+					return fmt.Errorf("resolve external IdentityProvider %q: %w", providerID, err)
 				}
 				return confirmResolvedID("external IdentityProvider", providerID, provider.ID)
 			})
@@ -551,12 +630,12 @@ func (r *AccessApplicationReconciler) resolveIdentityProviderReference(
 		return "", fmt.Errorf("the IdentityProvider %s/%s uses CloudflareAccount %q, want %q", namespace, provider.Name, provider.Spec.AccountRef.Name, account.Name)
 	}
 	if provider.Status.IDPID == "" {
-		return "", unacceptedDependencyError(fmt.Sprintf("the IdentityProvider %s/%s is not accepted", namespace, provider.Name), provider.Status.Conditions, authz.ReasonRefNotPermitted)
+		return "", unacceptedDependencyError(fmt.Sprintf("the IdentityProvider %s/%s is not accepted", namespace, provider.Name), provider.Status.Conditions, "Pending")
 	}
 	if err := r.verifyAccessDependencyStatus(
 		ctx, namespace, account, authz.Request{PlatformObject: true},
 		provider.Generation, provider.Status.AppliedGeneration, provider.Status.AppliedAccountID, provider.Status.Conditions, accessApplicationConditionAccepted,
-		fmt.Errorf("the IdentityProvider %s/%s is not accepted", namespace, provider.Name),
+		accessValidationError{reason: "Pending", message: fmt.Sprintf("the IdentityProvider %s/%s is not accepted", namespace, provider.Name)},
 		accessDependencyPendingError{message: fmt.Sprintf("the IdentityProvider %s/%s is recovering after account verification", namespace, provider.Name)},
 		remote != nil,
 	); err != nil {
@@ -568,7 +647,10 @@ func (r *AccessApplicationReconciler) resolveIdentityProviderReference(
 		checks.add(func(ctx context.Context) error {
 			observed, err := remote.GetIdentityProvider(ctx, providerID)
 			if err != nil {
-				return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the IdentityProvider %s/%s remote provider could not be resolved: %v", namespace, providerName, err)}
+				if isRemoteNotFound(err) {
+					return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the IdentityProvider %s/%s remote provider could not be resolved: %v", namespace, providerName, err)}
+				}
+				return fmt.Errorf("resolve IdentityProvider %s/%s remote provider: %w", namespace, providerName, err)
 			}
 			return confirmResolvedID("IdentityProvider "+namespace+"/"+providerName, providerID, observed.ID)
 		})
@@ -767,12 +849,53 @@ type accessValidationError struct {
 
 func (err accessValidationError) Error() string { return err.message }
 
+type accessSecurityFailureError struct {
+	reason string
+	err    error
+}
+
+func (e accessSecurityFailureError) Error() string { return e.err.Error() }
+func (e accessSecurityFailureError) Unwrap() error { return e.err }
+
+type accessDependencyDeletedError struct {
+	err error
+}
+
+func (e accessDependencyDeletedError) Error() string { return e.err.Error() }
+func (e accessDependencyDeletedError) Unwrap() error { return e.err }
+
+func isAccessSecurityFailure(err error) bool {
+	var sec accessSecurityFailureError
+	return errors.As(err, &sec)
+}
+
+func isAccessDependencyDeleted(err error) bool {
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	var deleted accessDependencyDeletedError
+	return errors.As(err, &deleted)
+}
+
 func accessValidationReason(err error) string {
+	var sec accessSecurityFailureError
+	if errors.As(err, &sec) && sec.reason != "" {
+		return sec.reason
+	}
 	var validation accessValidationError
 	if errors.As(err, &validation) {
 		return validation.reason
 	}
-	return "RefNotPermitted"
+	if flarecloudflare.IsTransient(err) {
+		return "CloudflareError"
+	}
+	if reason := privateErrorReason(err); reason != "" && reason != "Pending" {
+		return reason
+	}
+	if apierrors.IsNotFound(err) || isAccessDependencyDeleted(err) {
+		return "TargetNotFound"
+	}
+	return "Invalid"
 }
 
 func remoteApplicationInput(

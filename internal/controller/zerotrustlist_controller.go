@@ -389,6 +389,16 @@ func (r *ZeroTrustListReconciler) finishRemoteOrValidationError(ctx context.Cont
 	if privateIsValidationError(err) {
 		return r.finishError(ctx, object, err)
 	}
+	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, v1alpha1.ZeroTrustListConditionAccepted) {
+		forgetGate(r.Invalidator, "ZeroTrustList", client.ObjectKeyFromObject(object))
+		base := client.MergeFrom(object.DeepCopy())
+		object.Status.ObservedGeneration = object.Generation
+		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.ZeroTrustListConditionAccepted, v1alpha1.ZeroTrustListConditionReady, "CloudflareError", err.Error(), err, r.now())
+		if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{}, err
+	}
 	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.GatewayList{ID: object.Status.ListID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}

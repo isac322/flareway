@@ -915,10 +915,14 @@ func (r *WARPConnectorReconciler) finishError(ctx context.Context, object *flare
 	message := privateErrorMessage(err)
 	base := client.MergeFrom(object.DeepCopy())
 	object.Status.ObservedGeneration = object.Generation
-	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
-		warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionAccepted, metav1.ConditionFalse, reason, message),
-		warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionReady, metav1.ConditionFalse, reason, message),
-	)
+	if !privateIsValidationError(err) && flarecloudflare.IsTransient(err) && metaConditionTrue(object.Status.Conditions, flarewayv1alpha1.WARPConnectorConditionAccepted) {
+		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, flarewayv1alpha1.WARPConnectorConditionAccepted, flarewayv1alpha1.WARPConnectorConditionReady, "CloudflareError", message, err, r.now())
+	} else {
+		object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
+			warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionAccepted, metav1.ConditionFalse, reason, message),
+			warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionReady, metav1.ConditionFalse, reason, message),
+		)
+	}
 	if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
 		return ctrl.Result{}, errors.Join(err, patchErr)
 	}

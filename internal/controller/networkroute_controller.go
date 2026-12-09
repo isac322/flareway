@@ -495,7 +495,25 @@ func (r *NetworkRouteReconciler) resolveNetworkRouteIPLookup(ctx context.Context
 }
 
 func (r *NetworkRouteReconciler) finishIPLookupError(ctx context.Context, object *v1alpha1.NetworkRoute, accountID string, remote flarecloudflare.NetworkRoute, owned, applied bool, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, accountID, remote, owned, applied, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
+	reason := privateErrorReason(err)
+	message := privateErrorMessage(err)
+	if !privateIsValidationError(err) {
+		reason = "Pending"
+	}
+	if !privateIsValidationError(err) && !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted) {
+		forgetGate(r.Invalidator, "NetworkRoute", client.ObjectKeyFromObject(object))
+		if patchErr := r.patchStatus(ctx, object, accountID, remote, owned, applied, metav1.ConditionTrue, "Ready", "Network route is synchronized"); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		base := client.MergeFrom(object.DeepCopy())
+		object.Status.ObservedGeneration = object.Generation
+		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.PrivateNetworkConditionAccepted, v1alpha1.PrivateNetworkConditionReady, reason, message, err, r.now())
+		if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{}, err
+	}
+	if patchErr := r.patchStatus(ctx, object, accountID, remote, owned, applied, metav1.ConditionFalse, reason, message); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	if privateIsValidationError(err) {
@@ -521,6 +539,16 @@ func (r *NetworkRouteReconciler) finishError(ctx context.Context, object *v1alph
 }
 
 func (r *NetworkRouteReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.NetworkRoute, err error) (ctrl.Result, error) {
+	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted) {
+		forgetGate(r.Invalidator, "NetworkRoute", client.ObjectKeyFromObject(object))
+		base := client.MergeFrom(object.DeepCopy())
+		object.Status.ObservedGeneration = object.Generation
+		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.PrivateNetworkConditionAccepted, v1alpha1.PrivateNetworkConditionReady, "CloudflareError", err.Error(), err, r.now())
+		if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{}, err
+	}
 	if patchErr := r.patchStatus(ctx, object, "", networkRouteFromStatus(object), object.Status.OwnershipVerified, false, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}

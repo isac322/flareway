@@ -81,7 +81,10 @@ func sweepDNSRecords(ctx context.Context, as *AccountSweeper) ([]DriftItem, erro
 	if err != nil {
 		return nil, err
 	}
-	key := as.ownershipKey(ctx)
+	key, err := as.ownershipKey(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var account v1alpha1.CloudflareAccount
 	if err := as.client.Get(ctx, types.NamespacedName{Name: as.accountName}, &account); err != nil {

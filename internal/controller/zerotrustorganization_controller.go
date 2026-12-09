@@ -654,6 +654,16 @@ func (r *ZeroTrustOrganizationReconciler) finishError(ctx context.Context, objec
 }
 
 func (r *ZeroTrustOrganizationReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.ZeroTrustOrganization, err error) (ctrl.Result, error) {
+	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, "Accepted") {
+		forgetGate(r.Invalidator, "ZeroTrustOrganization", client.ObjectKeyFromObject(object))
+		base := client.MergeFrom(object.DeepCopy())
+		object.Status.ObservedGeneration = object.Generation
+		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", "CloudflareError", err.Error(), err, r.now())
+		if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{}, err
+	}
 	if patchErr := r.patchStatus(ctx, object, flarecloudflare.Organization{}, nil, nil, object.Status.ObservedUserRevocationRequest, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}

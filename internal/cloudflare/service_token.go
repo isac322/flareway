@@ -134,10 +134,16 @@ func (client *Client) DeleteServiceToken(ctx context.Context, scope AccessScope,
 
 // RotateServiceToken is part of the Flareway API.
 func (client *Client) RotateServiceToken(ctx context.Context, id string, previousSecretExpiresAt time.Time) (ServiceTokenSecret, error) {
-	result, err := client.sdk.ZeroTrust.Access.ServiceTokens.Rotate(ctx, id, zero_trust.AccessServiceTokenRotateParams{
-		AccountID:                     cloudflaresdk.F(client.accountID),
-		PreviousClientSecretExpiresAt: cloudflaresdk.F(previousSecretExpiresAt),
-	})
+	params := zero_trust.AccessServiceTokenRotateParams{
+		AccountID: cloudflaresdk.F(client.accountID),
+	}
+	if !previousSecretExpiresAt.IsZero() {
+		params.PreviousClientSecretExpiresAt = cloudflaresdk.F(previousSecretExpiresAt)
+	}
+	// Rotation is non-idempotent: Cloudflare keeps only one previous secret, so
+	// an automatic SDK retry after an ambiguous failure would evict the live
+	// grace-period secret.
+	result, err := client.sdk.ZeroTrust.Access.ServiceTokens.Rotate(ctx, id, params, option.WithMaxRetries(0))
 	if err != nil {
 		return ServiceTokenSecret{}, fmt.Errorf("rotate Access service token: %w", err)
 	}

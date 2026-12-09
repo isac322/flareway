@@ -628,16 +628,27 @@ func TestBuildAccessIsolationJWTAndPublicHeaderStripping(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider := jwt.Providers["cloudflare-access"]
+	cookieProvider := jwt.Providers["cloudflare-access-cookie"]
 	if provider == nil || provider.Issuer != "https://team.cloudflareaccess.com" ||
 		!slices.Equal(provider.Audiences, []string{"reports-admin", "reports-read"}) ||
 		len(provider.FromHeaders) != 1 || provider.FromHeaders[0].Name != "Cf-Access-Jwt-Assertion" ||
-		len(provider.FromCookies) != 1 || provider.FromCookies[0] != "CF_Authorization" || !provider.Forward {
-		t.Fatalf("Cloudflare JWT provider = %#v", provider)
+		len(provider.FromCookies) != 0 || !provider.Forward {
+		t.Fatalf("Cloudflare header JWT provider = %#v", provider)
 	}
+	if cookieProvider == nil || cookieProvider.Issuer != "https://team.cloudflareaccess.com" ||
+		!slices.Equal(cookieProvider.Audiences, []string{"reports-admin", "reports-read"}) ||
+		len(cookieProvider.FromHeaders) != 0 ||
+		len(cookieProvider.FromCookies) != 1 || cookieProvider.FromCookies[0] != "CF_Authorization" || !cookieProvider.Forward {
+		t.Fatalf("Cloudflare cookie JWT provider = %#v", cookieProvider)
+	}
+	requiresAny := jwt.Rules[1].GetRequires().GetRequiresAny().GetRequirements()
 	if len(jwt.Rules) != 2 || len(jwt.Rules[0].Match.Headers) != 1 ||
 		jwt.Rules[0].Match.Headers[0].Name != ":method" ||
 		jwt.Rules[0].Match.Headers[0].GetStringMatch().GetExact() != "OPTIONS" ||
-		jwt.Rules[0].GetRequires() != nil || jwt.Rules[1].GetRequires().GetProviderName() != "cloudflare-access" {
+		jwt.Rules[0].GetRequires() != nil ||
+		len(requiresAny) != 2 ||
+		requiresAny[0].GetProviderName() != "cloudflare-access" ||
+		requiresAny[1].GetProviderName() != "cloudflare-access-cookie" {
 		t.Fatalf("JWT preflight/enforcement rules = %#v", jwt.Rules)
 	}
 	if len(snapshot.GetResources(resourcev3.RouteType)) != 2 {
@@ -688,8 +699,8 @@ func TestBuildJWKSClusterPinsIPv4TLSAndTimeouts(t *testing.T) {
 	if !ok {
 		t.Fatalf("JWKS cluster %q missing from snapshot: %#v", jwksName, snapshot.GetResources(resourcev3.ClusterType))
 	}
-	if cluster.GetType() != clusterv3.Cluster_STRICT_DNS {
-		t.Fatalf("JWKS cluster type = %v, want STRICT_DNS", cluster.GetType())
+	if cluster.GetType() != clusterv3.Cluster_LOGICAL_DNS {
+		t.Fatalf("JWKS cluster type = %v, want LOGICAL_DNS", cluster.GetType())
 	}
 	if cluster.GetDnsLookupFamily() != clusterv3.Cluster_V4_ONLY {
 		t.Fatalf("JWKS cluster DNS lookup family = %v, want V4_ONLY", cluster.GetDnsLookupFamily())
@@ -1054,11 +1065,11 @@ func TestBuildSharedPrivateChainEnforcesEachHostGuard(t *testing.T) {
 	if err := hcm.HttpFilters[0].GetTypedConfig().UnmarshalTo(jwt); err != nil {
 		t.Fatal(err)
 	}
-	if len(jwt.Providers) != 2 || len(jwt.RequirementMap) != 2 {
-		t.Fatalf("shared chain JWT providers = %d, requirements = %d, want 2 each", len(jwt.Providers), len(jwt.RequirementMap))
+	if len(jwt.Providers) != 4 || len(jwt.RequirementMap) != 2 {
+		t.Fatalf("shared chain JWT providers = %d, requirements = %d, want 4 providers and 2 requirements", len(jwt.Providers), len(jwt.RequirementMap))
 	}
-	if len(jwt.Rules) != 1 || jwt.Rules[0].GetRequires().GetProviderName() == "" {
-		t.Fatalf("shared chain JWT fallback rules = %#v, want one rule requiring a JWT", jwt.Rules)
+	if len(jwt.Rules) != 1 || len(jwt.Rules[0].GetRequires().GetRequiresAny().GetRequirements()) != 2 {
+		t.Fatalf("shared chain JWT fallback rules = %#v, want one rule requiring header or cookie JWT", jwt.Rules)
 	}
 	if len(snapshot.GetResources(resourcev3.ClusterType)) != 2 {
 		t.Fatalf("clusters = %d, want backend and one JWKS cluster", len(snapshot.GetResources(resourcev3.ClusterType)))
@@ -1071,7 +1082,11 @@ func TestBuildSharedPrivateChainEnforcesEachHostGuard(t *testing.T) {
 		if requirement == "" {
 			return nil
 		}
-		provider := jwt.Providers[jwt.RequirementMap[requirement].GetProviderName()]
+		reqs := jwt.RequirementMap[requirement].GetRequiresAny().GetRequirements()
+		if len(reqs) == 0 {
+			t.Fatalf("%s requirement %q has no provider alternatives", virtualHost.Domains[0], requirement)
+		}
+		provider := jwt.Providers[reqs[0].GetProviderName()]
 		if provider == nil {
 			t.Fatalf("%s requirement %q names no provider", virtualHost.Domains[0], requirement)
 		}

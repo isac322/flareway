@@ -929,9 +929,78 @@ func TestCompileExactPathOrderingAcrossPublicAndBlockedRules(t *testing.T) {
 	equalLen := rulesByHost(cfg, "equal-len.example.com")
 	if len(equalLen) != 4 ||
 		equalLen[0].Path != "^/admin$" || equalLen[0].Service != "http://127.0.0.1:18087" ||
-		equalLen[1].Path != "^/admin(/|$)" || equalLen[1].Service != "http://127.0.0.1:18086" ||
-		equalLen[2].Path != "^/$" || equalLen[2].Service != "http://127.0.0.1:18085" ||
+		equalLen[1].Path != "^/$" || equalLen[1].Service != "http://127.0.0.1:18085" ||
+		equalLen[2].Path != "^/admin(/|$)" || equalLen[2].Service != "http://127.0.0.1:18086" ||
 		equalLen[3].Path != "" || equalLen[3].Service != "http://127.0.0.1:18084" {
-		t.Fatalf("equal-len.example.com rules = %#v, want ^/admin$, ^/admin(/|$), ^/$, \"\"", equalLen)
+		t.Fatalf("equal-len.example.com rules = %#v, want ^/admin$, ^/$, ^/admin(/|$), \"\"", equalLen)
+	}
+}
+
+func TestCompileCloudflareAccessOfficialSpecs(t *testing.T) {
+	t.Parallel()
+	gateway := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "account-id"},
+		Listeners:  []ir.Listener{{Name: "http", Exposure: ir.ExposurePublic}},
+		Domains: []ir.ProtectionDomain{
+			{
+				Name: "preflight", ListenerName: "http", EnvoyPort: 18080, Protected: true, Guard: ir.GuardForwarding,
+				Access: &ir.AccessGuard{
+					AUDs: []string{"aud-preflight"}, AuthDomain: "team.cloudflareaccess.com", TeamName: "team",
+					OptionsPreflightBypass: true,
+				},
+				VirtualHosts: []ir.VirtualHost{{
+					Hostname: "cors.example.com",
+					Routes: []ir.Route{
+						{Match: ir.PathMatch{Type: ir.PathMatchRegularExpression, Value: "/v1/items|/v2/items"}},
+						{Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"}},
+					},
+				}},
+			},
+			{
+				Name: "fedramp", ListenerName: "http", EnvoyPort: 18081, Protected: true, Guard: ir.GuardForwarding,
+				Access: &ir.AccessGuard{
+					AUDs: []string{"aud-fed"}, AuthDomain: "agency.fed.cloudflareaccess.com", TeamName: "agency",
+				},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "fed.example.com"}},
+			},
+			{
+				Name: "rank-precedence", ListenerName: "http", EnvoyPort: 18082, Protected: true, Guard: ir.GuardForwarding,
+				Access: &ir.AccessGuard{AUDs: []string{"aud-rank"}, AuthDomain: "team.cloudflareaccess.com", TeamName: "team"},
+				IngressPaths: []ir.PathMatch{
+					{Type: ir.PathMatchPathPrefix, Value: "/very/long/path/prefix/match"},
+					{Type: ir.PathMatchExact, Value: "/a"},
+				},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "rank.example.com"}},
+			},
+		},
+	}
+
+	cfg := compileConfig(gateway)
+	byHost := make(map[string][]ingressRule)
+	for _, r := range cfg.Ingress {
+		if r.Hostname != "" {
+			byHost[r.Hostname] = append(byHost[r.Hostname], r)
+		}
+	}
+
+	// 1. OptionsPreflightBypass skips cloudflared originRequest.access, preserves "/" catch-all alongside regex, and anchors regex with ^(?:...)$.
+	corsRules := byHost["cors.example.com"]
+	if len(corsRules) != 2 || corsRules[0].Path != "^(?:/v1/items|/v2/items)$" || corsRules[1].Path != "" {
+		t.Fatalf("cors rules = %#v, want anchored regex and preserved catch-all", corsRules)
+	}
+	if corsRules[0].OriginRequest != nil && corsRules[0].OriginRequest.Access != nil {
+		t.Fatalf("OptionsPreflightBypass domain must delegate Access validation to Envoy, got originRequest.access = %#v", corsRules[0].OriginRequest.Access)
+	}
+
+	// 2. FedRAMP domain omits originRequest.access (commercial JWKS avoidance -> delegates to Envoy).
+	fedRules := byHost["fed.example.com"]
+	if len(fedRules) != 1 || (fedRules[0].OriginRequest != nil && fedRules[0].OriginRequest.Access != nil) {
+		t.Fatalf("FedRAMP domain must omit commercial cloudflared originRequest.access: %#v", fedRules)
+	}
+
+	// 3. Exact match beats longer PathPrefix (pathRank before pathLen).
+	rankRules := byHost["rank.example.com"]
+	if len(rankRules) != 2 || rankRules[0].Path != "^/a$" || rankRules[1].Path != "^/very/long/path/prefix/match(/|$)" {
+		t.Fatalf("pathRank ordering = %#v, want Exact /a before longer PathPrefix", rankRules)
 	}
 }

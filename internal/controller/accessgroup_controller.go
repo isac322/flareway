@@ -85,6 +85,9 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 	if err != nil {
 		_ = r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, privateErrorReason(err), err.Error())
+		if _, waiting := cloudflareAccountNotReady(err); waiting {
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, err
 	}
 	scope, err := accessGroupScope(object.Spec.Zone, account.Status.Verified.Zones)
@@ -141,6 +144,12 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		remote, getErr := api.GetAccessGroup(ctx, scope, object.Spec.ExternalRef.GroupID)
 		if getErr != nil {
 			reason := accessGroupErrorReason(getErr)
+			if reason == "CloudflareError" && metaConditionTrue(object.Status.Conditions, "Accepted") && !flarecloudflare.IsNotFound(getErr) {
+				if patchErr := r.patchReadyError(ctx, object, reason, getErr.Error()); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+				return ctrl.Result{}, getErr
+			}
 			if patchErr := r.patchStatus(ctx, object, "", scope, flarecloudflare.AccessGroup{ID: object.Spec.ExternalRef.GroupID}, false, metav1.ConditionFalse, reason, getErr.Error()); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
@@ -180,6 +189,12 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	remote, owned, conflict, ensureErr := r.ensureManaged(ctx, api, scope, object, input)
 	if ensureErr != nil {
 		reason := accessGroupErrorReason(ensureErr)
+		if reason == "CloudflareError" && metaConditionTrue(object.Status.Conditions, "Accepted") && !flarecloudflare.IsNotFound(ensureErr) {
+			if patchErr := r.patchReadyError(ctx, object, reason, ensureErr.Error()); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+			return ctrl.Result{}, ensureErr
+		}
 		patchScope := scope
 		if object.Status.GroupID != "" {
 			patchScope = recordedScope
@@ -483,6 +498,28 @@ func (r *AccessGroupReconciler) persistIdentity(ctx context.Context, object *v1a
 		return nil
 	})
 }
+func (r *AccessGroupReconciler) patchReadyError(ctx context.Context, object *v1alpha1.AccessGroup, reason, message string) error {
+	forgetGate(r.Invalidator, "AccessGroup", client.ObjectKeyFromObject(object))
+	generation := object.Generation
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		current := new(v1alpha1.AccessGroup)
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+			return err
+		}
+		if current.Generation != generation {
+			return nil
+		}
+		base := client.MergeFrom(current.DeepCopy())
+		current.Status.ObservedGeneration = generation
+		current.Status.Conditions = preserveAcceptedCondition(current.Status.Conditions, generation, "Accepted", "Ready", reason, message, nil, r.now())
+		if err := r.Status().Patch(ctx, current, base); err != nil {
+			return err
+		}
+		*object = *current
+		return nil
+	})
+}
+
 func (r *AccessGroupReconciler) now() time.Time {
 	if r.Now != nil {
 		return r.Now()
@@ -507,7 +544,7 @@ func (r *AccessGroupReconciler) SetupWithManager(manager ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index AccessGroup accounts: %w", err)
 	}
-	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessGroup{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.groupsForAccount)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.groupsForNamespace))
+	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessGroup{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.groupsForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.groupsForNamespace))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}

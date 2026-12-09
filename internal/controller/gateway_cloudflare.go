@@ -133,8 +133,7 @@ func accessBlockFirstGateway(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTun
 		for _, virtualHost := range domain.VirtualHosts {
 			host := strings.ToLower(virtualHost.Hostname)
 			status, found := currentGuards[strings.Join([]string{host, domain.Name, domain.AccessApplication}, "\x00")]
-			if !found || binding == "" || status.AccessBinding != binding ||
-				(status.Guard != v1alpha1.HostnameGuardForwarding && status.Guard != v1alpha1.HostnameGuardBlocked) {
+			if needsAccessBlockFirst(found, status.Guard, status.AccessBinding, binding) {
 				changedSharedDomains[domain.ListenerName+"\x00"+domain.Name] = true
 				break
 			}
@@ -161,8 +160,7 @@ func accessBlockFirstGateway(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTun
 		for _, virtualHost := range domain.VirtualHosts {
 			host := strings.ToLower(virtualHost.Hostname)
 			status, found := currentGuards[strings.Join([]string{host, domain.Name, domain.AccessApplication}, "\x00")]
-			if !found || binding == "" || status.AccessBinding != binding ||
-				(status.Guard != v1alpha1.HostnameGuardForwarding && status.Guard != v1alpha1.HostnameGuardBlocked) {
+			if needsAccessBlockFirst(found, status.Guard, status.AccessBinding, binding) {
 				changedHosts = append(changedHosts, virtualHost)
 			} else {
 				unchangedHosts = append(unchangedHosts, virtualHost)
@@ -234,21 +232,146 @@ func blockedAccessListeners(gateway *ir.Gateway) (messages map[string]string, ha
 	return messages, hasTransition
 }
 
+// accessBindingDigest returns a non-secret v2 binding identity string:
+// v2:<mode>:<appHash16>:<tenantHash16>:<sorted-sha256(aud)[:12]-csv>
+// Non-security attributes such as OptionsPreflightBypass are intentionally
+// excluded so toggling them never forces a false 403 transition.
 func accessBindingDigest(domain ir.ProtectionDomain) string {
+	appSum := sha256.Sum256([]byte(domain.AccessApplication))
+	appHash := fmt.Sprintf("%x", appSum[:8])
 	if domain.Access == nil {
-		if domain.AccessBinding != "" || !domain.OriginJWTDisabled {
+		if domain.OriginJWTDisabled {
+			return fmt.Sprintf("v2:disabled:%s:-:", appHash)
+		}
+		if domain.AccessBinding != "" {
 			return domain.AccessBinding
 		}
-		// Disabled origin enforcement has no AUD handoff, but still needs
-		// binding identity to finish its initial block-first transition.
-		return fmt.Sprintf("%x", sha256.Sum256([]byte(domain.AccessApplication+"\x00origin-jwt-disabled")))
+		return ""
 	}
-	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%t\x00%t", domain.AccessApplication, domain.Access.AuthDomain, domain.Access.TeamName, domain.Access.OptionsPreflightBypass, domain.OriginJWTDisabled)
-	for _, aud := range domain.Access.CanonicalAUDs() {
-		_, _ = fmt.Fprintf(h, "\x00%s", aud)
+	mode := "required"
+	if domain.OriginJWTDisabled {
+		mode = "disabled"
 	}
-	return fmt.Sprintf("%x", h.Sum(nil))
+	tenantSum := sha256.Sum256([]byte(domain.Access.AuthDomain + "\x00" + domain.Access.TeamName))
+	tenantHash := fmt.Sprintf("%x", tenantSum[:8])
+	if domain.OriginJWTDisabled {
+		return fmt.Sprintf("v2:disabled:%s:-:", appHash)
+	}
+	canonicalAUDs := domain.Access.CanonicalAUDs()
+	audHashes := make([]string, 0, len(canonicalAUDs))
+	seen := make(map[string]struct{}, len(canonicalAUDs))
+	for _, aud := range canonicalAUDs {
+		sum := sha256.Sum256([]byte(aud))
+		h := fmt.Sprintf("%x", sum[:6])
+		if _, exists := seen[h]; !exists {
+			seen[h] = struct{}{}
+			audHashes = append(audHashes, h)
+		}
+	}
+	sort.Strings(audHashes)
+	return fmt.Sprintf("v2:%s:%s:%s:%s", mode, appHash, tenantHash, strings.Join(audHashes, ","))
+}
+
+type parsedAccessBinding struct {
+	mode       string
+	appHash    string
+	tenantHash string
+	audHashes  []string
+}
+
+func parseAccessBindingDigest(digest string) (parsedAccessBinding, bool) {
+	if !strings.HasPrefix(digest, "v2:") {
+		return parsedAccessBinding{}, false
+	}
+	parts := strings.SplitN(digest, ":", 5)
+	if len(parts) != 5 {
+		return parsedAccessBinding{}, false
+	}
+	var audHashes []string
+	if parts[4] != "" {
+		audHashes = strings.Split(parts[4], ",")
+	}
+	return parsedAccessBinding{
+		mode:       parts[1],
+		appHash:    parts[2],
+		tenantHash: parts[3],
+		audHashes:  audHashes,
+	}, true
+}
+
+func isLegacyHexAccessBinding(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func hasAUDHashIntersection(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	set := make(map[string]struct{}, len(a))
+	for _, v := range a {
+		set[v] = struct{}{}
+	}
+	for _, v := range b {
+		if _, ok := set[v]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// needsAccessBlockFirst returns true only for security-relevant binding
+// transitions that require a block-first pass: initial unprovisioned host,
+// Unprotected->Protected promotion, Required->Disabled weakening,
+// AccessApplication/AuthDomain/TeamName change, or disjoint AUD replacement.
+// Legacy empty/hex backfills, Disabled->Required strengthening,
+// OptionsPreflightBypass changes, Blocked recovery, and overlapping AUD rotations
+// proceed directly to Forwarding.
+func needsAccessBlockFirst(found bool, prevGuard v1alpha1.HostnameGuard, prevBinding, nextBinding string) bool {
+	if !found || nextBinding == "" {
+		return true
+	}
+	if prevGuard == v1alpha1.HostnameGuardUnprotected ||
+		(prevGuard != v1alpha1.HostnameGuardForwarding && prevGuard != v1alpha1.HostnameGuardBlocked) {
+		return true
+	}
+	if prevBinding == nextBinding {
+		return false
+	}
+	// Legacy status backfill (empty or v1 64-char sha256 hex) while already guarded
+	// promotes directly to Forwarding instead of causing an upgrade 403 outage.
+	if prevBinding == "" || isLegacyHexAccessBinding(prevBinding) {
+		return false
+	}
+	prev, prevOK := parseAccessBindingDigest(prevBinding)
+	next, nextOK := parseAccessBindingDigest(nextBinding)
+	if !prevOK || !nextOK {
+		return true
+	}
+	if prev.appHash != next.appHash {
+		return true
+	}
+	if prev.mode == "required" && next.mode == "disabled" {
+		return true
+	}
+	if prev.mode == "disabled" && next.mode == "required" {
+		return false
+	}
+	if prev.mode == "disabled" && next.mode == "disabled" {
+		return false
+	}
+	if prev.tenantHash != next.tenantHash {
+		return true
+	}
+	return !hasAUDHashIntersection(prev.audHashes, next.audHashes)
 }
 
 func retainAccessRevocationDomains(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel, applications []v1alpha1.AccessApplication) {
@@ -1134,19 +1257,12 @@ func managedDNSReadiness(records []v1alpha1.CloudflareTunnelDNSRecordStatus) map
 	return ready
 }
 
-// blockDomainsForUnreadyDNS denies the actual ingress and xDS configuration,
-// so the hostname status projection describes what the data plane applies.
+// blockDomainsForUnreadyDNS previously injected HTTP 403 into ingress and xDS
+// while DNS records were still converging or conflicted. Under the security-only
+// blacklist model, DNS readiness or DNS conflicts are surfaced solely through G5
+// status conditions (DNSReady / Listener Programmed) without blocking traffic.
 func blockDomainsForUnreadyDNS(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) {
-	if gateway.Cloudflare == nil || tunnel == nil || tunnel.Spec.DNS.Mode == v1alpha1.DNSModeExternal {
-		return
-	}
-	ready := cloudflareListenerReadiness(gateway, tunnel, true)
-	for index := range gateway.Domains {
-		domain := &gateway.Domains[index]
-		if !ready[domain.ListenerName] {
-			blockDomain(domain, ir.BlockReasonDNSNotReady)
-		}
-	}
+	_, _ = gateway, tunnel
 }
 
 func blockDomainsForTeardown(gateway *ir.Gateway) {

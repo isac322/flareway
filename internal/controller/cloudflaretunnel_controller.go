@@ -444,25 +444,37 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 				return r.activeFailure(ctx, tunnel, gatewayRef, gatewayUID, ownedConditions, "TokenUnavailable", err)
 			}
 			clients, _, err := cf.ListTunnelConnections(ctx, tunnel.Status.TunnelID, tunnelObservationLimit)
+			clientsTransient := false
 			if err != nil {
-				return r.activeFailure(ctx, tunnel, gatewayRef, gatewayUID, ownedConditions, "ConnectionsUnavailable", err)
+				if !flarecloudflare.IsTransient(err) || !meta.IsStatusConditionTrue(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionTunnelReady) {
+					return r.activeFailure(ctx, tunnel, gatewayRef, gatewayUID, ownedConditions, "ConnectionsUnavailable", err)
+				}
+				clientsTransient = true
 			}
 			status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
 			status.ConnectorTokenSecretRef = connectorSecretRef
 			status.ManagementTokenSecretRef = managementSecretRef
-			status.Clients = tunnelClientStatuses(clients)
+			if clientsTransient {
+				status.Clients = slices.Clone(tunnel.Status.Clients)
+			} else {
+				status.Clients = tunnelClientStatuses(clients)
+			}
 			status.Addresses = tunnelAddresses(tunnel.Status.TunnelID, len(publicHosts) > 0)
 			setTunnelReadyPolicy(&status, tunnel, now)
+			gateRequeue := gate.Requeue
+			if clientsTransient && (gateRequeue <= 0 || tunnelRequeue < gateRequeue) {
+				gateRequeue = tunnelRequeue
+			}
 			if tunnelGateStatusUnchanged(tunnel.Status, status) {
 				// The data fields are unchanged, but the conditions
 				// transaction still runs: it owns migration, the Ready
 				// clamp, and any authored deltas from this pass.
-				return ctrl.Result{RequeueAfter: gate.Requeue}, r.commitTunnelConditions(ctx, tunnel, status.Conditions, false)
+				return ctrl.Result{RequeueAfter: gateRequeue}, r.commitTunnelConditions(ctx, tunnel, status.Conditions, false)
 			}
 			openClear := clearIntent
-			openClear.Clients = true
+			openClear.Clients = !clientsTransient
 			openClear.Addresses = true
-			return ctrl.Result{RequeueAfter: gate.Requeue}, r.patchOwnedStatus(ctx, tunnel, status, openClear)
+			return ctrl.Result{RequeueAfter: gateRequeue}, r.patchOwnedStatus(ctx, tunnel, status, openClear)
 		}
 	}
 	// The conditions commit runs before any remote mutation: it guarantees the
@@ -526,28 +538,36 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 
 	if tunnel.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly {
 		clients, _, err := cf.ListTunnelConnections(ctx, remote.ID, tunnelObservationLimit)
+		clientsTransient := false
 		if err != nil {
-			status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
-			projectRemoteTunnelStatus(&status, remote, tunnel.Generation)
-			status.OwnershipVerified = false
-			status.ConnectorTokenSecretRef = nil
-			status.ManagementTokenSecretRef = nil
-			observeClear := clearIntent
-			observeClear.DNSRecords = true
-			observeClear.DeletedAt = true
-			setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "ConnectionsUnavailable", err.Error(), tunnel.Generation, now), now)
-			setTunnelReadyPolicy(&status, tunnel, now)
-			if patchErr := r.patchOwnedStatus(ctx, tunnel, status, observeClear); patchErr != nil {
-				return ctrl.Result{}, patchErr
+			if !flarecloudflare.IsTransient(err) || !meta.IsStatusConditionTrue(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionTunnelReady) {
+				status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
+				projectRemoteTunnelStatus(&status, remote, tunnel.Generation)
+				status.OwnershipVerified = false
+				status.ConnectorTokenSecretRef = nil
+				status.ManagementTokenSecretRef = nil
+				observeClear := clearIntent
+				observeClear.DNSRecords = true
+				observeClear.DeletedAt = true
+				setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "ConnectionsUnavailable", err.Error(), tunnel.Generation, now), now)
+				setTunnelReadyPolicy(&status, tunnel, now)
+				if patchErr := r.patchOwnedStatus(ctx, tunnel, status, observeClear); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+				return ctrl.Result{}, err
 			}
-			return ctrl.Result{}, err
+			clientsTransient = true
 		}
 		status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
 		projectRemoteTunnelStatus(&status, remote, tunnel.Generation)
 		status.OwnershipVerified = false
 		status.ConnectorTokenSecretRef = nil
 		status.ManagementTokenSecretRef = nil
-		status.Clients = tunnelClientStatuses(clients)
+		if clientsTransient {
+			status.Clients = slices.Clone(tunnel.Status.Clients)
+		} else {
+			status.Clients = tunnelClientStatuses(clients)
+		}
 		status.Addresses = tunnelAddresses(remote.ID, len(publicHosts) > 0)
 		status.DNSRecords = []v1alpha1.CloudflareTunnelDNSRecordStatus{}
 		// ObserveOnly DNS withdrawal plus the fresh client/address projection
@@ -582,16 +602,24 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	}
 
 	clients, _, err := cf.ListTunnelConnections(ctx, remote.ID, tunnelObservationLimit)
+	clientsTransient := false
 	if err != nil {
-		return r.activeFailure(ctx, tunnel, gatewayRef, gatewayUID, ownedConditions, "ConnectionsUnavailable", err)
+		if !flarecloudflare.IsTransient(err) || !meta.IsStatusConditionTrue(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionTunnelReady) {
+			return r.activeFailure(ctx, tunnel, gatewayRef, gatewayUID, ownedConditions, "ConnectionsUnavailable", err)
+		}
+		clientsTransient = true
 	}
 	status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
 	projectRemoteTunnelStatus(&status, remote, tunnel.Generation)
 	status.ConnectorTokenSecretRef = connectorSecretRef
 	status.ManagementTokenSecretRef = managementSecretRef
-	status.Clients = tunnelClientStatuses(clients)
+	if clientsTransient {
+		status.Clients = slices.Clone(tunnel.Status.Clients)
+	} else {
+		status.Clients = tunnelClientStatuses(clients)
+	}
 	status.Addresses = tunnelAddresses(remote.ID, len(publicHosts) > 0)
-	clearIntent.Clients = true
+	clearIntent.Clients = !clientsTransient
 	clearIntent.Addresses = true
 	clearIntent.DeletedAt = true
 
@@ -668,7 +696,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	// without gate expiry or a sweep, the periodic remote read is the only
 	// drift-detection path left.
 	requeue := r.Freshness.TTL(freshness.GradeTraffic)
-	if requeue <= 0 {
+	if requeue <= 0 || clientsTransient {
 		requeue = tunnelRequeue
 	}
 	if err := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); err != nil {

@@ -569,6 +569,75 @@ func TestListFailureClassification(t *testing.T) {
 	if got := listFailure(nil); got != nil {
 		t.Fatalf("listFailure(nil) = %v, want nil", got)
 	}
+	rateLimited := &cloudflaresdk.Error{StatusCode: http.StatusTooManyRequests}
+	if got := listFailure(rateLimited); !errors.Is(got, errIncompleteListing) {
+		t.Fatalf("listFailure(429) = %v, want errIncompleteListing", got)
+	}
+	timeout := &cloudflaresdk.Error{StatusCode: http.StatusRequestTimeout}
+	if got := listFailure(timeout); !errors.Is(got, errIncompleteListing) {
+		t.Fatalf("listFailure(408) = %v, want errIncompleteListing", got)
+	}
+}
+
+func TestSweepBlacklistAndSkipRules(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("ownershipKey fails cleanly instead of degrading to nil on read error", func(t *testing.T) {
+		t.Parallel()
+		scheme := runtime.NewScheme()
+		_ = clientgoscheme.AddToScheme(scheme)
+		_ = v1alpha1.AddToScheme(scheme)
+		// Empty client with no kube-system namespace or no writable secret fails GetOrCreateKey if client is nil or read-only/errored; fake client with empty scheme lacks Secret GVK.
+		emptyScheme := runtime.NewScheme()
+		badClient := fakeclient.NewClientBuilder().WithScheme(emptyScheme).Build()
+		as := NewAccountSweeper(AccountSweeperOptions{
+			Client:            badClient,
+			APIReader:         badClient,
+			OperatorNamespace: "operator",
+			Logger:            logr.Discard(),
+		})
+		if _, err := as.ownershipKey(ctx); err == nil {
+			t.Fatal("ownershipKey succeeded when Secret lookup failed, want fail-clean error")
+		}
+	})
+
+	t.Run("DeviceProfile sweep skips Default profiles when comparing against ListCustomDeviceProfiles", func(t *testing.T) {
+		t.Parallel()
+		stub := cfstub.New(t)
+		stub.Handle(http.MethodGet, `^/accounts/[^/]+/devices/policies$`, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"success":true,"errors":[],"messages":[],"result":[]}`)
+		})
+		scheme := runtime.NewScheme()
+		_ = clientgoscheme.AddToScheme(scheme)
+		_ = v1alpha1.AddToScheme(scheme)
+		defaultProfile := &v1alpha1.DeviceProfile{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "default-prof"},
+			Spec: v1alpha1.DeviceProfileSpec{
+				AccountRef: corev1.LocalObjectReference{Name: probeAccountName},
+				Profile:    v1alpha1.DeviceProfileTarget{Kind: v1alpha1.DeviceProfileKindDefault},
+			},
+		}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(defaultProfile).Build()
+		as := NewAccountSweeper(AccountSweeperOptions{
+			AccountName:       probeAccountName,
+			AccountID:         "account-1",
+			Token:             "token",
+			Factory:           flarecloudflare.NewFactory(logr.Discard(), flarecloudflare.WithBaseURL(stub.URL), flarecloudflare.WithLimiter(rate.NewLimiter(rate.Inf, 0))),
+			Client:            kube,
+			APIReader:         kube,
+			OperatorNamespace: "operator",
+			Logger:            logr.Discard(),
+		})
+		items, err := sweepDeviceProfiles(ctx, as)
+		if err != nil {
+			t.Fatalf("sweepDeviceProfiles: %v", err)
+		}
+		if len(items) != 0 {
+			t.Fatalf("Default DeviceProfile caused false drift in ListCustomDeviceProfiles: %#v", items)
+		}
+	})
 }
 
 // TestZoneFailureIsolation covers the per-zone classifier used by

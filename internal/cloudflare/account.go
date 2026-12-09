@@ -105,6 +105,7 @@ const (
 )
 
 func tokenKindFor(token string) tokenKind {
+	token = strings.TrimSpace(token)
 	switch {
 	case strings.HasPrefix(token, "cfat_"):
 		return accountToken

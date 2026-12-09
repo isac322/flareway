@@ -384,8 +384,8 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		}
 		failure := gatewayapi.CompilePrivateDestinations(inputs, application)
 		gomega.Expect(failure.Accepted).To(gomega.BeFalse())
-		gomega.Expect(failure.Reason).To(gomega.Equal("TargetNotFound"))
-		gomega.Expect(failure.TargetLoss).To(gomega.Equal(gatewayapi.AccessTargetLossNetworkRoute))
+		gomega.Expect(failure.Reason).To(gomega.Equal("Pending"))
+		gomega.Expect(failure.TargetLoss).To(gomega.Equal(gatewayapi.AccessTargetLossNone))
 
 		deletingRoute := route
 		deletingRoute.Status.ObservedGeneration = deletingRoute.Generation
@@ -848,16 +848,54 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Expect(secondTunnel.Name).To(gomega.Equal("tunnel-two"))
 	})
 
-	ginkgo.It("revokes and latches an invalidated policy until a fresh Blocked version, then recovers", func() {
+	ginkgo.It("preserves LKG on #272 policyRef typo and revokes/latches a security grant deprivation until a fresh Blocked version, then recovers", func() {
 		fixture := newAccessFixture("policy-revocation", false, false)
 		fixture.create()
+		var account v1alpha1.CloudflareAccount
+		gomega.Expect(testClient.Get(testContext, types.NamespacedName{Name: fixture.account}, &account)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			var tunnel v1alpha1.CloudflareTunnel
+			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
+			beforeTunnel := tunnel.DeepCopy()
+			tunnel.Status.OwnershipVerified = true
+			tunnel.Status.AccountID = account.Spec.AccountID
+			g.Expect(testClient.Status().Patch(testContext, &tunnel, client.MergeFrom(beforeTunnel))).To(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
 		var application v1alpha1.AccessApplication
 		programAccessFixture(fixture, &application, 1)
 		parentID := application.Status.ApplicationID
 
+		// #272: a post-convergence policyRef typo must preserve the active AUD Secret and LKG.
 		before := application.DeepCopy()
 		application.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "missing-after-programming"}}}
 		gomega.Expect(testClient.Patch(testContext, &application, client.MergeFrom(before))).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
+			accepted := findCondition(application.Status.Conditions, accessApplicationConditionAccepted)
+			g.Expect(accepted).NotTo(gomega.BeNil())
+			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
+			g.Expect(accepted.Reason).To(gomega.Equal("TargetNotFound"))
+			g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).To(gomega.BeEmpty())
+			var secret corev1.Secret
+			g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret)).To(gomega.Succeed())
+			g.Expect(testAccessCloudflare.Has(parentID)).To(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		// Fixing the policyRef typo restores Accepted=True and Programmed=True.
+		before = application.DeepCopy()
+		application.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{ExternalRef: &v1alpha1.AccessApplicationPolicyExternalReference{PolicyID: "policy-allow"}}}
+		gomega.Expect(testClient.Patch(testContext, &application, client.MergeFrom(before))).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
+			g.Expect(findCondition(application.Status.Conditions, accessApplicationConditionProgrammed).Status).To(gomega.Equal(metav1.ConditionTrue))
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		// B2: narrowing the CloudflareAccount grant revokes and latches until Blocked is acknowledged.
+		gomega.Expect(testClient.Get(testContext, types.NamespacedName{Name: fixture.account}, &account)).To(gomega.Succeed())
+		beforeAccount := account.DeepCopy()
+		account.Spec.Grants[0].Hostnames = []string{"other.example.test"}
+		gomega.Expect(testClient.Patch(testContext, &account, client.MergeFrom(beforeAccount))).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).NotTo(gomega.BeEmpty())
@@ -872,9 +910,10 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		applyBlockedAfterLatch(fixture, &application)
-		before = application.DeepCopy()
-		application.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{ExternalRef: &v1alpha1.AccessApplicationPolicyExternalReference{PolicyID: "policy-allow"}}}
-		gomega.Expect(testClient.Patch(testContext, &application, client.MergeFrom(before))).To(gomega.Succeed())
+		gomega.Expect(testClient.Get(testContext, types.NamespacedName{Name: fixture.account}, &account)).To(gomega.Succeed())
+		beforeAccount = account.DeepCopy()
+		account.Spec.Grants[0].Hostnames = []string{"*.example.test"}
+		gomega.Expect(testClient.Patch(testContext, &account, client.MergeFrom(beforeAccount))).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).To(gomega.BeEmpty())
@@ -953,21 +992,48 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
-	ginkgo.It("invalidates the AUD handoff and status when the GatewayClassConfig disappears without deleting the remote application", func() {
+	ginkgo.It("preserves LKG when GatewayClassConfig disappears and revokes without deleting remote app on grant deprivation", func() {
 		fixture := newAccessFixture("config-loss", false, false)
 		fixture.create()
 		var application v1alpha1.AccessApplication
 		programAccessFixture(fixture, &application, 1)
 		parentID := application.Status.ApplicationID
 
+		// Missing GatewayClassConfig (InvalidParameters) is non-security and preserves active LKG.
 		gomega.Expect(testClient.Delete(testContext, &v1alpha1.GatewayClassConfig{ObjectMeta: metav1.ObjectMeta{Name: fixture.config}})).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
+			g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).To(gomega.BeEmpty())
+			programmed := findCondition(application.Status.Conditions, accessApplicationConditionProgrammed)
+			g.Expect(programmed).NotTo(gomega.BeNil())
+			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionFalse))
+			g.Expect(programmed.Reason).To(gomega.Equal("InvalidParameters"))
+			var secret corev1.Secret
+			g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret)).To(gomega.Succeed())
+			g.Expect(testAccessCloudflare.Has(parentID)).To(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		// Recreate GatewayClassConfig and verify Programmed recovers to True.
+		gomega.Expect(testClient.Create(testContext, &v1alpha1.GatewayClassConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: fixture.config},
+			Spec:       v1alpha1.GatewayClassConfigSpec{AccountRef: &corev1.LocalObjectReference{Name: fixture.account}},
+		})).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
+			programmed := findCondition(application.Status.Conditions, accessApplicationConditionProgrammed)
+			g.Expect(programmed).NotTo(gomega.BeNil())
+			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionTrue))
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		// Security-boundary grant deprivation (B2) revokes AUD handoff and tokens without deleting the remote app.
+		fixture.setGrantedNamespace("denied")
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
 			g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).NotTo(gomega.BeEmpty())
 			programmed := findCondition(application.Status.Conditions, accessApplicationConditionProgrammed)
 			g.Expect(programmed).NotTo(gomega.BeNil())
 			g.Expect(programmed.Status).To(gomega.Equal(metav1.ConditionFalse))
-			g.Expect(programmed.Reason).To(gomega.Equal("InvalidParameters"))
+			g.Expect(programmed.Reason).To(gomega.Equal("RefNotPermitted"))
 			var secret corev1.Secret
 			err := testClient.Get(testContext, types.NamespacedName{Namespace: accessApplicationAUDNamespace, Name: accessAUDSecretName(&application, fixture.gatewayKey)}, &secret)
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
@@ -1289,6 +1355,11 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(testAccessCloudflare.Input(parentID).Policies).To(gomega.Equal(
 				[]flarecloudflare.AccessApplicationPolicyAttachment{{ID: policy.Status.PolicyID, Precedence: 1}},
 			))
+			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
+			g.Expect(application.Status.ObservedGeneration).To(gomega.Equal(application.Generation))
+			accepted := findCondition(application.Status.Conditions, accessApplicationConditionAccepted)
+			g.Expect(accepted).NotTo(gomega.BeNil())
+			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionTrue))
 		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, policy)).To(gomega.Succeed())
@@ -2250,7 +2321,7 @@ func (f *fakeAccessApplicationCloudflare) GetAccessPolicy(_ context.Context, id 
 	}
 	policy, found := f.policies[id]
 	if !found {
-		return flarecloudflare.AccessPolicy{}, errors.New("policy not found")
+		return flarecloudflare.AccessPolicy{}, &cloudflaresdk.Error{StatusCode: http.StatusNotFound}
 	}
 	return policy, nil
 }
@@ -2260,7 +2331,7 @@ func (f *fakeAccessApplicationCloudflare) GetIdentityProvider(_ context.Context,
 	defer f.mu.Unlock()
 	provider, found := f.providers[id]
 	if !found {
-		return flarecloudflare.IdentityProvider{}, errors.New("identity provider not found")
+		return flarecloudflare.IdentityProvider{}, &cloudflaresdk.Error{StatusCode: http.StatusNotFound}
 	}
 	return provider, nil
 }

@@ -344,26 +344,53 @@ func (holds *accessRevocationHolds) apply(gateway *ir.Gateway) {
 	}
 	kept := gateway.Domains[:0]
 	for _, domain := range gateway.Domains {
-		held := false
 		exposure := ""
 		for _, listener := range gateway.Listeners {
 			if listener.Name == domain.ListenerName {
 				exposure = listener.Exposure
 			}
 		}
+		heldHosts := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
+		unheldHosts := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
 		for _, virtualHost := range domain.VirtualHosts {
-			held = held || holds.held(exposure, domain.ListenerName, virtualHost.Hostname)
-		}
-		if held {
-			if domain.AccessApplication == "" {
-				continue
+			if holds.held(exposure, domain.ListenerName, virtualHost.Hostname) {
+				heldHosts = append(heldHosts, virtualHost)
+			} else {
+				unheldHosts = append(unheldHosts, virtualHost)
 			}
-			domain.Protected = true
-			domain.Guard = ir.GuardBlocked
-			domain.BlockReason = ir.BlockReasonRevocation
-			domain.Access = nil
-			domain.StripAccessHeaders = false
 		}
+		if len(heldHosts) == 0 {
+			kept = append(kept, domain)
+			continue
+		}
+		if domain.AccessApplication == "" {
+			if len(unheldHosts) > 0 {
+				domain.VirtualHosts = unheldHosts
+				kept = append(kept, domain)
+			}
+			continue
+		}
+		if len(unheldHosts) > 0 {
+			unheldDomain := domain
+			unheldDomain.VirtualHosts = unheldHosts
+			kept = append(kept, unheldDomain)
+
+			heldDomain := domain
+			heldDomain.Name = domain.Name + "-revoked"
+			heldDomain.VirtualHosts = heldHosts
+			heldDomain.Protected = true
+			heldDomain.Guard = ir.GuardBlocked
+			heldDomain.BlockReason = ir.BlockReasonRevocation
+			heldDomain.Access = nil
+			heldDomain.StripAccessHeaders = false
+			kept = append(kept, heldDomain)
+			continue
+		}
+		domain.Protected = true
+		domain.Guard = ir.GuardBlocked
+		domain.BlockReason = ir.BlockReasonRevocation
+		domain.Access = nil
+		domain.StripAccessHeaders = false
 		kept = append(kept, domain)
 	}
 	clear(gateway.Domains[len(kept):])

@@ -228,7 +228,7 @@ One Gateway cannot expose the same hostname as both public and private; the tunn
 
 ## Protect it with Access
 
-The hostname forwards no traffic until an `AccessApplication` protects it. Private hostnames take the same `AccessApplication` as public ones, with one difference: `cloudflared` does not check them, so Envoy's `jwt_authn` filter is the only origin JWT check. Cloudflare can add the Access JWT to private traffic only when Zero Trust Gateway TLS decryption is on. Flareway does not observe that setting, so an application with `originJWT.mode: Required` on a private listener stays blocked and unprogrammed until you set `originJWT.assumeGatewayTLSDecryption: true`. That field records the platform's promise that decryption is on.
+The hostname forwards no traffic until an `AccessApplication` protects it. Private hostnames take the same `AccessApplication` as public ones, with one difference: `cloudflared` does not check them, so Envoy's `jwt_authn` filter is the only origin JWT check. Cleartext HTTP private listeners do not carry a Cloudflare Access JWT header over WARP and do not require TLS decryption; on HTTPS/TLS private listeners, Cloudflare adds the Access JWT only when Zero Trust Gateway TLS decryption is on. Because Flareway does not observe that account setting, an application with `originJWT.mode: Required` on a private TLS listener stays unprogrammed until you set `originJWT.assumeGatewayTLSDecryption: true`. If missing, Flareway blocks only the offending domain rather than denying unrelated domains on the same listener.
 
 This is `private-https` from [`flareway_v1alpha1_accessapplication_private.yaml`](../../config/samples/flareway_v1alpha1_accessapplication_private.yaml). A `targetRefs` application must share its Gateway's namespace, and it uses the policies from the Protect guide in the same namespace:
 
@@ -264,7 +264,7 @@ spec:
   deletionPolicy: Delete
 ```
 
-`private-https` protects the private listener with Access at the edge only, because `originJWT.mode` is `Disabled`; the `flareway-platform` namespace label allows that. For an origin JWT check on this listener, turn on Zero Trust Gateway TLS decryption and set `originJWT.mode: Required` with `assumeGatewayTLSDecryption: true`. [Security model](../concepts/security-model.md#access-enforcement) compares the public and private checks.
+`private-https` protects the private listener with Access at the edge only, because `originJWT.mode` is `Disabled`; the `flareway-platform` namespace label allows that. For an origin JWT check on a private HTTPS/TLS listener, turn on Zero Trust Gateway TLS decryption and set `originJWT.mode: Required` with `assumeGatewayTLSDecryption: true`. [Security model](../concepts/security-model.md#access-enforcement) compares the public and private checks.
 
 ## How resolution works
 

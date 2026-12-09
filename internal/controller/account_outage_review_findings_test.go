@@ -853,8 +853,11 @@ func TestSecondReviewFinding2HardFailureOverridesPendingDependency(t *testing.T)
 	if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "app"}, &app); err != nil {
 		t.Fatal(err)
 	}
-	if app.Annotations[accessApplicationRevocationAnnotation] == "" {
-		t.Fatal("hard failure in CustomPageRefs must override earlier Pending policy and latch revocation")
+	if app.Annotations[accessApplicationRevocationAnnotation] != "" {
+		t.Fatal("cosmetic CustomPageRefs failure must preserve LKG without latching revocation")
+	}
+	if len(listAppAUDSecrets(t, h.kube)) != 1 {
+		t.Fatalf("expected LKG AUD secret preserved on CustomPage deletion, got %d", len(listAppAUDSecrets(t, h.kube)))
 	}
 	if acc := conditionByType(app.Status.Conditions, accessApplicationConditionAccepted); acc == nil || acc.Reason != "TargetNotFound" {
 		t.Fatalf("expected Accepted=False(TargetNotFound) overriding Pending, got %+v", acc)

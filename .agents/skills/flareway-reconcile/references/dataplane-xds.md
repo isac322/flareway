@@ -163,10 +163,9 @@ remain unready. This check is skipped for `dns.mode: External`.
 
 Gateway `Programmed=True` requires both results and private readiness. Each public listener uses its own
 DNS record, so a healthy listener can report `Programmed=True` while another
-keeps the Gateway pending. A missing record leaves that listener pending;
-a conflict reports `DNSConflict`. `blockDomainsForUnreadyDNS` blocks the
-affected listener's actual IR before cloudflared compilation and xDS
-publication, preserving the binding digest in the denied configuration.
+keeps the Gateway pending. A missing record leaves that listener `Programmed=False` (`Pending`);
+a conflict reports `DNSConflict`. Neither condition injects `http_status:403` into Envoy or `cloudflared`
+(`blockDomainsForUnreadyDNS` is a no-op).
 
 When a gate fails, `Programmed=False`/`Pending` lists the lagging items;
 after the 30s convergence timeout (tracked from `ConfigApplied=False` or from persisted `Gateway.Programmed=False` at the same generation) the message switches to "Timed out".
@@ -193,15 +192,18 @@ missing explicit tunnel lookup, and active `Gateway -> Direct` transition, while
 `"CloudflareTunnelConfig"` is removed on Direct-tunnel rejection and steady-state
 Direct passes).
 
-`accessBlockFirstGateway` compares each protected domain's desired Access
-binding with its applied `hostnames[].accessBinding`. The digest covers the
-application key, canonical AUD set, auth domain and team name,
-preflight-bypass setting, and origin-JWT mode. Disabled origin-JWT
-enforcement carries its own binding identity without an AUD handoff.
+`accessBlockFirstGateway` compares each protected domain's desired `v2:` Access
+binding digest with its applied `hostnames[].accessBinding`. The digest covers
+the application key, sorted AUD list, auth domain and team name, and
+origin-JWT mode (`optionsPreflightBypass` is excluded). Disabled origin-JWT
+enforcement carries its own `v2:` binding identity without an AUD handoff.
 
-A changed or missing binding first marks that protection domain `Blocked` with
-`BlockReasonAccessTransition`, retaining the desired digest while clearing its
-Access guard. Any Access block-first transition, unready Access application
+Only **security-weakening** changes (`Required -> Disabled` or disjoint AUD
+swaps where `old ∩ new == ∅`) or previously unprovisioned protected domains
+mark the protection domain `Blocked` with `BlockReasonAccessTransition` first.
+Non-weakening transitions (overlapping AUD updates, `Disabled -> Required`,
+recovery from `Blocked`, and legacy 64-hex `v1` backfills) go straight to
+`Forwarding`. Any Access block-first transition, unready Access application
 (`BlockReasonAccessNotReady`), or revocation hold (`BlockReasonRevocation`)
 keeps the affected listener and Gateway `Programmed=False` (`Pending`). Public protected hostnames have separate protection domains, so unrelated hosts keep forwarding. A domain that shares one route table across hosts keeps that table intact during the transition. Once Pods and xDS apply the blocked configuration, status records its guard and digest, and the next pass can publish forwarding. A legacy `Blocked` entry without a digest must complete this one-time handoff too. A public carve-out or backend change does not re-block a hostname whose binding is unchanged.
 
@@ -253,23 +255,28 @@ kubectl get deploy,pods -n <ns> -l gateway.networking.k8s.io/gateway-name=<name>
 
 ## JWKS TLS/DNS diagnostics
 
-Protected domains get an Envoy `jwt_authn` provider (`cloudflare-access`)
-with `remote_jwks` pointing at `https://<auth-domain>/cdn-cgi/access/certs`
-through a generated `flareway-jwks-<hash>` cluster: `STRICT_DNS`, IPv4-only
-lookup, TLS 1.3 upstream context with SAN matching the auth domain. When
-protected routes return 401/403 unexpectedly:
+Protected domains get separate Envoy `jwt_authn` providers for the
+`Cf-Access-Jwt-Assertion` header and `CF_Authorization` cookie (combined via
+`JwtRequirement_RequiresAny`, so an expired cookie never blocks a valid header
+token) with `remote_jwks` pointing at
+`https://<auth-domain>/cdn-cgi/access/certs` (`async_fetch` + `retry_policy`)
+through a generated `flareway-jwks-<hash>` cluster: `LOGICAL_DNS` (`60s`
+idle timeout), IPv4-only lookup, TLS 1.3 upstream context with SAN matching
+the auth domain. When protected routes return 401/403 unexpectedly:
 
 1. Confirm the JWKS cluster exists in the snapshot and is ACKed — a NACK on
    the cluster type blocks the whole gate.
 2. From the envoy container, check cluster health via the loopback admin
    (`127.0.0.1:19000/clusters`) — `flareway-jwks-*` must have healthy
-   endpoints; `STRICT_DNS` resolution failures mean Pod DNS cannot resolve
+   endpoints; `LOGICAL_DNS` resolution failures mean Pod DNS cannot resolve
    the auth domain.
 3. TLS failures (SAN mismatch, handshake) appear in envoy logs against the
    JWKS cluster; the SAN is pinned to the normalized auth domain, so a
    wrong `authDomain` value fails validation, not silently passes.
-4. `jwt_authn` fails closed: no key, bad `aud`, or unreachable JWKS means
-   denied requests, and `OriginJWTEnforced` on the `AccessApplication`
-   reports the enforcement state. For private listeners the
+4. `jwt_authn` fails closed: no key, bad `aud`, or unreachable uncached JWKS
+   means denied requests, and `OriginJWTEnforced` on the `AccessApplication`
+   reports the enforcement state. For private HTTPS/TLS listeners the
    `assumeGatewayTLSDecryption` contract must be explicit before
-   programming.
+   programming (cleartext HTTP private listeners do not carry Access JWTs and
+   are exempt); missing it blocks only the offending domain rather than
+   unrelated domains on the same listener.

@@ -97,7 +97,6 @@ func TestAccessBindingChangesBlockOnlyAffectedDomain(t *testing.T) {
 	}{
 		{name: "AUD", mutate: func(domain *ir.ProtectionDomain) { domain.Access.AUDs = []string{"replacement-aud"} }},
 		{name: "AuthDomain", mutate: func(domain *ir.ProtectionDomain) { domain.Access.AuthDomain = "replacement.cloudflareaccess.com" }},
-		{name: "Preflight", mutate: func(domain *ir.ProtectionDomain) { domain.Access.OptionsPreflightBypass = true }},
 		{name: "PrivateAUD", private: true, mutate: func(domain *ir.ProtectionDomain) { domain.Access.AUDs = []string{"replacement-aud"} }},
 		{name: "DomainMove", mutate: func(domain *ir.ProtectionDomain) { domain.Name = "moved-domain" }},
 		{name: "ApplicationReplacement", mutate: func(domain *ir.ProtectionDomain) { domain.AccessApplication = "apps/replacement" }},
@@ -136,28 +135,43 @@ func TestAccessBindingChangesBlockOnlyAffectedDomain(t *testing.T) {
 	}
 }
 
+func TestAccessBindingNonWeakeningOptionsPreflightStaysForwarding(t *testing.T) {
+	gateway := listenerConvergenceGateway()
+	tunnel := persistListenerConvergence(t, gateway)
+	gateway.Domains[1].Access.OptionsPreflightBypass = true
+	prepared, transitioning, err := accessBlockFirstGateway(gateway, tunnel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transitioning || prepared.Domains[1].Guard != ir.GuardForwarding {
+		t.Fatalf("OptionsPreflightBypass toggle triggered block-first denial: transitioning=%t guard=%q", transitioning, prepared.Domains[1].Guard)
+	}
+	if got := firstEdgeService(t, prepared, "b.example.com"); got == "http_status:403" {
+		t.Fatalf("OptionsPreflightBypass toggle published false 403: %s", got)
+	}
+}
+
 func TestAccessBindingLegacyStatusMigratesOnce(t *testing.T) {
 	gateway := listenerConvergenceGateway()
 	tunnel := persistListenerConvergence(t, gateway)
 	for i := range tunnel.Status.Hostnames {
 		tunnel.Status.Hostnames[i].AccessBinding = ""
 	}
-	// An old Blocked guard also lacks proof of the intended binding.
+	// Legacy status backfill (including Blocked recovery) upgrades cleanly to
+	// v2 binding without introducing a 403 outage cycle.
 	tunnel.Status.Hostnames[1].Guard = v1alpha1.HostnameGuardBlocked
-	blocked, transitioning, err := accessBlockFirstGateway(gateway, tunnel)
+	migrated, transitioning, err := accessBlockFirstGateway(gateway, tunnel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !transitioning || firstEdgeService(t, blocked, "a.example.com") != "http_status:403" || firstEdgeService(t, blocked, "b.example.com") != "http_status:403" {
-		t.Fatal("legacy status did not undergo a one-time fail-closed migration")
+	if transitioning || firstEdgeService(t, migrated, "a.example.com") == "http_status:403" || firstEdgeService(t, migrated, "b.example.com") == "http_status:403" {
+		t.Fatal("legacy status backfill triggered unexpected 403 outage")
 	}
-	tunnel = persistListenerConvergence(t, blocked)
-	released, transitioning, err := accessBlockFirstGateway(gateway, tunnel)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if transitioning || firstEdgeService(t, released, "a.example.com") == "http_status:403" || firstEdgeService(t, released, "b.example.com") == "http_status:403" {
-		t.Fatal("checkpointed migration denial did not release forwarding")
+	desired := desiredTunnelHostnames(migrated, 8)
+	for _, h := range desired {
+		if !strings.HasPrefix(h.AccessBinding, "v2:") {
+			t.Fatalf("backfilled hostname %s missing v2 binding prefix: %q", h.Hostname, h.AccessBinding)
+		}
 	}
 }
 
@@ -210,12 +224,9 @@ func TestManagedDNSFailureDeniesOnlyAffectedListener(t *testing.T) {
 	for _, state := range []string{"missing", dnsRecordStateConflict, "Unknown"} {
 		t.Run(state, func(t *testing.T) {
 			gateway := listenerConvergenceGateway()
-			// Listener A is already serving when listener B is added with
-			// a missing or foreign managed record, as in issue #135.
-			existing := *gateway
-			existing.Listeners = gateway.Listeners[:1]
-			existing.Domains = gateway.Domains[:1]
-			tunnel := persistListenerConvergence(t, &existing)
+			// Both listeners are already provisioned and forwarding when listener B
+			// hits a missing or conflicting managed DNS record.
+			tunnel := persistListenerConvergence(t, gateway)
 			tunnel.Spec.DNS.Mode = v1alpha1.DNSModeManaged
 			tunnel.Status.DNSRecords = []v1alpha1.CloudflareTunnelDNSRecordStatus{{Hostname: "a.example.com", State: dnsRecordStateReady}}
 			if state != "missing" {
@@ -229,16 +240,15 @@ func TestManagedDNSFailureDeniesOnlyAffectedListener(t *testing.T) {
 			if service := firstEdgeService(t, prepared, "a.example.com"); service == "http_status:403" {
 				t.Fatal("sibling listener's managed DNS failure interrupted the healthy host")
 			}
-			if service := firstEdgeService(t, prepared, "b.example.com"); service != "http_status:403" {
-				t.Fatalf("listener without ready managed DNS still forwards: %s", service)
+			if service := firstEdgeService(t, prepared, "b.example.com"); service == "http_status:403" {
+				t.Fatalf("unready managed DNS injected unexpected 403 block: %s", service)
 			}
 			readiness := cloudflareListenerReadiness(prepared, tunnel, true)
 			if !readiness["a"] || readiness["b"] || publicDNSReady(prepared, tunnel) {
 				t.Fatalf("per-listener DNS readiness = %#v; Gateway must remain pending", readiness)
 			}
 
-			// Persist the active denial, repair DNS, and release only this host.
-			tunnel.Status.Hostnames = desiredTunnelHostnames(prepared, 8)
+			// Repair DNS and confirm readiness promotes cleanly with zero 403.
 			tunnel.Status.DNSRecords = append(tunnel.Status.DNSRecords[:1], v1alpha1.CloudflareTunnelDNSRecordStatus{Hostname: "b.example.com", State: dnsRecordStateReady})
 			repaired := listenerConvergenceGateway()
 			released, _, err := accessBlockFirstGateway(repaired, tunnel)
@@ -247,7 +257,10 @@ func TestManagedDNSFailureDeniesOnlyAffectedListener(t *testing.T) {
 			}
 			blockDomainsForUnreadyDNS(released, tunnel)
 			if firstEdgeService(t, released, "b.example.com") == "http_status:403" {
-				t.Fatal("DNS recovery did not release the affected host")
+				t.Fatal("DNS recovery blocked the affected host")
+			}
+			if !publicDNSReady(released, tunnel) {
+				t.Fatal("DNS recovery did not promote publicDNSReady")
 			}
 		})
 	}

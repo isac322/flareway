@@ -151,7 +151,7 @@ func compileConfig(gateway *ir.Gateway) configBody {
 			}
 			if domain.Protected {
 				category = 1
-				if len(audiences) > 0 {
+				if len(audiences) > 0 && !domain.Access.OptionsPreflightBypass && !isFedRAMPAuthDomain(domain.Access.AuthDomain) {
 					required := true
 					origin.Access = &access{
 						Required: &required,
@@ -181,20 +181,19 @@ func compileConfig(gateway *ir.Gateway) configBody {
 
 	// Hostname specificity is the outer ordering boundary: an exact hostname
 	// must always beat a wildcard, regardless of public/protected category.
-	// Within one hostname, semantic path length (excluding regex wrapper syntax)
-	// and match rank (Exact > RegularExpression > PathPrefix/catch-all) govern
-	// specificity first; for equal paths, fail-closed blocks (-1) precede
-	// approved public carve-outs (0), enclosing protected paths (1), and
-	// whole-host blocks (2).
+	// Within one hostname, match rank (Exact > RegularExpression >
+	// PathPrefix/catch-all) and semantic path length govern specificity first;
+	// for equal paths, fail-closed blocks (-1) precede approved public
+	// carve-outs (0), enclosing protected paths (1), and whole-host blocks (2).
 	slices.SortStableFunc(rules, func(a, b domainRule) int {
 		if compared := compareIngressHostnames(a.hostname, b.hostname); compared != 0 {
 			return compared
 		}
-		if a.pathLen != b.pathLen {
-			return b.pathLen - a.pathLen
-		}
 		if a.pathRank != b.pathRank {
 			return b.pathRank - a.pathRank
+		}
+		if a.pathLen != b.pathLen {
+			return b.pathLen - a.pathLen
 		}
 		if a.category != b.category {
 			return a.category - b.category
@@ -272,13 +271,17 @@ func forwardingPaths(routes []ir.Route) []compiledPath {
 			})
 		case ir.PathMatchRegularExpression:
 			paths = append(paths, compiledPath{
-				pattern:  route.Match.Value,
+				pattern:  anchorCloudflaredRegex(route.Match.Value),
 				pathLen:  length,
 				pathRank: rank,
 			})
 		case ir.PathMatchPathPrefix:
 			if length == 0 {
-				return []compiledPath{{}}
+				paths = append(paths, compiledPath{
+					pathLen:  0,
+					pathRank: rank,
+				})
+				continue
 			}
 			trimmed := strings.TrimRight(route.Match.Value, "/")
 			paths = append(paths, compiledPath{
@@ -294,13 +297,28 @@ func forwardingPaths(routes []ir.Route) []compiledPath {
 	return uniqueCompiledPaths(paths)
 }
 
+func isFedRAMPAuthDomain(authDomain string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(authDomain, ".")))
+	return strings.HasSuffix(normalized, ".fed.cloudflareaccess.com")
+}
+
+func anchorCloudflaredRegex(expr string) string {
+	if expr == "" {
+		return ""
+	}
+	if strings.HasPrefix(expr, "^(?:") && strings.HasSuffix(expr, ")$") {
+		return expr
+	}
+	return "^(?:" + expr + ")$"
+}
+
 func uniqueCompiledPaths(values []compiledPath) []compiledPath {
 	seen := make(map[string]int, len(values))
 	result := make([]compiledPath, 0, len(values))
 	for _, value := range values {
 		if idx, exists := seen[value.pattern]; exists {
 			existing := result[idx]
-			if value.pathLen > existing.pathLen || (value.pathLen == existing.pathLen && value.pathRank > existing.pathRank) {
+			if value.pathRank > existing.pathRank || (value.pathRank == existing.pathRank && value.pathLen > existing.pathLen) {
 				result[idx] = value
 			}
 			continue

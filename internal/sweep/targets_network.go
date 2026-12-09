@@ -78,7 +78,10 @@ func sweepVirtualNetworks(ctx context.Context, as *AccountSweeper) ([]DriftItem,
 	if err != nil {
 		return nil, err
 	}
-	key := as.ownershipKey(ctx)
+	key, err := as.ownershipKey(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var list v1alpha1.VirtualNetworkList
 	if err := as.client.List(ctx, &list); err != nil {
@@ -138,7 +141,10 @@ func sweepNetworkRoutes(ctx context.Context, as *AccountSweeper) ([]DriftItem, e
 	if err != nil {
 		return nil, err
 	}
-	key := as.ownershipKey(ctx)
+	key, err := as.ownershipKey(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var list v1alpha1.NetworkRouteList
 	if err := as.client.List(ctx, &list); err != nil {
@@ -206,7 +212,10 @@ func sweepHostnameRoutes(ctx context.Context, as *AccountSweeper) ([]DriftItem, 
 	if err != nil {
 		return nil, err
 	}
-	key := as.ownershipKey(ctx)
+	key, err := as.ownershipKey(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var list v1alpha1.HostnameRouteList
 	if err := as.client.List(ctx, &list); err != nil {

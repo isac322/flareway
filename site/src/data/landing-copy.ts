@@ -308,7 +308,7 @@ export const landingCopy: LandingCopy = {
 		policy: {
 			heading: 'Policy attachment (GEP-713)',
 			bodyHtml:
-				'Attach an <code>AccessApplication</code> to a <code>Gateway</code> listener or an <code>HTTPRoute</code>. Flareway configures the Access application and policy at the edge, then verifies the Access JWT again at the origin: by <code>cloudflared</code> and Envoy for public hostnames, by Envoy for private ones. Until the AUD tag and team domain are known, the route stays blocked.',
+				'Attach an <code>AccessApplication</code> to a <code>Gateway</code> listener or an <code>HTTPRoute</code>. Flareway configures the Access application and policy at the edge, then verifies the Access JWT again at the origin: by <code>cloudflared</code> and Envoy for public hostnames (or Envoy alone when delegating preflights/FedRAMP), by Envoy for private ones. Until the initial AUD tag and team domain are known, the route stays blocked.',
 			variantsCaption: '<code>AccessApplication</code> types include',
 			variants: [
 				{ name: 'SelfHosted', gloss: 'web applications' },

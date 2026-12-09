@@ -169,7 +169,7 @@ Procedure:
    such as `RefNotPermitted`, `Conflict`, `Invalid`, or `InvalidAccountRef`) fails
    closed without being masked as `Pending`, while authorized credential-waiting
    connectors (`Pending` or `AccountUnavailable`) preserve applied-route LKG
-   fallback. For `CloudflareTunnel` targets, `RefNotPermitted`, `Conflict`,
+   fallback. For `AccessApplication`, only genuine security-blacklist conditions (B1–B10: deletion/teardown, security-boundary grant or `allow-origin-jwt-disable` deprivation, missing `CloudflareAccount`, cross-account `accountId` mismatches, ownership tampering/hijack, disappeared active-Gateway AUD handoffs, confirmed deletion/`404` of bound current-generation `AccessPolicy` or `ObserveOnly`/`AdoptById` targets, confirmed target loss / `NoTargetsResolved` at the bound generation, hostname conflict loss, security-weakening `AccessBinding` transitions, and active revocation latches) trigger `403` / token revocation / teardown; post-convergence `#272` `policyRef` typos, cosmetic `AccessCustomPage`/`SCIMConfig` failures, `IdentityProvider` CR deletion, transient Cloudflare `429`/`5xx`/network errors, and live-Deployment invalid config preserve LKG. For `CloudflareTunnel` targets, `RefNotPermitted`, `Conflict`,
    `Invalid`, and `TargetNotFound` fail closed, whereas transient unready-account
    waits (`Pending`, `AccountUnavailable`, and `CloudflareTunnel` `InvalidAccountRef`
    when the account is temporarily unready) can still retain previously applied

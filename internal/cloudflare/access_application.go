@@ -913,7 +913,13 @@ func accessApplicationRequestValues(input AccessApplicationInput) (map[string]an
 		values["same_site_cookie_attribute"] = accessSameSiteCookieToWire(input.SameSiteCookieAttribute)
 	}
 	setAccessOptionalBool(values, "path_cookie_attribute", input.PathCookieAttribute)
-	setAccessOptionalBool(values, "options_preflight_bypass", input.OptionsPreflightBypass)
+	if input.OptionsPreflightBypass != nil {
+		values["options_preflight_bypass"] = *input.OptionsPreflightBypass
+	} else if input.CORSHeaders == nil {
+		// Explicitly clear options_preflight_bypass when removed so Cloudflare
+		// resumes enforcing JWTs on OPTIONS alongside Envoy.
+		values["options_preflight_bypass"] = false
+	}
 	setAccessString(values, "read_service_tokens_from_header", input.ReadServiceTokensFromHeader)
 	setAccessString(values, "custom_deny_message", input.CustomDenyMessage)
 	setAccessString(values, "custom_deny_url", input.CustomDenyURL)
@@ -1465,6 +1471,11 @@ func AccessApplicationMatchesInput(observed AccessApplication, input AccessAppli
 	if expectedTags, hasTags := expectedValues["tags"].([]string); hasTags && len(expectedTags) == 0 {
 		if _, actualHasTags := actual["tags"]; !actualHasTags {
 			actual["tags"] = []string{}
+		}
+	}
+	if _, hasPreflight := expectedValues["options_preflight_bypass"]; hasPreflight {
+		if _, actualHasPreflight := actual["options_preflight_bypass"]; !actualHasPreflight {
+			actual["options_preflight_bypass"] = false
 		}
 	}
 	return accessSubsetEqual(expectedValues, actual)

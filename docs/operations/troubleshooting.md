@@ -17,13 +17,13 @@ kubectl describe accessapplication -n <namespace> <name>
 
 | Observation | Meaning and action |
 |---|---|
-| `CloudflareAccount` `CredentialsValid=False` | The Secret is absent, the token is invalid, or the token lacks verification permission. Fix the Secret reference or token scope. Already-converged workloads keep serving last-known-good rules if `status.verified.accountId` matches; new workloads, grant revocations, spec changes, and remote deletions stay blocked until verification recovers. |
+| `CloudflareAccount` `CredentialsValid=False` | The Secret is absent, the token is invalid, or the token lacks verification permission. Fix the Secret reference or token scope. Already-converged workloads keep serving last-known-good rules if `status.verified.accountId` matches; new workloads, security grant revocations (B2), and deletions (B1) stay blocked until verification recovers. |
 | `CloudflareAccount` `GrantsValid=False`, reason `InvalidGrants` | One or more label selectors in `spec.grants[]` (`namespaceSelector`, `privateRoutes`, or `backends.selector`) failed to parse. `Ready` becomes `False` (`InvalidGrants`), while `Accepted` and `CredentialsValid` stay `True` so valid grants for other namespaces do not enter an account outage. Fix the named `spec.grants[i]` selector. |
 | `Accepted=False` or `Programmed=False`, reason `AccountUnavailable` | The referenced `CloudflareAccount` is not accepted with valid credentials. Already-converged `AccessApplication`s and Gateway tunnels keep last-known-good data-plane enforcement with zero Cloudflare API calls; unprovisioned applications report `403`, and pending deletions report `CleanupBlocked=True` with `AccountNotReady` for `AccessApplication` token revocation or remote cleanup (`AccountUnavailable` while waiting for tunnel acknowledgment, `CredentialsUnavailable` on `CloudflareTunnel`) until the account recovers. |
 | `Accepted=False` or `Ready=False`, reason `RefNotPermitted` | A namespace grant, `ReferenceGrant`, backend grant, policy reference grant, or private-route namespace rule denied the reference. The condition message names the `CloudflareAccount`, namespace, and required `spec.grants[]` field (for example, `spec.grants[].platformObjects: Allowed` when creating an `AccessPolicy`). Fix authorization; do not widen unrelated grants. |
 | `Accepted=False`, reason `Conflict` | The remote object's ownership marker, expected adoption attributes, DNS record owner, or another policy writer conflicts. Identify the current owner before changing `managementPolicy` or adoption. |
 | `Programmed=False`, reason `Pending` | xDS has not been acknowledged, the data plane is not ready, cloudflared has not applied the desired version, DNS is absent, an Access AUD is unavailable, or a private prerequisite is missing. Read the condition message for the exact gate. |
-| Listener `Programmed=False`, reason `DNSConflict` | This listener's required managed DNS record is conflicted. Flareway blocks its hostname configuration and leaves the foreign record alone. Other listeners with ready records can continue forwarding after data-plane convergence. |
+| Listener `Programmed=False`, reason `DNSConflict` | This listener's required managed DNS record is conflicted. Flareway leaves the foreign record alone and surfaces `DNSReady=False`/`Programmed=False` (`DNSConflict`) without injecting `http_status:403` into Envoy or `cloudflared`. Other listeners with ready records report `Programmed=True` after data-plane convergence. |
 | `ConfigApplied=False` | Compare `CloudflareTunnel.status.configVersion.desired` and `.applied`; if the reason is `AccountUnavailable`, restore `CloudflareAccount` readiness first; otherwise inspect data-plane Pods and cloudflared `/config` reachability. Flareway does not mark the Gateway programmed until every active Pod converges. |
 | `DNSReady=False` | The zone is not granted, the zone was not discovered, or an existing record has a foreign ownership comment. Flareway omits DNS tags and will not overwrite a foreign record. |
 | `CleanupBlocked=True` | A finalizer is preserving teardown order. Remove remaining route references (`CloudflareTunnel` deletion waits with `DependenciesRemain` for referencing `NetworkRoute`/`HostnameRoute` objects; `VirtualNetwork` deletion waits with `Referenced` for referencing active or terminating `NetworkRoute` objects; `WARPConnector` deletion waits with `Referenced` for referencing active or terminating `NetworkRoute`/`HostnameRoute` objects) or restore the Cloudflare permission needed for deletion. Deleting a `Gateway` cleans up its auto-generated platform `HostnameRoute`s in the operator namespace via the `flareway.bhyoo.com/gateway` finalizer. When one tunnel is removed from a multi-tunnel or Worker-shared `AccessApplication`, Flareway verifies the `403` block for that removed tunnel and drains it from the operator-namespace `private-tunnels-<uid>` ledger Secret while keeping active tunnels and the remote application intact. Do not strip a finalizer unless you accept remote leaks or exposed traffic. If you strip an `AccessApplication` finalizer, the controller still removes that application's AUD handoff and private-tunnel ledger Secrets from the operator namespace, but the remote Cloudflare objects are left behind. |
@@ -44,19 +44,21 @@ Compare the listener's hostname with `CloudflareTunnel.status.dnsRecords`.
 Readiness requires exactly one `state: Ready` entry per canonical normalized DNS hostname.
 Missing records, empty or unknown states, and duplicates keep that listener
 pending; a record with `state: Conflict` reports listener `Programmed=False`
-with reason `DNSConflict`. These cases
-block the listener's hostname configuration in cloudflared and Envoy. Fix
-the zone grant or foreign ownership conflict rather than editing status.
-With `dns.mode: External`, Flareway skips this managed-record check.
+with reason `DNSConflict`. None of these inject `http_status:403` into Envoy or
+`cloudflared`. Fix the zone grant or foreign ownership conflict rather than
+editing status. With `dns.mode: External`, Flareway skips this managed-record
+check.
 
 Gateway `Programmed` stays false until every required managed record is ready.
 Listeners whose records are ready can still forward after cloudflared and
 Envoy converge. `ConfigApplied=True` and matching desired/applied versions
 prove the published configuration reached the data plane, including its
 blocked rules; they do not prove all managed DNS records or private routing
-prerequisites are ready. A missing private VirtualNetwork, HostnameRoute, or
-origin-JWT TLS-decryption contract blocks its listener, while healthy
-listeners can still converge. Shared account and DeviceSettings failures
+prerequisites are ready. A missing private VirtualNetwork or HostnameRoute
+blocks its listener, while a missing origin-JWT TLS-decryption contract on a
+private HTTPS/TLS listener blocks only the offending domain (`cleartext HTTP`
+private listeners do not carry Access JWTs and are exempt). Healthy listeners can
+still converge. Shared account and DeviceSettings failures
 deny unprovisioned and uncached private listeners; during a transient
 CloudflareAccount outage, already-converged private listeners keep
 last-known-good forwarding only when an authorized converged
@@ -71,7 +73,7 @@ be retiring. Active listeners that could reuse that route stay blocked and
 hostnames and listeners with automatic route creation disabled. Healthy
 listeners with unrelated hostnames continue forwarding.
 
-An Access binding change first blocks its protection domain and keeps the affected listener and Gateway `Programmed=False` (`Pending`) until forwarding resumes. Public protected hostnames have separate domains; private hosts sharing a route table transition together. Inspect `status.hostnames[].guard`, `appliedVersion`, and `accessBinding` to follow that handoff. Older status without `accessBinding` completes one blocked configuration carrying the digest before forwarding resumes. Unchanged bindings in independent domains continue forwarding on sticky Envoy ports through an unrelated domain's transition or listener change.
+A security-weakening Access binding change (`Required -> Disabled` or disjoint AUD swap where `old ∩ new == empty`) or initially unprovisioned protected domain first blocks its protection domain and keeps the affected listener and Gateway `Programmed=False` (`Pending`) until forwarding resumes; non-weakening transitions (overlapping AUD updates, `Disabled -> Required`, recovery from `Blocked`, and legacy 64-hex `v1` digest backfills) proceed directly to `Forwarding`. Public protected hostnames have separate domains; private hosts sharing a route table transition together. Inspect `status.hostnames[].guard`, `appliedVersion`, and `accessBinding` to follow that handoff. Unchanged bindings in independent domains continue forwarding on sticky Envoy ports through an unrelated domain's transition or listener change.
 
 ## xDS convergence after a controller restart
 

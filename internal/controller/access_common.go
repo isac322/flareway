@@ -395,6 +395,17 @@ func mergeAccessConditions(existing []metav1.Condition, now time.Time, condition
 	return statusutil.MergeConditions(existing, metav1.NewTime(now), conditions...)
 }
 
+func preserveAcceptedCondition(existing []metav1.Condition, generation int64, acceptedType, readyType, reason, message string, err error, now time.Time) []metav1.Condition {
+	ready := accessCondition(generation, readyType, metav1.ConditionFalse, reason, message)
+	if !flarecloudflare.IsNotFound(err) && reason != "RemoteMissing" && metaConditionTrue(existing, acceptedType) {
+		return mergeAccessConditions(existing, now, ready)
+	}
+	return mergeAccessConditions(existing, now,
+		accessCondition(generation, acceptedType, metav1.ConditionFalse, reason, message),
+		ready,
+	)
+}
+
 func referenceNamespace(namespace string, ref v1alpha1.AccessObjectReference) string {
 	if ref.Namespace != "" {
 		return ref.Namespace
@@ -529,7 +540,7 @@ func authorizeAccessReference(ctx context.Context, kube client.Client, sourceNam
 	}
 	decision := authz.Evaluate(account, namespace, request)
 	if !decision.Allowed {
-		return privateInvalid(decision.Reason, "%s", decision.Message)
+		return accessSecurityFailureError{reason: decision.Reason, err: privateInvalid(decision.Reason, "%s", decision.Message)}
 	}
 	return nil
 }
@@ -573,6 +584,9 @@ func accessReferenceErrorReason(err error) string {
 	var pendingErr accessReferencePendingError
 	if errors.As(err, &pendingErr) {
 		return "Pending"
+	}
+	if flarecloudflare.IsTransient(err) {
+		return "CloudflareError"
 	}
 	return "RefNotPermitted"
 }

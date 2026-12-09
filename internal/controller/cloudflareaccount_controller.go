@@ -99,15 +99,24 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 		return ctrl.Result{}, err
 	}
 	if !verification.Active() {
+		if strings.EqualFold(verification.Status, "unknown") && verifiedStatusMatchesAccount(account) && metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) {
+			return ctrl.Result{}, fmt.Errorf("cloudflare API token verification returned transient status %q", verification.Status)
+		}
 		return r.fail(ctx, account, now, "CredentialsInvalid", fmt.Sprintf("Cloudflare API token status is %q", verification.Status), false, nil)
 	}
 
 	zones, err := api.ListZones(ctx)
 	if err != nil {
+		if flarecloudflare.IsTransient(err) && verifiedStatusMatchesAccount(account) && metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) {
+			return ctrl.Result{}, err
+		}
 		return r.fail(ctx, account, now, "CloudflareAPIError", "Cloudflare zones could not be listed", true, err)
 	}
 	organization, err := api.GetOrganization(ctx)
 	if err != nil {
+		if flarecloudflare.IsTransient(err) && verifiedStatusMatchesAccount(account) && metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) {
+			return ctrl.Result{}, err
+		}
 		return r.fail(ctx, account, now, "CloudflareAPIError", "Cloudflare Zero Trust organization could not be read", true, err)
 	}
 
@@ -351,13 +360,14 @@ func normalizeAuthDomain(value string) string {
 }
 
 func teamNameFromAuthDomain(authDomain string) (string, bool) {
-	const suffix = ".cloudflareaccess.com"
-	if !strings.HasSuffix(authDomain, suffix) {
-		return "", false
+	for _, suffix := range []string{".cloudflareaccess.com", ".fed.cloudflareaccess.com"} {
+		if strings.HasSuffix(authDomain, suffix) {
+			prefix := strings.TrimSuffix(authDomain, suffix)
+			if prefix == "" || strings.Contains(prefix, ".") {
+				return "", false
+			}
+			return prefix, true
+		}
 	}
-	prefix := strings.TrimSuffix(authDomain, suffix)
-	if prefix == "" || strings.Contains(prefix, ".") {
-		return "", false
-	}
-	return prefix, true
+	return "", false
 }

@@ -36,6 +36,7 @@ import (
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
+	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/ir"
 )
 
@@ -178,11 +179,6 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 				}
 			}
 		}
-		if message == "" {
-			if application := privateOriginJWTWithoutTLSContractForListener(gateway, inputs.AccessApplications, listener.Name); application != "" {
-				message = fmt.Sprintf("Private AccessApplication %s requires assumeGatewayTLSDecryption=true before origin JWT enforcement can be programmed", application)
-			}
-		}
 		if message != "" {
 			state.Listeners[listener.Name] = message
 			if state.Pending != "" {
@@ -190,6 +186,20 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 			}
 			state.Pending += message
 			blockPrivateListenerDomains(gateway, listener.Name)
+		} else if offendingDomains := privateOriginJWTWithoutTLSContractDomains(gateway, inputs.AccessApplications, listener.Name); len(offendingDomains) > 0 {
+			var firstApp string
+			for index, application := range offendingDomains {
+				blockDomain(&gateway.Domains[index], ir.BlockReasonPrivatePrerequisite)
+				if firstApp == "" || application < firstApp {
+					firstApp = application
+				}
+			}
+			tlsMessage := fmt.Sprintf("Private AccessApplication %s requires assumeGatewayTLSDecryption=true before origin JWT enforcement can be programmed", firstApp)
+			state.Listeners[listener.Name] = tlsMessage
+			if state.Pending != "" {
+				state.Pending += "; "
+			}
+			state.Pending += tlsMessage
 		} else if blockedUnconverged {
 			pendingMessage := fmt.Sprintf("Private listener %q has unconverged hostnames while CloudflareAccount %q is not ready", listener.Name, account.Name)
 			state.Listeners[listener.Name] = pendingMessage
@@ -340,10 +350,20 @@ func (r *GatewayReconciler) privateDeviceSettingsForTunnel(ctx context.Context, 
 		if errors.Is(err, errCloudflareAccountUnavailable) {
 			return tryOutageLKG()
 		}
+		if flarecloudflare.IsTransient(err) {
+			if lkg, _, _, ok, lkgErr := tryOutageLKG(); lkgErr == nil && ok {
+				return lkg, "", true, true, nil
+			}
+		}
 		return observedDeviceSettings{}, "Cloudflare device settings could not be read: " + err.Error(), true, false, nil
 	}
 	settings, err := api.GetDeviceSettings(ctx)
 	if err != nil {
+		if flarecloudflare.IsTransient(err) {
+			if lkg, _, _, ok, lkgErr := tryOutageLKG(); lkgErr == nil && ok {
+				return lkg, "", true, true, nil
+			}
+		}
 		return observedDeviceSettings{}, "Cloudflare device settings could not be read: " + err.Error(), true, false, nil
 	}
 	observed := observedDeviceSettings{GatewayProxyEnabled: settings.GatewayProxyEnabled, GatewayUDPProxyEnabled: settings.GatewayUDPProxyEnabled}
@@ -762,11 +782,14 @@ func (r *GatewayReconciler) reconcileGeneratedHostnameRoutes(ctx context.Context
 		route.Spec.ManagementPolicy = v1alpha1.ManagementPolicyManaged
 		route.Spec.DeletionPolicy = v1alpha1.DeletionPolicyDelete
 		if !reflect.DeepEqual(before.Spec, route.Spec) || !reflect.DeepEqual(before.Labels, route.Labels) || !reflect.DeepEqual(before.Annotations, route.Annotations) {
+			specChanged := !reflect.DeepEqual(before.Spec, route.Spec)
 			if err := r.Patch(ctx, route, client.MergeFrom(before)); err != nil {
 				return generatedHostnameRouteChanges{}, fmt.Errorf("repair generated HostnameRoute %s: %w", key, err)
 			}
-			changed.Changed = true
-			changed.Listeners[listener.Name] = true
+			if specChanged {
+				changed.Changed = true
+				changed.Listeners[listener.Name] = true
+			}
 		}
 	}
 	return changed, nil
@@ -861,10 +884,25 @@ func privateOriginJWTWithoutTLSContract(gateway *ir.Gateway, applications []v1al
 }
 
 func privateOriginJWTWithoutTLSContractForListener(gateway *ir.Gateway, applications []v1alpha1.AccessApplication, listener string) string {
-	privateListeners := make(map[string]struct{})
-	for _, listener := range gateway.Listeners {
-		if listener.Exposure == ir.ExposurePrivate && !listener.RevocationTombstone {
-			privateListeners[listener.Name] = struct{}{}
+	domains := privateOriginJWTWithoutTLSContractDomains(gateway, applications, listener)
+	var first string
+	for _, application := range domains {
+		if first == "" || application < first {
+			first = application
+		}
+	}
+	return first
+}
+
+// privateOriginJWTWithoutTLSContractDomains returns offending domain indices on
+// private TLS listeners (cleartext HTTP private listeners do not need Gateway
+// TLS decryption for Cloudflare Access to inject Cf-Access-Jwt-Assertion).
+func privateOriginJWTWithoutTLSContractDomains(gateway *ir.Gateway, applications []v1alpha1.AccessApplication, listener string) map[int]string {
+	privateTLSListeners := make(map[string]struct{})
+	for _, item := range gateway.Listeners {
+		if item.Exposure == ir.ExposurePrivate && !item.RevocationTombstone &&
+			(item.TLS != nil || strings.EqualFold(item.Protocol, "HTTPS")) {
+			privateTLSListeners[item.Name] = struct{}{}
 		}
 	}
 	byKey := make(map[string]*v1alpha1.AccessApplication, len(applications))
@@ -872,11 +910,12 @@ func privateOriginJWTWithoutTLSContractForListener(gateway *ir.Gateway, applicat
 		application := &applications[index]
 		byKey[application.Namespace+"/"+application.Name] = application
 	}
-	for _, domain := range gateway.Domains {
+	offending := make(map[int]string)
+	for index, domain := range gateway.Domains {
 		if listener != "" && domain.ListenerName != listener {
 			continue
 		}
-		if _, private := privateListeners[domain.ListenerName]; !private || domain.AccessApplication == "" {
+		if _, tlsPrivate := privateTLSListeners[domain.ListenerName]; !tlsPrivate || domain.AccessApplication == "" {
 			continue
 		}
 		application := byKey[domain.AccessApplication]
@@ -884,10 +923,10 @@ func privateOriginJWTWithoutTLSContractForListener(gateway *ir.Gateway, applicat
 			continue
 		}
 		if !application.Spec.OriginJWT.AssumeGatewayTLSDecryption {
-			return domain.AccessApplication
+			offending[index] = domain.AccessApplication
 		}
 	}
-	return ""
+	return offending
 }
 
 func effectivePrivateOriginJWTMode(application *v1alpha1.AccessApplication) v1alpha1.AccessOriginJWTMode {

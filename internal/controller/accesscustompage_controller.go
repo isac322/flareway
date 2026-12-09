@@ -89,7 +89,13 @@ func (r *AccessCustomPageReconciler) Reconcile(ctx context.Context, request ctrl
 
 	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 	if err != nil {
-		return ctrl.Result{}, r.finishError(ctx, object, privateErrorReason(err), err)
+		if finishErr := r.finishError(ctx, object, privateErrorReason(err), err); finishErr != nil {
+			if _, waiting := cloudflareAccountNotReady(err); waiting {
+				return ctrl.Result{}, nil
+			}
+			return ctrl.Result{}, finishErr
+		}
+		return ctrl.Result{}, nil
 	}
 	input, err := r.customPageInput(ctx, object)
 	if err != nil {
@@ -390,7 +396,24 @@ func (r *AccessCustomPageReconciler) finishRemoteError(ctx context.Context, obje
 	if errors.As(err, &validation) {
 		return r.finishError(ctx, object, validation.reason, err)
 	}
-	return r.finishError(ctx, object, "CloudflareError", err)
+	reason := "CloudflareError"
+	if flarecloudflare.IsNotFound(err) {
+		reason = "RemoteMissing"
+	}
+	if reason == "CloudflareError" && metaConditionTrue(object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted) {
+		forgetGate(r.Invalidator, "AccessCustomPage", client.ObjectKeyFromObject(object))
+		base := client.MergeFrom(object.DeepCopy())
+		object.Status.ObservedGeneration = object.Generation
+		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.AccessCustomPageConditionAccepted, v1alpha1.AccessCustomPageConditionReady, reason, err.Error(), err, r.now())
+		object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
+			accessCondition(object.Generation, v1alpha1.AccessCustomPageConditionDegraded, metav1.ConditionTrue, reason, err.Error()),
+		)
+		if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+			return errors.Join(err, patchErr)
+		}
+		return err
+	}
+	return r.finishError(ctx, object, reason, err)
 }
 
 func (r *AccessCustomPageReconciler) recordWarnings(object *v1alpha1.AccessCustomPage, warnings []flarecloudflare.AccessCustomPageWarning) {

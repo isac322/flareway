@@ -153,7 +153,7 @@ func buildUpstreamTLS(in *ir.BackendTLS) (*corev3.TransportSocket, error) {
 }
 
 func buildJWKCluster(host, name string) (*clusterv3.Cluster, error) {
-	protocolOptions, err := upstreamProtocolOptions("")
+	protocolOptions, err := jwkUpstreamProtocolOptions()
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +175,7 @@ func buildJWKCluster(host, name string) (*clusterv3.Cluster, error) {
 	}
 	return &clusterv3.Cluster{
 		Name:                 name,
-		ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: clusterv3.Cluster_STRICT_DNS},
+		ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: clusterv3.Cluster_LOGICAL_DNS},
 		ConnectTimeout:       durationpb.New(10 * time.Second),
 		DnsLookupFamily:      clusterv3.Cluster_V4_ONLY,
 		LbPolicy:             clusterv3.Cluster_ROUND_ROBIN,
@@ -196,6 +196,18 @@ func buildJWKCluster(host, name string) (*clusterv3.Cluster, error) {
 			ConfigType: &corev3.TransportSocket_TypedConfig{TypedConfig: tlsContext},
 		},
 	}, nil
+}
+
+func jwkUpstreamProtocolOptions() (*anypb.Any, error) {
+	explicit := &upstreamhttpv3.HttpProtocolOptions_ExplicitHttpConfig{
+		ProtocolConfig: &upstreamhttpv3.HttpProtocolOptions_ExplicitHttpConfig_HttpProtocolOptions{
+			HttpProtocolOptions: &corev3.Http1ProtocolOptions{},
+		},
+	}
+	return anypb.New(&upstreamhttpv3.HttpProtocolOptions{
+		CommonHttpProtocolOptions: &corev3.HttpProtocolOptions{IdleTimeout: durationpb.New(60 * time.Second)},
+		UpstreamProtocolOptions:   &upstreamhttpv3.HttpProtocolOptions_ExplicitHttpConfig_{ExplicitHttpConfig: explicit},
+	})
 }
 
 func upstreamProtocolOptions(appProtocol string) (*anypb.Any, error) {

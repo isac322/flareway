@@ -386,7 +386,16 @@ func translateListeners(in Inputs, out *ir.Gateway, publicPorts *publicEnvoyPort
 	}
 
 	for i := range listeners {
+		if !listeners[i].accepted {
+			continue
+		}
 		for j := i + 1; j < len(listeners); j++ {
+			if !listeners[j].accepted {
+				continue
+			}
+			if !conformance && listeners[i].exposure != listeners[j].exposure {
+				continue
+			}
 			reason := listenerConflictReason(listeners[i].spec, listeners[j].spec)
 			if reason == gatewayv1.ListenerReasonNoConflicts {
 				continue
@@ -948,7 +957,8 @@ func listenerClaimsHost(candidate *listenerTranslation, host string, listeners [
 		if other == candidate || other.ir == nil || !other.accepted || other.conflicted {
 			continue
 		}
-		if other.spec.Port != candidate.spec.Port || other.spec.Protocol != candidate.spec.Protocol {
+		if other.spec.Port != candidate.spec.Port || other.spec.Protocol != candidate.spec.Protocol ||
+			(candidate.exposure != "" && other.exposure != "" && other.exposure != candidate.exposure) {
 			continue
 		}
 		if !hostnameMatches(other.spec.Hostname, host) {

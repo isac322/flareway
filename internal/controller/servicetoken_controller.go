@@ -60,7 +60,7 @@ type ServiceTokenReconciler struct {
 	Now                 func() time.Time
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
-	SweepEvents <-chan event.GenericEvent
+	SweepEvents         <-chan event.GenericEvent
 
 	createBackoff createRetryBackoffTracker
 }
@@ -221,7 +221,10 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		ObservedGeneration: object.Status.ObservedGeneration,
 		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
-	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
+	needsExpiryRefresh := object.Spec.Rotation.Mode == v1alpha1.ServiceTokenRotationOnExpiry &&
+		object.Status.ExpiresAt != nil &&
+		!object.Status.ExpiresAt.After(r.now().Add(serviceTokenRefreshWindow(object.Spec.Duration)))
+	if decision.Open && !needsExpiryRefresh && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 		requeue := decision.Requeue
 		if object.Status.ExpiresAt != nil {
 			if untilExpiry := r.requeueAfter(object.Status.ExpiresAt.Time, object.Spec.Duration, nil); untilExpiry < requeue {
@@ -430,37 +433,39 @@ func (r *ServiceTokenReconciler) rejectServiceTokenSecretCollision(ctx context.C
 }
 
 func (r *ServiceTokenReconciler) writeRotatedSecret(ctx context.Context, object *v1alpha1.ServiceToken, tokenID, clientID, clientSecret string, previousExpiresAt, rotatedAt time.Time) error {
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: object.Namespace, Name: object.Spec.SecretRef.Name}}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
-		if secret.UID != "" && !metav1.IsControlledBy(secret, object) {
-			return fmt.Errorf("secret %s/%s is not controlled by this ServiceToken", secret.Namespace, secret.Name)
-		}
-		if err := controllerutil.SetControllerReference(object, secret, r.Scheme); err != nil {
-			return err
-		}
-		prepareServiceTokenSecret(secret)
-		previousID := append([]byte(nil), secret.Data[v1alpha1.ServiceTokenClientIDKey]...)
-		previousSecret := append([]byte(nil), secret.Data[v1alpha1.ServiceTokenClientSecretKey]...)
-		if len(previousID) != 0 && len(previousSecret) != 0 && previousExpiresAt.After(r.now()) {
-			secret.Data[v1alpha1.ServiceTokenPreviousClientIDKey] = previousID
-			secret.Data[v1alpha1.ServiceTokenPreviousClientSecretKey] = previousSecret
-			secret.Annotations[v1alpha1.ServiceTokenPreviousClientSecretExpiresAtAnnotation] = previousExpiresAt.UTC().Format(time.RFC3339Nano)
-		} else {
-			delete(secret.Data, v1alpha1.ServiceTokenPreviousClientIDKey)
-			delete(secret.Data, v1alpha1.ServiceTokenPreviousClientSecretKey)
-			delete(secret.Annotations, v1alpha1.ServiceTokenPreviousClientSecretExpiresAtAnnotation)
-		}
-		secret.Annotations[v1alpha1.ServiceTokenIDAnnotation] = tokenID
-		secret.Data[v1alpha1.ServiceTokenClientIDKey] = []byte(clientID)
-		secret.Data[v1alpha1.ServiceTokenClientSecretKey] = []byte(clientSecret)
-		if object.Spec.Rotation.RequestedAt != nil {
-			secret.Annotations[v1alpha1.ServiceTokenRotationRequestAnnotation] = object.Spec.Rotation.RequestedAt.UTC().Format(time.RFC3339Nano)
-		}
-		secret.Annotations[v1alpha1.ServiceTokenRotatedAtAnnotation] = rotatedAt.UTC().Format(time.RFC3339Nano)
-		delete(secret.Annotations, v1alpha1.ServiceTokenRefreshExpiresAtAnnotation)
-		return nil
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: object.Namespace, Name: object.Spec.SecretRef.Name}}
+		_, err := controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
+			if secret.UID != "" && !metav1.IsControlledBy(secret, object) {
+				return fmt.Errorf("secret %s/%s is not controlled by this ServiceToken", secret.Namespace, secret.Name)
+			}
+			if err := controllerutil.SetControllerReference(object, secret, r.Scheme); err != nil {
+				return err
+			}
+			prepareServiceTokenSecret(secret)
+			previousID := append([]byte(nil), secret.Data[v1alpha1.ServiceTokenClientIDKey]...)
+			previousSecret := append([]byte(nil), secret.Data[v1alpha1.ServiceTokenClientSecretKey]...)
+			if len(previousID) != 0 && len(previousSecret) != 0 && previousExpiresAt.After(r.now()) {
+				secret.Data[v1alpha1.ServiceTokenPreviousClientIDKey] = previousID
+				secret.Data[v1alpha1.ServiceTokenPreviousClientSecretKey] = previousSecret
+				secret.Annotations[v1alpha1.ServiceTokenPreviousClientSecretExpiresAtAnnotation] = previousExpiresAt.UTC().Format(time.RFC3339Nano)
+			} else {
+				delete(secret.Data, v1alpha1.ServiceTokenPreviousClientIDKey)
+				delete(secret.Data, v1alpha1.ServiceTokenPreviousClientSecretKey)
+				delete(secret.Annotations, v1alpha1.ServiceTokenPreviousClientSecretExpiresAtAnnotation)
+			}
+			secret.Annotations[v1alpha1.ServiceTokenIDAnnotation] = tokenID
+			secret.Data[v1alpha1.ServiceTokenClientIDKey] = []byte(clientID)
+			secret.Data[v1alpha1.ServiceTokenClientSecretKey] = []byte(clientSecret)
+			if object.Spec.Rotation.RequestedAt != nil {
+				secret.Annotations[v1alpha1.ServiceTokenRotationRequestAnnotation] = object.Spec.Rotation.RequestedAt.UTC().Format(time.RFC3339Nano)
+			}
+			secret.Annotations[v1alpha1.ServiceTokenRotatedAtAnnotation] = rotatedAt.UTC().Format(time.RFC3339Nano)
+			delete(secret.Annotations, v1alpha1.ServiceTokenRefreshExpiresAtAnnotation)
+			return nil
+		})
+		return err
 	})
-	return err
 }
 
 func prepareServiceTokenSecret(secret *corev1.Secret) {

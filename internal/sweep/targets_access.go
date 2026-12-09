@@ -187,7 +187,10 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 	if err != nil {
 		return nil, err
 	}
-	key := as.ownershipKey(ctx)
+	key, err := as.ownershipKey(ctx)
+	if err != nil {
+		return nil, err
+	}
 	zones, err := as.zones(ctx)
 	if err != nil {
 		return nil, err
@@ -202,12 +205,16 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 	scopePredicate := accessScopeListed(listed, partial)
 	var refs []localRef
 	markers := make(map[types.NamespacedName][]string)
+	proxyEndpoints := make(map[types.NamespacedName]bool)
 	bypassIDsByKey := make(map[types.NamespacedName][]string)
 	needProviders, needPages := false, false
 	for i := range list.Items {
 		app := &list.Items[i]
 		if app.Spec.AccountRef.Name != as.accountName || deleting(app) || observeOnly(app.Spec.ManagementPolicy) {
 			continue
+		}
+		if app.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint {
+			proxyEndpoints[types.NamespacedName{Namespace: app.Namespace, Name: app.Name}] = true
 		}
 		scope, ok := resolveScope(app.Spec.Zone, byName)
 		if !ok {
@@ -291,6 +298,9 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 				if childScope, found := scopeByID[childID]; found && childScope != ref.scope {
 					return fmt.Sprintf("remote bypass application %q lives in zone %q, want %q", childID, childScope, ref.scope)
 				}
+			}
+			if proxyEndpoints[ref.key] {
+				return ""
 			}
 			mine := markers[ref.key]
 			if !hasAnyTag(remote.app.Tags, []string{accessManagedTag}) {

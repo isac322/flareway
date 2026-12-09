@@ -95,8 +95,8 @@ func TestEnvoySharedPrivateChainEnforcesEachHostGuard(t *testing.T) {
 	}
 	for _, listener := range bootstrap.StaticResources.Listeners {
 		listener.GetAddress().GetSocketAddress().Address = "0.0.0.0"
-		if n := rewriteAllProviders(t, listener, localOriginURI(originPort)); n != 2 {
-			t.Fatalf("rewrote %d JWKS providers, want 2", n)
+		if n := rewriteAllProviders(t, listener, localOriginURI(originPort)); n != 4 {
+			t.Fatalf("rewrote %d JWKS providers, want 4", n)
 		}
 	}
 	envoy := startEnvoy(t, writeBootstrap(t, bootstrap), port)

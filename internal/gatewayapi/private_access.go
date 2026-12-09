@@ -45,9 +45,6 @@ func CompilePrivateDestinations(in Inputs, application *v1alpha1.AccessApplicati
 	if !hasPrivate {
 		return result
 	}
-	if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.DeletedAt != nil {
-		return accessLossFailure("CloudflareTunnel is remotely deleted and private destinations are unavailable while it drains", AccessTargetLossTunnel)
-	}
 	if in.CloudflareAccount == nil {
 		return accessFailure("TargetNotFound", "CloudflareAccount is required for private destinations")
 	}
@@ -102,12 +99,16 @@ func CompilePrivateDestinations(in Inputs, application *v1alpha1.AccessApplicati
 				recordFailure(accessLossFailure(fmt.Sprintf("NetworkRoute %s/%s is deleting", route.Namespace, route.Name), AccessTargetLossNetworkRoute))
 				continue
 			}
+			if routeTunnelDeleted(in, route.Namespace, route.Spec.TunnelRef, route.Status.Applied.TunnelID) {
+				recordFailure(accessLossFailure("CloudflareTunnel is remotely deleted and private destinations are unavailable while it drains", AccessTargetLossTunnel))
+				continue
+			}
 			if failure := authorizePrivateRoute(in, application, applicationNamespace, route.Namespace, route.Spec.AccountRef.Name, route.Spec.AllowedNamespaces, authz.PrivateRouteNetwork, route.Labels); failure != nil {
 				recordFailure(*failure)
 				continue
 			}
 			if !networkRouteAppliedCurrentForInputs(route, in, allowPendingPrivateLKG(in.CloudflareAccount, in.CloudflareTunnel)) {
-				recordFailure(accessLossFailure(fmt.Sprintf("NetworkRoute %s/%s is not ready", route.Namespace, route.Name), AccessTargetLossNetworkRoute))
+				recordFailure(accessFailure("Pending", fmt.Sprintf("NetworkRoute %s/%s is not ready", route.Namespace, route.Name)))
 				continue
 			}
 			cidr, err := resolvedPrivateCIDR(route.Status.Applied.Network, private.CIDR)
@@ -133,12 +134,16 @@ func CompilePrivateDestinations(in Inputs, application *v1alpha1.AccessApplicati
 			recordFailure(accessLossFailure(fmt.Sprintf("HostnameRoute %s/%s is deleting", route.Namespace, route.Name), AccessTargetLossHostnameRoute))
 			continue
 		}
+		if routeTunnelDeleted(in, route.Namespace, route.Spec.TunnelRef, route.Status.Applied.TunnelID) {
+			recordFailure(accessLossFailure("CloudflareTunnel is remotely deleted and private destinations are unavailable while it drains", AccessTargetLossTunnel))
+			continue
+		}
 		if failure := authorizePrivateRoute(in, application, applicationNamespace, route.Namespace, route.Spec.AccountRef.Name, route.Spec.AllowedNamespaces, authz.PrivateRouteHostname, route.Labels); failure != nil {
 			recordFailure(*failure)
 			continue
 		}
 		if !hostnameRouteAppliedCurrentForInputs(route, in, allowPendingPrivateLKG(in.CloudflareAccount, in.CloudflareTunnel)) {
-			recordFailure(accessLossFailure(fmt.Sprintf("HostnameRoute %s/%s is not ready", route.Namespace, route.Name), AccessTargetLossHostnameRoute))
+			recordFailure(accessFailure("Pending", fmt.Sprintf("HostnameRoute %s/%s is not ready", route.Namespace, route.Name)))
 			continue
 		}
 		hasResolved = true
@@ -568,6 +573,32 @@ func privateRoutesRequireWARP(in Inputs) bool {
 		}
 	}
 	return false
+}
+
+func routeTunnelDeleted(in Inputs, routeNamespace string, tunnelRef v1alpha1.TunnelReference, appliedTunnelID string) bool {
+	if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.DeletedAt != nil &&
+		appliedTunnelID != "" && in.CloudflareTunnel.Status.TunnelID == appliedTunnelID {
+		return true
+	}
+	targetNS := routeNamespace
+	if tunnelRef.Namespace != "" {
+		targetNS = tunnelRef.Namespace
+	}
+	refKind := tunnelRef.Kind
+	if refKind == "" {
+		refKind = v1alpha1.TunnelReferenceKindCloudflareTunnel
+	}
+	key := types.NamespacedName{Namespace: targetNS, Name: tunnelRef.Name}
+	switch refKind {
+	case v1alpha1.TunnelReferenceKindCloudflareTunnel:
+		tunnel := lookupActivePrivateCloudflareTunnel(in, key)
+		return tunnel != nil && (!tunnel.DeletionTimestamp.IsZero() || tunnel.Status.DeletedAt != nil)
+	case v1alpha1.TunnelReferenceKindWARPConnector:
+		connector := lookupActivePrivateWARPConnector(in, key)
+		return connector != nil && (!connector.DeletionTimestamp.IsZero() || connector.Status.DeletedAt != nil)
+	default:
+		return false
+	}
 }
 
 func networkRouteByName(routes []v1alpha1.NetworkRoute, namespace, name string) *v1alpha1.NetworkRoute {

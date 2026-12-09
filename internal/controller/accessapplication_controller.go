@@ -43,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -121,6 +122,7 @@ type AccessApplicationReconciler struct {
 	NewCloudflareClient NewAccessApplicationCloudflareClient
 	OperatorNamespace   string
 	Now                 func() time.Time
+	Recorder            recorder.EventRecorder
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -170,6 +172,7 @@ type accessApplicationContext struct {
 	tunnelAccountsMatch bool
 	scope               flarecloudflare.AccessScope
 	scopeOK             bool
+	scopeUnverified     bool
 	compilation         gatewayapi.AccessApplicationCompilation
 	gateways            []types.NamespacedName
 }
@@ -180,9 +183,20 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		return ctrl.Result{}, err
 	}
 	if !resolved.compilation.Accepted {
+		if !isResolveCompilationSecurityFailure(application, resolved) &&
+			r.canPreserveAccessApplicationLKG(ctx, application, resolved, true) {
+			var requeue time.Duration
+			if resolved.compilation.Reason == "CloudflareError" {
+				requeue = accessApplicationRequeue
+			}
+			return r.preserveAccessApplicationLKG(ctx, application, resolved.compilation.Reason, resolved.compilation.Message, resolved.compilation, requeue)
+		}
 		return r.reconcileInvalidation(ctx, application, resolved.compilation)
 	}
 	if invalid := validateBypassDeclarations(application, resolved.compilation); invalid != nil {
+		if r.canPreserveAccessApplicationLKG(ctx, application, resolved, true) {
+			return r.preserveAccessApplicationLKG(ctx, application, invalid.Reason, invalid.Message, resolved.compilation, 0)
+		}
 		return r.reconcileInvalidation(ctx, application, *invalid)
 	}
 	if application.Spec.Application.CORSHeaders != nil {
@@ -191,6 +205,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 			return ctrl.Result{}, err
 		}
 		if conflict {
+			if r.canPreserveAccessApplicationLKG(ctx, application, resolved, true) {
+				return r.preserveAccessApplicationLKG(ctx, application, "Invalid", "Access application corsHeaders conflicts with HTTPRoute CORS filters", resolved.compilation, 0)
+			}
 			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Invalid", "Access application corsHeaders conflicts with HTTPRoute CORS filters"))
 		}
 	}
@@ -207,13 +224,23 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		if _, notReady := cloudflareAccountNotReady(err); notReady {
 			return r.reconcileAccountOutage(ctx, application, resolved, &referenceChecks, true)
 		}
+		if apierrors.IsNotFound(err) {
+			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "TargetNotFound", err.Error()))
+		}
+		if privateErrorReason(err) != authz.ReasonRefNotPermitted && !isAccessSecurityFailure(err) {
+			return ctrl.Result{}, err
+		}
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "RefNotPermitted", "Cloudflare Access client is unavailable: "+err.Error()))
 	}
-	handleDependencyError := func(depErr error) (ctrl.Result, error) {
+	handleDependencyError := func(depErr error, kind accessDependencyKind) (ctrl.Result, error) {
 		if isAccessDependencyPendingError(depErr) {
-			handoffReady, handoffErr := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
-			if handoffErr != nil {
-				return ctrl.Result{}, handoffErr
+			handoffReady := true
+			if len(application.Status.DataPlanes) > 0 {
+				var handoffErr error
+				handoffReady, handoffErr = r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
+				if handoffErr != nil {
+					return ctrl.Result{}, handoffErr
+				}
 			}
 			if canFreezeAccessApplicationOnAccountOutage(application, resolved, handoffReady) {
 				forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
@@ -228,38 +255,60 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 			}
 		}
+		if !isDependencySecurityFailure(application, depErr, kind) &&
+			r.canPreserveAccessApplicationLKG(ctx, application, resolved, true) {
+			var requeue time.Duration
+			reason := accessValidationReason(depErr)
+			if flarecloudflare.IsTransient(depErr) {
+				reason = "CloudflareError"
+				requeue = accessApplicationRequeue
+			}
+			return r.preserveAccessApplicationLKG(ctx, application, reason, depErr.Error(), resolved.compilation, requeue)
+		}
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(depErr), depErr.Error()))
 	}
 	var pendingDependencyErr error
-	captureDependencyErr := func(depErr error) (ctrl.Result, bool, error) {
-		hardErr := capturePendingError(&pendingDependencyErr, depErr)
-		if hardErr == nil {
+	pendingKind := depKindCosmetic
+	captureDependencyErr := func(depErr error, kind accessDependencyKind) (ctrl.Result, bool, error) {
+		if depErr != nil && !isAccessDependencyPendingError(depErr) && (kind != depKindCosmetic || isAccessSecurityFailure(depErr)) {
+			// Ensure security-critical hard failures still run through handleDependencyError.
+			result, handleErr := handleDependencyError(depErr, kind)
+			return result, true, handleErr
+		}
+		if isAccessDependencyPendingError(depErr) {
+			if pendingDependencyErr == nil {
+				pendingDependencyErr = depErr
+				pendingKind = kind
+			}
 			return ctrl.Result{}, false, nil
 		}
-		result, handleErr := handleDependencyError(hardErr)
+		if depErr == nil {
+			return ctrl.Result{}, false, nil
+		}
+		result, handleErr := handleDependencyError(depErr, kind)
 		return result, true, handleErr
 	}
 	policyIDs, err := r.resolvePolicies(ctx, application, resolved.account, remote, &referenceChecks)
-	if result, handled, handleErr := captureDependencyErr(err); handled {
+	if result, handled, handleErr := captureDependencyErr(err, depKindPolicy); handled {
 		return result, handleErr
 	}
 	idpIDs, err := r.resolveIdentityProviders(ctx, application, resolved.account, remote, &referenceChecks)
-	if result, handled, handleErr := captureDependencyErr(err); handled {
+	if result, handled, handleErr := captureDependencyErr(err, depKindIdentityProvider); handled {
 		return result, handleErr
 	}
 	customPageIDs, err := r.resolveCustomPages(ctx, application, resolved.account, remote, &referenceChecks)
-	if result, handled, handleErr := captureDependencyErr(err); handled {
+	if result, handled, handleErr := captureDependencyErr(err, depKindCosmetic); handled {
 		return result, handleErr
 	}
 	scimConfig, err := r.resolveApplicationSCIMConfig(ctx, application, resolved.account, remote, &referenceChecks)
-	if result, handled, handleErr := captureDependencyErr(err); handled {
+	if result, handled, handleErr := captureDependencyErr(err, depKindCosmetic); handled {
 		return result, handleErr
 	}
-	if result, handled, handleErr := captureDependencyErr(r.validateLocalBypassPolicyReferences(ctx, application, resolved.account, true)); handled {
+	if result, handled, handleErr := captureDependencyErr(r.validateLocalBypassPolicyReferences(ctx, application, resolved.account, true), depKindPolicy); handled {
 		return result, handleErr
 	}
 	if pendingDependencyErr != nil {
-		return handleDependencyError(pendingDependencyErr)
+		return handleDependencyError(pendingDependencyErr, pendingKind)
 	}
 
 	if err := r.completeProxyEndpointCheckpointCleanup(ctx, application); err != nil {
@@ -291,6 +340,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 			// the referenced remote objects are confirmed here, before any token
 			// is revoked or the latch released.
 			if err := referenceChecks.run(ctx); err != nil {
+				if flarecloudflare.IsTransient(err) {
+					return ctrl.Result{}, err
+				}
 				return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
 			}
 			ownerTag, _, err := r.accessIdentity(ctx, application)
@@ -309,6 +361,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				loadedCheckpointOK = true
 			}
 			if err := r.checkRecordedScopeConflictWithCheckpoint(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application, ownerTag, loadedCheckpoint, loadedCheckpointOK); err != nil {
+				if flarecloudflare.IsTransient(err) {
+					return ctrl.Result{}, err
+				}
 				return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote Access application reconciliation failed: "+err.Error()))
 			}
 			acknowledged, message, reason, err := r.revocationAcknowledged(ctx, application)
@@ -469,9 +524,28 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		desiredHash = decision.DesiredHash
 	}
 	if err := referenceChecks.run(ctx); err != nil {
+		if !isReferenceCheckSecurityFailure(application, err) &&
+			r.canPreserveAccessApplicationLKG(ctx, application, resolved, false) {
+			reason := accessValidationReason(err)
+			var requeue time.Duration
+			if flarecloudflare.IsTransient(err) {
+				reason = "CloudflareError"
+				requeue = accessApplicationRequeue
+			}
+			return r.preserveAccessApplicationLKG(ctx, application, reason, err.Error(), resolved.compilation, requeue)
+		}
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
 	}
 	if err := r.checkRecordedScopeConflict(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application, ownerTag); err != nil {
+		if !isAdoptionOrConflictSecurityFailure(err) &&
+			r.canPreserveAccessApplicationLKG(ctx, application, resolved, false) {
+			reason := "CloudflareError"
+			var requeue time.Duration
+			if flarecloudflare.IsTransient(err) {
+				requeue = accessApplicationRequeue
+			}
+			return r.preserveAccessApplicationLKG(ctx, application, reason, "Remote Access application scope check failed: "+err.Error(), resolved.compilation, requeue)
+		}
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote Access application reconciliation failed: "+err.Error()))
 	}
 	if effectiveManagementPolicy(application.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly {
@@ -484,6 +558,17 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 	observed, err := r.reconcileRemoteApplication(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application, input, ownerTag)
 	if err != nil {
+		if !isAdoptionOrConflictSecurityFailure(err) &&
+			r.canPreserveAccessApplicationLKG(ctx, application, resolved, false) {
+			reason := "CloudflareError"
+			var requeue time.Duration
+			if flarecloudflare.IsDefiniteNonCreationClientError(err) {
+				reason = "Invalid"
+			} else if flarecloudflare.IsTransient(err) {
+				requeue = accessApplicationRequeue
+			}
+			return r.preserveAccessApplicationLKG(ctx, application, reason, "Remote Access application reconciliation failed: "+err.Error(), resolved.compilation, requeue)
+		}
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote Access application reconciliation failed: "+err.Error()))
 	}
 	observedType := v1alpha1.AccessApplicationType(observed.Type)
@@ -539,6 +624,17 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		if errors.Is(err, errAccessApplicationStaleGeneration) {
 			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 		}
+		if !isAdoptionOrConflictSecurityFailure(err) &&
+			r.canPreserveAccessApplicationLKG(ctx, application, resolved, false) {
+			reason := "CloudflareError"
+			var requeue time.Duration
+			if flarecloudflare.IsDefiniteNonCreationClientError(err) {
+				reason = "Invalid"
+			} else if flarecloudflare.IsTransient(err) {
+				requeue = accessApplicationRequeue
+			}
+			return r.preserveAccessApplicationLKG(ctx, application, reason, "Remote bypass application reconciliation failed: "+err.Error(), resolved.compilation, requeue)
+		}
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote bypass application reconciliation failed: "+err.Error()))
 	}
 	if err := r.commitPrivateTunnelLedger(ctx, application, desiredPrivateTunnels); err != nil {
@@ -548,6 +644,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		return ctrl.Result{}, err
 	}
 	if err := r.ensureAUDSecretsForAccount(ctx, application, observed, resolved.account.Spec.AccountID, resolved.gateways); err != nil {
+		if !isAUDSecretOwnershipFailure(err) && r.canPreserveAccessApplicationLKG(ctx, application, resolved, false) {
+			return ctrl.Result{}, err
+		}
 		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Access handoff publication failed: "+err.Error()))
 	}
 	programmed, err := r.forwardingApplied(ctx, application, resolved.compilation)
@@ -797,6 +896,200 @@ func targetInfrastructureUnavailable(compilation gatewayapi.AccessApplicationCom
 	return compilation.TargetLoss != gatewayapi.AccessTargetLossNone
 }
 
+func isResolveCompilationSecurityFailure(application *v1alpha1.AccessApplication, resolved accessApplicationContext) bool {
+	if targetInfrastructureUnavailable(resolved.compilation) {
+		return true
+	}
+	if resolved.compilation.NoTargetsResolved &&
+		(isCurrentGenerationBound(application) ||
+			application.Status.ObservedGeneration == 0) {
+		// B8: all targets resolving to zero remaining targets on an already-bound
+		// generation (for example, deleting the last HTTPRoute) fails closed.
+		return true
+	}
+	if resolved.account == nil {
+		// B3: CloudflareAccount NotFound.
+		return true
+	}
+	switch resolved.compilation.Reason {
+	case authz.ReasonRefNotPermitted:
+		// B2: grant / allow-origin-jwt-disable denial, excluding bad spec.zone typos.
+		return !resolved.scopeUnverified
+	case "Conflict", "Conflicted":
+		// B9: losing hostname collision precedence to an older AccessApplication.
+		return true
+	default:
+		return false
+	}
+}
+
+type accessDependencyKind uint8
+
+const (
+	depKindPolicy accessDependencyKind = iota
+	depKindIdentityProvider
+	depKindCosmetic
+)
+
+func isDependencySecurityFailure(application *v1alpha1.AccessApplication, err error, kind accessDependencyKind) bool {
+	if err == nil || flarecloudflare.IsTransient(err) {
+		return false
+	}
+	if isAccessSecurityFailure(err) {
+		return true
+	}
+	if kind == depKindCosmetic {
+		return false
+	}
+	if accessValidationReason(err) == authz.ReasonRefNotPermitted {
+		// B2: cross-namespace AccessPolicyRefs / PlatformObjects / ServiceToken grant denied.
+		return true
+	}
+	if kind == depKindIdentityProvider {
+		// IdP CR deletion/absence does not revoke an active AccessApplication.
+		return false
+	}
+	if isAccessDependencyDeleted(err) {
+		// B7: only an already-bound AccessPolicy (converged or outage-frozen on
+		// the current generation) triggers fail-closed revocation when deleted;
+		// #272 typos on a newly edited generation preserve LKG.
+		return isCurrentGenerationBound(application)
+	}
+	return false
+}
+
+func isCurrentGenerationBound(application *v1alpha1.AccessApplication) bool {
+	if application == nil {
+		return false
+	}
+	if conditionTrueAtGeneration(application.Status.Conditions, accessApplicationConditionAccepted, application.Generation) {
+		return true
+	}
+	if application.Status.ObservedGeneration != application.Generation {
+		return false
+	}
+	acc := meta.FindStatusCondition(application.Status.Conditions, accessApplicationConditionAccepted)
+	if acc == nil || acc.ObservedGeneration != application.Generation {
+		return false
+	}
+	return acc.Reason == "AccountUnavailable" || acc.Reason == "Pending"
+}
+
+func isReferenceCheckSecurityFailure(application *v1alpha1.AccessApplication, err error) bool {
+	if err == nil || flarecloudflare.IsTransient(err) {
+		return false
+	}
+	if isAccessSecurityFailure(err) {
+		return isCurrentGenerationBound(application) ||
+			application.Status.ObservedGeneration == 0
+	}
+	return false
+}
+
+func isAdoptionOrConflictSecurityFailure(err error) bool {
+	if err == nil || flarecloudflare.IsTransient(err) {
+		return false
+	}
+	if isAccessSecurityFailure(err) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "ownership conflict:") ||
+		strings.Contains(msg, "adoption conflict:") ||
+		strings.Contains(msg, "carries conflicting owner markers")
+}
+
+func isAUDSecretOwnershipFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "is not owned by AccessApplication")
+}
+
+func (r *AccessApplicationReconciler) canPreserveAccessApplicationLKG(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	resolved accessApplicationContext,
+	allowZoneMismatch bool,
+) bool {
+	if application == nil || !application.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if _, latched := application.Annotations[accessApplicationRevocationAnnotation]; latched {
+		return false
+	}
+	if application.Status.ApplicationID == "" || application.Status.ObservedGeneration == 0 {
+		return false
+	}
+	if effectiveManagementPolicy(application.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly &&
+		!application.Status.OwnershipVerified {
+		return false
+	}
+	if resolved.account != nil {
+		if resolved.account.Status.Verified.AccountID != "" &&
+			resolved.account.Status.Verified.AccountID != resolved.account.Spec.AccountID {
+			return false
+		}
+		if len(resolved.gateways) > 0 && !resolved.tunnelAccountsMatch {
+			return false
+		}
+		if _, _, err := r.parseVerifiedRemoteAttempt(ctx, application, resolved.account.Spec.AccountID); err != nil {
+			return false
+		}
+		if r.Client != nil && application.UID != "" {
+			secrets, err := r.listApplicationAUDSecrets(ctx, application)
+			if err != nil {
+				return false
+			}
+			for index := range secrets {
+				if !audSecretOwnedByApplication(&secrets[index], application) {
+					continue
+				}
+				if gotAccount := string(secrets[index].Data[v1alpha1.AccessApplicationAccountIDSecretKey]); gotAccount != "" && gotAccount != resolved.account.Spec.AccountID {
+					return false
+				}
+			}
+			if len(application.Status.DataPlanes) > 0 && len(resolved.gateways) > 0 {
+				handoffReady, handoffErr := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, false)
+				if handoffErr != nil || !handoffReady {
+					return false
+				}
+			}
+		}
+		if !allowZoneMismatch && accessApplicationZoneRecorded(application) && resolved.scopeOK && application.Status.ZoneID != resolved.scope.ZoneID {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *AccessApplicationReconciler) preserveAccessApplicationLKG(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	reason, message string,
+	base gatewayapi.AccessApplicationCompilation,
+	requeueAfter time.Duration,
+) (ctrl.Result, error) {
+	forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+	if reason == "" {
+		reason = "Pending"
+	}
+	retained := statusCompilation(application, rejectedFrom(base, reason, message))
+	retained.TargetLoss = gatewayapi.AccessTargetLossNone
+	status := r.desiredStatus(application, retained, application.Status.ApplicationID, application.Status.BypassApplications, false)
+	preserveLatchedDataPlaneStatus(&status, application)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(application, nil, corev1.EventTypeWarning, reason, "ReconcileAccessApplication", "%s; preserving last-known-good Access enforcement", message)
+	}
+	if patchErr := r.patchStatus(ctx, application, status); patchErr != nil {
+		return ctrl.Result{}, patchErr
+	}
+	if requeueAfter > 0 {
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	}
+	return ctrl.Result{}, nil
+}
+
 func rejectedFrom(compilation gatewayapi.AccessApplicationCompilation, reason, message string) gatewayapi.AccessApplicationCompilation {
 	compilation.Accepted = false
 	compilation.Reason = reason
@@ -953,29 +1246,49 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 			compilation:  rejectedCompilation(decision.Reason, decision.Message),
 		}, nil
 	}
-	scope, err := accessApplicationScope(application, &account)
-	scopeOK := err == nil
-	if err != nil && accountReady {
+	if application.Spec.OriginJWT.Mode == v1alpha1.AccessOriginJWTModeDisabled &&
+		namespace.Labels["flareway.bhyoo.com/allow-origin-jwt-disable"] != "true" {
 		return accessApplicationContext{
 			account:      &account,
 			accountReady: accountReady,
-			compilation:  rejectedCompilation("RefNotPermitted", err.Error()),
+			compilation:  rejectedCompilation(authz.ReasonRefNotPermitted, "originJWT Disabled requires namespace label flareway.bhyoo.com/allow-origin-jwt-disable=true"),
 		}, nil
 	}
+	scope, scopeErr := accessApplicationScope(application, &account)
+	scopeOK := scopeErr == nil
+	result, err := r.resolveApplicationTargets(ctx, application, &applications, &account, accountReady, scope, scopeOK)
+	if err != nil {
+		return accessApplicationContext{}, err
+	}
+	if scopeErr != nil && accountReady && (result.compilation.Accepted || !isResolveCompilationSecurityFailure(application, result)) {
+		result.scopeUnverified = true
+		result.compilation = rejectedCompilation("RefNotPermitted", scopeErr.Error())
+	}
+	return result, nil
+}
 
+func (r *AccessApplicationReconciler) resolveApplicationTargets(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	applications *v1alpha1.AccessApplicationList,
+	account *v1alpha1.CloudflareAccount,
+	accountReady bool,
+	scope flarecloudflare.AccessScope,
+	scopeOK bool,
+) (accessApplicationContext, error) {
 	targetRes, err := r.resolveTargetGateways(ctx, application)
 	if err != nil {
 		return accessApplicationContext{}, err
 	}
 	if targetRes.invalidMessage != "" {
 		return accessApplicationContext{
-			account: &account, accountReady: accountReady, scope: scope, scopeOK: scopeOK,
+			account: account, accountReady: accountReady, scope: scope, scopeOK: scopeOK,
 			compilation: rejectedCompilation("Invalid", targetRes.invalidMessage),
 		}, nil
 	}
 	gatewayKeys := targetRes.gatewayKeys
 	result := accessApplicationContext{
-		account:             &account,
+		account:             account,
 		accountReady:        accountReady,
 		tunnelAccountsMatch: true,
 		scope:               scope,
@@ -986,9 +1299,9 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 		gateways: gatewayKeys,
 	}
 
-	privateInputs := gatewayapi.Inputs{CloudflareAccount: &account}
+	privateInputs := gatewayapi.Inputs{CloudflareAccount: account}
 	if len(accessApplicationPrivateDestinations(application)) > 0 {
-		privateInputs, err = r.privateAccessInputs(ctx, application, &account)
+		privateInputs, err = r.privateAccessInputs(ctx, application, account)
 		if err != nil {
 			return accessApplicationContext{}, err
 		}
@@ -1111,11 +1424,12 @@ func (r *AccessApplicationReconciler) resolveApplication(ctx context.Context, ap
 			recordHardFailure(rejectedCompilation("RefNotPermitted", fmt.Sprintf("AccessApplication accountRef %q does not match target account %q", account.Name, tunnel.Spec.AccountRef.Name)))
 			continue
 		}
-		if !tunnel.Status.OwnershipVerified || tunnel.Status.AccountID == "" || tunnel.Status.AccountID != account.Spec.AccountID {
+		if (effectiveManagementPolicy(tunnel.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly && !tunnel.Status.OwnershipVerified) ||
+			tunnel.Status.AccountID == "" || tunnel.Status.AccountID != account.Spec.AccountID {
 			result.tunnelAccountsMatch = false
 		}
 		inputs.CloudflareTunnel = tunnel
-		inputs.CloudflareAccount = &account
+		inputs.CloudflareAccount = account
 		inputs.AccessApplications = slices.Clone(applications.Items)
 		inputs.AUDSecrets, err = r.loadAUDSecrets(ctx, applications.Items, gatewayKey)
 		if err != nil {
@@ -2312,24 +2626,58 @@ func (r *AccessApplicationReconciler) reconcileAccountOutage(
 	checks *remoteReferenceChecks,
 	requeue bool,
 ) (ctrl.Result, error) {
+	checkOutageDep := func(err error, kind accessDependencyKind) (ctrl.Result, bool, error) {
+		if err == nil || isAccessDependencyPendingError(err) {
+			return ctrl.Result{}, false, nil
+		}
+		if !isDependencySecurityFailure(application, err, kind) &&
+			r.canPreserveAccessApplicationLKG(ctx, application, resolved, true) {
+			reason := accessValidationReason(err)
+			if flarecloudflare.IsTransient(err) {
+				reason = "CloudflareError"
+			}
+			var delay time.Duration
+			if requeue || flarecloudflare.IsTransient(err) {
+				delay = accessApplicationRequeue
+			}
+			res, patchErr := r.preserveAccessApplicationLKG(ctx, application, reason, err.Error(), resolved.compilation, delay)
+			return res, true, patchErr
+		}
+		res, invErr := r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		return res, true, invErr
+	}
 	if _, err := r.resolvePolicies(ctx, application, resolved.account, nil, checks); err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		if res, handled, handleErr := checkOutageDep(err, depKindPolicy); handled {
+			return res, handleErr
+		}
 	}
 	if _, err := r.resolveIdentityProviders(ctx, application, resolved.account, nil, checks); err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		if res, handled, handleErr := checkOutageDep(err, depKindIdentityProvider); handled {
+			return res, handleErr
+		}
 	}
 	if _, err := r.resolveCustomPages(ctx, application, resolved.account, nil, checks); err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		if res, handled, handleErr := checkOutageDep(err, depKindCosmetic); handled {
+			return res, handleErr
+		}
 	}
 	if _, err := r.resolveApplicationSCIMConfig(ctx, application, resolved.account, nil, checks); err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		if res, handled, handleErr := checkOutageDep(err, depKindCosmetic); handled {
+			return res, handleErr
+		}
 	}
 	if err := r.validateLocalBypassPolicyReferences(ctx, application, resolved.account, false); err != nil {
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		if res, handled, handleErr := checkOutageDep(err, depKindPolicy); handled {
+			return res, handleErr
+		}
 	}
-	handoffReady, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
-	if err != nil {
-		return ctrl.Result{}, err
+	handoffReady := true
+	if len(application.Status.DataPlanes) > 0 {
+		var handoffErr error
+		handoffReady, handoffErr = r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, true)
+		if handoffErr != nil {
+			return ctrl.Result{}, handoffErr
+		}
 	}
 	if canFreezeAccessApplicationOnAccountOutage(application, resolved, handoffReady) {
 		forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
@@ -2555,6 +2903,12 @@ func (r *AccessApplicationReconciler) audHandoffsPresentForAccount(ctx context.C
 		if dp.Tunnel != "" {
 			recordedTunnels[dp.Tunnel] = struct{}{}
 		}
+	}
+	// A Private-only or Worker-only app adding its first Gateway has never
+	// published an AUD Secret yet, so !requireAccountID must not misread the
+	// absent handoff as a disappeared active DataPlane AUD.
+	if len(recordedTunnels) == 0 && !requireAccountID {
+		return true, nil
 	}
 	for _, gatewayKey := range gatewayKeys {
 		var gateway gatewayv1.Gateway
@@ -5113,6 +5467,9 @@ func (r *AccessApplicationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
+	}
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorder("flareway-accessapplication")
 	}
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.AccessApplication{}, accessApplicationTargetIndex, func(object client.Object) []string {
 		return accessApplicationIndexTargetKeys(object.(*v1alpha1.AccessApplication))

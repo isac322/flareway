@@ -63,8 +63,8 @@ and the data-plane pod's containers:
 
 `cloudflared` carries transport only. Flareway writes its ingress rules so that
 each public hostname forwards to a loopback Envoy port, one port per hostname
-or Access protection domain. A hostname that must stay blocked gets a
-`http_status:403` rule instead.
+or Access protection domain. Only hostnames matching the security blacklist or
+initial unprovisioned Access enforcement receive a `http_status:403` rule.
 
 Envoy does the routing. The controller compiles `HTTPRoute` rules into Envoy
 listeners and route tables and streams them over xDS (Delta ADS). Matching,
@@ -96,9 +96,11 @@ hostname has not been verified live; see [Limits](limits.md).
 When an `AccessApplication` targets a listener or route, Flareway creates the
 Cloudflare Access application and policy at the edge and verifies the Access
 JWT again at the origin: `cloudflared` and Envoy check it for public
-hostnames, and Envoy checks it for private ones.
-[Security model](security-model.md) covers the defaults, the blocked state
-before the AUD tag is known, and what happens when a policy is deleted.
+hostnames (unless `optionsPreflightBypass` or FedRAMP delegates to Envoy), and
+Envoy checks it for private ones.
+[Security model](security-model.md) covers the security blacklist, initial blocking before
+the AUD tag is known, last-known-good preservation across non-security edits,
+and what happens when a policy is deleted.
 
 ## Gateway mode and Direct mode
 

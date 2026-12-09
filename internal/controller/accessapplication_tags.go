@@ -219,7 +219,10 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 			for _, reference := range references {
 				page, err := remote.GetAccessCustomPage(ctx, reference.id)
 				if err != nil {
-					return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("%s could not be resolved: %v", reference.missing, err)}
+					if isRemoteNotFound(err) {
+						return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("%s could not be resolved: %v", reference.missing, err)}
+					}
+					return fmt.Errorf("resolve %s: %w", reference.missing, err)
 				}
 				if err := confirmResolvedID("Access custom page", reference.id, page.ID); err != nil {
 					return err
