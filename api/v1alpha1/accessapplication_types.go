@@ -27,6 +27,8 @@ const (
 	AccessApplicationFinalizer = "flareway.bhyoo.com/accessapplication"
 	// AccessApplicationConditionOriginJWTEnforced reports origin JWT enforcement.
 	AccessApplicationConditionOriginJWTEnforced = "OriginJWTEnforced"
+	// AccessApplicationConditionReady reports overall AccessApplication readiness for kstatus consumers.
+	AccessApplicationConditionReady = "Ready"
 	// AccessApplicationAUDSecretLabel identifies the exact AccessApplication bound to an AUD Secret.
 	AccessApplicationAUDSecretLabel = "flareway.bhyoo.com/access-application"
 	// AccessApplicationGatewayAUDLabel identifies the exact Gateway bound to an AUD Secret.
@@ -718,7 +720,10 @@ type AccessApplicationStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:metadata:labels="gateway.networking.k8s.io/policy=Direct"
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
 // +kubebuilder:printcolumn:name="Application",type=string,JSONPath=`.status.applicationId`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Ready")].message`
 
 // AccessApplication attaches Cloudflare Access to Gateway API targets.
 type AccessApplication struct {

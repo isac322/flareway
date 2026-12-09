@@ -538,10 +538,13 @@ type AccessStandaloneApplicationStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=cfasa,categories=flareway
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
 // +kubebuilder:printcolumn:name="Type",type=string,JSONPath=`.spec.type`
 // +kubebuilder:printcolumn:name="Application",type=string,JSONPath=`.status.applicationId`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // AccessStandaloneApplication is a non-Gateway Cloudflare Access application.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed (and zones when spec.zone is set).
 type AccessStandaloneApplication struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

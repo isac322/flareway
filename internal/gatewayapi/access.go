@@ -776,9 +776,9 @@ func partitionAccessVirtualHost(
 	if isPrivate {
 		exposure = v1alpha1.ExposurePrivate
 	}
-	publicAllowed := authz.Evaluate(in.CloudflareAccount, namespaceByName(in.Namespaces, gateway.Key.Namespace), authz.Request{
+	publicDecision := authz.Evaluate(in.CloudflareAccount, namespaceByName(in.Namespaces, gateway.Key.Namespace), authz.Request{
 		Hostname: host.Hostname, Exposure: exposure, Unprotected: true,
-	}).Allowed
+	})
 	keptPublic := make([]ir.Route, 0, len(public))
 	publicIngress := make([]ir.PathMatch, 0, len(public))
 	for _, route := range public {
@@ -787,8 +787,8 @@ func partitionAccessVirtualHost(
 		switch {
 		case route.Match.Type == ir.PathMatchRegularExpression || err != nil || q.kind != accessRegionExact && q.kind != accessRegionPrefix:
 			message = "split hostname: public carve-outs must use Exact or PathPrefix matches"
-		case !publicAllowed:
-			message = "public carve-out requires unprotected grant for " + host.Hostname
+		case !publicDecision.Allowed:
+			message = fmt.Sprintf("public carve-out for %s requires unprotected grant: %s", host.Hostname, publicDecision.Message)
 		default:
 			rejectedOverlap := false
 			for _, p := range rejectedRegions {
@@ -869,7 +869,7 @@ func partitionAccessVirtualHost(
 		publicDomain.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-public", Hostname: host.Hostname, Routes: keptPublic}}
 		publicDomainIdx = len(gateway.Domains)
 		gateway.Domains = append(gateway.Domains, publicDomain)
-	} else if !publicAllowed && !accessRegionsCoverWholeHost(protectedRegions) && len(rejectedRoutes) == 0 && !rejectedWholeHost && len(rejectedRegions) == 0 {
+	} else if !publicDecision.Allowed && !accessRegionsCoverWholeHost(protectedRegions) && len(rejectedRoutes) == 0 && !rejectedWholeHost && len(rejectedRegions) == 0 {
 		blocked := base
 		blocked.Name = base.Name + "-blocked"
 		switch {

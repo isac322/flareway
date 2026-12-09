@@ -22,13 +22,22 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Accepted")].status
       name: Accepted
       type: string
+    - jsonPath: .status.conditions[?(@.type=="Accepted")].reason
+      name: Reason
+      type: string
     - jsonPath: .status.groupId
       name: Group
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Accepted")].message
+      name: Message
+      priority: 1
       type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: AccessGroup is a namespaced Cloudflare Access group resource.
+        description: |-
+          AccessGroup is a namespaced Cloudflare Access group resource.
+          Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
         properties:
           apiVersion:
             description: |-

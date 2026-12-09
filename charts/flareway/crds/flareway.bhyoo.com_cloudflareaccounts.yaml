@@ -25,8 +25,18 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="CredentialsValid")].status
       name: Credentials
       type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].reason
+      name: Reason
+      type: string
     - jsonPath: .status.verified.accountName
       name: Account
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].message
+      name: Message
+      priority: 1
       type: string
     name: v1alpha1
     schema:
@@ -94,16 +104,19 @@ spec:
                   properties:
                     accessCustomPageRefs:
                       default: Denied
-                      description: AccessCustomPageRefs permits references to managed
-                        AccessCustomPage objects.
+                      description: |-
+                        AccessCustomPageRefs permits cross-namespace references to managed AccessCustomPage objects.
+                        Creating an AccessCustomPage object itself requires platformObjects: Allowed instead.
                       enum:
                       - Allowed
                       - Denied
                       type: string
                     accessPolicyRefs:
                       default: Denied
-                      description: AccessPolicyRefs permits references to platform
-                        Access policy objects.
+                      description: |-
+                        AccessPolicyRefs permits cross-namespace references from AccessApplication or
+                        AccessGroup to platform AccessPolicy objects. Creating an AccessPolicy object
+                        itself requires platformObjects: Allowed instead.
                       enum:
                       - Allowed
                       - Denied
@@ -194,8 +207,9 @@ spec:
                         rule: self.namespaces != 'Selector' || has(self.selector)
                     devicePostureIntegrationRefs:
                       default: Denied
-                      description: DevicePostureIntegrationRefs permits references
-                        to managed DevicePostureIntegration objects.
+                      description: |-
+                        DevicePostureIntegrationRefs permits cross-namespace references to managed DevicePostureIntegration objects.
+                        Creating a DevicePostureIntegration object itself requires platformObjects: Allowed instead.
                       enum:
                       - Allowed
                       - Denied
@@ -269,8 +283,13 @@ spec:
                       x-kubernetes-map-type: atomic
                     platformObjects:
                       default: Denied
-                      description: PlatformObjects permits creation or management
-                        of platform-scoped objects.
+                      description: |-
+                        PlatformObjects permits creation or management of platform-scoped objects in matching
+                        namespaces: AccessPolicy, AccessGroup, IdentityProvider, AccessCustomPage,
+                        AccessInfrastructureTarget, AccessStandaloneApplication, DevicePostureIntegration,
+                        DevicePostureRule, ServiceToken, DeviceProfile, DeviceSettings, ZeroTrustOrganization,
+                        ZeroTrustList, ZeroTrustGatewayPolicy, VirtualNetwork, NetworkRoute, HostnameRoute,
+                        WARPConnector, and Direct-mode CloudflareTunnel.
                       enum:
                       - Allowed
                       - Denied

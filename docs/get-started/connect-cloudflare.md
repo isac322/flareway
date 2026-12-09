@@ -137,7 +137,9 @@ kubectl get cloudflareaccount example-account
 kubectl describe cloudflareaccount example-account
 ```
 
-The account is ready when both the `ACCEPTED` and `CREDENTIALS` columns show `True`; `ACCOUNT` shows the account name that Cloudflare returned. The two conditions fail separately, so check both:
+The account is ready when `ACCEPTED`, `CREDENTIALS`, and `READY` show `True` (and `REASON` shows `Ready`); `ACCOUNT` shows the account name that Cloudflare returned. The conditions fail separately, so inspect `kubectl get cloudflareaccount -o wide` or `kubectl describe`:
+
+- `GrantsValid=False` (`InvalidGrants`) means a label selector inside `spec.grants[]` failed to parse; `Ready` turns `False` while valid grants for other namespaces keep working.
 
 - `CredentialsValid=False` means the token cannot be used at all. The reason is `SecretNotFound`, `SecretKeyNotFound`, or `CredentialsInvalid` (Cloudflare rejected the token or reports it inactive). Fix the Secret reference or the token.
 - `CredentialsValid=True` with `Accepted=False` means the token is active but a verification read failed. Reason `CloudflareAPIError` with the message "Cloudflare zones could not be listed" or "Cloudflare Zero Trust organization could not be read" names the call. Check the controller log for that call's error: add the read permission only if Cloudflare reports an authorization failure; for connectivity, rate-limit, or server errors, keep the token scope and let the controller retry. Reason `InvalidOrganization` means the Zero Trust organization returned an unusable auth domain.

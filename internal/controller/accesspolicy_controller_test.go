@@ -193,8 +193,8 @@ func TestAccessPolicyReconcileDeniedWithoutPlatformObjectsGrant(t *testing.T) {
 		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return api, nil },
 	}
 	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(policy)})
-	if err == nil || !strings.Contains(err.Error(), string(authz.ReasonRefNotPermitted)) {
-		t.Fatalf("reconcile error = %v, want a RefNotPermitted denial", err)
+	if err == nil || privateErrorReason(err) != authz.ReasonRefNotPermitted || !strings.Contains(err.Error(), "spec.grants[].platformObjects") {
+		t.Fatalf("reconcile error = %v (reason=%q), want a RefNotPermitted denial naming spec.grants[].platformObjects", err, privateErrorReason(err))
 	}
 	if api.creates != 0 || len(api.policies) != 0 {
 		t.Fatalf("denied reconcile mutated the remote: creates=%d policies=%d", api.creates, len(api.policies))

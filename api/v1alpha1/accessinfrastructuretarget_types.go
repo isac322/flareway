@@ -133,10 +133,13 @@ type AccessInfrastructureTargetStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=cfait,categories=flareway
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
 // +kubebuilder:printcolumn:name="Target",type=string,JSONPath=`.status.targetId`
 // +kubebuilder:printcolumn:name="Hostname",type=string,JSONPath=`.spec.hostname`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // AccessInfrastructureTarget is a Cloudflare infrastructure access target.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
 type AccessInfrastructureTarget struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

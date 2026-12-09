@@ -348,8 +348,35 @@ func TestTranslateMixedHostnameWithoutGrantDropsPublicRules(t *testing.T) {
 		t.Fatalf("public route forwarded without grant: %#v", public)
 	}
 	condition := findRouteCondition(statuses.HTTPRoutes[types.NamespacedName{Namespace: "default", Name: "tools"}], gatewayv1.RouteConditionPartiallyInvalid)
-	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Message != "Dropped Rule: rule \"api\" public carve-out requires unprotected grant for api.example.com" {
+	if condition == nil || condition.Status != metav1.ConditionTrue ||
+		!strings.Contains(condition.Message, `Dropped Rule: rule "api" public carve-out for api.example.com requires unprotected grant`) ||
+		!strings.Contains(condition.Message, "spec.grants[].unprotectedHostnames") ||
+		!strings.Contains(condition.Message, "default") {
 		t.Fatalf("PartiallyInvalid condition = %#v", condition)
+	}
+}
+
+func TestTranslateAuthzDenialPreservesStandardGatewayAPIReasons(t *testing.T) {
+	inListenerDenied := accessInputs(false)
+	inListenerDenied.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"other.example.com"}
+	_, statuses := Translate(inListenerDenied)
+	listenerCond := findListenerCondition(statuses.Gateway, "http", gatewayv1.ListenerConditionAccepted)
+	if listenerCond == nil || listenerCond.Status != metav1.ConditionFalse || listenerCond.Reason != string(gatewayv1.ListenerReasonUnsupportedValue) ||
+		!strings.Contains(listenerCond.Message, "spec.grants[].hostnames") || !strings.Contains(listenerCond.Message, "default") {
+		t.Fatalf("listener Accepted = %#v, want standard UnsupportedValue with enriched message", listenerCond)
+	}
+
+	inBackendDenied := accessInputs(false)
+	inBackendDenied.CloudflareAccount.Spec.Grants[0].Backends = &v1alpha1.CloudflareBackendGrant{
+		Namespaces: v1alpha1.BackendNamespaceSame,
+		Kinds:      nil, // deny Service backend
+	}
+	inBackendDenied.HTTPRoutes = []gatewayv1.HTTPRoute{routeWithBackend("route-a", "backend", 8080)}
+	_, backendStatuses := Translate(inBackendDenied)
+	resolvedRefs := findRouteCondition(backendStatuses.HTTPRoutes[types.NamespacedName{Namespace: "default", Name: "route-a"}], gatewayv1.RouteConditionResolvedRefs)
+	if resolvedRefs == nil || resolvedRefs.Status != metav1.ConditionFalse || resolvedRefs.Reason != string(gatewayv1.RouteReasonRefNotPermitted) ||
+		!strings.Contains(resolvedRefs.Message, "spec.grants[].backends.kinds") || !strings.Contains(resolvedRefs.Message, "default") {
+		t.Fatalf("route ResolvedRefs = %#v, want standard RefNotPermitted with enriched message", resolvedRefs)
 	}
 }
 

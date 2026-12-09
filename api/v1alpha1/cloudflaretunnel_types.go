@@ -645,7 +645,9 @@ type CloudflareTunnelStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Tunnel",type=string,JSONPath=`.status.tunnelId`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
 // +kubebuilder:printcolumn:name="Gateway",type=string,JSONPath=`.status.gatewayRef.name`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Ready")].message`
 
 // CloudflareTunnel represents one remotely managed Cloudflare Tunnel and its Gateway data plane.
 type CloudflareTunnel struct {

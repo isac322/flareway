@@ -23,6 +23,10 @@ const (
 	CloudflareAccountConditionAccepted = "Accepted"
 	// CloudflareAccountConditionCredentialsValid is a supported API value.
 	CloudflareAccountConditionCredentialsValid = "CredentialsValid"
+	// CloudflareAccountConditionGrantsValid reports whether all spec.grants selectors parse cleanly.
+	CloudflareAccountConditionGrantsValid = "GrantsValid"
+	// CloudflareAccountConditionReady reports overall CloudflareAccount readiness for kstatus consumers.
+	CloudflareAccountConditionReady = "Ready"
 )
 
 // Exposure selects a Cloudflare public-edge or private-WARP exposure.
@@ -136,15 +140,19 @@ type CloudflareAccountGrant struct {
 	// +listType=set
 	UnprotectedHostnames []string `json:"unprotectedHostnames,omitempty"`
 
-	// AccessPolicyRefs permits references to platform Access policy objects.
+	// AccessPolicyRefs permits cross-namespace references from AccessApplication or
+	// AccessGroup to platform AccessPolicy objects. Creating an AccessPolicy object
+	// itself requires platformObjects: Allowed instead.
 	// +kubebuilder:default=Denied
 	AccessPolicyRefs GrantPermission `json:"accessPolicyRefs,omitempty"`
 
-	// AccessCustomPageRefs permits references to managed AccessCustomPage objects.
+	// AccessCustomPageRefs permits cross-namespace references to managed AccessCustomPage objects.
+	// Creating an AccessCustomPage object itself requires platformObjects: Allowed instead.
 	// +kubebuilder:default=Denied
 	AccessCustomPageRefs GrantPermission `json:"accessCustomPageRefs,omitempty"`
 
-	// DevicePostureIntegrationRefs permits references to managed DevicePostureIntegration objects.
+	// DevicePostureIntegrationRefs permits cross-namespace references to managed DevicePostureIntegration objects.
+	// Creating a DevicePostureIntegration object itself requires platformObjects: Allowed instead.
 	// +kubebuilder:default=Denied
 	DevicePostureIntegrationRefs GrantPermission `json:"devicePostureIntegrationRefs,omitempty"`
 
@@ -158,7 +166,12 @@ type CloudflareAccountGrant struct {
 	// Backends configures the account-level backend SSRF boundary.
 	Backends *CloudflareBackendGrant `json:"backends,omitempty"`
 
-	// PlatformObjects permits creation or management of platform-scoped objects.
+	// PlatformObjects permits creation or management of platform-scoped objects in matching
+	// namespaces: AccessPolicy, AccessGroup, IdentityProvider, AccessCustomPage,
+	// AccessInfrastructureTarget, AccessStandaloneApplication, DevicePostureIntegration,
+	// DevicePostureRule, ServiceToken, DeviceProfile, DeviceSettings, ZeroTrustOrganization,
+	// ZeroTrustList, ZeroTrustGatewayPolicy, VirtualNetwork, NetworkRoute, HostnameRoute,
+	// WARPConnector, and Direct-mode CloudflareTunnel.
 	// +kubebuilder:default=Denied
 	PlatformObjects GrantPermission `json:"platformObjects,omitempty"`
 }
@@ -214,7 +227,10 @@ type CloudflareAccountStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
 // +kubebuilder:printcolumn:name="Credentials",type=string,JSONPath=`.status.conditions[?(@.type=="CredentialsValid")].status`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].reason`
 // +kubebuilder:printcolumn:name="Account",type=string,JSONPath=`.status.verified.accountName`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Ready")].message`
 
 // CloudflareAccount defines a Cloudflare account and tenant authorization boundary.
 type CloudflareAccount struct {

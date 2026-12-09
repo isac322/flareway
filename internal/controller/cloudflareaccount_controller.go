@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -138,6 +139,7 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 	})
 
 	base := client.MergeFromWithOptions(account.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	beforeStatus := account.Status.DeepCopy()
 	account.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{
 		AccountID:             account.Spec.AccountID,
 		AccountName:           accountName,
@@ -148,12 +150,17 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 		// Neither token verification endpoint returns assigned permissions.
 		TokenPermissions: nil,
 	}
+	grantsCond, readyCond := accountGrantAndReadyConditions(account)
 	account.Status.Conditions = statusutil.MergeConditions(account.Status.Conditions, now,
 		accountCondition(account, v1alpha1.CloudflareAccountConditionCredentialsValid, metav1.ConditionTrue, "Verified", "Cloudflare API token is active"),
 		accountCondition(account, v1alpha1.CloudflareAccountConditionAccepted, metav1.ConditionTrue, "Accepted", "Cloudflare account is verified"),
+		grantsCond,
+		readyCond,
 	)
-	if err := r.Status().Patch(ctx, account, base); err != nil {
-		return ctrl.Result{}, err
+	if !equality.Semantic.DeepEqual(*beforeStatus, account.Status) {
+		if err := r.Status().Patch(ctx, account, base); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	return ctrl.Result{RequeueAfter: cloudflareAccountRefresh}, nil
 }
@@ -169,6 +176,7 @@ func (r *CloudflareAccountReconciler) fail(ctx context.Context, account *v1alpha
 }
 
 func (r *CloudflareAccountReconciler) patchFailure(ctx context.Context, account *v1alpha1.CloudflareAccount, now metav1.Time, reason, message string, credentialsValid bool) error {
+	beforeStatus := account.Status.DeepCopy()
 	base := client.MergeFromWithOptions(account.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	// Retain previously verified control-plane facts only when they still match
 	// the reconciled account identity; clear them on cross-account transitions or
@@ -185,11 +193,50 @@ func (r *CloudflareAccountReconciler) patchFailure(ctx context.Context, account 
 		credentialsReason = "Verified"
 		credentialsMessage = "Cloudflare API token is active"
 	}
+	grantsCond, _ := accountGrantAndReadyConditions(account)
 	account.Status.Conditions = statusutil.MergeConditions(account.Status.Conditions, now,
 		accountCondition(account, v1alpha1.CloudflareAccountConditionCredentialsValid, credentialsStatus, credentialsReason, credentialsMessage),
 		accountCondition(account, v1alpha1.CloudflareAccountConditionAccepted, metav1.ConditionFalse, reason, message),
+		grantsCond,
+		accountCondition(account, v1alpha1.CloudflareAccountConditionReady, metav1.ConditionFalse, reason, message),
 	)
+	if equality.Semantic.DeepEqual(*beforeStatus, account.Status) {
+		return nil
+	}
 	return r.Status().Patch(ctx, account, base)
+}
+
+func accountGrantAndReadyConditions(account *v1alpha1.CloudflareAccount) (metav1.Condition, metav1.Condition) {
+	if errMsg := validateAccountGrantSelectors(account.Spec.Grants); errMsg != "" {
+		return accountCondition(account, v1alpha1.CloudflareAccountConditionGrantsValid, metav1.ConditionFalse, "InvalidGrants", errMsg),
+			accountCondition(account, v1alpha1.CloudflareAccountConditionReady, metav1.ConditionFalse, "InvalidGrants", errMsg)
+	}
+	return accountCondition(account, v1alpha1.CloudflareAccountConditionGrantsValid, metav1.ConditionTrue, "Valid", "All grant selectors are valid"),
+		accountCondition(account, v1alpha1.CloudflareAccountConditionReady, metav1.ConditionTrue, "Ready", "Cloudflare account is ready")
+}
+
+func validateAccountGrantSelectors(grants []v1alpha1.CloudflareAccountGrant) string {
+	var invalid []string
+	check := func(path string, selector *metav1.LabelSelector) {
+		if selector == nil {
+			return
+		}
+		if _, err := metav1.LabelSelectorAsSelector(selector); err != nil {
+			invalid = append(invalid, fmt.Sprintf("%s: %v", path, err))
+		}
+	}
+	for i := range grants {
+		prefix := fmt.Sprintf("spec.grants[%d]", i)
+		check(prefix+".namespaceSelector", &grants[i].NamespaceSelector)
+		if grants[i].PrivateRoutes != nil {
+			check(prefix+".privateRoutes.networkRouteSelector", grants[i].PrivateRoutes.NetworkRouteSelector)
+			check(prefix+".privateRoutes.hostnameRouteSelector", grants[i].PrivateRoutes.HostnameRouteSelector)
+		}
+		if grants[i].Backends != nil {
+			check(prefix+".backends.selector", grants[i].Backends.Selector)
+		}
+	}
+	return strings.Join(invalid, "; ")
 }
 
 func verifiedStatusMatchesAccount(account *v1alpha1.CloudflareAccount) bool {

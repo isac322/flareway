@@ -183,8 +183,8 @@ func TestReviewFinding2OutageEarlyLocalAuthzAndRuleDeps(t *testing.T) {
 			return newFakeAccessResourceCloudflare(), nil
 		},
 	}
-	if _, err := polR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pol)}); err == nil || !strings.Contains(err.Error(), "RefNotPermitted") {
-		t.Fatalf("expected RefNotPermitted error during outage with denied grant, got %v", err)
+	if _, err := polR.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pol)}); err == nil || privateErrorReason(err) != authz.ReasonRefNotPermitted {
+		t.Fatalf("expected RefNotPermitted error during outage with denied grant, got %v (reason=%q)", err, privateErrorReason(err))
 	}
 	if polCF != 0 {
 		t.Fatalf("expected 0 CF calls, got %d", polCF)

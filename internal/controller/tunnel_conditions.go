@@ -356,8 +356,7 @@ func deriveTunnelReadyCondition(live *v1alpha1.CloudflareTunnel, merged []metav1
 			(!tunnelReadyInputsAheadOf(merged, ready.ObservedGeneration))
 		if ready.Status == metav1.ConditionTrue && !carriedInputsMet {
 			ready.Status = metav1.ConditionFalse
-			ready.Reason = "Pending"
-			ready.Message = "TunnelReady, ConfigApplied, and DNSReady must all be True"
+			ready.Reason, ready.Message = tunnelUnreadyReasonAndMessage(merged)
 			ready.LastTransitionTime = now
 		}
 		return ready, true
@@ -371,22 +370,24 @@ func deriveTunnelReadyCondition(live *v1alpha1.CloudflareTunnel, merged []metav1
 			LastTransitionTime: now,
 		}
 	default:
+		reason, message := tunnelUnreadyReasonAndMessage(merged)
 		ready = metav1.Condition{
 			Type:               v1alpha1.CloudflareTunnelConditionReady,
 			Status:             metav1.ConditionFalse,
-			Reason:             "Pending",
-			Message:            "TunnelReady, ConfigApplied, and DNSReady must all be True",
+			Reason:             reason,
+			Message:            message,
 			ObservedGeneration: live.Generation,
 			LastTransitionTime: now,
 		}
 	}
 	if !inputsMet {
 		ready.Status = metav1.ConditionFalse
+		fallbackReason, fallbackMessage := tunnelUnreadyReasonAndMessage(merged)
 		if ready.Reason == "" {
-			ready.Reason = "Pending"
+			ready.Reason = fallbackReason
 		}
 		if ready.Message == "" {
-			ready.Message = "TunnelReady, ConfigApplied, and DNSReady must all be True"
+			ready.Message = fallbackMessage
 		}
 	}
 	if liveReady != nil && liveReady.Status == ready.Status {
@@ -395,6 +396,14 @@ func deriveTunnelReadyCondition(live *v1alpha1.CloudflareTunnel, merged []metav1
 		ready.LastTransitionTime = now
 	}
 	return ready, true
+}
+
+func tunnelUnreadyReasonAndMessage(merged []metav1.Condition) (string, string) {
+	accepted := gatewaystatus.FindCondition(merged, v1alpha1.CloudflareTunnelConditionAccepted)
+	if accepted != nil && accepted.Status == metav1.ConditionFalse && accepted.Reason != "" {
+		return accepted.Reason, accepted.Message
+	}
+	return "Pending", "TunnelReady, ConfigApplied, and DNSReady must all be True"
 }
 
 // tunnelConditionsDeepEqual compares only the Flareway condition set; external

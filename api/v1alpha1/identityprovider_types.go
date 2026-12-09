@@ -270,9 +270,12 @@ type IdentityProviderStatus struct {
 // +kubebuilder:resource:scope=Namespaced,shortName=cfidp,categories=flareway
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].reason`
 // +kubebuilder:printcolumn:name="IdP",type=string,JSONPath=`.status.idpId`
+// +kubebuilder:printcolumn:name="Message",type=string,priority=1,JSONPath=`.status.conditions[?(@.type=="Accepted")].message`
 
 // IdentityProvider is a namespaced Cloudflare Access identity provider.
+// Requires CloudflareAccount.spec.grants[].platformObjects=Allowed for the namespace.
 type IdentityProvider struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

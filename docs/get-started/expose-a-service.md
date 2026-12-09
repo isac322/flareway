@@ -124,7 +124,7 @@ kubectl get gateway -n default public
 kubectl get cloudflaretunnel -n default public
 ```
 
-Wait for the Gateway's `PROGRAMMED` column to show `True`. Flareway reports `Programmed=True` only after edge DNS, tunnel sessions, the xDS configuration, and the Envoy data plane have all converged. The `CloudflareTunnel` shows the remote tunnel ID and `READY` as `True`.
+Wait for the Gateway's `PROGRAMMED` column to show `True`. Flareway reports `Programmed=True` only after edge DNS, tunnel sessions, the xDS configuration, and the Envoy data plane have all converged. The `CloudflareTunnel` shows the remote tunnel ID, `READY` as `True`, and `REASON` as `Ready` (or `RefNotPermitted` / `InvalidAccountRef` / `Pending` when blocked).
 
 If `Programmed` stays `False`, run `kubectl describe gateway -n default public` and read the condition's reason and message. Reason `Pending` names the gate that has not converged yet. `DNSReady=False` on the tunnel means the zone is not granted or discovered, or an existing record carries a foreign ownership comment. [Troubleshooting](../operations/troubleshooting.md) lists every condition.
 

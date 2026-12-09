@@ -22,16 +22,25 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Accepted")].status
       name: Accepted
       type: string
+    - jsonPath: .status.conditions[?(@.type=="Accepted")].reason
+      name: Reason
+      type: string
     - jsonPath: .status.tokenId
       name: Token
       type: string
     - jsonPath: .status.expiresAt
       name: Expires
       type: date
+    - jsonPath: .status.conditions[?(@.type=="Accepted")].message
+      name: Message
+      priority: 1
+      type: string
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: ServiceToken is part of the servicetoken configuration.
+        description: |-
+          ServiceToken manages a Cloudflare Access service token and its credential Secret.
+          Requires CloudflareAccount.spec.grants[].platformObjects=Allowed (and zones when spec.zone is set).
         properties:
           apiVersion:
             description: |-

@@ -22,6 +22,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"sigs.k8s.io/yaml"
 )
 
 func TestValidationArtifactsUseASCIIQuotes(t *testing.T) {
@@ -199,6 +202,56 @@ func TestGatewayTunnelDefaultsContractMarkers(t *testing.T) {
 		`ipv4Only or ipv6Only requires proxied=true`,
 		`self.conformanceMode || (has(self.accountRef) && has(self.accountRef.name) && size(self.accountRef.name) > 0)`,
 	)
+}
+
+func TestCRDPrintColumnsAndDescriptions(t *testing.T) {
+	t.Parallel()
+
+	crdFiles, err := filepath.Glob("../../config/crd/bases/flareway.bhyoo.com_*.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(crdFiles) != 22 {
+		t.Fatalf("CRD count = %d, want 22", len(crdFiles))
+	}
+
+	for _, path := range crdFiles {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var crd apiextensionsv1.CustomResourceDefinition
+		if err := yaml.Unmarshal(raw, &crd); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		if len(crd.Spec.Versions) != 1 {
+			t.Fatalf("%s versions = %d, want 1", path, len(crd.Spec.Versions))
+		}
+		if crd.Spec.Names.Kind == "GatewayClassConfig" {
+			continue
+		}
+		cols := map[string]apiextensionsv1.CustomResourceColumnDefinition{}
+		for _, col := range crd.Spec.Versions[0].AdditionalPrinterColumns {
+			if _, dup := cols[col.Name]; dup {
+				t.Errorf("%s has duplicate printcolumn %q", path, col.Name)
+			}
+			cols[col.Name] = col
+		}
+		reasonCol, hasReason := cols["Reason"]
+		if !hasReason || !strings.HasPrefix(reasonCol.JSONPath, ".status.conditions[") {
+			t.Errorf("%s missing valid Reason printcolumn: %#v", path, cols)
+		}
+		msgCol, hasMsg := cols["Message"]
+		if !hasMsg || msgCol.Priority != 1 || !strings.HasPrefix(msgCol.JSONPath, ".status.conditions[") {
+			t.Errorf("%s missing priority=1 Message printcolumn: %#v", path, cols)
+		}
+		if crd.Spec.Names.Kind == "CloudflareAccount" || crd.Spec.Names.Kind == "AccessApplication" ||
+			crd.Spec.Names.Kind == "CloudflareTunnel" || crd.Spec.Names.Kind == "WARPConnector" {
+			if _, hasReady := cols["Ready"]; !hasReady {
+				t.Errorf("%s missing Ready printcolumn", path)
+			}
+		}
+	}
 }
 
 func assertNoUnicodeQuotes(t *testing.T, path string, validationMarkersOnly bool) {

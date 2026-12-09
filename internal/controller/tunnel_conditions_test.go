@@ -1394,4 +1394,48 @@ var _ = ginkgo.Describe("CloudflareTunnel shared conditions transaction", func()
 			"post-TTL confirm Direct mode after Gateway -> Direct transition must perform 0 status writes")
 		_ = gateway
 	})
+
+	ginkgo.It("QA-12: patchTunnelConditions propagates Accepted=False RefNotPermitted onto Ready=False with zero steady-state writes", func() {
+		direct := startIsolatedConditionsPlane()
+		fixture := newTunnelConditionsFixture(direct, directTunnelSpec())
+		observed := fixture.live()
+		now := metav1.NewTime(time.Unix(1_700_000_900, 0))
+		msg := "platform object management is not granted (requires spec.grants[].platformObjects: Allowed) for namespace \"default\" on CloudflareAccount \"acct\""
+
+		deltas := []metav1.Condition{
+			tunnelCondition(v1alpha1.CloudflareTunnelConditionAccepted, metav1.ConditionFalse, "RefNotPermitted", msg, observed.Generation, now),
+			tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "Pending", msg, observed.Generation, now),
+			tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "Pending", msg, observed.Generation, now),
+		}
+		gomega.Expect(patchTunnelConditions(testContext, direct, direct, tunnelConditionUpdate{
+			Observed:   observed,
+			Conditions: deltas,
+			Now:        now,
+		})).To(gomega.Succeed())
+
+		ready := fixture.requireCondition(v1alpha1.CloudflareTunnelConditionReady)
+		gomega.Expect(ready.Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(ready.Reason).To(gomega.Equal("RefNotPermitted"))
+		gomega.Expect(ready.Message).To(gomega.Equal(msg))
+
+		counting := &countingApplier{Client: direct}
+		observed = fixture.live()
+		rvBefore := observed.ResourceVersion
+		gomega.Expect(patchTunnelConditions(testContext, counting, direct, tunnelConditionUpdate{
+			Observed:   observed,
+			Conditions: deltas,
+			Now:        metav1.NewTime(now.Add(time.Minute)),
+		})).To(gomega.Succeed())
+		gomega.Expect(counting.applies).To(gomega.Equal(0))
+		gomega.Expect(fixture.live().ResourceVersion).To(gomega.Equal(rvBefore))
+
+		// Explicit ReadyOverride (e.g. ObserveOnly) keeps precedence over Accepted=False propagation.
+		override := tunnelCondition(v1alpha1.CloudflareTunnelConditionReady, metav1.ConditionFalse, "ObserveOnly", "ObserveOnly mode makes no remote writes", observed.Generation, now)
+		gomega.Expect(patchTunnelConditions(testContext, direct, direct, tunnelConditionUpdate{
+			Observed:      observed,
+			ReadyOverride: &override,
+			Now:           now,
+		})).To(gomega.Succeed())
+		gomega.Expect(fixture.requireCondition(v1alpha1.CloudflareTunnelConditionReady).Reason).To(gomega.Equal("ObserveOnly"))
+	})
 })
