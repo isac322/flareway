@@ -509,6 +509,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		if compiled.Cloudflare == nil || !compiled.Cloudflare.Teardown {
 			if boundsErr := validateTunnelStatusBounds(compiled); boundsErr != nil {
+				if hasSecurityBlockForActiveTunnel(compiled, tunnel) {
+					if err := r.publishBoundedSecurityBlocks(ctx, req.NamespacedName, snapshotBuilder, cfg, compiled, tunnel, account); err != nil {
+						return ctrl.Result{}, err
+					}
+				}
 				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, &cloudflaredConfigCompileError{err: boundsErr})
 			}
 		}
@@ -1901,6 +1906,51 @@ func (r *GatewayReconciler) failCloudflaredCompile(
 		return fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", compileErr, demoteErr)
 	}
 	return r.handleGatewayCompileFailure(ctx, key, gateway, routes, policies, statuses, compileErr.Error(), compileErr.Error(), compileErr)
+}
+
+// publishBoundedSecurityBlocks pushes a bounded xDS snapshot and remote
+// cloudflared config containing active security blocks (for example revocation
+// tombstones or grant denials) before failCloudflaredCompile rejects an
+// oversized Gateway, so LKG preservation never leaves a revoked domain open.
+func (r *GatewayReconciler) publishBoundedSecurityBlocks(
+	ctx context.Context,
+	key types.NamespacedName,
+	snapshotBuilder func(*ir.Gateway, *v1alpha1.GatewayClassConfig) (*cachev3.Snapshot, error),
+	cfg *v1alpha1.GatewayClassConfig,
+	compiled *ir.Gateway,
+	tunnel *v1alpha1.CloudflareTunnel,
+	account *v1alpha1.CloudflareAccount,
+) error {
+	bounded := buildBoundedSecurityPublishGateway(compiled, tunnel)
+	boundedSnapshot, err := snapshotBuilder(bounded, cfg)
+	if err != nil {
+		return err
+	}
+	if err := r.Snapshots.SetSnapshot(ctx, key.String(), boundedSnapshot); err != nil {
+		return fmt.Errorf("publish bounded security snapshot for %s: %w", key, err)
+	}
+	result, err := r.reconcileCloudflaredConfiguration(ctx, bounded, tunnel, account)
+	if err != nil {
+		var compileErr *cloudflaredConfigCompileError
+		if errors.As(err, &compileErr) {
+			return nil
+		}
+		return err
+	}
+	config := tunnel.Status.ConfigVersion
+	if result.version > 0 {
+		config.Desired = result.version
+		config.DesiredHash = result.hash
+	}
+	if result.appliedAt != nil {
+		config.AppliedAt = result.appliedAt
+	}
+	config.Remote = result.remoteVersion
+	config.CreatedAt = result.remoteCreatedAt
+	if err := r.demoteTunnelConfigApplied(ctx, bounded, tunnel, r.gatewayNow(), "ConfigurationError", "Gateway exceeds CloudflareTunnel status bounds; published bounded security blocks"); err != nil {
+		return err
+	}
+	return r.patchTunnelGatewayData(ctx, bounded, tunnel, config, desiredTunnelHostnames(bounded, tunnel.Status.ConfigVersion.Applied), desiredTunnelListeners(bounded))
 }
 
 func (r *GatewayReconciler) handleSnapshotBuildFailure(

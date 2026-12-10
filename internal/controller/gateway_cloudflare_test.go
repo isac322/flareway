@@ -39,6 +39,7 @@ import (
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	cloudflaredconfig "github.com/isac322/flareway/internal/cloudflared"
 	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/gatewayapi"
 	"github.com/isac322/flareway/internal/ir"
@@ -1160,5 +1161,123 @@ func TestWave3D_TunnelStatusBoundsAndTeardownCap(t *testing.T) {
 	cappedListeners := tunnelListenersForStatus(manyListeners)
 	if len(cappedListeners) != maxTunnelStatusListeners {
 		t.Fatalf("len(cappedListeners) = %d, want %d", len(cappedListeners), maxTunnelStatusListeners)
+	}
+
+	// 257 ProtectionDomains on one listener fails validation and caps to 256 in teardown.
+	manyDomains := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{},
+		Listeners:  []ir.Listener{{Name: "https", Exposure: ir.ExposurePublic, Port: 443, EnvoyPort: 18443}},
+		Domains:    make([]ir.ProtectionDomain, 0, maxTunnelStatusProtectionDomains+1),
+	}
+	for i := range maxTunnelStatusProtectionDomains {
+		manyDomains.Domains = append(manyDomains.Domains, ir.ProtectionDomain{
+			Name: fmt.Sprintf("pd-%03d", i), ListenerName: "https", EnvoyPort: int32(18443 + i),
+		})
+	}
+	if err := validateTunnelStatusBounds(manyDomains); err != nil {
+		t.Fatalf("validateTunnelStatusBounds failed at exact 256 protectionDomains limit: %v", err)
+	}
+	manyDomains.Domains = append(manyDomains.Domains, ir.ProtectionDomain{
+		Name: "pd-256", ListenerName: "https", EnvoyPort: 19000,
+	})
+	if err := validateTunnelStatusBounds(manyDomains); err == nil {
+		t.Fatal("validateTunnelStatusBounds passed for 257 protectionDomains, want error")
+	}
+	manyDomains.Cloudflare.Teardown = true
+	cappedDomainListeners := tunnelListenersForStatus(manyDomains)
+	if len(cappedDomainListeners) != 1 || len(cappedDomainListeners[0].ProtectionDomains) != maxTunnelStatusProtectionDomains {
+		t.Fatalf("teardown protectionDomains = %#v, want 1 listener with %d domains", cappedDomainListeners, maxTunnelStatusProtectionDomains)
+	}
+}
+
+func TestWave3D_BoundedSecurityBlockPublishOnOversizedGateway(t *testing.T) {
+	excessVHs := make([]ir.VirtualHost, 0, 260)
+	for i := range 260 {
+		excessVHs = append(excessVHs, ir.VirtualHost{
+			Name:     fmt.Sprintf("excess-%03d", i),
+			Hostname: fmt.Sprintf("excess-%03d.example.com", i),
+		})
+	}
+	excessVHs = append(excessVHs, ir.VirtualHost{
+		Name: "healthy", Hostname: "healthy.example.com",
+	})
+
+	tunnel := &v1alpha1.CloudflareTunnel{
+		Status: v1alpha1.CloudflareTunnelStatus{
+			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Applied: 3, Desired: 3},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{
+				{Hostname: "secret.example.com", ProtectionDomain: "secret", AccessApplication: "app-secret", Guard: v1alpha1.HostnameGuardForwarding},
+				{Hostname: "healthy.example.com", ProtectionDomain: "http", Guard: v1alpha1.HostnameGuardUnprotected},
+			},
+		},
+	}
+
+	// Normal overflow without any blocked active host keeps LKG untouched.
+	noBlockGW := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "acct-id", TunnelID: "tid"},
+		Listeners: []ir.Listener{
+			{Name: "http", Exposure: ir.ExposurePublic, Port: 80, EnvoyPort: 18080, Protocol: "HTTP"},
+			{Name: "https", Exposure: ir.ExposurePublic, Port: 443, EnvoyPort: 18081, Protocol: "HTTPS"},
+		},
+		Domains: []ir.ProtectionDomain{
+			{Name: "secret", ListenerName: "https", EnvoyPort: 18081, Protected: true, AccessApplication: "app-secret", Guard: ir.GuardForwarding, Access: &ir.AccessGuard{AUDs: []string{"aud"}, AuthDomain: "team.cloudflareaccess.com"}, VirtualHosts: []ir.VirtualHost{{Name: "secret", Hostname: "secret.example.com"}}},
+			{Name: "http", ListenerName: "http", EnvoyPort: 18080, Guard: ir.GuardUnprotected, VirtualHosts: excessVHs},
+		},
+	}
+	if hasSecurityBlockForActiveTunnel(noBlockGW, tunnel) {
+		t.Fatal("hasSecurityBlockForActiveTunnel returned true when all active hosts remain non-blocked")
+	}
+
+	// Revocation block on secret.example.com during 260+ overflow must trigger bounded publish.
+	revokedGW := *noBlockGW
+	revokedGW.Domains = append([]ir.ProtectionDomain(nil), noBlockGW.Domains...)
+	revokedGW.Domains[0].Guard = ir.GuardBlocked
+	revokedGW.Domains[0].BlockReason = ir.BlockReasonRevocation
+	if !hasSecurityBlockForActiveTunnel(&revokedGW, tunnel) {
+		t.Fatal("hasSecurityBlockForActiveTunnel returned false when active Forwarding host became GuardBlocked")
+	}
+	bounded := buildBoundedSecurityPublishGateway(&revokedGW, tunnel)
+	if err := validateTunnelStatusBounds(bounded); err != nil {
+		t.Fatalf("bounded gateway still exceeded status bounds: %v", err)
+	}
+	if _, _, err := cloudflaredconfig.Compile(bounded); err != nil {
+		t.Fatalf("cloudflaredconfig.Compile(bounded) failed: %v", err)
+	}
+	if _, err := translator.Build(bounded, nil); err != nil {
+		t.Fatalf("translator.Build(bounded) failed: %v", err)
+	}
+	statuses := desiredTunnelHostnames(bounded, 3)
+	var sawSecretBlocked, sawHealthyUnprotected bool
+	for _, s := range statuses {
+		switch s.Hostname {
+		case "secret.example.com":
+			sawSecretBlocked = s.Guard == v1alpha1.HostnameGuardBlocked
+		case "healthy.example.com":
+			sawHealthyUnprotected = s.Guard == v1alpha1.HostnameGuardUnprotected
+		}
+	}
+	if !sawSecretBlocked || !sawHealthyUnprotected {
+		t.Fatalf("bounded hostnames = %#v, want secret Blocked and healthy Unprotected", statuses)
+	}
+
+	// Even when >256 blocked hosts exist, bounded publish fits status bounds fail-closed.
+	manyBlockedVHs := make([]ir.VirtualHost, 0, 270)
+	for i := range 270 {
+		manyBlockedVHs = append(manyBlockedVHs, ir.VirtualHost{
+			Name:     fmt.Sprintf("blk-%03d", i),
+			Hostname: fmt.Sprintf("blk-%03d.example.com", i),
+		})
+	}
+	manyBlockedGW := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "acct-id", TunnelID: "tid"},
+		Listeners:  []ir.Listener{{Name: "https", Exposure: ir.ExposurePublic, Port: 443, EnvoyPort: 18081, Protocol: "HTTPS"}},
+		Domains:    []ir.ProtectionDomain{{Name: "blk", ListenerName: "https", EnvoyPort: 18081, Guard: ir.GuardBlocked, BlockReason: ir.BlockReasonRevocation, VirtualHosts: manyBlockedVHs}},
+	}
+	boundedMany := buildBoundedSecurityPublishGateway(manyBlockedGW, tunnel)
+	if err := validateTunnelStatusBounds(boundedMany); err != nil {
+		t.Fatalf("bounded many-blocked gateway exceeded bounds: %v", err)
+	}
+	if _, _, err := cloudflaredconfig.Compile(boundedMany); err != nil {
+		t.Fatalf("cloudflaredconfig.Compile(boundedMany) failed: %v", err)
 	}
 }

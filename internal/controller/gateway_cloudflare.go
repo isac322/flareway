@@ -1481,6 +1481,208 @@ func capTunnelListenersForTeardown(listeners []v1alpha1.CloudflareTunnelListener
 	return listeners
 }
 
+func hostPatternCoversActiveHost(pattern, activeHost string) bool {
+	return ir.NormalizeHostname(pattern) == ir.NormalizeHostname(activeHost) ||
+		authz.HostnameMatches(pattern, activeHost) ||
+		authz.HostnameMatches(activeHost, pattern)
+}
+
+func activeTunnelHostSet(tunnel *v1alpha1.CloudflareTunnel) map[string]struct{} {
+	if tunnel == nil {
+		return nil
+	}
+	active := make(map[string]struct{})
+	for _, entry := range tunnel.Status.Hostnames {
+		if entry.Guard == v1alpha1.HostnameGuardBlocked {
+			continue
+		}
+		if host := ir.NormalizeHostname(entry.Hostname); host != "" {
+			active[host] = struct{}{}
+		}
+	}
+	return active
+}
+
+// hasSecurityBlockForActiveTunnel reports whether an oversized compiled Gateway
+// introduces or retains a security block (revocation tombstone, grant/Access
+// denial, or disappeared active host) affecting an already-active tunnel so LKG
+// preservation never leaves a revoked domain serving.
+func hasSecurityBlockForActiveTunnel(compiled *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) bool {
+	if compiled == nil || tunnel == nil {
+		return false
+	}
+	activeHosts := activeTunnelHostSet(tunnel)
+	if len(activeHosts) == 0 && tunnel.Status.ConfigVersion.Applied == 0 && tunnel.Status.ConfigVersion.Desired == 0 {
+		return false
+	}
+	for _, domain := range compiled.Domains {
+		if domain.Guard != ir.GuardBlocked {
+			continue
+		}
+		if domain.BlockReason == ir.BlockReasonRevocation {
+			return true
+		}
+		for _, vh := range domain.VirtualHosts {
+			for activeHost := range activeHosts {
+				if hostPatternCoversActiveHost(vh.Hostname, activeHost) {
+					return true
+				}
+			}
+		}
+	}
+	for activeHost := range activeHosts {
+		coveredNonBlocked := false
+		for _, domain := range compiled.Domains {
+			if domain.Guard == ir.GuardBlocked {
+				continue
+			}
+			for _, vh := range domain.VirtualHosts {
+				if hostPatternCoversActiveHost(vh.Hostname, activeHost) {
+					coveredNonBlocked = true
+					break
+				}
+			}
+			if coveredNonBlocked {
+				break
+			}
+		}
+		if !coveredNonBlocked {
+			return true
+		}
+	}
+	return false
+}
+
+// buildBoundedSecurityPublishGateway builds a status-bounded subset of compiled
+// that prioritizes security-blocked / revocation domains (and otherwise keeps
+// already-active non-blocked hosts) so revoked Access domains are pushed as
+// 403 immediately even when excess new routes overflow CloudflareTunnel status.
+func buildBoundedSecurityPublishGateway(compiled *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) *ir.Gateway {
+	if compiled == nil {
+		return nil
+	}
+	activeHosts := activeTunnelHostSet(tunnel)
+	keepBounded := func(forceBlockAll bool) *ir.Gateway {
+		candidate := *compiled
+		candidate.Listeners = nil
+		candidate.Domains = nil
+
+		// First try preserving GuardBlocked domains and active-host-filtered
+		// non-blocked domains up to CRD bounds; if GuardBlocked alone exceeds
+		// bounds, fail closed by blocking kept entries under the status caps.
+		type domainEntry struct {
+			domain ir.ProtectionDomain
+			tier   int // 0 = blocked matching active/revocation, 1 = other blocked, 2 = active non-blocked
+		}
+		var ranked []domainEntry
+		for _, domain := range compiled.Domains {
+			tier := 2
+			filteredVHs := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
+			if domain.Guard == ir.GuardBlocked {
+				tier = 1
+				if domain.BlockReason == ir.BlockReasonRevocation {
+					tier = 0
+				}
+				for _, vh := range domain.VirtualHosts {
+					for activeHost := range activeHosts {
+						if hostPatternCoversActiveHost(vh.Hostname, activeHost) {
+							tier = 0
+							break
+						}
+					}
+					filteredVHs = append(filteredVHs, vh)
+				}
+			} else {
+				for _, vh := range domain.VirtualHosts {
+					for activeHost := range activeHosts {
+						if hostPatternCoversActiveHost(vh.Hostname, activeHost) {
+							filteredVHs = append(filteredVHs, vh)
+							break
+						}
+					}
+				}
+				if len(filteredVHs) == 0 {
+					continue
+				}
+			}
+			d := domain
+			d.VirtualHosts = filteredVHs
+			if forceBlockAll && d.Guard != ir.GuardBlocked {
+				d.Guard = ir.GuardBlocked
+				d.BlockReason = ir.BlockReasonAccessNotReady
+			}
+			ranked = append(ranked, domainEntry{domain: d, tier: tier})
+		}
+		sort.SliceStable(ranked, func(i, j int) bool {
+			return ranked[i].tier < ranked[j].tier
+		})
+
+		seenListeners := make(map[string]struct{})
+		domainCountByListener := make(map[string]int)
+		seenHostKeys := make(map[string]struct{})
+		for _, item := range ranked {
+			d := item.domain
+			if _, ok := seenListeners[d.ListenerName]; !ok && len(seenListeners) >= maxTunnelStatusListeners {
+				continue
+			}
+			if domainCountByListener[d.ListenerName] >= maxTunnelStatusProtectionDomains {
+				continue
+			}
+			if forceBlockAll && d.Guard != ir.GuardBlocked {
+				d.Guard = ir.GuardBlocked
+				d.BlockReason = ir.BlockReasonAccessNotReady
+			}
+			var keptVHs []ir.VirtualHost
+			for _, vh := range d.VirtualHosts {
+				if vh.Hostname == "" || vh.Hostname == "*" {
+					keptVHs = append(keptVHs, vh)
+					continue
+				}
+				hostKey := ir.NormalizeHostname(vh.Hostname) + "\x00" + d.Name + "\x00" + d.AccessApplication
+				if _, exists := seenHostKeys[hostKey]; !exists && len(seenHostKeys) >= maxTunnelStatusHostnames {
+					if item.tier > 0 {
+						continue
+					}
+					// If even tier-0 blocked hosts exceed 256, stop adding overflow.
+					continue
+				}
+				seenHostKeys[hostKey] = struct{}{}
+				keptVHs = append(keptVHs, vh)
+			}
+			if len(d.VirtualHosts) > 0 && len(keptVHs) == 0 {
+				continue
+			}
+			d.VirtualHosts = keptVHs
+			seenListeners[d.ListenerName] = struct{}{}
+			domainCountByListener[d.ListenerName]++
+			candidate.Domains = append(candidate.Domains, d)
+		}
+		for _, listener := range compiled.Listeners {
+			if _, ok := seenListeners[listener.Name]; ok {
+				candidate.Listeners = append(candidate.Listeners, listener)
+			}
+		}
+		return &candidate
+	}
+
+	selective := keepBounded(false)
+	if validateTunnelStatusBounds(selective) == nil {
+		if _, _, err := cloudflaredconfig.Compile(selective); err == nil {
+			return selective
+		}
+	}
+	failClosed := keepBounded(true)
+	if validateTunnelStatusBounds(failClosed) == nil {
+		if _, _, err := cloudflaredconfig.Compile(failClosed); err == nil {
+			return failClosed
+		}
+	}
+	empty := *compiled
+	empty.Listeners = nil
+	empty.Domains = nil
+	return &empty
+}
+
 func tunnelGatewayAddresses(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) []gatewayv1.GatewayStatusAddress {
 	if tunnel == nil || tunnel.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly ||
 		tunnel.Status.DeletedAt != nil || tunnel.Status.TunnelID == "" || !tunnel.Status.OwnershipVerified {
