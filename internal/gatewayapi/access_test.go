@@ -103,7 +103,8 @@ func TestTranslateMixedHostnameNestedPublicCarveOut(t *testing.T) {
 	if len(protected.VirtualHosts[0].Routes) != 1 || protected.VirtualHosts[0].Routes[0].Source.RuleName != "dashboard" {
 		t.Fatalf("protected listener routes crossed over: %#v", protected.VirtualHosts)
 	}
-	if len(public.VirtualHosts[0].Routes) != 2 || !public.StripAccessHeaders {
+	if len(public.VirtualHosts[0].Routes) != 3 || !public.StripAccessHeaders ||
+		!public.VirtualHosts[0].Routes[2].AccessDenied || public.VirtualHosts[0].Routes[2].Match.Value != "/" {
 		t.Fatalf("public carve-out routes/security = %#v", public)
 	}
 	var publicHeaders *ir.HeaderModifier
@@ -250,7 +251,8 @@ func TestRouteSpecificAccessApplicationOverridesGatewayWideApplication(t *testin
 	if parentDomain == nil || childDomain == nil {
 		t.Fatalf("hierarchical protection domains = %#v", gateway.Domains)
 	}
-	if len(parentDomain.VirtualHosts[0].Routes) != 1 || parentDomain.VirtualHosts[0].Routes[0].Source.RuleName != "other" ||
+	if len(parentDomain.VirtualHosts[0].Routes) != 2 || parentDomain.VirtualHosts[0].Routes[0].Source.RuleName != "other" ||
+		!parentDomain.VirtualHosts[0].Routes[1].AccessDenied || parentDomain.VirtualHosts[0].Routes[1].Match.Value != "/admin" ||
 		len(childDomain.VirtualHosts[0].Routes) != 1 || childDomain.VirtualHosts[0].Routes[0].Source.RuleName != "admin" {
 		t.Fatalf("route-specific precedence failed: parent=%#v child=%#v", parentDomain.VirtualHosts, childDomain.VirtualHosts)
 	}
@@ -286,9 +288,11 @@ func TestPathScopeAccessApplicationShadowsParentRouteWithoutConsumingIt(t *testi
 	if parentDomain == nil || overlayDomain == nil {
 		t.Fatalf("pathScope protection domains = %#v", gateway.Domains)
 	}
-	if len(parentDomain.VirtualHosts[0].Routes) != 1 || parentDomain.VirtualHosts[0].Routes[0].Source.RuleName != "reports" ||
+	if len(parentDomain.VirtualHosts[0].Routes) != 2 || !parentDomain.VirtualHosts[0].Routes[0].AccessDenied ||
+		parentDomain.VirtualHosts[0].Routes[0].Match.Value != "/api" ||
+		parentDomain.VirtualHosts[0].Routes[1].Source.RuleName != "reports" ||
 		len(overlayDomain.VirtualHosts[0].Routes) != 1 || overlayDomain.VirtualHosts[0].Routes[0].Source.RuleName != "reports" {
-		t.Fatalf("pathScope did not shadow the existing backend: parent=%#v overlay=%#v", parentDomain.VirtualHosts, overlayDomain.VirtualHosts)
+		t.Fatalf("pathScope did not shadow/guard the existing backend: parent=%#v overlay=%#v", parentDomain.VirtualHosts, overlayDomain.VirtualHosts)
 	}
 	if len(parentDomain.IngressPaths) != 1 || parentDomain.IngressPaths[0].Value != "/" ||
 		len(overlayDomain.IngressPaths) != 1 || overlayDomain.IngressPaths[0].Value != "/api" {

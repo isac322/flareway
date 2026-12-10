@@ -393,7 +393,7 @@ func accessApplicationPathScope(application *v1alpha1.AccessApplication) (access
 		matchType = gatewayv1.PathMatchPathPrefix
 	}
 	rawVal := application.Spec.PathScope.Value
-	preserveTrailing := matchType == gatewayv1.PathMatchExact || (rawVal != "/" && strings.HasSuffix(rawVal, "/"))
+	preserveTrailing := matchType == gatewayv1.PathMatchExact
 	path, err := normalizeAccessPath(rawVal, preserveTrailing)
 	if err != nil {
 		return accessRegion{}, false, fmt.Errorf("normalize pathScope: %w", err)
@@ -926,17 +926,21 @@ func partitionAccessVirtualHost(
 				}
 			}
 			containers := make([]string, 0)
-			overlaps := false
+			hasContainedParent := false
+			partialOverlap := false
 			bestSpecificity := -1
 			for owner, ownerRegions := range protectedRegions {
 				for _, p := range ownerRegions {
 					if !accessRegionsOverlap(p, q) {
 						continue
 					}
-					overlaps = true
 					if !accessRegionContains(p, q) {
+						if !accessRegionContains(q, p) {
+							partialOverlap = true
+						}
 						continue
 					}
+					hasContainedParent = true
 					specificity := accessClaimSpecificity(statuses.AccessApplications[parseNamespacedName(owner)], base.ListenerName, host.Hostname, p)
 					if specificity > bestSpecificity {
 						bestSpecificity = specificity
@@ -947,7 +951,7 @@ func partitionAccessVirtualHost(
 				}
 			}
 			containers = uniqueStrings(containers)
-			if rejectedOverlap || (overlaps && len(containers) != 1) {
+			if rejectedOverlap || partialOverlap || (hasContainedParent && len(containers) != 1) {
 				message = "split hostname: use separate hostnames"
 			} else if len(containers) == 1 {
 				key := parseNamespacedName(containers[0])
@@ -964,7 +968,6 @@ func partitionAccessVirtualHost(
 		publicIngress = append(publicIngress, accessRegionsToMatches([]accessRegion{q})...)
 	}
 
-	publicDomainIdx := -1
 	if len(keptPublic) > 0 {
 		publicDomain := base
 		publicDomain.Name = base.Name + "-public"
@@ -984,7 +987,6 @@ func partitionAccessVirtualHost(
 		publicDomain.StripAccessHeaders = true
 		publicDomain.IngressPaths = publicIngress
 		publicDomain.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-public", Hostname: host.Hostname, Routes: keptPublic}}
-		publicDomainIdx = len(gateway.Domains)
 		gateway.Domains = append(gateway.Domains, publicDomain)
 	} else if !publicDecision.Allowed && !accessRegionsCoverWholeHost(protectedRegions) && len(rejectedRoutes) == 0 && !rejectedWholeHost && len(rejectedRegions) == 0 {
 		blocked := base
@@ -1022,11 +1024,6 @@ func partitionAccessVirtualHost(
 		blockedRejected.IngressPaths = accessRegionsToMatches(rejectedRegions)
 		blockedRejected.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-rejected", Hostname: host.Hostname, Routes: rejectedRoutes}}
 		gateway.Domains = append(gateway.Domains, blockedRejected)
-	}
-
-	var blockedMatches []ir.PathMatch
-	if len(rejectedRegions) > 0 {
-		blockedMatches = append(blockedMatches, accessRegionsToMatches(rejectedRegions)...)
 	}
 
 	owners := make([]string, 0, len(regions))
@@ -1090,9 +1087,6 @@ func partitionAccessVirtualHost(
 				protected.BlockReason = ir.BlockReasonAccessNotReady
 			}
 		}
-		if protected.Guard == ir.GuardBlocked {
-			blockedMatches = append(blockedMatches, protected.IngressPaths...)
-		}
 		gateway.Domains = append(gateway.Domains, protected)
 		compilation.DataPlanes = append(compilation.DataPlanes, AccessDataPlane{
 			Tunnel: func() string {
@@ -1104,10 +1098,6 @@ func partitionAccessVirtualHost(
 			Listener: base.ListenerName, ProtectionDomain: protected.Name, EnvoyPort: protected.EnvoyPort,
 		})
 		statuses.AccessApplications[key] = compilation
-	}
-
-	if publicDomainIdx >= 0 && len(blockedMatches) > 0 {
-		injectAccessDeniedRoutes(&gateway.Domains[publicDomainIdx], blockedMatches)
 	}
 }
 
@@ -1145,17 +1135,9 @@ func partitionRejectedRoute(route ir.Route, listener, normalizedHost string, rej
 	return denied, wholeHost, regions
 }
 
-// injectAccessDeniedRoutes mirrors path-scoped blocked/pending-AUD Access
-// paths into a host's public Envoy VirtualHost so Envoy path normalization
-// cannot bypass cloudflared's un-normalized ingress regexes into a broader
-// public route.
-func injectAccessDeniedRoutes(publicDomain *ir.ProtectionDomain, blockedMatches []ir.PathMatch) {
-	if publicDomain == nil || len(publicDomain.VirtualHosts) == 0 || len(blockedMatches) == 0 {
-		return
-	}
-	injectAccessDeniedRoutesToVHost(publicDomain.Name, &publicDomain.VirtualHosts[0], blockedMatches)
-}
-
+// injectAccessDeniedRoutesToVHost mirrors path-scoped protection paths into a
+// VirtualHost so Envoy path normalization cannot bypass edge routing into a
+// broader domain.
 func injectAccessDeniedRoutesToVHost(domainName string, vhost *ir.VirtualHost, blockedMatches []ir.PathMatch) {
 	if vhost == nil || len(blockedMatches) == 0 {
 		return
@@ -1487,7 +1469,7 @@ func accessRegionForRoute(route ir.Route) (accessRegion, error) {
 	if route.Match.Type == ir.PathMatchRegularExpression || !route.Source.PathExplicit && (route.Method != nil || len(route.Headers) > 0 || len(route.Query) > 0) {
 		return accessRegion{kind: accessRegionPrefix, path: "/"}, nil
 	}
-	preserveTrailing := route.Match.Type == ir.PathMatchExact || (route.Match.Value != "/" && strings.HasSuffix(route.Match.Value, "/"))
+	preserveTrailing := route.Match.Type == ir.PathMatchExact
 	normalized, err := normalizeAccessPath(route.Match.Value, preserveTrailing)
 	if err != nil {
 		return accessRegion{}, fmt.Errorf("normalize route %s path: %w", route.Name, err)

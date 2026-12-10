@@ -202,7 +202,15 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 			value = *match.Path.Value
 		}
 		switch pathType {
-		case gatewayv1.PathMatchExact, gatewayv1.PathMatchPathPrefix:
+		case gatewayv1.PathMatchExact:
+			if value == "" {
+				value = "/"
+			}
+			result.path = ir.PathMatch{Type: string(pathType), Value: value}
+		case gatewayv1.PathMatchPathPrefix:
+			if value != "/" {
+				value = strings.TrimRight(value, "/")
+			}
 			if value == "" {
 				value = "/"
 			}

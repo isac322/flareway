@@ -40,14 +40,22 @@ func TestNormalizeAndCompareHostnames(t *testing.T) {
 
 func TestPathMatchContainsAndOverlapsTrailingSlash(t *testing.T) {
 	v2Slash := PathMatch{Type: PathMatchPathPrefix, Value: "/v2/"}
+	v2Plain := PathMatch{Type: PathMatchPathPrefix, Value: "/v2"}
 	exactV2 := PathMatch{Type: PathMatchExact, Value: "/v2"}
+	exactV2Slash := PathMatch{Type: PathMatchExact, Value: "/v2/"}
 	exactV2Foo := PathMatch{Type: PathMatchExact, Value: "/v2/foo"}
 
-	if v2Slash.Contains(exactV2) || v2Slash.Overlaps(exactV2) {
-		t.Fatalf("/v2/ must not contain or overlap Exact /v2")
+	if !v2Slash.Contains(v2Plain) || !v2Plain.Contains(v2Slash) {
+		t.Fatalf("non-root PathPrefix /v2/ and /v2 must be equivalent")
+	}
+	if !v2Slash.Contains(exactV2) || !v2Slash.Overlaps(exactV2) {
+		t.Fatalf("PathPrefix /v2/ normalizes to /v2 and must contain/overlap Exact /v2")
 	}
 	if !v2Slash.Contains(exactV2Foo) || !v2Slash.Overlaps(exactV2Foo) {
 		t.Fatalf("/v2/ must contain and overlap Exact /v2/foo")
+	}
+	if exactV2Slash.Contains(exactV2) || exactV2Slash.Overlaps(exactV2) {
+		t.Fatalf("Exact /v2/ and Exact /v2 must remain distinct")
 	}
 	regex := PathMatch{Type: PathMatchRegularExpression, Value: "^/api/.*$"}
 	if !regex.Overlaps(exactV2) {
@@ -103,6 +111,13 @@ func TestInsertAccessDeniedRoutesPreservesWildcardCarveOut(t *testing.T) {
 		if merged[i].Name != want {
 			t.Fatalf("merged[%d].Name = %q, want %q (all=%#v)", i, merged[i].Name, want, merged)
 		}
+	}
+
+	// RegularExpression routes must not preempt overlapping PathPrefix denied guards.
+	regexExisting := []Route{{Name: "regex-catch", Match: PathMatch{Type: PathMatchRegularExpression, Value: "^/admin/.*$"}}}
+	regexMerged := InsertAccessDeniedRoutes(regexExisting, denied)
+	if len(regexMerged) != 2 || regexMerged[0].Name != "deny-admin" || regexMerged[1].Name != "regex-catch" {
+		t.Fatalf("regex route preempted denied guard: %#v", regexMerged)
 	}
 }
 

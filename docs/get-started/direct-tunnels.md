@@ -48,7 +48,7 @@ Set `spec.configuration.mode: Direct` and put the rules under `spec.configuratio
 - Per-rule `originRequest.ipRules` requires the `bastion` service or `proxyType: SOCKS5`; top-level `originRequest.ipRules` requires top-level `proxyType: SOCKS5`.
 - `direct.warpRouting` sets `enabled`, `connectTimeout`, `tcpKeepAlive`, and `maxActiveFlows`.
 
-The API server rejects a manifest that breaks these rules.
+The API server rejects a manifest that violates schema and CEL rules (more than 200 rules, hostnames over 253 characters, a missing or non-final catch-all rule, or per-rule `originRequest.access`/`ipRules` on an incompatible service). Additional compiler checks—rejecting non-final `hostname: "*"` catch-all rules, whitespace, control characters, or URI delimiters in `address`, `httpHostHeader`, and `originServerName`, non-root/control-character `unix` or `unixTLS` paths, and top-level `originRequest.ipRules` without top-level `proxyType: SOCKS5`—are enforced by the controller and reported as `ConfigApplied=False`.
 
 With `originRequest.access`, `cloudflared` verifies the Access JWT at the origin, the same check it runs for protected Gateway hostnames; [Security model](../concepts/security-model.md#access-enforcement) describes it.
 

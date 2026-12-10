@@ -81,8 +81,42 @@ func TestWave3A_Stage1RouteAndListenerHardening(t *testing.T) {
 			t.Fatalf("expected Accepted=True and PartiallyInvalid=True, got %#v", rtStatus)
 		}
 		routes := gw.Domains[0].VirtualHosts[0].Routes
-		if len(routes) != 1 || routes[0].Match.Value != "/ok/" {
-			t.Fatalf("expected only preserved trailing-slash valid route /ok/, got %#v", routes)
+		if len(routes) != 1 || routes[0].Match.Value != "/ok" {
+			t.Fatalf("expected normalized PathPrefix route /ok, got %#v", routes)
+		}
+	})
+
+	t.Run("exact listener trailing dot and uppercase preempt wildcard listener on same port", func(t *testing.T) {
+		in := accessInputs(true)
+		in.Services = []corev1.Service{service("default", "backend", 8080, nil)}
+		in.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"api.example.com", "*.example.com"}
+		in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"api.example.com", "*.example.com"}
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "wild", Hostname: new(gatewayv1.Hostname("*.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: "exact", Hostname: new(gatewayv1.Hostname("API.example.com.")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		}
+		wildRoute := gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "wild-rt", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("wild"))}}},
+				Hostnames:       []gatewayv1.Hostname{"api.example.com"},
+				Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("w", "/wild", "backend")},
+			},
+		}
+		exactRoute := gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "exact-rt", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway", SectionName: new(gatewayv1.SectionName("exact"))}}},
+				Hostnames:       []gatewayv1.Hostname{"api.example.com"},
+				Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("e", "/exact", "backend")},
+			},
+		}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{wildRoute, exactRoute}
+		gw, _ := Translate(in)
+		for _, d := range gw.Domains {
+			if d.ListenerName == "wild" && len(d.VirtualHosts) > 0 && len(d.VirtualHosts[0].Routes) > 0 {
+				t.Fatalf("wildcard listener claimed api.example.com despite exact API.example.com. listener: %#v", d.VirtualHosts)
+			}
 		}
 	})
 
@@ -108,9 +142,49 @@ func TestWave3A_PathScopeConsumesContainedRoutesAndNormalizesDots(t *testing.T) 
 		if err != nil || p1 != "/admin" {
 			t.Fatalf("normalizeAccessPath %q, %v", p1, err)
 		}
-		p2, err := normalizeAccessPath("/a%20b/sub/", true)
-		if err != nil || p2 != "/a%20b/sub/" {
-			t.Fatalf("normalizeAccessPath %q, %v (must preserve %%20 and trailing slash)", p2, err)
+		p2, err := normalizeAccessPath("/a%20b/sub/", false)
+		if err != nil || p2 != "/a%20b/sub" {
+			t.Fatalf("normalizeAccessPath %q, %v (must preserve %%20 and trim PathPrefix trailing slash)", p2, err)
+		}
+		p3, err := normalizeAccessPath("/a%20b/sub/", true)
+		if err != nil || p3 != "/a%20b/sub/" {
+			t.Fatalf("normalizeAccessPath Exact %q, %v", p3, err)
+		}
+	})
+
+	t.Run("single broader public / route kept with /admin AccessDenied when GuardForwarding or GuardBlocked pathScope shadows it", func(t *testing.T) {
+		for _, ready := range []bool{true, false} {
+			in := accessInputs(true)
+			in.Services = []corev1.Service{service("default", "backend", 8080, nil)}
+			in.HTTPRoutes = []gatewayv1.HTTPRoute{{
+				ObjectMeta: metav1.ObjectMeta{Name: "routes", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+				Spec: gatewayv1.HTTPRouteSpec{
+					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+					Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("root", "/", "backend")},
+				},
+			}}
+			app := accessApplication("admin-scope", "Gateway", "gateway", "http")
+			app.Spec.PathScope = &v1alpha1.AccessTargetPath{Type: gatewayv1.PathMatchPathPrefix, Value: "/admin/"}
+			in.AccessApplications = []v1alpha1.AccessApplication{app}
+			if ready {
+				in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+					{Namespace: "default", Name: "admin-scope"}: {AUD: "aud-admin", ApplicationID: "app-admin", Ready: true},
+				}
+			}
+
+			gw, _ := Translate(in)
+			scopedDomain := findAccessDomain(gw.Domains, "default/admin-scope")
+			publicDomain := findDomain(gw.Domains, false, ir.GuardUnprotected)
+			if scopedDomain == nil || publicDomain == nil {
+				t.Fatalf("ready=%t missing scoped or public domain: %#v", ready, gw.Domains)
+			}
+			pubRoutes := publicDomain.VirtualHosts[0].Routes
+			if len(pubRoutes) != 2 || !pubRoutes[0].AccessDenied || pubRoutes[0].Match.Value != "/admin" || pubRoutes[1].Match.Value != "/" {
+				t.Fatalf("ready=%t public routes = %#v, want [AccessDenied /admin, root /]", ready, pubRoutes)
+			}
+			if len(scopedDomain.VirtualHosts[0].Routes) != 1 || scopedDomain.VirtualHosts[0].Routes[0].Match.Value != "/" {
+				t.Fatalf("ready=%t scoped routes = %#v", ready, scopedDomain.VirtualHosts[0].Routes)
+			}
 		}
 	})
 
@@ -202,4 +276,44 @@ func TestWave3A_InjectBlockedPathGuardsMirrorsPostTranslationBlocks(t *testing.T
 	if !strings.HasPrefix(routes[0].Name, "public-access-denied-") {
 		t.Fatalf("unexpected guard route name %q", routes[0].Name)
 	}
+
+	t.Run("InjectBlockedPathGuards mirrors GuardForwarding child /api into parent / without self-injecting / into child", func(t *testing.T) {
+		nested := &ir.Gateway{
+			Domains: []ir.ProtectionDomain{
+				{
+					Name:         "parent",
+					ListenerName: "https",
+					Protected:    true,
+					Guard:        ir.GuardForwarding,
+					IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/"}},
+					VirtualHosts: []ir.VirtualHost{{
+						Name:     "app",
+						Hostname: "app.example.com",
+						Routes:   []ir.Route{{Name: "root", Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"}}},
+					}},
+				},
+				{
+					Name:         "overlay",
+					ListenerName: "https",
+					Protected:    true,
+					Guard:        ir.GuardForwarding,
+					IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/api"}},
+					VirtualHosts: []ir.VirtualHost{{
+						Name:     "app-api",
+						Hostname: "app.example.com",
+						Routes:   []ir.Route{{Name: "root", Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"}}},
+					}},
+				},
+			},
+		}
+		InjectBlockedPathGuards(nested)
+		parentRoutes := nested.Domains[0].VirtualHosts[0].Routes
+		overlayRoutes := nested.Domains[1].VirtualHosts[0].Routes
+		if len(parentRoutes) != 2 || !parentRoutes[0].AccessDenied || parentRoutes[0].Match.Value != "/api" || parentRoutes[1].Name != "root" {
+			t.Fatalf("parent routes = %#v, want [AccessDenied /api, root]", parentRoutes)
+		}
+		if len(overlayRoutes) != 1 || overlayRoutes[0].AccessDenied || overlayRoutes[0].Name != "root" {
+			t.Fatalf("overlay routes should not receive parent /: %#v", overlayRoutes)
+		}
+	})
 }

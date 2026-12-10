@@ -18,10 +18,13 @@ package gatewayapi
 
 import "github.com/isac322/flareway/internal/ir"
 
-// InjectBlockedPathGuards idempotently mirrors blocked path-scoped protection
-// domains (including post-translation AccessTransition, PrivatePrerequisite, and
-// Teardown transitions) into sibling unprotected Envoy VirtualHosts on the same
-// (listener, hostname) so Envoy path normalization cannot bypass edge 403s.
+// InjectBlockedPathGuards idempotently mirrors path-scoped protection
+// domains (both GuardForwarding and GuardBlocked, including post-translation
+// AccessTransition, PrivatePrerequisite, and Teardown transitions) as
+// AccessDenied (403) routes into sibling unprotected VirtualHosts and broader
+// sibling protected VirtualHosts on the same (listener, hostname) so Envoy
+// path normalization cannot bypass edge routing across Envoy ports or Access
+// boundaries.
 func InjectBlockedPathGuards(gw *ir.Gateway) {
 	if gw == nil || len(gw.Domains) == 0 {
 		return
@@ -30,10 +33,14 @@ func InjectBlockedPathGuards(gw *ir.Gateway) {
 		listener string
 		hostname string
 	}
-	blockedByHost := make(map[domainHostKey][]ir.PathMatch)
+	type guardSource struct {
+		domainName string
+		paths      []ir.PathMatch
+	}
+	sourcesByHost := make(map[domainHostKey][]guardSource)
 	for i := range gw.Domains {
 		domain := &gw.Domains[i]
-		if !domain.Protected || domain.Guard != ir.GuardBlocked || len(domain.IngressPaths) == 0 {
+		if (!domain.Protected && domain.Guard != ir.GuardBlocked) || len(domain.IngressPaths) == 0 {
 			continue
 		}
 		for _, vh := range domain.VirtualHosts {
@@ -42,16 +49,23 @@ func InjectBlockedPathGuards(gw *ir.Gateway) {
 				continue
 			}
 			key := domainHostKey{listener: domain.ListenerName, hostname: host}
-			blockedByHost[key] = append(blockedByHost[key], domain.IngressPaths...)
+			sourcesByHost[key] = append(sourcesByHost[key], guardSource{
+				domainName: domain.Name,
+				paths:      domain.IngressPaths,
+			})
 		}
 	}
-	if len(blockedByHost) == 0 {
+	if len(sourcesByHost) == 0 {
 		return
 	}
 	for i := range gw.Domains {
 		domain := &gw.Domains[i]
-		if domain.Protected || domain.Guard == ir.GuardBlocked {
+		if domain.Guard == ir.GuardBlocked {
 			continue
+		}
+		targetPaths := domain.IngressPaths
+		if domain.Protected && len(targetPaths) == 0 {
+			targetPaths = []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/"}}
 		}
 		for j := range domain.VirtualHosts {
 			vh := &domain.VirtualHosts[j]
@@ -59,11 +73,35 @@ func InjectBlockedPathGuards(gw *ir.Gateway) {
 			if host == "" {
 				continue
 			}
-			matches := blockedByHost[domainHostKey{listener: domain.ListenerName, hostname: host}]
-			if len(matches) == 0 {
+			sources := sourcesByHost[domainHostKey{listener: domain.ListenerName, hostname: host}]
+			if len(sources) == 0 {
 				continue
 			}
-			injectAccessDeniedRoutesToVHost(domain.Name, vh, matches)
+			var toInject []ir.PathMatch
+			for _, src := range sources {
+				if src.domainName == domain.Name {
+					continue
+				}
+				if !domain.Protected {
+					toInject = append(toInject, src.paths...)
+					continue
+				}
+				for _, srcPath := range src.paths {
+					contained := false
+					for _, targetPath := range targetPaths {
+						if srcPath.Contains(targetPath) {
+							contained = true
+							break
+						}
+					}
+					if !contained {
+						toInject = append(toInject, srcPath)
+					}
+				}
+			}
+			if len(toInject) > 0 {
+				injectAccessDeniedRoutesToVHost(domain.Name, vh, toInject)
+			}
 		}
 	}
 }

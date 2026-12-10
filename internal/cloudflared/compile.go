@@ -266,6 +266,9 @@ func forwardingPaths(routes []ir.Route) ([]compiledPath, error) {
 	}
 	paths := make([]compiledPath, 0, len(routes))
 	for _, route := range routes {
+		if route.AccessDenied {
+			continue
+		}
 		length, rank := route.Match.Specificity()
 		var pattern string
 		switch route.Match.Type {
@@ -277,20 +280,15 @@ func forwardingPaths(routes []ir.Route) ([]compiledPath, error) {
 			}
 			pattern = anchorCloudflaredRegex(route.Match.Value)
 		case ir.PathMatchPathPrefix, "":
-			val := route.Match.Value
-			if length == 0 || val == "" || val == "/" {
+			trimmed := strings.TrimRight(route.Match.Value, "/")
+			if trimmed == "" {
 				paths = append(paths, compiledPath{
 					pathLen:  0,
 					pathRank: rank,
 				})
 				continue
 			}
-			if strings.HasSuffix(val, "/") {
-				pattern = "^" + regexp.QuoteMeta(val)
-			} else {
-				trimmed := strings.TrimRight(val, "/")
-				pattern = "^" + regexp.QuoteMeta(trimmed) + "(/|$)"
-			}
+			pattern = "^" + regexp.QuoteMeta(trimmed) + "(/|$)"
 		default:
 			continue
 		}
@@ -441,7 +439,7 @@ func validateHostname(location, hostname string) error {
 	if hostname == "" {
 		return nil
 	}
-	if len(strings.TrimSuffix(hostname, ".")) > 253 {
+	if len(hostname) > 253 {
 		return fmt.Errorf("compile direct cloudflared configuration: %s %q exceeds 253 characters", location, hostname)
 	}
 	if strings.TrimSpace(hostname) != hostname || strings.ContainsAny(hostname, "/:@") {

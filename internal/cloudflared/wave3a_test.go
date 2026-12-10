@@ -34,15 +34,16 @@ func TestWave3A_GatewayCompileHardening(t *testing.T) {
 		}
 	})
 
-	t.Run("trailing slash PathPrefix and empty Type handled accurately", func(t *testing.T) {
+	t.Run("normalized PathPrefix trailing slash, AccessDenied skip, and empty Type", func(t *testing.T) {
 		paths, err := forwardingPaths([]ir.Route{
 			{Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/v2/"}},
 			{Match: ir.PathMatch{Type: "", Value: "/v1"}},
+			{Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/admin"}, AccessDenied: true},
 		})
 		if err != nil {
 			t.Fatalf("forwardingPaths() error = %v", err)
 		}
-		if paths[0].pattern != "^/v2/" || paths[1].pattern != "^/v1(/|$)" {
+		if len(paths) != 2 || paths[0].pattern != "^/v2(/|$)" || paths[1].pattern != "^/v1(/|$)" {
 			t.Fatalf("patterns = %#v", paths)
 		}
 	})

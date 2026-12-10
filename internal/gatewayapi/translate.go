@@ -191,6 +191,7 @@ func translate(in Inputs, holds *accessRevocationHolds) (*ir.Gateway, Statuses) 
 	compileHTTPRoutes(in, out, listeners, &outStatuses, now)
 	droppedAll, droppedByListener := applyAccessApplications(in, out, &outStatuses, now, holds, publicPorts)
 	pruneAccessDroppedAttachedRoutes(listeners, droppedAll, droppedByListener)
+	InjectBlockedPathGuards(out)
 	populateBackendTLSPolicyStatuses(in, out, &outStatuses, now)
 	out.Clusters = buildClusters(in, out)
 	finalizeIR(out)
@@ -1028,12 +1029,13 @@ func hostnameMatches(listenerHostname *gatewayv1.Hostname, host string) bool {
 	if listenerHostname == nil || *listenerHostname == "" {
 		return true
 	}
-	value := string(*listenerHostname)
-	if value == host {
+	value := ir.NormalizeHostname(string(*listenerHostname))
+	target := ir.NormalizeHostname(host)
+	if value == target {
 		return true
 	}
 	if strings.HasPrefix(value, "*.") {
-		return WildcardHostnameMatchesHostname(*listenerHostname, gatewayv1.Hostname(host))
+		return WildcardHostnameMatchesHostname(gatewayv1.Hostname(value), gatewayv1.Hostname(target))
 	}
 	return false
 }
@@ -1042,7 +1044,7 @@ func listenerHostnameSpecificity(hostname *gatewayv1.Hostname) int {
 	if hostname == nil || *hostname == "" {
 		return 0
 	}
-	value := string(*hostname)
+	value := ir.NormalizeHostname(string(*hostname))
 	if strings.HasPrefix(value, "*.") {
 		return len(value)
 	}

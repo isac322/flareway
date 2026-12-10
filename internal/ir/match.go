@@ -121,16 +121,23 @@ func CompareRouteHostnameSpecificity(a, b string) int {
 }
 
 // Contains reports whether every concrete path matched by other is also matched
-// by m. Trailing slashes on Exact and non-root PathPrefix values are preserved.
+// by m. Trailing slashes on Exact values are preserved; non-root PathPrefix
+// trailing slashes are normalized per Gateway API PathPrefix semantics.
 func (match PathMatch) Contains(other PathMatch) bool {
 	if match.Type == PathMatchRegularExpression || other.Type == PathMatchRegularExpression {
 		return match.Type == PathMatchRegularExpression && other.Type == PathMatchRegularExpression && match.Value == other.Value
 	}
 	mVal := match.Value
+	if match.Type == PathMatchPathPrefix || match.Type == "" {
+		mVal = strings.TrimRight(mVal, "/")
+	}
 	if mVal == "" {
 		mVal = "/"
 	}
 	oVal := other.Value
+	if other.Type == PathMatchPathPrefix || other.Type == "" {
+		oVal = strings.TrimRight(oVal, "/")
+	}
 	if oVal == "" {
 		oVal = "/"
 	}
@@ -139,9 +146,6 @@ func (match PathMatch) Contains(other PathMatch) bool {
 	}
 	if mVal == "/" {
 		return true
-	}
-	if strings.HasSuffix(mVal, "/") {
-		return strings.HasPrefix(oVal, mVal)
 	}
 	return oVal == mVal || strings.HasPrefix(oVal, mVal+"/")
 }
@@ -196,7 +200,7 @@ func InsertAccessDeniedRoutes(existing, denied []Route) []Route {
 				continue
 			}
 			rLen, rRank := route.Match.Specificity()
-			if dRank > rRank || (dRank == rRank && dLen >= rLen) {
+			if route.Match.Type == PathMatchRegularExpression || dRank > rRank || (dRank == rRank && dLen >= rLen) {
 				slot = i
 				break
 			}

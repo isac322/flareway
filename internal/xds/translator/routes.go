@@ -222,13 +222,11 @@ func buildRouteMatch(in ir.Route) (*routev3.RouteMatch, error) {
 		}
 		out.PathSpecifier = &routev3.RouteMatch_SafeRegex{SafeRegex: safeRegex}
 	case ir.PathMatchPathPrefix, "":
-		switch {
-		case in.Match.Value == "", in.Match.Value == "/":
+		trimmed := strings.TrimRight(in.Match.Value, "/")
+		if trimmed == "" {
 			out.PathSpecifier = &routev3.RouteMatch_Prefix{Prefix: "/"}
-		case strings.HasSuffix(in.Match.Value, "/"):
-			out.PathSpecifier = &routev3.RouteMatch_Prefix{Prefix: in.Match.Value}
-		default:
-			out.PathSpecifier = &routev3.RouteMatch_PathSeparatedPrefix{PathSeparatedPrefix: in.Match.Value}
+		} else {
+			out.PathSpecifier = &routev3.RouteMatch_PathSeparatedPrefix{PathSeparatedPrefix: trimmed}
 		}
 	default:
 		return nil, fmt.Errorf("unsupported path match type %q", in.Match.Type)
@@ -403,7 +401,7 @@ func buildPrefixRewriteSpec(match ir.PathMatch, replace string) (*matcherv3.Rege
 	if match.Type != ir.PathMatchPathPrefix && match.Type != "" {
 		return nil, replace, nil
 	}
-	prefix := match.Value
+	prefix := strings.TrimRight(match.Value, "/")
 	if prefix == "" {
 		prefix = "/"
 	}

@@ -30,7 +30,7 @@ import (
 )
 
 func TestWave3A_RoutePrefixTrailingSlashAndRewriteRedirectSafety(t *testing.T) {
-	t.Run("non-root trailing slash PathPrefix uses RouteMatch_Prefix", func(t *testing.T) {
+	t.Run("non-root PathPrefix normalizes trailing slash to PathSeparatedPrefix", func(t *testing.T) {
 		routes, err := buildRoutes(ir.Route{
 			Name:     "v2-slash",
 			Match:    ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/v2/"},
@@ -39,8 +39,8 @@ func TestWave3A_RoutePrefixTrailingSlashAndRewriteRedirectSafety(t *testing.T) {
 		if err != nil {
 			t.Fatalf("buildRoutes() error = %v", err)
 		}
-		if got := routes[0].GetMatch().GetPrefix(); got != "/v2/" {
-			t.Fatalf("match prefix = %q, want /v2/", got)
+		if got := routes[0].GetMatch().GetPathSeparatedPrefix(); got != "/v2" {
+			t.Fatalf("match PathSeparatedPrefix = %q, want /v2", got)
 		}
 	})
 
@@ -61,11 +61,10 @@ func TestWave3A_RoutePrefixTrailingSlashAndRewriteRedirectSafety(t *testing.T) {
 				wantRegexSub: "/v3/\\1",
 			},
 			{
-				name:         "no /v3foo join on /v2/ -> /v3",
-				match:        ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/v2/"},
-				replace:      "/v3",
-				wantRegexPat: "^/v2/(.*)$",
-				wantRegexSub: "/v3/\\1",
+				name:       "normalized /v2/ -> /v3 uses PrefixRewrite on PathSeparatedPrefix /v2",
+				match:      ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/v2/"},
+				replace:    "/v3",
+				wantPrefix: "/v3",
 			},
 			{
 				name:         "empty replacement becomes root rewrite",
@@ -75,10 +74,10 @@ func TestWave3A_RoutePrefixTrailingSlashAndRewriteRedirectSafety(t *testing.T) {
 				wantRegexSub: "/\\1",
 			},
 			{
-				name:         "backslashes in replacement are escaped",
-				match:        ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/v2/"},
-				replace:      `/new\1`,
-				wantRegexPat: "^/v2/(.*)$",
+				name:         "backslashes in replacement are escaped in regex substitution",
+				match:        ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/v2"},
+				replace:      `/new\1/`,
+				wantRegexPat: "^/v2/?(.*)$",
 				wantRegexSub: `/new\\1/\1`,
 			},
 			{
