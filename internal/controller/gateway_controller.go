@@ -1192,6 +1192,7 @@ func effectiveAccessApplicationsForDataPlane(
 				handoff.Candidate.Generation == app.Generation
 			if !admittedCandidate {
 				app = *app.DeepCopy()
+				app.Generation = handoff.Committed.Generation
 				app.Spec.AccountRef.Name = handoff.Committed.AccountRefName
 				app.Spec.TargetRefs = slices.Clone(handoff.Committed.TargetRefs)
 				app.Spec.Destinations = slices.Clone(handoff.Committed.Destinations)

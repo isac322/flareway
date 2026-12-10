@@ -5396,7 +5396,8 @@ func (r *AccessApplicationReconciler) forwardingApplied(ctx context.Context, app
 				status.AccessApplication == applicationKey &&
 				status.Guard == v1alpha1.HostnameGuardForwarding &&
 				status.AppliedVersion > 0 &&
-				status.AppliedVersion == tunnel.Status.ConfigVersion.Applied {
+				status.AppliedVersion == tunnel.Status.ConfigVersion.Applied &&
+				status.AccessApplicationGeneration >= application.Generation {
 				acknowledged = true
 				break
 			}

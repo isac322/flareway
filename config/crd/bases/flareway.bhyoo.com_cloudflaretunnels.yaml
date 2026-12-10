@@ -1371,6 +1371,12 @@ spec:
                   properties:
                     accessApplication:
                       type: string
+                    accessApplicationGeneration:
+                      description: |-
+                        AccessApplicationGeneration records the AccessApplication metadata.generation
+                        acknowledged by Envoy and cloudflared for this hostname entry.
+                      format: int64
+                      type: integer
                     accessBinding:
                       description: |-
                         AccessBinding identifies the Access policy applied to this hostname.

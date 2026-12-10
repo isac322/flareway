@@ -483,6 +483,9 @@ type CloudflareTunnelHostnameStatus struct {
 	// AccessBinding identifies the Access policy applied to this hostname.
 	// A missing value from an older status is treated as changed.
 	AccessBinding string `json:"accessBinding,omitempty"`
+	// AccessApplicationGeneration records the AccessApplication metadata.generation
+	// acknowledged by Envoy and cloudflared for this hostname entry.
+	AccessApplicationGeneration int64 `json:"accessApplicationGeneration,omitempty"`
 }
 
 // CloudflareTunnelDNSRecordStatus records a bounded projection of one managed DNS record.

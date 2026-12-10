@@ -1042,6 +1042,7 @@ func partitionAccessVirtualHost(
 		application := accessApplicationByKey(in.AccessApplications, key)
 		mode := v1alpha1.AccessOriginJWTModeRequired
 		if application != nil {
+			protected.AccessApplicationGeneration = application.Generation
 			mode = effectiveOriginJWTMode(application)
 		}
 		switch mode {

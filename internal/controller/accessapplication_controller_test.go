@@ -882,14 +882,11 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 			g.Expect(testAccessCloudflare.Has(parentID)).To(gomega.BeTrue())
 		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
-		// Fixing the policyRef typo restores Accepted=True and Programmed=True.
+		// Fixing the policyRef typo restores Accepted=True and Programmed=True once the Gateway acknowledges the new generation.
 		before = application.DeepCopy()
 		application.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{ExternalRef: &v1alpha1.AccessApplicationPolicyExternalReference{PolicyID: "policy-allow"}}}
 		gomega.Expect(testClient.Patch(testContext, &application, client.MergeFrom(before))).To(gomega.Succeed())
-		gomega.Eventually(func(g gomega.Gomega) {
-			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
-			g.Expect(findCondition(application.Status.Conditions, accessApplicationConditionProgrammed).Status).To(gomega.Equal(metav1.ConditionTrue))
-		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+		programAccessFixture(fixture, &application, 2)
 
 		// B2: narrowing the CloudflareAccount grant revokes and latches until Blocked is acknowledged.
 		gomega.Expect(testClient.Get(testContext, types.NamespacedName{Name: fixture.account}, &account)).To(gomega.Succeed())
@@ -1101,6 +1098,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Expect(applyAccessTunnelHandshake(&tunnel, v1alpha1.CloudflareTunnelHostnameStatus{
 			Hostname: fixture.hostname, ProtectionDomain: application.Status.DataPlanes[0].ProtectionDomain,
 			AccessApplication: fixture.namespace + "/access", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1,
+			AccessApplicationGeneration: application.Generation,
 		}, 1)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
@@ -1152,6 +1150,7 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Expect(applyAccessTunnelHandshake(&tunnel, v1alpha1.CloudflareTunnelHostnameStatus{
 			Hostname: fixture.hostname, ProtectionDomain: application.Status.DataPlanes[0].ProtectionDomain,
 			AccessApplication: fixture.namespace + "/access", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: 1,
+			AccessApplicationGeneration: application.Generation,
 		}, 1)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, fixture.applicationKey, &application)).To(gomega.Succeed())
@@ -1785,6 +1784,7 @@ func programAccessFixture(fixture *accessFixture, application *v1alpha1.AccessAp
 	gomega.Expect(applyAccessTunnelHandshake(&tunnel, v1alpha1.CloudflareTunnelHostnameStatus{
 		Hostname: fixture.hostname, ProtectionDomain: application.Status.DataPlanes[0].ProtectionDomain,
 		AccessApplication: fixture.namespace + "/access", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: int64(version),
+		AccessApplicationGeneration: application.Generation,
 	}, int64(version))).To(gomega.Succeed())
 	gomega.Eventually(func(g gomega.Gomega) {
 		g.Expect(testClient.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
@@ -1833,7 +1833,8 @@ func applyAccessTunnelHandshake(tunnel *v1alpha1.CloudflareTunnel, hostname v1al
 			"hostnames": []any{map[string]any{
 				"hostname": hostname.Hostname, "protectionDomain": hostname.ProtectionDomain,
 				"accessApplication": hostname.AccessApplication, "guard": string(hostname.Guard),
-				"appliedVersion": hostname.AppliedVersion,
+				"appliedVersion":              hostname.AppliedVersion,
+				"accessApplicationGeneration": hostname.AccessApplicationGeneration,
 			}},
 		},
 	}}

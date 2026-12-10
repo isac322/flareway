@@ -337,7 +337,6 @@ func (r *AccessStandaloneApplicationReconciler) ensureManaged(ctx context.Contex
 	remoteMatches := flarecloudflare.AccessApplicationMatchesInput(remote, input)
 	recordedDigest := object.Annotations[standaloneSCIMDigestAnnotation]
 	scimCredentialRotated := scimDigest != "" &&
-		object.Generation == object.Status.AppliedGeneration &&
 		((recordedDigest != "" && recordedDigest != scimDigest) ||
 			(recordedDigest == "" && appliedHashChanged))
 	if remoteMatches && !scimCredentialRotated {

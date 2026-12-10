@@ -236,8 +236,110 @@ func TestWave2A_CommittedAccessHandoffAndUpgradeBridge(t *testing.T) {
 		appGen3.Status.Conditions = []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, ObservedGeneration: 3}}
 		auds = verifiedAUDSecrets([]corev1.Secret{secret}, []v1alpha1.AccessApplication{appGen3}, gw)
 		eff3 := effectiveAccessApplicationsForDataPlane([]v1alpha1.AccessApplication{appGen3}, auds)
-		if eff3[0].Spec.PathScope == nil || eff3[0].Spec.PathScope.Value != "/secure" || eff3[0].Spec.TargetRefs[0].Name != "edge" {
-			t.Fatalf("expected fallback to last acknowledged gen 1 committed handoff, got %+v", eff3[0].Spec)
+		if eff3[0].Generation != 1 || eff3[0].Spec.PathScope == nil || eff3[0].Spec.PathScope.Value != "/secure" || eff3[0].Spec.TargetRefs[0].Name != "edge" {
+			t.Fatalf("expected fallback to last acknowledged gen 1 committed handoff (including Generation=1), got gen=%d spec=%+v", eff3[0].Generation, eff3[0].Spec)
+		}
+	})
+
+	t.Run("forwardingApplied requires AccessApplicationGeneration >= application.Generation before promoting committed handoff", func(t *testing.T) {
+		scheme := newWave2ATestScheme(t)
+		ctx := context.Background()
+		const protectionDomain = "public-access-default-app-r2"
+		tunnel := &v1alpha1.CloudflareTunnel{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "tun-r2"},
+			Status: v1alpha1.CloudflareTunnelStatus{
+				ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Desired: 5, Applied: 5},
+				Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{{
+					Hostname:                    "app.example.test",
+					ProtectionDomain:            protectionDomain,
+					AccessApplication:           "default/app-r2",
+					Guard:                       v1alpha1.HostnameGuardForwarding,
+					AppliedVersion:              5,
+					AccessApplicationGeneration: 1,
+				}},
+			},
+		}
+		edgeGW := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "edge", UID: types.UID("gw-uid-1")},
+		}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.CloudflareTunnel{}).WithObjects(tunnel, edgeGW).Build()
+		r := &AccessApplicationReconciler{
+			Client:            kube,
+			APIReader:         kube,
+			Scheme:            scheme,
+			OperatorNamespace: "flareway-system",
+		}
+		appR2Meta := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "app-r2", UID: types.UID("app-r2-uid")},
+		}
+		secret := makeAUDSecret(appR2Meta, accessAUDSecretName(appR2Meta, client.ObjectKeyFromObject(edgeGW)), map[string][]byte{
+			v1alpha1.AccessApplicationCommittedHandoffSecretKey: committedPayload,
+		})
+		if err := kube.Create(ctx, &secret); err != nil {
+			t.Fatal(err)
+		}
+		// Gen 2 toggles optionsPreflightBypass while preserving the exact ProtectionDomain & tunnel version.
+		appGen2 := makeApp("app-r2-uid", "app-r2", 1, 2, "/secure", v1alpha1.AccessOriginJWTModeRequired)
+		appGen2.Spec.TargetRefs = []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+			LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{
+				Group: gatewayv1.GroupName,
+				Kind:  "Gateway",
+				Name:  "edge",
+			},
+		}}
+		comp := gatewayapi.AccessApplicationCompilation{
+			DataPlanes: []gatewayapi.AccessDataPlane{{
+				Tunnel:           "tun-r2",
+				ProtectionDomain: protectionDomain,
+			}},
+		}
+
+		// Tunnel still reports AccessApplicationGeneration=1 -> forwardingApplied must be false.
+		prog, err := r.forwardingApplied(ctx, &appGen2, comp)
+		if err != nil {
+			t.Fatalf("forwardingApplied err = %v", err)
+		}
+		if prog {
+			t.Fatal("expected forwardingApplied=false while tunnel still acknowledges generation 1")
+		}
+		if err := r.ensureAUDSecretsForAccount(ctx, &appGen2, flarecloudflare.AccessApplication{ID: "cf-app-r2", AUD: "aud-tag-r2"}, "acct-1", []types.NamespacedName{client.ObjectKeyFromObject(edgeGW)}, false); err != nil {
+			t.Fatal(err)
+		}
+		var storedSecret corev1.Secret
+		if err := kube.Get(ctx, types.NamespacedName{Namespace: "flareway-system", Name: accessAUDSecretName(&appGen2, client.ObjectKeyFromObject(edgeGW))}, &storedSecret); err != nil {
+			t.Fatal(err)
+		}
+		var committed, candidate gatewayapi.CommittedAccessHandoff
+		if err := json.Unmarshal(storedSecret.Data[v1alpha1.AccessApplicationCommittedHandoffSecretKey], &committed); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(storedSecret.Data[v1alpha1.AccessApplicationCandidateHandoffSecretKey], &candidate); err != nil {
+			t.Fatal(err)
+		}
+		if committed.Generation != 1 || candidate.Generation != 2 {
+			t.Fatalf("expected committed gen 1 & candidate gen 2 while unacknowledged, got committed=%d candidate=%d", committed.Generation, candidate.Generation)
+		}
+
+		// Once Gateway reconciles gen 2 and tunnel records AccessApplicationGeneration=2, forwardingApplied promotes committed.
+		tunnel.Status.Hostnames[0].AccessApplicationGeneration = 2
+		if err := kube.Status().Update(ctx, tunnel); err != nil {
+			t.Fatal(err)
+		}
+		prog, err = r.forwardingApplied(ctx, &appGen2, comp)
+		if err != nil || !prog {
+			t.Fatalf("expected forwardingApplied=true once tunnel reports AccessApplicationGeneration=2, got prog=%t err=%v", prog, err)
+		}
+		if err := r.ensureAUDSecretsForAccount(ctx, &appGen2, flarecloudflare.AccessApplication{ID: "cf-app-r2", AUD: "aud-tag-r2"}, "acct-1", []types.NamespacedName{client.ObjectKeyFromObject(edgeGW)}, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(&storedSecret), &storedSecret); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(storedSecret.Data[v1alpha1.AccessApplicationCommittedHandoffSecretKey], &committed); err != nil {
+			t.Fatal(err)
+		}
+		if committed.Generation != 2 || committed.OptionsPreflightBypass == nil || !*committed.OptionsPreflightBypass {
+			t.Fatalf("expected promoted committed gen 2 with optionsPreflightBypass=true, got %+v", committed)
 		}
 	})
 }
@@ -882,6 +984,31 @@ func TestWave2A_StandaloneSecuritySCIMAndCustomPages(t *testing.T) {
 		}
 		if converged.Annotations[standaloneSCIMDigestAnnotation] == "" {
 			t.Fatal("expected SCIM digest annotation to be backfilled after post-upgrade rotation")
+		}
+		prevDigest := converged.Annotations[standaloneSCIMDigestAnnotation]
+
+		// Rotate SCIM Secret concurrently with an unrelated non-remote spec edit (deletionPolicy):
+		// Generation != AppliedGeneration must still propagate the SCIM credential rotation.
+		converged.Spec.DeletionPolicy = v1alpha1.DeletionPolicyDelete
+		converged.Generation++
+		if err := kube.Update(ctx, &converged); err != nil {
+			t.Fatal(err)
+		}
+		scimSec.Data[v1alpha1.ServiceTokenClientSecretKey] = []byte("sec-v5")
+		if err := kube.Update(ctx, scimSec); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("SCIM rotation + unrelated spec edit err = %v", err)
+		}
+		if cf.updates != 3 {
+			t.Fatalf("expected 3 updates when SCIM Secret rotated alongside deletionPolicy edit, got %d", cf.updates)
+		}
+		if err := kube.Get(ctx, req.NamespacedName, &converged); err != nil {
+			t.Fatal(err)
+		}
+		if got := converged.Annotations[standaloneSCIMDigestAnnotation]; got == "" || got == prevDigest {
+			t.Fatalf("expected updated SCIM digest annotation after rotation+spec edit, got %q (prev %q)", got, prevDigest)
 		}
 	})
 }
