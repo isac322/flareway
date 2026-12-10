@@ -4,6 +4,9 @@ metadata:
   name: flareway-gateway-guardrails
 spec:
   failurePolicy: Fail
+  paramKind:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: GatewayClass
   matchConstraints:
     resourceRules:
       - apiGroups: ["gateway.networking.k8s.io"]
@@ -14,7 +17,7 @@ spec:
     - name: skip-deleting-objects
       expression: "!has(object.metadata.deletionTimestamp)"
     - name: flareway-gateway-class
-      expression: "object.spec.gatewayClassName in [\"flareway\"]"
+      expression: "params != null && params.spec.controllerName == 'flareway.bhyoo.com/gateway-controller' && object.spec.gatewayClassName == params.metadata.name"
   validations:
     - expression: "!has(object.spec.addresses) || size(object.spec.addresses) == 0"
       message: "spec.addresses is not supported by Flareway Gateways"
@@ -41,6 +44,11 @@ metadata:
   name: flareway-gateway-guardrails
 spec:
   policyName: flareway-gateway-guardrails
+  paramRef:
+    selector:
+      matchLabels:
+        flareway.bhyoo.com/admission-policy: enabled
+    parameterNotFoundAction: Allow
   validationActions:
     - Deny
 ---

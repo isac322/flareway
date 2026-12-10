@@ -181,5 +181,6 @@ admissionPolicy:
   failurePolicy: Fail
   validationActions:
     - Deny
-  # Empty defaults to [gatewayClass.name] unless gatewayClass.config.conformanceMode is true.
+  # Empty defaults to [gatewayClass.name] only when gatewayClass.create=true with
+  # gatewayClass.config.conformanceMode=false; required otherwise.
   gatewayClassNames: []

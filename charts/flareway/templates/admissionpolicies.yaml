@@ -4,8 +4,8 @@
 {{- $actions := dig "validationActions" (list "Deny") $ap -}}
 {{- $classes := dig "gatewayClassNames" (list) $ap -}}
 {{- if empty $classes -}}
-  {{- if and .Values.gatewayClass.create .Values.gatewayClass.config.conformanceMode -}}
-    {{- fail "admissionPolicy.enabled=true requires explicit admissionPolicy.gatewayClassNames naming Cloudflare-mode GatewayClasses when gatewayClass.config.conformanceMode is true" -}}
+  {{- if or (not .Values.gatewayClass.create) .Values.gatewayClass.config.conformanceMode -}}
+    {{- fail "admissionPolicy.enabled=true requires explicit admissionPolicy.gatewayClassNames naming Cloudflare-mode GatewayClasses unless gatewayClass.create=true with gatewayClass.config.conformanceMode=false" -}}
   {{- end -}}
   {{- $classes = list .Values.gatewayClass.name -}}
 {{- end }}
