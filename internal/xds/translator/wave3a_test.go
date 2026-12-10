@@ -23,7 +23,10 @@ import (
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	httprbacv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/rbac/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 
 	"github.com/isac322/flareway/internal/ir"
@@ -251,6 +254,68 @@ func TestWave3A_TranslatorHardening(t *testing.T) {
 		}
 		if cluster.GetDnsLookupFamily() != clusterv3.Cluster_ALL {
 			t.Fatalf("DnsLookupFamily = %v, want ALL", cluster.GetDnsLookupFamily())
+		}
+	})
+
+	t.Run("scoped protected domain enforces ingressPaths via HTTP RBAC filter after jwt_authn", func(t *testing.T) {
+		gw := &ir.Gateway{
+			Listeners: []ir.Listener{{
+				Name: "http", Hostname: "app.example.com", Port: 80, EnvoyPort: 18080, Protocol: "HTTP", Exposure: ir.ExposurePublic,
+			}},
+			Domains: []ir.ProtectionDomain{
+				{
+					Name: "scoped-admin", ListenerName: "http", EnvoyPort: 18080, Protected: true, Guard: ir.GuardForwarding,
+					Access:       &ir.AccessGuard{AUDs: []string{"aud-admin"}, TeamName: "team", AuthDomain: "team.cloudflareaccess.com"},
+					IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/admin"}},
+					VirtualHosts: []ir.VirtualHost{{
+						Name: "app", Hostname: "app.example.com",
+						Routes: []ir.Route{{
+							Name: "regex-all", Match: ir.PathMatch{Type: ir.PathMatchRegularExpression, Value: "^/.*$"},
+							Backends: []ir.BackendRef{{ClusterName: "backend", Weight: 1}},
+						}},
+					}},
+				},
+				{
+					Name: "whole-host", ListenerName: "http", EnvoyPort: 18081, Protected: true, Guard: ir.GuardForwarding,
+					Access:       &ir.AccessGuard{AUDs: []string{"aud-root"}, TeamName: "team", AuthDomain: "team.cloudflareaccess.com"},
+					IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/"}},
+					VirtualHosts: []ir.VirtualHost{{Name: "root", Hostname: "root.example.com"}},
+				},
+			},
+			Clusters: []ir.Cluster{{Name: "backend", Port: 8080}},
+		}
+		snap, err := Build(gw, nil)
+		if err != nil {
+			t.Fatalf("Build() error = %v", err)
+		}
+		scopedListener := snap.GetResources(resourcev3.ListenerType)["127.0.0.1-18080"].(*listenerv3.Listener)
+		hcm := &hcmv3.HttpConnectionManager{}
+		if err := scopedListener.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(hcm); err != nil {
+			t.Fatal(err)
+		}
+		if len(hcm.HttpFilters) != 4 ||
+			hcm.HttpFilters[0].Name != jwtFilterName ||
+			hcm.HttpFilters[1].Name != rbacFilterName ||
+			hcm.HttpFilters[2].Name != corsFilterName ||
+			hcm.HttpFilters[3].Name != routerFilterName {
+			t.Fatalf("scoped HTTP filters = %#v, want [jwt, rbac, cors, router]", hcm.HttpFilters)
+		}
+		rbacCfg := &httprbacv3.RBAC{}
+		if err := hcm.HttpFilters[1].GetTypedConfig().UnmarshalTo(rbacCfg); err != nil {
+			t.Fatal(err)
+		}
+		pat := rbacCfg.GetRules().GetPolicies()["ingress-scope"].GetPermissions()[0].GetUrlPath().GetPath().GetSafeRegex().GetRegex()
+		if pat != "^/admin(/.*|$)" {
+			t.Fatalf("RBAC ingress scope regex = %q, want ^/admin(/.*|$)", pat)
+		}
+
+		wholeListener := snap.GetResources(resourcev3.ListenerType)["127.0.0.1-18081"].(*listenerv3.Listener)
+		wholeHCM := &hcmv3.HttpConnectionManager{}
+		if err := wholeListener.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(wholeHCM); err != nil {
+			t.Fatal(err)
+		}
+		if len(wholeHCM.HttpFilters) != 3 {
+			t.Fatalf("whole-host protected domain should keep 3 HTTP filters, got %d", len(wholeHCM.HttpFilters))
 		}
 	})
 }

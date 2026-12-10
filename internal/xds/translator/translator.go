@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -37,9 +38,11 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	configrbacv3 "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	corsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/cors/v3"
 	jwtauthnv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/jwt_authn/v3"
+	httprbacv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/rbac/v3"
 	routerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
 	tlsinspectorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
@@ -59,6 +62,7 @@ import (
 
 const (
 	jwtFilterName    = "envoy.filters.http.jwt_authn"
+	rbacFilterName   = "envoy.filters.http.rbac"
 	routerFilterName = "envoy.filters.http.router"
 	hcmFilterName    = "envoy.filters.network.http_connection_manager"
 )
@@ -80,6 +84,7 @@ type routeGroup struct {
 	protected             bool
 	guard                 string
 	stripAccessHeaders    bool
+	ingressPaths          []ir.PathMatch
 	virtualHosts          []ir.VirtualHost
 	virtualHostIndex      map[string]int
 }
@@ -343,7 +348,20 @@ func groupDomains(gw *ir.Gateway, listeners map[string]ir.Listener) ([]routeGrou
 		if !gw.ConformanceMode && listener.Exposure != ir.ExposurePrivate && listener.Protocol == "HTTPS" && listener.TLS == nil {
 			defaultRedirectScheme = "https"
 		}
+		var scopedPaths []ir.PathMatch
+		var scopeKey string
+		if domain.Protected && domain.Guard != ir.GuardBlocked && len(domain.IngressPaths) > 0 && !ingressPathsCoverRoot(domain.IngressPaths) {
+			scopedPaths = slices.Clone(domain.IngressPaths)
+			encodedScope, err := json.Marshal(scopedPaths)
+			if err != nil {
+				return nil, fmt.Errorf("marshal ingress scope: %w", err)
+			}
+			scopeKey = string(encodedScope)
+		}
 		key := listener.Exposure + "|" + defaultRedirectScheme + "|" + bindAddress + "|" + tlsSecret + "|" + isolationKey + "|" + string(accessKey) + "|" + strconv.FormatBool(domain.Protected) + "|" + domain.Guard + "|" + strconv.FormatBool(domain.StripAccessHeaders)
+		if scopeKey != "" {
+			key += "|" + scopeKey
+		}
 		group := byKey[key]
 		if group == nil {
 			group = &routeGroup{
@@ -362,6 +380,7 @@ func groupDomains(gw *ir.Gateway, listeners map[string]ir.Listener) ([]routeGrou
 				protected:             domain.Protected,
 				guard:                 domain.Guard,
 				stripAccessHeaders:    domain.StripAccessHeaders,
+				ingressPaths:          scopedPaths,
 				virtualHostIndex:      make(map[string]int),
 			}
 			byKey[key] = group
@@ -426,7 +445,14 @@ func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*li
 		if guards == nil {
 			var jwksHost, jwksName string
 			if group.guard != ir.GuardBlocked {
-				filters, jwksHost, jwksName, err = buildHTTPFilters(group.access)
+				var scopeRBAC *httprbacv3.RBAC
+				if len(group.ingressPaths) > 0 {
+					scopeRBAC, err = buildIngressScopeRBAC(group.ingressPaths)
+					if err != nil {
+						return nil, nil, nil, err
+					}
+				}
+				filters, jwksHost, jwksName, err = buildHTTPFiltersWithRBAC(group.access, scopeRBAC)
 				enforcesJWT = group.access != nil
 			} else {
 				filters, err = httpFiltersWithJWT(nil)
@@ -435,7 +461,10 @@ func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*li
 				jwks = []jwksSource{{host: jwksHost, name: jwksName}}
 			}
 		} else {
-			filters, jwks, err = guards.httpFilters()
+			includePassthroughRBAC := slices.ContainsFunc(members, func(m routeGroup) bool {
+				return m.guard != ir.GuardBlocked && len(m.ingressPaths) > 0
+			})
+			filters, jwks, err = guards.httpFilters(includePassthroughRBAC)
 			enforcesJWT = len(guards.providers) > 0
 		}
 		if err != nil {
@@ -609,6 +638,17 @@ func buildChainRouteConfig(members, groups []routeGroup, guards *chainGuards) (*
 	}
 	servedBy := make(map[string]string)
 	for _, member := range members {
+		var memberRBACPerRoute *anypb.Any
+		if guards != nil && member.guard != ir.GuardBlocked && len(member.ingressPaths) > 0 {
+			scopeRBAC, err := buildIngressScopeRBAC(member.ingressPaths)
+			if err != nil {
+				return nil, err
+			}
+			memberRBACPerRoute, err = marshalDeterministicAny(&httprbacv3.RBACPerRoute{Rbac: scopeRBAC}, "RBAC per-route filter config")
+			if err != nil {
+				return nil, err
+			}
+		}
 		for _, virtualHost := range member.virtualHosts {
 			hostname := ir.NormalizeHostname(virtualHost.Hostname)
 			if hostname == "" {
@@ -634,6 +674,12 @@ func buildChainRouteConfig(members, groups []routeGroup, guards *chainGuards) (*
 			}
 			if err := guards.enforce(translated, member); err != nil {
 				return nil, err
+			}
+			if memberRBACPerRoute != nil {
+				if translated.TypedPerFilterConfig == nil {
+					translated.TypedPerFilterConfig = make(map[string]*anypb.Any, 1)
+				}
+				translated.TypedPerFilterConfig[rbacFilterName] = memberRBACPerRoute
 			}
 			routeConfig.VirtualHosts = append(routeConfig.VirtualHosts, translated)
 		}
@@ -725,9 +771,9 @@ func newChainGuards(members []routeGroup) (*chainGuards, error) {
 
 // httpFilters returns the shared chain's HTTP filters and the JWKS sources
 // its providers fetch.
-func (guards *chainGuards) httpFilters() ([]*hcmv3.HttpFilter, []jwksSource, error) {
+func (guards *chainGuards) httpFilters(includePassthroughRBAC bool) ([]*hcmv3.HttpFilter, []jwksSource, error) {
 	if len(guards.providers) == 0 {
-		filters, err := httpFiltersWithJWT(nil)
+		filters, err := httpFilters(nil, nil, includePassthroughRBAC)
 		return filters, nil, err
 	}
 	names := make([]string, 0, len(guards.providers))
@@ -757,7 +803,7 @@ func (guards *chainGuards) httpFilters() ([]*hcmv3.HttpFilter, []jwksSource, err
 		jwt.RequirementMap[name] = jwtRequirementAny(name, cookieName)
 		sources = append(sources, jwksSource{host: jwksHost, name: jwksName})
 	}
-	filters, err := httpFiltersWithJWT(jwt)
+	filters, err := httpFilters(jwt, nil, includePassthroughRBAC)
 	return filters, sources, err
 }
 
@@ -937,9 +983,9 @@ func ensureTLSInspector(listener *listenerv3.Listener) error {
 	return nil
 }
 
-func buildHTTPFilters(access *ir.AccessGuard) ([]*hcmv3.HttpFilter, string, string, error) {
+func buildHTTPFiltersWithRBAC(access *ir.AccessGuard, scopeRBAC *httprbacv3.RBAC) ([]*hcmv3.HttpFilter, string, string, error) {
 	if access == nil {
-		filters, err := httpFiltersWithJWT(nil)
+		filters, err := httpFilters(nil, scopeRBAC, false)
 		return filters, "", "", err
 	}
 	headerProvider, cookieProvider, jwksHost, jwksName, err := accessJWTProviders(access)
@@ -962,7 +1008,7 @@ func buildHTTPFilters(access *ir.AccessGuard) ([]*hcmv3.HttpFilter, string, stri
 		Match:           &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}},
 		RequirementType: &jwtauthnv3.RequirementRule_Requires{Requires: jwtRequirementAny("cloudflare-access", "cloudflare-access-cookie")},
 	})
-	filters, err := httpFiltersWithJWT(jwt)
+	filters, err := httpFilters(jwt, scopeRBAC, false)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -1034,23 +1080,38 @@ func accessJWTProviders(access *ir.AccessGuard) (*jwtauthnv3.JwtProvider, *jwtau
 	return headerProvider, cookieProvider, jwksHost, jwksName, nil
 }
 
-// httpFiltersWithJWT returns the HTTP filter chain: jwt_authn when jwt is
-// set, then CORS and the router.
+// httpFiltersWithJWT returns the HTTP filter chain without RBAC scope enforcement.
 func httpFiltersWithJWT(jwt *jwtauthnv3.JwtAuthentication) ([]*hcmv3.HttpFilter, error) {
-	filters := make([]*hcmv3.HttpFilter, 0, 3)
+	return httpFilters(jwt, nil, false)
+}
+
+// httpFilters returns the HTTP filter chain: jwt_authn when jwt is set,
+// optional rbac scope filter (enforced after HCM path normalization), then CORS
+// and the router.
+func httpFilters(jwt *jwtauthnv3.JwtAuthentication, scopeRBAC *httprbacv3.RBAC, includePassthroughRBAC bool) ([]*hcmv3.HttpFilter, error) {
+	filters := make([]*hcmv3.HttpFilter, 0, 4)
 	if jwt != nil {
-		if err := jwt.ValidateAll(); err != nil {
-			return nil, fmt.Errorf("invalid JWT filter config: %w", err)
-		}
-		// Providers and requirement_map are maps: marshal deterministically so
-		// identical input hashes to the same Listener resource version.
-		typedJWT := &anypb.Any{}
-		if err := anypb.MarshalFrom(typedJWT, jwt, proto.MarshalOptions{Deterministic: true}); err != nil {
-			return nil, fmt.Errorf("marshal JWT filter: %w", err)
+		typedJWT, err := marshalDeterministicAny(jwt, "JWT filter config")
+		if err != nil {
+			return nil, err
 		}
 		filters = append(filters, &hcmv3.HttpFilter{
 			Name:       jwtFilterName,
 			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: typedJWT},
+		})
+	}
+	if scopeRBAC != nil || includePassthroughRBAC {
+		rbacCfg := scopeRBAC
+		if rbacCfg == nil {
+			rbacCfg = &httprbacv3.RBAC{}
+		}
+		typedRBAC, err := marshalDeterministicAny(rbacCfg, "RBAC scope filter")
+		if err != nil {
+			return nil, err
+		}
+		filters = append(filters, &hcmv3.HttpFilter{
+			Name:       rbacFilterName,
+			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: typedRBAC},
 		})
 	}
 	typedCORS, err := marshalValidatedAny(&corsv3.Cors{}, "CORS filter")
@@ -1071,6 +1132,85 @@ func httpFiltersWithJWT(jwt *jwtauthnv3.JwtAuthentication) ([]*hcmv3.HttpFilter,
 		ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: typedRouter},
 	})
 	return filters, nil
+}
+
+func ingressPathsCoverRoot(paths []ir.PathMatch) bool {
+	for _, p := range paths {
+		if (p.Type == ir.PathMatchPathPrefix || p.Type == "") && strings.TrimRight(p.Value, "/") == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func buildIngressScopeRBAC(paths []ir.PathMatch) (*httprbacv3.RBAC, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	permissions := make([]*configrbacv3.Permission, 0, len(paths))
+	for _, p := range paths {
+		var perm *configrbacv3.Permission
+		switch p.Type {
+		case ir.PathMatchExact:
+			perm = &configrbacv3.Permission{
+				Rule: &configrbacv3.Permission_UrlPath{
+					UrlPath: &matcherv3.PathMatcher{
+						Rule: &matcherv3.PathMatcher_Path{Path: exactStringMatcher(p.Value)},
+					},
+				},
+			}
+		case ir.PathMatchRegularExpression:
+			if _, err := regexMatcher(p.Value); err != nil {
+				return nil, fmt.Errorf("scope RBAC regex %q: %w", p.Value, err)
+			}
+			safeRegex, err := regexMatcher("^(?:" + p.Value + ")$")
+			if err != nil {
+				return nil, fmt.Errorf("scope RBAC regex %q: %w", p.Value, err)
+			}
+			perm = &configrbacv3.Permission{
+				Rule: &configrbacv3.Permission_UrlPath{
+					UrlPath: &matcherv3.PathMatcher{
+						Rule: &matcherv3.PathMatcher_Path{
+							Path: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_SafeRegex{SafeRegex: safeRegex}},
+						},
+					},
+				},
+			}
+		case ir.PathMatchPathPrefix, "":
+			trimmed := strings.TrimRight(p.Value, "/")
+			if trimmed == "" {
+				perm = &configrbacv3.Permission{Rule: &configrbacv3.Permission_Any{Any: true}}
+			} else {
+				safeRegex, err := regexMatcher("^" + regexp.QuoteMeta(trimmed) + "(/.*|$)")
+				if err != nil {
+					return nil, err
+				}
+				perm = &configrbacv3.Permission{
+					Rule: &configrbacv3.Permission_UrlPath{
+						UrlPath: &matcherv3.PathMatcher{
+							Rule: &matcherv3.PathMatcher_Path{
+								Path: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_SafeRegex{SafeRegex: safeRegex}},
+							},
+						},
+					},
+				}
+			}
+		default:
+			return nil, fmt.Errorf("unsupported ingress scope path type %q", p.Type)
+		}
+		permissions = append(permissions, perm)
+	}
+	return &httprbacv3.RBAC{
+		Rules: &configrbacv3.RBAC{
+			Action: configrbacv3.RBAC_ALLOW,
+			Policies: map[string]*configrbacv3.Policy{
+				"ingress-scope": {
+					Permissions: permissions,
+					Principals:  []*configrbacv3.Principal{{Identifier: &configrbacv3.Principal_Any{Any: true}}},
+				},
+			},
+		},
+	}, nil
 }
 func protectedExactClaims(current routeGroup, groups []routeGroup) []string {
 	if current.protected || !current.stripAccessHeaders {
@@ -1346,6 +1486,19 @@ func marshalValidatedAny(msg validatableProto, label string) (*anypb.Any, error)
 	}
 	typed, err := anypb.New(msg)
 	if err != nil {
+		return nil, fmt.Errorf("marshal %s: %w", label, err)
+	}
+	return typed, nil
+}
+
+// marshalDeterministicAny validates msg and marshals it deterministically so
+// protobuf maps yield identical resource versions across reconciliations.
+func marshalDeterministicAny(msg validatableProto, label string) (*anypb.Any, error) {
+	if err := msg.ValidateAll(); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", label, err)
+	}
+	typed := &anypb.Any{}
+	if err := anypb.MarshalFrom(typed, msg, proto.MarshalOptions{Deterministic: true}); err != nil {
 		return nil, fmt.Errorf("marshal %s: %w", label, err)
 	}
 	return typed, nil
