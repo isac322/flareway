@@ -30,7 +30,11 @@ import (
 	"testing"
 	"time"
 
+	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"github.com/go-logr/logr"
@@ -325,12 +329,46 @@ func (h *xdsEnvHarness) connectEnvoyStream(t *testing.T, gwKey types.NamespacedN
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, typeURL := range []string{resourcev3.EndpointType, resourcev3.ListenerType, resourcev3.RouteType, resourcev3.SecretType} {
-		if err := send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: typeURL}); err != nil {
-			t.Fatal(err)
-		}
+	if err := send(&discoveryv3.DeltaDiscoveryRequest{TypeUrl: resourcev3.ListenerType}); err != nil {
+		t.Fatal(err)
 	}
 	go func() {
+		listenerRoutes := make(map[string]map[string]struct{})
+		listenerSecrets := make(map[string]map[string]struct{})
+		clusterEDS := make(map[string]string)
+		clusterSecrets := make(map[string]map[string]struct{})
+		curRDS := make(map[string]struct{})
+		curEDS := make(map[string]struct{})
+		curSDS := make(map[string]struct{})
+
+		syncSub := func(typeURL string, cur, want map[string]struct{}) error {
+			var add, del []string
+			for name := range want {
+				if _, ok := cur[name]; !ok {
+					add = append(add, name)
+				}
+			}
+			for name := range cur {
+				if _, ok := want[name]; !ok {
+					del = append(del, name)
+				}
+			}
+			if len(add) == 0 && len(del) == 0 {
+				return nil
+			}
+			for _, name := range add {
+				cur[name] = struct{}{}
+			}
+			for _, name := range del {
+				delete(cur, name)
+			}
+			return send(&discoveryv3.DeltaDiscoveryRequest{
+				TypeUrl:                  typeURL,
+				ResourceNamesSubscribe:   add,
+				ResourceNamesUnsubscribe: del,
+			})
+		}
+
 		for {
 			resp, err := stream.Recv()
 			if err != nil {
@@ -338,6 +376,75 @@ func (h *xdsEnvHarness) connectEnvoyStream(t *testing.T, gwKey types.NamespacedN
 					t.Logf("stream recv ended: %v", err)
 				}
 				return
+			}
+			switch resp.GetTypeUrl() {
+			case resourcev3.ListenerType:
+				for _, removed := range resp.GetRemovedResources() {
+					delete(listenerRoutes, removed)
+					delete(listenerSecrets, removed)
+				}
+				for _, res := range resp.GetResources() {
+					var lis listenerv3.Listener
+					if res.GetResource() == nil || res.GetResource().UnmarshalTo(&lis) != nil {
+						continue
+					}
+					routes, secrets := extractListenerNamedRefs(&lis)
+					listenerRoutes[res.GetName()] = routes
+					listenerSecrets[res.GetName()] = secrets
+				}
+				wantRDS := make(map[string]struct{})
+				for _, set := range listenerRoutes {
+					for name := range set {
+						wantRDS[name] = struct{}{}
+					}
+				}
+				if err := syncSub(resourcev3.RouteType, curRDS, wantRDS); err != nil {
+					return
+				}
+			case resourcev3.ClusterType:
+				for _, removed := range resp.GetRemovedResources() {
+					delete(clusterEDS, removed)
+					delete(clusterSecrets, removed)
+				}
+				for _, res := range resp.GetResources() {
+					var cls clusterv3.Cluster
+					if res.GetResource() == nil || res.GetResource().UnmarshalTo(&cls) != nil {
+						continue
+					}
+					if cls.GetType() == clusterv3.Cluster_EDS {
+						svcName := cls.GetName()
+						if cfg := cls.GetEdsClusterConfig(); cfg != nil && cfg.GetServiceName() != "" {
+							svcName = cfg.GetServiceName()
+						}
+						clusterEDS[res.GetName()] = svcName
+					} else {
+						delete(clusterEDS, res.GetName())
+					}
+					clusterSecrets[res.GetName()] = extractClusterSecretRefs(&cls)
+				}
+				wantEDS := make(map[string]struct{})
+				for _, name := range clusterEDS {
+					wantEDS[name] = struct{}{}
+				}
+				if err := syncSub(resourcev3.EndpointType, curEDS, wantEDS); err != nil {
+					return
+				}
+			}
+			if resp.GetTypeUrl() == resourcev3.ListenerType || resp.GetTypeUrl() == resourcev3.ClusterType {
+				wantSDS := make(map[string]struct{})
+				for _, set := range listenerSecrets {
+					for name := range set {
+						wantSDS[name] = struct{}{}
+					}
+				}
+				for _, set := range clusterSecrets {
+					for name := range set {
+						wantSDS[name] = struct{}{}
+					}
+				}
+				if err := syncSub(resourcev3.SecretType, curSDS, wantSDS); err != nil {
+					return
+				}
 			}
 			if !ackResponses {
 				continue
@@ -351,6 +458,65 @@ func (h *xdsEnvHarness) connectEnvoyStream(t *testing.T, gwKey types.NamespacedN
 		}
 	}()
 	return streamCancel
+}
+
+func extractListenerNamedRefs(lis *listenerv3.Listener) (routes, secrets map[string]struct{}) {
+	routes = make(map[string]struct{})
+	secrets = make(map[string]struct{})
+	chains := append([]*listenerv3.FilterChain(nil), lis.GetFilterChains()...)
+	if lis.GetDefaultFilterChain() != nil {
+		chains = append(chains, lis.GetDefaultFilterChain())
+	}
+	for _, chain := range chains {
+		for _, f := range chain.GetFilters() {
+			if f.GetTypedConfig() == nil {
+				continue
+			}
+			var hcm hcmv3.HttpConnectionManager
+			if f.GetTypedConfig().UnmarshalTo(&hcm) == nil {
+				if rds := hcm.GetRds(); rds != nil && rds.GetRouteConfigName() != "" {
+					routes[rds.GetRouteConfigName()] = struct{}{}
+				}
+			}
+		}
+		if sock := chain.GetTransportSocket(); sock != nil && sock.GetTypedConfig() != nil {
+			var tlsCtx tlsv3.DownstreamTlsContext
+			if sock.GetTypedConfig().UnmarshalTo(&tlsCtx) == nil {
+				collectCommonTLSSecrets(tlsCtx.GetCommonTlsContext(), secrets)
+			}
+		}
+	}
+	return routes, secrets
+}
+
+func extractClusterSecretRefs(cls *clusterv3.Cluster) map[string]struct{} {
+	secrets := make(map[string]struct{})
+	if sock := cls.GetTransportSocket(); sock != nil && sock.GetTypedConfig() != nil {
+		var tlsCtx tlsv3.UpstreamTlsContext
+		if sock.GetTypedConfig().UnmarshalTo(&tlsCtx) == nil {
+			collectCommonTLSSecrets(tlsCtx.GetCommonTlsContext(), secrets)
+		}
+	}
+	return secrets
+}
+
+func collectCommonTLSSecrets(common *tlsv3.CommonTlsContext, out map[string]struct{}) {
+	if common == nil {
+		return
+	}
+	for _, cfg := range common.GetTlsCertificateSdsSecretConfigs() {
+		if cfg.GetName() != "" {
+			out[cfg.GetName()] = struct{}{}
+		}
+	}
+	if cfg := common.GetValidationContextSdsSecretConfig(); cfg != nil && cfg.GetName() != "" {
+		out[cfg.GetName()] = struct{}{}
+	}
+	if combined := common.GetCombinedValidationContext(); combined != nil {
+		if cfg := combined.GetValidationContextSdsSecretConfig(); cfg != nil && cfg.GetName() != "" {
+			out[cfg.GetName()] = struct{}{}
+		}
+	}
 }
 
 func TestEnvtestCloudflareModePerPodXDSConvergenceAndDisconnectWakeup(t *testing.T) {

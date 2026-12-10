@@ -131,6 +131,19 @@ func EnsureClientCertInNamespace(
 	owner metav1.OwnerReference,
 	operatorNamespace string,
 ) (*corev1.Secret, error) {
+	return EnsureClientCertInNamespaceAt(ctx, c, gwKey, owner, operatorNamespace, time.Now())
+}
+
+// EnsureClientCertInNamespaceAt returns a valid client certificate Secret for
+// gwKey signed by the CA in operatorNamespace, evaluated at now.
+func EnsureClientCertInNamespaceAt(
+	ctx context.Context,
+	c client.Client,
+	gwKey types.NamespacedName,
+	owner metav1.OwnerReference,
+	operatorNamespace string,
+	now time.Time,
+) (*corev1.Secret, error) {
 	if gwKey.Namespace == "" || gwKey.Name == "" {
 		return nil, errors.New("gateway namespace and name are required")
 	}
@@ -149,7 +162,6 @@ func EnsureClientCertInNamespace(
 
 	key := types.NamespacedName{Namespace: gwKey.Namespace, Name: ClientSecretName(gwKey.Name)}
 	current := &corev1.Secret{}
-	now := time.Now()
 	if err := c.Get(ctx, key, current); err == nil {
 		return ensureExistingClientCert(ctx, c, current, key, gwKey, owner, caCert, caKey, now)
 	} else if !apierrors.IsNotFound(err) {
@@ -250,14 +262,38 @@ func SPIFFEURI(gwKey types.NamespacedName) *url.URL {
 	}
 }
 
+// RotationTime returns two thirds of the certificate's validity interval, or
+// the zero time if cert is nil or has a non-positive validity window.
+func RotationTime(cert *x509.Certificate) time.Time {
+	if cert == nil || !cert.NotAfter.After(cert.NotBefore) {
+		return time.Time{}
+	}
+	return cert.NotBefore.Add(cert.NotAfter.Sub(cert.NotBefore) * 2 / 3)
+}
+
 // NeedsRotation reports whether now is at or beyond two thirds of the
 // certificate's validity interval. Invalid or nil certificates rotate.
 func NeedsRotation(cert *x509.Certificate, now time.Time) bool {
-	if cert == nil || !cert.NotAfter.After(cert.NotBefore) {
-		return true
+	rt := RotationTime(cert)
+	return rt.IsZero() || !now.Before(rt)
+}
+
+// NextClientCertRotationDelay returns the time remaining until the client
+// certificate stored in secret reaches its rotation threshold, and whether the
+// leaf certificate could be parsed.
+func NextClientCertRotationDelay(secret *corev1.Secret, now time.Time) (time.Duration, bool) {
+	if secret == nil {
+		return 0, false
 	}
-	rotationTime := cert.NotBefore.Add(cert.NotAfter.Sub(cert.NotBefore) * 2 / 3)
-	return !now.Before(rotationTime)
+	cert, err := parseLeaf(secret.Data[corev1.TLSCertKey])
+	if err != nil {
+		return 0, false
+	}
+	rt := RotationTime(cert)
+	if rt.IsZero() || !now.Before(rt) {
+		return 0, true
+	}
+	return rt.Sub(now), true
 }
 
 // ServerTLSConfig creates an ephemeral server certificate signed by the xDS
@@ -271,19 +307,26 @@ func ServerTLSConfig(caSecret *corev1.Secret) (*tls.Config, error) {
 // ServerTLSConfigInNamespace creates an ephemeral server certificate signed by
 // the xDS CA covering every Kubernetes service DNS form in operatorNamespace.
 func ServerTLSConfigInNamespace(caSecret *corev1.Secret, operatorNamespace string) (*tls.Config, error) {
+	cfg, _, _, err := mintServerTLSConfig(caSecret, operatorNamespace, time.Now())
+	return cfg, err
+}
+
+func mintServerTLSConfig(caSecret *corev1.Secret, operatorNamespace string, now time.Time) (*tls.Config, *x509.Certificate, []byte, error) {
 	caCert, caKey, err := parseCA(caSecret)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
+	}
+	if !caCert.NotAfter.After(now) {
+		return nil, nil, nil, errors.New("xDS CA certificate is expired")
 	}
 	dnsNames := serverDNSNamesForNamespace(operatorNamespace)
-	now := time.Now()
 	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, fmt.Errorf("generate xDS server key: %w", err)
+		return nil, nil, nil, fmt.Errorf("generate xDS server key: %w", err)
 	}
 	serial, err := randomSerial()
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	template := &x509.Certificate{
 		SerialNumber: serial,
@@ -296,27 +339,32 @@ func ServerTLSConfigInNamespace(caSecret *corev1.Secret, operatorNamespace strin
 	}
 	certDER, err := x509.CreateCertificate(rand.Reader, template, caCert, &serverKey.PublicKey, caKey)
 	if err != nil {
-		return nil, fmt.Errorf("sign xDS server certificate: %w", err)
+		return nil, nil, nil, fmt.Errorf("sign xDS server certificate: %w", err)
+	}
+	leaf, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("parse signed xDS server certificate: %w", err)
 	}
 	keyDER, err := x509.MarshalPKCS8PrivateKey(serverKey)
 	if err != nil {
-		return nil, fmt.Errorf("marshal xDS server key: %w", err)
+		return nil, nil, nil, fmt.Errorf("marshal xDS server key: %w", err)
 	}
 	pair, err := tls.X509KeyPair(
 		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}),
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("load xDS server key pair: %w", err)
+		return nil, nil, nil, fmt.Errorf("load xDS server key pair: %w", err)
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(caCert)
 	return &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{pair},
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		ClientCAs:    pool,
-	}, nil
+		MinVersion:             tls.VersionTLS13,
+		Certificates:           []tls.Certificate{pair},
+		ClientAuth:             tls.RequireAndVerifyClientCert,
+		ClientCAs:              pool,
+		SessionTicketsDisabled: true,
+	}, leaf, append([]byte(nil), caCert.Raw...), nil
 }
 
 func newCASecret(now time.Time) (*corev1.Secret, error) {
@@ -396,7 +444,7 @@ func newClientData(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, gwKey type
 	return map[string][]byte{
 		corev1.TLSCertKey:       pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}),
 		corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
-		"ca.crt":                append([]byte(nil), caSecretCertificatePEM(caCert)...),
+		"ca.crt":                caSecretCertificatePEM(caCert),
 	}, nil
 }
 
@@ -456,6 +504,23 @@ func clientSecretMatches(secret *corev1.Secret, cert, caCert *x509.Certificate, 
 		}
 	}
 	return false
+}
+
+// ClientSecretNeedsUpdate reports whether secret is missing, invalid, signed by
+// a different CA, has an unexpected ca.crt, or is due for rotation at now.
+func ClientSecretNeedsUpdate(secret, caSecret *corev1.Secret, gwKey types.NamespacedName, now time.Time) bool {
+	if secret == nil || caSecret == nil {
+		return true
+	}
+	caCert, _, err := parseCA(caSecret)
+	if err != nil {
+		return false
+	}
+	leaf, err := parseLeaf(secret.Data[corev1.TLSCertKey])
+	if err != nil {
+		return true
+	}
+	return !clientSecretMatches(secret, leaf, caCert, gwKey) || NeedsRotation(leaf, now)
 }
 
 func clientLabels(gwKey types.NamespacedName) map[string]string {

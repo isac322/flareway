@@ -156,11 +156,13 @@ static_resources:
             sds_config:
               path_config_source:
                 path: /etc/flareway/xds/client-secret.yaml
+                watched_directory: {path: /etc/flareway/xds}
           validation_context_sds_secret_config:
             name: xds-ca
             sds_config:
               path_config_source:
                 path: /etc/flareway/xds/ca-secret.yaml
+                watched_directory: {path: /etc/flareway/xds}
 dynamic_resources:
   ads_config:
     api_type: DELTA_GRPC

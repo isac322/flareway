@@ -425,7 +425,8 @@ var _ = ginkgo.Describe("Gateway xDS client certificate ownership", func() {
 		kube := fakeclient.NewClientBuilder().WithScheme(scheme).Build()
 		reconciler := &GatewayReconciler{Client: kube, Scheme: scheme}
 
-		gomega.Expect(reconciler.ensureXDSClientCertificate(context.Background(), gateway)).To(gomega.Succeed())
+		_, certErr := reconciler.ensureXDSClientCertificate(context.Background(), gateway)
+		gomega.Expect(certErr).To(gomega.Succeed())
 
 		var secret corev1.Secret
 		gomega.Expect(kube.Get(
@@ -461,7 +462,7 @@ var _ = ginkgo.Describe("Gateway xDS client certificate ownership", func() {
 		kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(collision).Build()
 		reconciler := &GatewayReconciler{Client: kube, Scheme: scheme}
 
-		err := reconciler.ensureXDSClientCertificate(context.Background(), gateway)
+		_, err := reconciler.ensureXDSClientCertificate(context.Background(), gateway)
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("not controlled by expected Gateway")))
 
 		var preserved corev1.Secret
