@@ -19,15 +19,17 @@ package controller
 import (
 	"context"
 	"crypto/x509"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -35,32 +37,36 @@ import (
 	"github.com/isac322/flareway/internal/xds/pki"
 )
 
-const defaultXDSClientCertCheckInterval = time.Hour
+const (
+	defaultXDSClientCertCheckInterval = time.Hour
+	defaultXDSClientCertRetryInterval = time.Minute
+)
 
-// GatewayXDSCertWatcher periodically checks all Gateways (including Gateways
-// sitting idle in watch-only account-unready or timed-out states) and enqueues
-// any Gateway whose xDS client certificate Secret needs 2/3-lifetime rotation or
-// dual-CA trust bundle synchronization.
+// GatewayXDSCertWatcher periodically checks existing per-Gateway xDS client
+// certificate Secrets and rotates them directly in place whenever rotation or
+// coordinated dual-CA trust alignment is needed, covering Gateways whose
+// reconciles exited early (invalid GatewayClass, account-unready, timed-out)
+// without buffered channel drops.
 type GatewayXDSCertWatcher struct {
-	Client            client.Reader
+	Client            client.Client
 	OperatorNamespace string
 	RefreshPKI        func(context.Context) error
 	ExtraTrustedCAs   func(time.Time) []*x509.Certificate
 	Now               func() time.Time
 	CheckInterval     time.Duration
+	RetryInterval     time.Duration
 	TriggerCh         chan struct{}
 	Logger            logr.Logger
-
-	events chan event.GenericEvent
 }
 
 var _ manager.Runnable = (*GatewayXDSCertWatcher)(nil)
 var _ manager.LeaderElectionRunnable = (*GatewayXDSCertWatcher)(nil)
 
-// NewGatewayXDSCertWatcher constructs a leader-elected runnable that watches
-// per-Gateway xDS client certificates for rotation and CA rollover alignment.
+// NewGatewayXDSCertWatcher constructs a leader-elected runnable that rotates
+// existing per-Gateway xDS client certificate Secrets and coordinates CA
+// rollovers directly against the API server.
 func NewGatewayXDSCertWatcher(
-	c client.Reader,
+	c client.Client,
 	operatorNamespace string,
 	refreshPKI func(context.Context) error,
 	extraTrustedCAs func(time.Time) []*x509.Certificate,
@@ -83,21 +89,15 @@ func NewGatewayXDSCertWatcher(
 		ExtraTrustedCAs:   extraTrustedCAs,
 		Now:               time.Now,
 		CheckInterval:     defaultXDSClientCertCheckInterval,
+		RetryInterval:     defaultXDSClientCertRetryInterval,
 		TriggerCh:         triggerCh,
 		Logger:            logger,
-		events:            make(chan event.GenericEvent, 256),
 	}
 }
 
-// NeedLeaderElection restricts cert scanning to the active leader alongside
-// GatewayReconciler.
+// NeedLeaderElection restricts cert scanning and mutation to the active leader.
 func (*GatewayXDSCertWatcher) NeedLeaderElection() bool {
 	return true
-}
-
-// Events returns the wakeup stream consumed by GatewayReconciler.
-func (w *GatewayXDSCertWatcher) Events() <-chan event.GenericEvent {
-	return w.events
 }
 
 // Trigger requests an immediate scan outside the periodic tick.
@@ -117,22 +117,36 @@ func (w *GatewayXDSCertWatcher) Start(ctx context.Context) error {
 	if interval <= 0 {
 		interval = defaultXDSClientCertCheckInterval
 	}
+	retry := w.RetryInterval
+	if retry <= 0 {
+		retry = defaultXDSClientCertRetryInterval
+	}
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
+
+	runScan := func() {
+		delay := interval
+		if err := w.scanOnce(ctx); err != nil && ctx.Err() == nil {
+			w.Logger.Error(err, "xDS client certificate scan failed; retrying")
+			delay = retry
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(delay)
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-w.TriggerCh:
-			if err := w.scanOnce(ctx); err != nil && ctx.Err() == nil {
-				w.Logger.Error(err, "triggered xDS client certificate scan failed")
-			}
+			runScan()
 		case <-timer.C:
-			if err := w.scanOnce(ctx); err != nil && ctx.Err() == nil {
-				w.Logger.Error(err, "periodic xDS client certificate scan failed")
-			}
-			timer.Reset(interval)
+			runScan()
 		}
 	}
 }
@@ -166,6 +180,9 @@ func (w *GatewayXDSCertWatcher) scanOnce(ctx context.Context) error {
 	if w.ExtraTrustedCAs != nil {
 		extras = w.ExtraTrustedCAs(now)
 	}
+	gwGVK := schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway")
+	var scanErrs []error
+	updatedAny := false
 	for i := range gateways.Items {
 		gw := &gateways.Items[i]
 		if !gw.DeletionTimestamp.IsZero() {
@@ -173,34 +190,28 @@ func (w *GatewayXDSCertWatcher) scanOnce(ctx context.Context) error {
 		}
 		gwKey := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
 		var secret corev1.Secret
-		err := w.Client.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: pki.ClientSecretName(gw.Name)}, &secret)
-		if err != nil {
+		if err := w.Client.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: pki.ClientSecretName(gw.Name)}, &secret); err != nil {
 			if !apierrors.IsNotFound(err) {
-				continue
+				scanErrs = append(scanErrs, fmt.Errorf("get %s: %w", gwKey, err))
 			}
-			w.emit(gw)
 			continue
 		}
-		if pki.ClientSecretNeedsUpdate(&secret, &caSecret, gwKey, now, extras) {
-			w.emit(gw)
+		if !pki.ClientSecretNeedsUpdate(&secret, &caSecret, gwKey, now, extras) {
+			continue
+		}
+		owner := metav1.NewControllerRef(gw, gwGVK)
+		if _, err := pki.EnsureClientCertInNamespaceWithTrustAt(
+			ctx, w.Client, gwKey, *owner, w.OperatorNamespace, now, extras,
+		); err != nil {
+			scanErrs = append(scanErrs, fmt.Errorf("rotate %s: %w", gwKey, err))
+			continue
+		}
+		updatedAny = true
+	}
+	if updatedAny && w.RefreshPKI != nil {
+		if err := w.RefreshPKI(ctx); err != nil {
+			scanErrs = append(scanErrs, err)
 		}
 	}
-	return nil
-}
-
-func (w *GatewayXDSCertWatcher) emit(gw *gatewayv1.Gateway) {
-	if gw == nil || w.events == nil {
-		return
-	}
-	select {
-	case w.events <- event.GenericEvent{
-		Object: &metav1.PartialObjectMetadata{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: gw.Namespace,
-				Name:      gw.Name,
-			},
-		},
-	}:
-	default:
-	}
+	return errors.Join(scanErrs...)
 }

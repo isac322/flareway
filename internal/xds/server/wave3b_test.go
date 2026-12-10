@@ -263,7 +263,7 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	tryADS := func(pair tls.Certificate, rootCAs *x509.CertPool) error {
+	tryADS := func(targetAddr string, pair tls.Certificate, rootCAs *x509.CertPool) error {
 		creds := credentials.NewTLS(&tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			ServerName:   "flareway-xds.flareway-system.svc.cluster.local",
@@ -271,12 +271,12 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 			Certificates: []tls.Certificate{pair},
 			Time:         clock,
 		})
-		conn, dialErr := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+		conn, dialErr := grpc.NewClient(targetAddr, grpc.WithTransportCredentials(creds))
 		if dialErr != nil {
 			return dialErr
 		}
 		defer func() { _ = conn.Close() }()
-		reqCtx, reqCancel := context.WithTimeout(ctx, 2*time.Second)
+		reqCtx, reqCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer reqCancel()
 		stream, serr := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).DeltaAggregatedResources(reqCtx)
 		if serr != nil {
@@ -306,6 +306,17 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 	if err := provider.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// While client Secret has NOT yet adopted the new CA, advancing 10m still stays in Phase 1,
+	// so old-only Envoy continues connecting without failure.
+	advance(10 * time.Minute)
+	if err := provider.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tryADS(addr, oldClientPair, oldPool); err != nil {
+		t.Fatalf("Phase 1 unsynced old-only client failed mTLS: %v", err)
+	}
+
+	// Client Secret now adopts new CA with dual-CA bundle; allSecretsSyncedAt latches now.
 	newSecret, err := pki.EnsureClientCertInNamespaceWithTrustAt(ctx, kube, gwKey, owner, pki.SystemNamespace, clock(), provider.ExtraTrustedCAs(clock()))
 	if err != nil {
 		t.Fatal(err)
@@ -313,40 +324,73 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 	newClientPair, _ := tls.X509KeyPair(newSecret.Data["tls.crt"], newSecret.Data["tls.key"])
 	dualPool := x509.NewCertPool()
 	dualPool.AppendCertsFromPEM(newSecret.Data["ca.crt"])
-
-	// Both unsynced old Envoy AND synced new Envoy succeed in Phase 1!
-	if err := tryADS(oldClientPair, oldPool); err != nil {
-		t.Fatalf("Phase 1 unsynced old client failed mTLS: %v", err)
-	}
-	if err := tryADS(newClientPair, dualPool); err != nil {
-		t.Fatalf("Phase 1 synced new client failed mTLS: %v", err)
-	}
-
-	// Phase 2: after rollover grace, server switches leaf to new CA while still accepting old client cert.
-	advance(5 * time.Minute)
 	if err := provider.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := tryADS(newClientPair, dualPool); err != nil {
+	if err := tryADS(addr, newClientPair, dualPool); err != nil {
+		t.Fatalf("Phase 1 synced new client failed mTLS: %v", err)
+	}
+
+	// Simulate controller restart DURING Phase 1 overlap:
+	// brand-new provider + Server must recover prevCA and old-CA leaf from flareway-xds-ca-state,
+	// so BOTH an old-only-pool Envoy and a dual-pool Envoy succeed on the restarted server!
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Server.Start() = %v", err)
+	}
+	restartedProvider := pki.NewServerTLSProvider(kube, pki.SystemNamespace, pki.WithNow(clock), pki.WithCARolloverGrace(5*time.Minute))
+	addr2 := reserveLoopbackAddr(t)
+	srv2, err := New(Options{Address: addr2, TLSConfig: restartedProvider.TLSConfig(), BeforeListen: restartedProvider.Refresh})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv2.SetSnapshot(context.Background(), gwKey.String(), snap); err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() { done2 <- srv2.Start(ctx2) }()
+	for srv2.Ready() != nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := tryADS(addr2, oldClientPair, oldPool); err != nil {
+		t.Fatalf("restarted server rejected old-only client during Phase 1 overlap: %v", err)
+	}
+	if err := tryADS(addr2, newClientPair, dualPool); err != nil {
+		t.Fatalf("restarted server rejected dual-CA new client during Phase 1 overlap: %v", err)
+	}
+
+	// Phase 2: after 5m projected-volume grace since client Secret sync, cut over server leaf to new CA.
+	advance(5 * time.Minute)
+	if err := restartedProvider.Refresh(ctx2); err != nil {
+		t.Fatal(err)
+	}
+	if err := tryADS(addr2, newClientPair, dualPool); err != nil {
 		t.Fatalf("Phase 2 new client failed mTLS: %v", err)
 	}
-	if err := tryADS(oldClientPair, dualPool); err != nil {
-		t.Fatalf("Phase 2 lagging client cert rejected prematurely: %v", err)
+	// An old-only CA bundle MUST now fail to verify the new-CA server leaf (proves cutover happened),
+	// whereas a client trusting dualPool with an old client cert is still accepted by ClientCAs!
+	if err := tryADS(addr2, oldClientPair, oldPool); err == nil {
+		t.Fatal("Phase 2 server still serving old-CA leaf to old-only client pool")
+	}
+	if err := tryADS(addr2, oldClientPair, dualPool); err != nil {
+		t.Fatalf("Phase 2 lagging client cert rejected prematurely against dualPool: %v", err)
 	}
 
 	// Phase 3: after retiring old CA, new client succeeds while old client cert fails closed.
 	advance(5 * time.Minute)
-	if err := provider.Refresh(ctx); err != nil {
+	if err := restartedProvider.Refresh(ctx2); err != nil {
 		t.Fatal(err)
 	}
-	if err := tryADS(newClientPair, dualPool); err != nil {
+	if err := tryADS(addr2, newClientPair, dualPool); err != nil {
 		t.Fatalf("Phase 3 new client failed mTLS: %v", err)
 	}
-	if err := tryADS(oldClientPair, dualPool); err == nil {
+	if err := tryADS(addr2, oldClientPair, dualPool); err == nil {
 		t.Fatal("Phase 3 unexpectedly accepted retired old CA client certificate")
 	}
-	cancel()
-	if err := <-done; err != nil {
+	cancel2()
+	if err := <-done2; err != nil {
 		t.Fatalf("Server.Start() = %v", err)
 	}
 }

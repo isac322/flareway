@@ -142,10 +142,6 @@ type GatewayReconciler struct {
 	// Programmed drops when a dataplane stream closes. When nil no raw source
 	// is registered in SetupWithManager.
 	XDSEvents <-chan event.GenericEvent
-	// XDSCertEvents carries certificate rotation and CA rollover alignment
-	// wakeups so idle Gateways (including watch-only outage/timed-out states)
-	// rotate client certificates promptly. When nil no raw source is registered.
-	XDSCertEvents <-chan event.GenericEvent
 	// PrepareXDSClientTrust refreshes the xDS server trust store before issuing or
 	// updating client certificates and returns any previous CA certificates that
 	// must remain in client trust bundles during an active rollover.
@@ -2970,14 +2966,6 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// namespace/name so stream disconnects trigger prompt Programmed
 		// re-evaluation without scanning every Gateway.
 		blder = blder.WatchesRawSource(source.Channel(r.XDSEvents, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
-			if object == nil || object.GetNamespace() == "" || object.GetName() == "" {
-				return nil
-			}
-			return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(object)}}
-		})))
-	}
-	if r.XDSCertEvents != nil {
-		blder = blder.WatchesRawSource(source.Channel(r.XDSCertEvents, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
 			if object == nil || object.GetNamespace() == "" || object.GetName() == "" {
 				return nil
 			}

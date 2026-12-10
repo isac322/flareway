@@ -47,8 +47,10 @@ import (
 
 // PKI defaults shared by certificate provisioning and consumers.
 const (
-	SystemNamespace = "flareway-system"
-	CASecretName    = "flareway-xds-ca"
+	SystemNamespace             = "flareway-system"
+	CASecretName                = "flareway-xds-ca"
+	CARolloverStateSecretName   = "flareway-xds-ca-state"
+	GatewayClientSecretLabelKey = "flareway.bhyoo.com/gateway"
 
 	clientCertificateLifetime = 90 * 24 * time.Hour
 	caCertificateLifetime     = 10 * 365 * 24 * time.Hour
@@ -330,21 +332,26 @@ func ServerTLSConfigInNamespace(caSecret *corev1.Secret, operatorNamespace strin
 }
 
 func mintServerTLSConfig(caSecret *corev1.Secret, operatorNamespace string, now time.Time) (*tls.Config, *x509.Certificate, []byte, error) {
+	cfg, leaf, caRaw, _, _, err := mintServerTLSMaterial(caSecret, operatorNamespace, now)
+	return cfg, leaf, caRaw, err
+}
+
+func mintServerTLSMaterial(caSecret *corev1.Secret, operatorNamespace string, now time.Time) (cfg *tls.Config, leaf *x509.Certificate, caRaw, certPEM, keyPEM []byte, err error) {
 	caCert, caKey, err := parseCA(caSecret)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	if !caCert.NotAfter.After(now) {
-		return nil, nil, nil, errors.New("xDS CA certificate is expired")
+		return nil, nil, nil, nil, nil, errors.New("xDS CA certificate is expired")
 	}
 	dnsNames := serverDNSNamesForNamespace(operatorNamespace)
 	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("generate xDS server key: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("generate xDS server key: %w", err)
 	}
 	serial, err := randomSerial()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	template := &x509.Certificate{
 		SerialNumber: serial,
@@ -357,24 +364,23 @@ func mintServerTLSConfig(caSecret *corev1.Secret, operatorNamespace string, now 
 	}
 	certDER, err := x509.CreateCertificate(rand.Reader, template, caCert, &serverKey.PublicKey, caKey)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("sign xDS server certificate: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("sign xDS server certificate: %w", err)
 	}
-	leaf, err := x509.ParseCertificate(certDER)
+	leaf, err = x509.ParseCertificate(certDER)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("parse signed xDS server certificate: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("parse signed xDS server certificate: %w", err)
 	}
 	keyDER, err := x509.MarshalPKCS8PrivateKey(serverKey)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("marshal xDS server key: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("marshal xDS server key: %w", err)
 	}
-	pair, err := tls.X509KeyPair(
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}),
-		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
-	)
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("load xDS server key pair: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("load xDS server key pair: %w", err)
 	}
-	return buildServerTLSConfig(caCert, nil, pair), leaf, append([]byte(nil), caCert.Raw...), nil
+	return buildServerTLSConfig(caCert, nil, pair), leaf, append([]byte(nil), caCert.Raw...), certPEM, keyPEM, nil
 }
 
 func buildServerTLSConfig(primaryCA *x509.Certificate, extras []*x509.Certificate, pair tls.Certificate) *tls.Config {
@@ -568,6 +574,82 @@ func ClientSecretNeedsUpdate(
 	return !clientSecretMatchesWithTrust(secret, leaf, caCert, gwKey, now, extraTrustedCAs) || NeedsRotation(leaf, now)
 }
 
+// AllClientSecretsAdoptedCA reports whether every non-deleting Gateway xDS
+// client certificate Secret in the cluster currently holds a valid leaf signed
+// by activeCA and a ca.crt trust bundle containing activeCA plus every
+// non-expired certificate in extraTrustedCAs.
+func AllClientSecretsAdoptedCA(
+	ctx context.Context,
+	c client.Reader,
+	activeCA *x509.Certificate,
+	extraTrustedCAs []*x509.Certificate,
+	now time.Time,
+) (bool, error) {
+	if c == nil || activeCA == nil {
+		return true, nil
+	}
+	var secrets corev1.SecretList
+	if err := c.List(ctx, &secrets, client.HasLabels{GatewayClientSecretLabelKey}); err != nil {
+		return false, fmt.Errorf("list xDS client Secrets: %w", err)
+	}
+	for i := range secrets.Items {
+		sec := &secrets.Items[i]
+		if !sec.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if !clientSecretAdoptedCA(sec, activeCA, extraTrustedCAs, now) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func clientSecretAdoptedCA(secret *corev1.Secret, activeCA *x509.Certificate, extraTrustedCAs []*x509.Certificate, now time.Time) bool {
+	if secret == nil || secret.Type != corev1.SecretTypeTLS {
+		return false
+	}
+	leaf, err := parseLeaf(secret.Data[corev1.TLSCertKey])
+	if err != nil || !leaf.NotAfter.After(now) {
+		return false
+	}
+	if _, err := tls.X509KeyPair(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey]); err != nil {
+		return false
+	}
+	if leaf.CheckSignatureFrom(activeCA) != nil {
+		return false
+	}
+	caData := secret.Data["ca.crt"]
+	if !pemBundleContainsCert(caData, activeCA) {
+		return false
+	}
+	for _, prevCA := range extraTrustedCAs {
+		if prevCA != nil && prevCA.NotAfter.After(now) && !bytes.Equal(prevCA.Raw, activeCA.Raw) {
+			if !pemBundleContainsCert(caData, prevCA) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func pemBundleContainsCert(pemData []byte, want *x509.Certificate) bool {
+	if want == nil {
+		return false
+	}
+	rest := pemData
+	for len(rest) > 0 {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" && bytes.Equal(block.Bytes, want.Raw) {
+			return true
+		}
+	}
+	return false
+}
+
 func caBundlePEM(primary *x509.Certificate, now time.Time, extras []*x509.Certificate) []byte {
 	bundle := append([]byte(nil), caSecretCertificatePEM(primary)...)
 	for _, extra := range extras {
@@ -583,7 +665,7 @@ func caBundlePEM(primary *x509.Certificate, now time.Time, extras []*x509.Certif
 }
 
 func clientLabels(gwKey types.NamespacedName) map[string]string {
-	return map[string]string{"flareway.bhyoo.com/gateway": NamespacedLabelValue(gwKey.Namespace, gwKey.Name)}
+	return map[string]string{GatewayClientSecretLabelKey: NamespacedLabelValue(gwKey.Namespace, gwKey.Name)}
 }
 
 // NamespacedLabelValue returns a collision-free, DNS-label valid Kubernetes

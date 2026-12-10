@@ -221,9 +221,18 @@ func TestConformanceGatewaySchedulesAndRotatesXDSClientCertWithoutRestart(t *tes
 		t.Fatalf("mapSecretToGateways(CA Secret) = %#v, want enqueue of %s", reqs, gatewayKey)
 	}
 
-	// Verify GatewayXDSCertWatcher wakes an otherwise unscheduled (account-unready /
-	// Programmed=False) Gateway when its client cert passes day 60, and coordinates
-	// PrepareXDSClientTrust so dual-CA trust bundles sync cleanly.
+	// Verify GatewayXDSCertWatcher directly rotates an existing client Secret
+	// in place at day 60 even when the GatewayClass has invalid parameters (so
+	// GatewayReconciler.Reconcile returns early before ensureXDSClientCertificate).
+	var invalidClass gatewayv1.GatewayClass
+	if err := backing.Get(ctx, types.NamespacedName{Name: class.Name}, &invalidClass); err != nil {
+		t.Fatal(err)
+	}
+	invalidClass.Spec.ParametersRef = nil
+	if err := backing.Update(ctx, &invalidClass); err != nil {
+		t.Fatal(err)
+	}
+
 	nowMu.Lock()
 	now = now.Add(61 * 24 * time.Hour)
 	nowMu.Unlock()
@@ -244,12 +253,19 @@ func TestConformanceGatewaySchedulesAndRotatesXDSClientCertWithoutRestart(t *tes
 	if err := watcher.scanOnce(ctx); err != nil {
 		t.Fatalf("watcher.scanOnce() error = %v", err)
 	}
-	select {
-	case ev := <-watcher.Events():
-		if ev.Object.GetNamespace() != gatewayKey.Namespace || ev.Object.GetName() != gatewayKey.Name {
-			t.Fatalf("unexpected wakeup event target %s/%s", ev.Object.GetNamespace(), ev.Object.GetName())
-		}
-	default:
-		t.Fatal("GatewayXDSCertWatcher did not emit wakeup for due xDS client cert")
+	var secretWatcherAfter corev1.Secret
+	if err := backing.Get(ctx, clientSecretKey, &secretWatcherAfter); err != nil {
+		t.Fatal(err)
+	}
+	blockWatcher, _ := pem.Decode(secretWatcherAfter.Data[corev1.TLSCertKey])
+	if blockWatcher == nil {
+		t.Fatal("missing CERTIFICATE PEM after watcher rotation")
+	}
+	leafWatcherAfter, err := x509.ParseCertificate(blockWatcher.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if leafWatcherAfter.SerialNumber.Cmp(leafAfter.SerialNumber) == 0 {
+		t.Fatal("GatewayXDSCertWatcher did not directly rotate due xDS client cert for Gateway with invalid parametersRef")
 	}
 }

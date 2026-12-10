@@ -396,7 +396,6 @@ func main() {
 			Invalidator:       gateLatch,
 			SweepEvents:       sweepEventsFor("CloudflareTunnel"),
 			XDSEvents:         xdsServer.Events(),
-			XDSCertEvents:     certWatcher.Events(),
 			PrepareXDSClientTrust: func(ctx context.Context) ([]*x509.Certificate, error) {
 				if err := tlsProvider.Refresh(ctx); err != nil {
 					return nil, err
