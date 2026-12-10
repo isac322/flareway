@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -137,6 +138,7 @@ func TestWave3D_GatewayExceedingStatusBoundsPreservesLKG(t *testing.T) {
 	h.snapshots.mu.Lock()
 	lkgVersion := h.snapshots.versions[gwKey]
 	h.snapshots.mu.Unlock()
+	h.snapshots.setManualACK(true)
 	if lkgVersion == "" {
 		t.Fatal("missing initial LKG xDS snapshot version")
 	}
@@ -246,6 +248,7 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 	h.snapshots.mu.Lock()
 	lkgVersion := h.snapshots.versions[gwKey]
 	h.snapshots.mu.Unlock()
+	h.snapshots.setManualACK(true)
 
 	// Inject out-of-band remote drift so DriftPolicyHold defers remote writes.
 	h.remote.mu.Lock()
@@ -335,14 +338,27 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 		t.Fatalf("tunnel.Status.Hostnames dropped secret.example.com before Envoy and cloudflared converged: %#v", preConvergenceTunnel.Status.Hostnames)
 	}
 
-	// Acknowledge Envoy snapshot and let Pod /config converge to Desired: now
-	// ConfigVersion.Applied advances and tunnel.Status.Hostnames updates to omit secret.example.com.
+	// Advance Pod /config to Desired while still withholding Envoy xDS ACK, and
+	// run a full synchronous Reconcile: ConfigVersion.Applied and tunnel.Status.Hostnames
+	// must still preserve secret.example.com until Envoy ACKs the bounded snapshot as well.
 	h.prober.set(true, h.liveConfigVersionFn(f))
+	if _, err := h.gatewayReconciler.Reconcile(h.ctx, ctrl.Request{NamespacedName: f.gatewayKey}); err == nil {
+		t.Fatal("expected ConfigurationError bounds error during synchronous Reconcile while Envoy ACK withheld")
+	}
+	preACKTunnel := h.getTunnel(t, f.tunnelKey)
+	if preACKTunnel.Status.ConfigVersion.Applied != baselineVersion {
+		t.Fatalf("ConfigVersion.Applied advanced before Envoy ACK: got %d, want %d", preACKTunnel.Status.ConfigVersion.Applied, baselineVersion)
+	}
+	if !hasHost(preACKTunnel.Status.Hostnames, "secret.example.com") {
+		t.Fatalf("tunnel.Status.Hostnames dropped secret.example.com before Envoy ACK: %#v", preACKTunnel.Status.Hostnames)
+	}
+
+	// Acknowledge Envoy snapshot now that Pod /config == Desired: both gates
+	// converge, so ConfigVersion.Applied advances and tunnel.Status.Hostnames
+	// updates to omit secret.example.com.
 	h.snapshots.ack(gwKey)
-	curGW = h.getGateway(t, f.gatewayKey)
-	curGW.Annotations["test.flareway.bhyoo.com/retrigger"] = "2"
-	if err := h.direct.Update(h.ctx, curGW); err != nil {
-		t.Fatal(err)
+	if _, err := h.gatewayReconciler.Reconcile(h.ctx, ctrl.Request{NamespacedName: f.gatewayKey}); err == nil {
+		t.Fatal("expected ConfigurationError bounds error during synchronous Reconcile after Envoy ACK")
 	}
 
 	h.waitFor(t, 20*time.Second, "bounded status written once remote push, Envoy, and cloudflared converge", func() (bool, error) {

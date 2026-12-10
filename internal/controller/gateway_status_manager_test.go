@@ -1572,10 +1572,11 @@ func (p *managerProber) set(ready bool, versionFn func() int64) {
 // managerSnapshotPublisher is a self-contained SnapshotPublisher with explicit
 // ACK control, mirroring the suite fake without depending on it.
 type managerSnapshotPublisher struct {
-	mu       sync.Mutex
-	versions map[string]string
-	acked    map[string]string
-	nacks    map[string]managerSnapshotNACK
+	mu        sync.Mutex
+	versions  map[string]string
+	acked     map[string]string
+	nacks     map[string]managerSnapshotNACK
+	manualACK bool
 }
 
 func newManagerSnapshotPublisher() *managerSnapshotPublisher {
@@ -1584,6 +1585,12 @@ func newManagerSnapshotPublisher() *managerSnapshotPublisher {
 		acked:    map[string]string{},
 		nacks:    map[string]managerSnapshotNACK{},
 	}
+}
+
+func (p *managerSnapshotPublisher) setManualACK(manual bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.manualACK = manual
 }
 
 func (p *managerSnapshotPublisher) SetSnapshot(_ context.Context, key string, snapshot *cachev3.Snapshot) error {
@@ -1597,9 +1604,11 @@ func (p *managerSnapshotPublisher) SetSnapshot(_ context.Context, key string, sn
 		delete(p.nacks, key)
 	}
 	p.versions[key] = version
-	// Auto-ACK: no assigned QA item exercises the NACK path, and the dataplane
-	// gate requires the current version to be ACKed for Programmed=True.
-	p.acked[key] = version
+	if !p.manualACK {
+		// Auto-ACK: by default tests do not exercise manual NACK/un-ACK waits,
+		// and the dataplane gate requires the current version to be ACKed for Programmed=True.
+		p.acked[key] = version
+	}
 	return nil
 }
 
