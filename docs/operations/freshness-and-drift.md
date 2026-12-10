@@ -131,7 +131,7 @@ A DNS or zone-scoped Access pass with isolated zone failures reports `result="pa
 `--drift-policy` controls what happens once drift is detected:
 
 - `Overwrite` (default) restores the desired state.
-- `Hold` emits a `Warning` event, keeps previously converged (`Accepted=True`) resources in LKG `Accepted=True` while surfacing `Ready=False` (`DriftHold`), and skips the remote write until the spec changes or the remote is repaired. Use it when an operator may have tightened something by hand during an incident and you do not want Flareway to widen it again or break active dependencies.
+- `Hold` emits a `Warning` event, keeps previously converged (`Accepted=True`) resources in LKG `Accepted=True` while surfacing `Ready=False` (`DriftHold`), and skips the remote write until the spec changes or the remote is repaired. Across the leaf CRUD and singleton controllers (`AccessPolicy`, `AccessGroup`, `AccessCustomPage`, `AccessInfrastructureTarget`, `AccessStandaloneApplication`, `DevicePostureIntegration`, `DevicePostureRule`, `DeviceSettings`, `HostnameRoute`, `NetworkRoute`, `VirtualNetwork`, `ZeroTrustGatewayPolicy`, `ZeroTrustList`, and `ZeroTrustOrganization`), initial provisioning and Kubernetes `spec` edits (`metadata.generation != status.appliedGeneration`) still proceed to create or update normally, while out-of-band remote mutations at the already-converged generation are held in `DriftHold`. Use `Hold` when an operator may have tightened something by hand during an incident and you do not want Flareway to widen it again or break active dependencies.
 
 ## Disabling the sweep or gates
 

@@ -385,6 +385,8 @@ func main() {
 		if err := (&controller.VirtualNetworkReconciler{
 			Client:              observedClient,
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("virtual-network"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.PrivateNetworkClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -396,6 +398,8 @@ func main() {
 		if err := (&controller.NetworkRouteReconciler{
 			Client:              observedClient,
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("network-route"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.PrivateNetworkClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -407,6 +411,8 @@ func main() {
 		if err := (&controller.HostnameRouteReconciler{
 			Client:              observedClient,
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("hostname-route"),
+			DriftPolicy:         driftPolicy,
 			OperatorNamespace:   operatorNamespace,
 			NewCloudflareClient: controller.PrivateNetworkClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
@@ -445,6 +451,8 @@ func main() {
 		if err := (&controller.AccessGroupReconciler{
 			Client:              observedClient,
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("access-group"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.AccessClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -467,6 +475,8 @@ func main() {
 		if err := (&controller.DevicePostureRuleReconciler{
 			Client:              observedClient,
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("device-posture-rule"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.AccessClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -477,7 +487,9 @@ func main() {
 		}
 		if err := (&controller.ServiceTokenReconciler{
 			Client:              observedClient,
+			APIReader:           mgr.GetAPIReader(),
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("service-token"),
 			NewCloudflareClient: controller.AccessClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -501,7 +513,10 @@ func main() {
 		}
 		if err := (&controller.AccessStandaloneApplicationReconciler{
 			Client:              observedClient,
+			APIReader:           mgr.GetAPIReader(),
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("access-standalone-application"),
+			DriftPolicy:         driftPolicy,
 			OperatorNamespace:   operatorNamespace,
 			NewCloudflareClient: controller.AccessClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
@@ -514,6 +529,8 @@ func main() {
 		if err := (&controller.AccessInfrastructureTargetReconciler{
 			Client:              observedClient,
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("access-infrastructure-target"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.AccessClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -526,6 +543,7 @@ func main() {
 			Client:              observedClient,
 			Scheme:              mgr.GetScheme(),
 			Recorder:            mgr.GetEventRecorder("access-custom-page"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.AccessClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -537,6 +555,8 @@ func main() {
 		if err := (&controller.DevicePostureIntegrationReconciler{
 			Client:              observedClient,
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("device-posture-integration"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.AccessClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -562,6 +582,8 @@ func main() {
 			Client:              observedClient,
 			APIReader:           mgr.GetAPIReader(),
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("device-settings"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.DeviceClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -576,6 +598,8 @@ func main() {
 			Client:              observedClient,
 			APIReader:           mgr.GetAPIReader(),
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("zero-trust-organization"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.OrganizationClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -588,6 +612,8 @@ func main() {
 			Client:              observedClient,
 			APIReader:           mgr.GetAPIReader(),
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("zero-trust-list"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.GatewayClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,
@@ -600,6 +626,8 @@ func main() {
 			Client:              observedClient,
 			APIReader:           mgr.GetAPIReader(),
 			Scheme:              mgr.GetScheme(),
+			Recorder:            mgr.GetEventRecorder("zero-trust-gateway-policy"),
+			DriftPolicy:         driftPolicy,
 			NewCloudflareClient: controller.GatewayClientFromFactory(cloudflareFactory),
 			Freshness:           freshnessPolicy,
 			Invalidator:         gateLatch,

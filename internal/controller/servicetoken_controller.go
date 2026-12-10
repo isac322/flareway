@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -56,6 +57,7 @@ type ServiceTokenReconciler struct {
 	// bypassing the informer cache; SetupWithManager self-initializes it.
 	APIReader           client.Reader
 	Scheme              *runtime.Scheme
+	Recorder            recorder.EventRecorder
 	NewCloudflareClient NewAccessCloudflareClient
 	Now                 func() time.Time
 	Freshness           freshness.Policy
@@ -75,7 +77,7 @@ type ServiceTokenReconciler struct {
 // Reconcile converges one ServiceToken and preserves its one-time credential Secret.
 func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.Result, error) {
 	object := new(v1alpha1.ServiceToken)
-	if err := r.Get(ctx, request.NamespacedName, object); err != nil {
+	if err := r.apiReader().Get(ctx, request.NamespacedName, object); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.clearServiceTokenCreateBackoff(request.NamespacedName)
 		}
@@ -192,17 +194,28 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
 		return ctrl.Result{}, err
 	}
+	var rotatingJournalSecret *corev1.Secret
+	var rotatingJournal *serviceTokenJournal
 	if journal != nil {
 		if object.Status.TokenID != "" {
-			// The status checkpoint already landed: a lingering journal is
-			// reap-only and never grounds resume or rotation.
-			if err := r.deleteServiceTokenJournalSecret(ctx, journalSecret); err != nil {
-				forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
-				return ctrl.Result{}, err
-			}
-			if err := r.removeServiceTokenAttemptFinalizer(ctx, object); err != nil {
-				forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
-				return ctrl.Result{}, err
+			if journal.phase == serviceTokenJournalPhaseRotating {
+				if !journal.matchesRotationIdentity(object, account, clusterID) {
+					forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
+					return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Conflict", "service token rotation journal identity does not match the live object; refusing to rotate", serviceTokenStatusUpdate{})
+				}
+				rotatingJournalSecret = journalSecret
+				rotatingJournal = journal
+			} else {
+				// The status checkpoint already landed: a lingering create journal
+				// is reap-only and never grounds resume or rotation.
+				if err := r.deleteServiceTokenJournalSecret(ctx, journalSecret); err != nil {
+					forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
+					return ctrl.Result{}, err
+				}
+				if err := r.removeServiceTokenAttemptFinalizer(ctx, object); err != nil {
+					forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
+					return ctrl.Result{}, err
+				}
 			}
 		} else {
 			forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
@@ -224,7 +237,7 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	needsExpiryRefresh := object.Spec.Rotation.Mode == v1alpha1.ServiceTokenRotationOnExpiry &&
 		object.Status.ExpiresAt != nil &&
 		!object.Status.ExpiresAt.After(r.now().Add(serviceTokenRefreshWindow(object.Spec.Duration)))
-	if decision.Open && !needsExpiryRefresh && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
+	if decision.Open && rotatingJournal == nil && !needsExpiryRefresh && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 		requeue := decision.Requeue
 		if object.Status.ExpiresAt != nil {
 			if untilExpiry := r.requeueAfter(object.Status.ExpiresAt.Time, object.Spec.Duration, nil); untilExpiry < requeue {
@@ -319,7 +332,22 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		if applied {
 			update.ObserveRotationRequest = true
 			update.RotatedAt = appliedAt
+			if rotatingJournalSecret != nil {
+				if err := r.deleteServiceTokenJournalSecret(ctx, rotatingJournalSecret); err != nil {
+					return ctrl.Result{}, err
+				}
+				rotatingJournalSecret = nil
+			}
 		} else {
+			requestedAtStr := object.Spec.Rotation.RequestedAt.UTC().Format(time.RFC3339Nano)
+			if rotatingJournal != nil && rotatingJournal.rotationRequestedAt == requestedAtStr {
+				msg := fmt.Sprintf("manual rotation for requestedAt=%s is unconfirmed after remote dispatch; verify Cloudflare state or update spec.rotation.requestedAt before rotating again", requestedAtStr)
+				if r.Recorder != nil {
+					r.Recorder.Eventf(object, nil, corev1.EventTypeWarning, "RotationRecoveryRequired", "ReconcileServiceToken", "%s", msg)
+				}
+				forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
+				return ctrl.Result{}, r.patchRotationRecoveryStatus(ctx, object, "RotationRecoveryRequired", msg)
+			}
 			grace, parseErr := time.ParseDuration(object.Spec.Rotation.GraceDuration)
 			if parseErr != nil || grace < 0 {
 				if parseErr == nil {
@@ -327,27 +355,65 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				}
 				return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Invalid", fmt.Sprintf("parse rotation graceDuration: %v", parseErr), update)
 			}
-			previousExpiryAt := r.now().Add(grace)
 			if rejected, rejectErr := r.rejectServiceTokenSecretCollision(ctx, object, scope, remote); rejected || rejectErr != nil {
 				return ctrl.Result{}, rejectErr
 			}
-
+			if previousExpiry != nil && previousExpiry.After(r.now()) && grace > 0 {
+				msg := fmt.Sprintf("deferring ServiceToken rotation until previous credential grace period expires at %s", previousExpiry.UTC().Format(time.RFC3339))
+				if r.Recorder != nil {
+					r.Recorder.Eventf(object, nil, corev1.EventTypeNormal, "RotationDeferred", "ReconcileServiceToken", "%s", msg)
+				}
+				if err := r.patchStatus(ctx, object, scope, remote, metav1.ConditionTrue, "Ready", "Service token synchronized; next rotation deferred until active grace period ends", update); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: previousExpiry.Sub(r.now()) + time.Second}, nil
+			}
+			if err := r.reserveServiceTokenDestination(ctx, object); err != nil {
+				if errors.Is(err, errServiceTokenDestinationForeign) {
+					return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", err.Error(), serviceTokenStatusUpdate{})
+				}
+				return ctrl.Result{}, err
+			}
+			rotatingJournalSecret, err = r.createOrUpdateRotatingServiceTokenJournal(ctx, object, account, clusterID, id, requestedAtStr)
+			if err != nil {
+				if errors.Is(err, errServiceTokenJournalForeign) {
+					return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", err.Error(), serviceTokenStatusUpdate{})
+				}
+				return ctrl.Result{}, err
+			}
+			previousExpiryAt := time.Time{}
+			if grace > 0 {
+				previousExpiryAt = r.now().Add(grace)
+			}
 			issued, rotateErr := api.RotateServiceToken(ctx, id, previousExpiryAt)
 			if rotateErr != nil {
+				if flarecloudflare.IsDefiniteNonCreationClientError(rotateErr) {
+					_ = r.deleteServiceTokenJournalSecret(ctx, rotatingJournalSecret)
+				}
 				return ctrl.Result{}, r.finishRemoteError(ctx, object, rotateErr)
 			}
 			rotatedAt := r.now()
 			if err = r.writeRotatedSecret(ctx, object, issued.ID, issued.ClientID, issued.ClientSecret, previousExpiryAt, rotatedAt); err != nil {
 				return ctrl.Result{}, err
 			}
+			if err := r.deleteServiceTokenJournalSecret(ctx, rotatingJournalSecret); err != nil {
+				return ctrl.Result{}, err
+			}
+			rotatingJournalSecret = nil
 			remote = issued.ServiceToken
 			if refreshed, getErr := api.GetServiceToken(ctx, scope, id); getErr == nil {
 				remote = refreshed
 			}
-			previousExpiry = &previousExpiryAt
+			if grace > 0 {
+				previousExpiry = &previousExpiryAt
+			}
 			stamp := metav1.NewTime(rotatedAt)
 			update.RotatedAt = &stamp
 			update.ObserveRotationRequest = true
+		}
+	} else if rotatingJournalSecret != nil {
+		if err := r.deleteServiceTokenJournalSecret(ctx, rotatingJournalSecret); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 
@@ -420,51 +486,79 @@ func serviceTokenMatchesInput(remote flarecloudflare.ServiceToken, input flarecl
 func (r *ServiceTokenReconciler) rejectServiceTokenSecretCollision(ctx context.Context, object *v1alpha1.ServiceToken, scope flarecloudflare.AccessScope, remote flarecloudflare.ServiceToken) (bool, error) {
 	secret := new(corev1.Secret)
 	key := types.NamespacedName{Namespace: object.Namespace, Name: object.Spec.SecretRef.Name}
-	if err := r.Get(ctx, key, secret); apierrors.IsNotFound(err) {
+	if err := r.apiReader().Get(ctx, key, secret); apierrors.IsNotFound(err) {
 		return false, nil
 	} else if err != nil {
 		return false, err
 	}
-	if metav1.IsControlledBy(secret, object) {
-		return false, nil
+	if !metav1.IsControlledBy(secret, object) {
+		message := fmt.Sprintf("Secret %s is not controlled by this ServiceToken", key)
+		return true, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", message, serviceTokenStatusUpdate{})
 	}
-	message := fmt.Sprintf("Secret %s is not controlled by this ServiceToken", key)
-	return true, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", message, serviceTokenStatusUpdate{})
+	if secret.Immutable != nil && *secret.Immutable {
+		message := fmt.Sprintf("Secret %s is immutable and cannot receive rotated credentials", key)
+		return true, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", message, serviceTokenStatusUpdate{})
+	}
+	return false, nil
+}
+
+func (r *ServiceTokenReconciler) patchRotationRecoveryStatus(ctx context.Context, object *v1alpha1.ServiceToken, reason, message string) error {
+	base := client.MergeFrom(object.DeepCopy())
+	object.Status.ObservedGeneration = object.Generation
+	object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", reason, message, nil, r.now())
+	return r.Status().Patch(ctx, object, base)
 }
 
 func (r *ServiceTokenReconciler) writeRotatedSecret(ctx context.Context, object *v1alpha1.ServiceToken, tokenID, clientID, clientSecret string, previousExpiresAt, rotatedAt time.Time) error {
+	applyMutation := func(secret *corev1.Secret) error {
+		if err := controllerutil.SetControllerReference(object, secret, r.Scheme); err != nil {
+			return err
+		}
+		prepareServiceTokenSecret(secret)
+		previousID := append([]byte(nil), secret.Data[v1alpha1.ServiceTokenClientIDKey]...)
+		previousSecret := append([]byte(nil), secret.Data[v1alpha1.ServiceTokenClientSecretKey]...)
+		if len(previousID) != 0 && len(previousSecret) != 0 && previousExpiresAt.After(r.now()) {
+			secret.Data[v1alpha1.ServiceTokenPreviousClientIDKey] = previousID
+			secret.Data[v1alpha1.ServiceTokenPreviousClientSecretKey] = previousSecret
+			secret.Annotations[v1alpha1.ServiceTokenPreviousClientSecretExpiresAtAnnotation] = previousExpiresAt.UTC().Format(time.RFC3339Nano)
+		} else {
+			delete(secret.Data, v1alpha1.ServiceTokenPreviousClientIDKey)
+			delete(secret.Data, v1alpha1.ServiceTokenPreviousClientSecretKey)
+			delete(secret.Annotations, v1alpha1.ServiceTokenPreviousClientSecretExpiresAtAnnotation)
+		}
+		secret.Annotations[v1alpha1.ServiceTokenIDAnnotation] = tokenID
+		secret.Data[v1alpha1.ServiceTokenClientIDKey] = []byte(clientID)
+		secret.Data[v1alpha1.ServiceTokenClientSecretKey] = []byte(clientSecret)
+		if object.Spec.Rotation.RequestedAt != nil {
+			secret.Annotations[v1alpha1.ServiceTokenRotationRequestAnnotation] = object.Spec.Rotation.RequestedAt.UTC().Format(time.RFC3339Nano)
+		}
+		secret.Annotations[v1alpha1.ServiceTokenRotatedAtAnnotation] = rotatedAt.UTC().Format(time.RFC3339Nano)
+		delete(secret.Annotations, v1alpha1.ServiceTokenRefreshExpiresAtAnnotation)
+		delete(secret.Annotations, serviceTokenReservedForAnnotation)
+		return nil
+	}
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: object.Namespace, Name: object.Spec.SecretRef.Name}}
-		_, err := controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
-			if secret.UID != "" && !metav1.IsControlledBy(secret, object) {
-				return fmt.Errorf("secret %s/%s is not controlled by this ServiceToken", secret.Namespace, secret.Name)
-			}
-			if err := controllerutil.SetControllerReference(object, secret, r.Scheme); err != nil {
+		key := types.NamespacedName{Namespace: object.Namespace, Name: object.Spec.SecretRef.Name}
+		existing := new(corev1.Secret)
+		err := r.apiReader().Get(ctx, key, existing)
+		if apierrors.IsNotFound(err) {
+			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+			if err := applyMutation(secret); err != nil {
 				return err
 			}
-			prepareServiceTokenSecret(secret)
-			previousID := append([]byte(nil), secret.Data[v1alpha1.ServiceTokenClientIDKey]...)
-			previousSecret := append([]byte(nil), secret.Data[v1alpha1.ServiceTokenClientSecretKey]...)
-			if len(previousID) != 0 && len(previousSecret) != 0 && previousExpiresAt.After(r.now()) {
-				secret.Data[v1alpha1.ServiceTokenPreviousClientIDKey] = previousID
-				secret.Data[v1alpha1.ServiceTokenPreviousClientSecretKey] = previousSecret
-				secret.Annotations[v1alpha1.ServiceTokenPreviousClientSecretExpiresAtAnnotation] = previousExpiresAt.UTC().Format(time.RFC3339Nano)
-			} else {
-				delete(secret.Data, v1alpha1.ServiceTokenPreviousClientIDKey)
-				delete(secret.Data, v1alpha1.ServiceTokenPreviousClientSecretKey)
-				delete(secret.Annotations, v1alpha1.ServiceTokenPreviousClientSecretExpiresAtAnnotation)
-			}
-			secret.Annotations[v1alpha1.ServiceTokenIDAnnotation] = tokenID
-			secret.Data[v1alpha1.ServiceTokenClientIDKey] = []byte(clientID)
-			secret.Data[v1alpha1.ServiceTokenClientSecretKey] = []byte(clientSecret)
-			if object.Spec.Rotation.RequestedAt != nil {
-				secret.Annotations[v1alpha1.ServiceTokenRotationRequestAnnotation] = object.Spec.Rotation.RequestedAt.UTC().Format(time.RFC3339Nano)
-			}
-			secret.Annotations[v1alpha1.ServiceTokenRotatedAtAnnotation] = rotatedAt.UTC().Format(time.RFC3339Nano)
-			delete(secret.Annotations, v1alpha1.ServiceTokenRefreshExpiresAtAnnotation)
-			return nil
-		})
-		return err
+			return r.Create(ctx, secret)
+		}
+		if err != nil {
+			return err
+		}
+		if !metav1.IsControlledBy(existing, object) {
+			return fmt.Errorf("secret %s/%s is not controlled by this ServiceToken", existing.Namespace, existing.Name)
+		}
+		before := existing.DeepCopy()
+		if err := applyMutation(existing); err != nil {
+			return err
+		}
+		return r.Patch(ctx, existing, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 	})
 }
 
@@ -840,6 +934,9 @@ func (r *ServiceTokenReconciler) now() time.Time {
 func (r *ServiceTokenReconciler) SetupWithManager(manager ctrl.Manager) error {
 	if r.APIReader == nil {
 		r.APIReader = manager.GetAPIReader()
+	}
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("service-token")
 	}
 	if err := manager.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.ServiceToken{}, serviceTokenAccountIndex, func(object client.Object) []string {
 		return []string{object.(*v1alpha1.ServiceToken).Spec.AccountRef.Name}

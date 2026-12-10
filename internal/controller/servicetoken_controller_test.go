@@ -54,7 +54,8 @@ type serviceTokenFakeAPI struct {
 	next    int
 	tokens  map[string]flarecloudflare.ServiceToken
 	secrets map[string]string
-	calls   []string
+	calls          []string
+	rotateExpiries []time.Time
 
 	createCalls int
 	creates     int
@@ -209,8 +210,9 @@ func (f *serviceTokenFakeAPI) DeleteServiceToken(_ context.Context, scope flarec
 
 // RotateServiceToken is account-scoped only, like the real API surface: zone
 // tokens are unreachable here and report a typed 404.
-func (f *serviceTokenFakeAPI) RotateServiceToken(_ context.Context, id string, _ time.Time) (flarecloudflare.ServiceTokenSecret, error) {
+func (f *serviceTokenFakeAPI) RotateServiceToken(_ context.Context, id string, previousExpiresAt time.Time) (flarecloudflare.ServiceTokenSecret, error) {
 	f.calls = append(f.calls, "rotate:"+id)
+	f.rotateExpiries = append(f.rotateExpiries, previousExpiresAt)
 	if f.rotateErr != nil {
 		return flarecloudflare.ServiceTokenSecret{}, f.rotateErr
 	}

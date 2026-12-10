@@ -58,6 +58,7 @@ type AccessCustomPageReconciler struct {
 	NewCloudflareClient NewAccessCloudflareClient
 	Now                 func() time.Time
 	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -139,9 +140,12 @@ func (r *AccessCustomPageReconciler) Reconcile(ctx context.Context, request ctrl
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
 
-	remote, warningsObserved, err := r.reconcileManaged(ctx, api, object, input)
+	remote, warningsObserved, driftHeld, err := r.reconcileManaged(ctx, api, account.Spec.AccountID, object, input)
 	if err != nil {
 		return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
+	}
+	if driftHeld {
+		return ctrl.Result{}, nil
 	}
 	var warnings []flarecloudflare.AccessCustomPageWarning
 	if warningsObserved {
@@ -158,44 +162,67 @@ func (r *AccessCustomPageReconciler) Reconcile(ctx context.Context, request ctrl
 	return ctrl.Result{RequeueAfter: r.Freshness.TTL(freshness.GradeAuthz)}, nil
 }
 
-func (r *AccessCustomPageReconciler) reconcileManaged(ctx context.Context, api flarecloudflare.AccessCustomPageAPI, object *v1alpha1.AccessCustomPage, input flarecloudflare.AccessCustomPageInput) (flarecloudflare.AccessCustomPage, bool, error) {
+func (r *AccessCustomPageReconciler) reconcileManaged(ctx context.Context, api flarecloudflare.AccessCustomPageAPI, accountID string, object *v1alpha1.AccessCustomPage, input flarecloudflare.AccessCustomPageInput) (flarecloudflare.AccessCustomPage, bool, bool, error) {
 	id := object.Status.CustomPageID
 	if id != "" {
 		if !object.Status.OwnershipVerified {
-			return flarecloudflare.AccessCustomPage{}, false, accessValidationError{reason: "Conflict", message: "remote custom page ID is not verified as owned or adopted"}
+			return flarecloudflare.AccessCustomPage{}, false, false, accessValidationError{reason: "Conflict", message: "remote custom page ID is not verified as owned or adopted"}
 		}
 		remote, err := api.GetAccessCustomPage(ctx, id)
 		if err != nil {
-			return flarecloudflare.AccessCustomPage{}, false, err
+			return flarecloudflare.AccessCustomPage{}, false, false, err
 		}
 		if len(accessCustomPageDrift(input, remote)) == 0 {
-			return remote, false, nil
+			return remote, false, false, nil
+		}
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "AccessCustomPage", object, "ReconcileAccessCustomPage",
+			fmt.Sprintf("Access custom page changed out of band: remote custom page %s", id),
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, accountID,
+			object.Status.Conditions, v1alpha1.AccessCustomPageConditionReady,
+		)
+		if shouldHold {
+			if !alreadyHeld {
+				base := client.MergeFrom(object.DeepCopy())
+				object.Status.ObservedGeneration = object.Generation
+				object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.AccessCustomPageConditionAccepted, v1alpha1.AccessCustomPageConditionReady, "DriftHold", holdMessage, nil, r.now())
+				object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
+					accessCondition(object.Generation, v1alpha1.AccessCustomPageConditionDegraded, metav1.ConditionTrue, "DriftHold", holdMessage),
+				)
+				if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+					return flarecloudflare.AccessCustomPage{}, false, false, patchErr
+				}
+			}
+			return remote, false, true, nil
 		}
 		updated, err := api.UpdateAccessCustomPage(ctx, id, input)
-		return updated, true, err
+		return updated, true, false, err
 	}
 	if object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID {
 		if object.Spec.ExternalRef == nil {
-			return flarecloudflare.AccessCustomPage{}, false, accessValidationError{reason: "Invalid", message: "adoption mode AdoptById for AccessCustomPage requires externalRef"}
+			return flarecloudflare.AccessCustomPage{}, false, false, accessValidationError{reason: "Invalid", message: "adoption mode AdoptById for AccessCustomPage requires externalRef"}
 		}
 		remote, err := api.GetAccessCustomPage(ctx, object.Spec.ExternalRef.CustomPageID)
 		if err != nil {
-			return flarecloudflare.AccessCustomPage{}, false, err
+			return flarecloudflare.AccessCustomPage{}, false, false, err
 		}
 		if expected := object.Spec.Adoption.Expect.Name; expected != "" && remote.Name != expected {
-			return flarecloudflare.AccessCustomPage{}, false, accessValidationError{reason: "Conflict", message: fmt.Sprintf("adoption conflict: Access custom page name %q does not match expected %q", remote.Name, expected)}
+			return flarecloudflare.AccessCustomPage{}, false, false, accessValidationError{reason: "Conflict", message: fmt.Sprintf("adoption conflict: Access custom page name %q does not match expected %q", remote.Name, expected)}
 		}
 		if len(accessCustomPageDrift(input, remote)) == 0 {
-			return remote, false, nil
+			return remote, false, false, nil
+		}
+		if patchErr := r.patchStatus(ctx, object, accountID, remote, true, metav1.ConditionFalse, "Updating", "Checkpointing adopted custom page before update", nil, nil, false, object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+			return flarecloudflare.AccessCustomPage{}, false, false, patchErr
 		}
 		updated, err := api.UpdateAccessCustomPage(ctx, remote.ID, input)
-		return updated, true, err
+		return updated, true, false, err
 	}
 	if object.Spec.ExternalRef != nil {
-		return flarecloudflare.AccessCustomPage{}, false, accessValidationError{reason: "Invalid", message: "managed AccessCustomPage externalRef requires adoption.mode AdoptById"}
+		return flarecloudflare.AccessCustomPage{}, false, false, accessValidationError{reason: "Invalid", message: "managed AccessCustomPage externalRef requires adoption.mode AdoptById"}
 	}
 	created, err := api.CreateAccessCustomPage(ctx, input)
-	return created, true, err
+	return created, true, false, err
 }
 
 func (r *AccessCustomPageReconciler) customPageInput(ctx context.Context, object *v1alpha1.AccessCustomPage) (flarecloudflare.AccessCustomPageInput, error) {
@@ -259,9 +286,12 @@ func (r *AccessCustomPageReconciler) reconcileDelete(ctx context.Context, object
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged &&
 		customPageDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete &&
 		object.Status.CustomPageID != "" && object.Status.OwnershipVerified {
-		api, _, clientErr := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		api, account, clientErr := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if clientErr != nil {
 			return ctrl.Result{}, clientErr
+		}
+		if err := checkDeleteAccountMatch("AccessCustomPage", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
+			return ctrl.Result{}, err
 		}
 		deletedID, deleteErr := api.DeleteAccessCustomPage(ctx, object.Status.CustomPageID)
 		if deleteErr != nil && !flarecloudflare.IsNotFound(deleteErr) {
@@ -335,9 +365,9 @@ func (r *AccessCustomPageReconciler) patchStatus(ctx context.Context, object *v1
 	object.Status.AppliedAt = appliedAt
 	if status == metav1.ConditionTrue {
 		object.Status.AppliedGeneration = object.Generation
-		if accountID != "" {
-			object.Status.AppliedAccountID = accountID
-		}
+	}
+	if accountID != "" && (status == metav1.ConditionTrue || (owned && object.Status.AppliedAccountID == "")) {
+		object.Status.AppliedAccountID = accountID
 	}
 	if remote.ID != "" {
 		object.Status.CustomPageID = remote.ID
@@ -450,6 +480,9 @@ func (r *AccessCustomPageReconciler) now() time.Time {
 
 // SetupWithManager registers the AccessCustomPage controller and dependency watches.
 func (r *AccessCustomPageReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("access-custom-page")
+	}
 	if err := manager.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.AccessCustomPage{}, accessCustomPageAccountIndex, func(object client.Object) []string {
 		return []string{object.(*v1alpha1.AccessCustomPage).Spec.AccountRef.Name}
 	}); err != nil {

@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -44,6 +45,8 @@ type DeviceSettingsReconciler struct {
 	APIReader           client.Reader
 	NewCloudflareClient NewDeviceCloudflareClient
 	Now                 func() time.Time
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -110,6 +113,23 @@ func (r *DeviceSettingsReconciler) Reconcile(ctx context.Context, request ctrl.R
 		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, observed, deviceSettingsDiff(object.Spec, observed), metav1.ConditionTrue, "Observed", "Device settings are observed without mutation")
 	}
 	if deviceSettingsDiff(object.Spec, observed) != nil {
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "DeviceSettings", object, "ReconcileDeviceSettings",
+			"Device settings changed out of band: remote settings",
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID,
+			object.Status.Conditions, "Ready",
+		)
+		if shouldHold {
+			if !alreadyHeld {
+				base := client.MergeFrom(object.DeepCopy())
+				object.Status.ObservedGeneration = object.Generation
+				object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", "DriftHold", holdMessage, nil, r.now())
+				if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+			}
+			return ctrl.Result{}, nil
+		}
 		if _, err = api.UpdateDeviceSettings(ctx, deviceSettingsInput(object.Spec)); err != nil {
 			return r.finishRemoteError(ctx, object, err)
 		}
@@ -273,6 +293,9 @@ func (r *DeviceSettingsReconciler) now() time.Time {
 
 // SetupWithManager registers the DeviceSettings controller and singleton watches.
 func (r *DeviceSettingsReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("device-settings")
+	}
 	if err := manager.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.DeviceSettings{}, deviceSettingsAccountIndex, func(object client.Object) []string {
 		return []string{object.(*v1alpha1.DeviceSettings).Spec.AccountRef.Name}
 	}); err != nil {

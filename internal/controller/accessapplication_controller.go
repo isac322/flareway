@@ -422,6 +422,15 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		}, application.Status.AppliedHash, application.Status.AppliedAt, r.now())
 		gateOpen := decision.Open
 		if gateOpen {
+			if !appliedCheckpointCurrent(application.Generation, application.Status.AppliedGeneration, application.Status.AppliedAccountID, resolved.account.Spec.AccountID) {
+				gateOpen = false
+			} else if committed, err := r.audHandoffsCommittedAtGeneration(ctx, application, resolved.gateways); err != nil {
+				return ctrl.Result{}, err
+			} else if !committed {
+				gateOpen = false
+			}
+		}
+		if gateOpen {
 			if accessApplicationZoneRecorded(application) && application.Status.ZoneID != resolved.scope.ZoneID {
 				gateOpen = false
 			} else {
@@ -587,14 +596,18 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	status := r.desiredStatus(application, resolved.compilation, observed.ID, children, programmed)
 	applyObservedApplicationStatus(&status, application, resolved.scope, observed, ownerTags)
 	if programmed {
-		// appliedAt moves only with appliedHash; an unchanged re-verify is
-		// recorded in the latch below. ObserveOnly applies nothing, so it
-		// records no stamp at all.
+		// appliedAt/appliedGeneration/appliedAccountId advance only when converged;
+		// ObserveOnly applies nothing, so it records no stamp at all.
 		status.AppliedHash, status.AppliedAt = "", nil
+		status.AppliedGeneration = application.Generation
+		status.AppliedAccountID = resolved.account.Spec.AccountID
 		if desiredHash != "" {
 			status.AppliedHash, status.AppliedAt, _ = nextGateStamp(application.Status.AppliedHash, application.Status.AppliedAt, newGateStamp(desiredHash, r.now()))
 		}
 		clearGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+	} else {
+		status.AppliedGeneration = application.Status.AppliedGeneration
+		status.AppliedAccountID = application.Status.AppliedAccountID
 	}
 	if err := r.patchStatus(ctx, application, status); err != nil {
 		return ctrl.Result{}, err
@@ -2777,6 +2790,18 @@ func (r *AccessApplicationReconciler) ensureAUDSecretsForAccount(ctx context.Con
 		}
 	}
 	applicationKey := client.ObjectKeyFromObject(application)
+	committedBytes, err := json.Marshal(gatewayapi.CommittedAccessHandoff{
+		Generation:             application.Generation,
+		AccountRefName:         application.Spec.AccountRef.Name,
+		TargetRefs:             slices.Clone(application.Spec.TargetRefs),
+		Destinations:           slices.Clone(application.Spec.Destinations),
+		PathScope:              application.Spec.PathScope.DeepCopy(),
+		OriginJWT:              application.Spec.OriginJWT,
+		OptionsPreflightBypass: application.Spec.Application.OptionsPreflightBypass,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal committed Access handoff: %w", err)
+	}
 	for index := range gateways {
 		gateway := &gateways[index]
 		gatewayKey := client.ObjectKeyFromObject(gateway)
@@ -2793,6 +2818,7 @@ func (r *AccessApplicationReconciler) ensureAUDSecretsForAccount(ctx context.Con
 			v1alpha1.AccessApplicationGatewayNamespacedNameSecretKey: []byte(gatewayKey.String()),
 			v1alpha1.AccessApplicationGatewayUIDSecretKey:            []byte(gateway.UID),
 			accessApplicationAUDReadyKey:                             []byte("true"),
+			v1alpha1.AccessApplicationCommittedHandoffSecretKey:      committedBytes,
 		}
 		if accountID != "" {
 			data[v1alpha1.AccessApplicationAccountIDSecretKey] = []byte(accountID)
@@ -2888,6 +2914,35 @@ func audSecretOwnedByApplication(secret *corev1.Secret, application *v1alpha1.Ac
 
 func (r *AccessApplicationReconciler) audHandoffsPresent(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName) (bool, error) {
 	return r.audHandoffsPresentForAccount(ctx, application, gatewayKeys, "", false)
+}
+
+func (r *AccessApplicationReconciler) audHandoffsCommittedAtGeneration(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName) (bool, error) {
+	for _, gatewayKey := range gatewayKeys {
+		var gateway gatewayv1.Gateway
+		if err := r.Get(ctx, gatewayKey, &gateway); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("get Gateway %s for Access committed handoff: %w", gatewayKey, err)
+		}
+		var secret corev1.Secret
+		key := accessAUDSecretKey(r.operatorNamespace(), application, gatewayKey)
+		if err := r.Get(ctx, key, &secret); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("get Access AUD handoff %s: %w", key, err)
+		}
+		raw := secret.Data[v1alpha1.AccessApplicationCommittedHandoffSecretKey]
+		if len(raw) == 0 {
+			return false, nil
+		}
+		var committed gatewayapi.CommittedAccessHandoff
+		if err := json.Unmarshal(raw, &committed); err != nil || committed.Generation != application.Generation {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (r *AccessApplicationReconciler) audHandoffsPresentForAccount(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName, expectedAccountID string, requireAccountID bool) (bool, error) {

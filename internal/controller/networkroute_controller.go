@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -49,6 +50,8 @@ type NetworkRouteReconciler struct {
 	Scheme              *runtime.Scheme
 	NewCloudflareClient NewPrivateNetworkCloudflareClient
 	Now                 func() time.Time
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -155,7 +158,7 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.Applied.ObservedGeneration, object.Status.Applied.AccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
-	remote, err := r.ensureManaged(ctx, api, object, input)
+	remote, driftHeld, err := r.ensureManaged(ctx, api, account.Spec.AccountID, object, input)
 	if err != nil {
 		if privateIsValidationError(err) && remote.ID != "" {
 			owned := object.Status.OwnershipVerified || privateCommentOwnedBy(remote.Comment, input.Comment)
@@ -165,6 +168,9 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			return r.finishError(ctx, object, err)
 		}
 		return r.finishRemoteError(ctx, object, err)
+	}
+	if driftHeld {
+		return ctrl.Result{}, nil
 	}
 	lookup, lookupErr := r.resolveNetworkRouteIPLookup(ctx, api, object, account)
 	if lookupErr != nil {
@@ -193,30 +199,31 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	return ctrl.Result{RequeueAfter: r.Freshness.TTL(freshness.GradeTraffic)}, nil
 }
 
-func (r *NetworkRouteReconciler) ensureManaged(ctx context.Context, api flarecloudflare.NetworkRouteAPI, object *v1alpha1.NetworkRoute, input flarecloudflare.NetworkRouteInput) (flarecloudflare.NetworkRoute, error) {
-	id := object.Status.RouteID
+func (r *NetworkRouteReconciler) ensureManaged(ctx context.Context, api flarecloudflare.NetworkRouteAPI, accountID string, object *v1alpha1.NetworkRoute, input flarecloudflare.NetworkRouteInput) (flarecloudflare.NetworkRoute, bool, error) {
+	priorID := object.Status.RouteID
+	id := priorID
 	var remote flarecloudflare.NetworkRoute
 	if id == "" {
 		switch {
 		case object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID:
 			if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.RouteID == "" {
-				return flarecloudflare.NetworkRoute{}, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.routeId")
+				return flarecloudflare.NetworkRoute{}, false, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.routeId")
 			}
 			id = object.Spec.ExternalRef.RouteID
 			observed, err := api.GetNetworkRoute(ctx, id)
 			if err != nil {
-				return flarecloudflare.NetworkRoute{}, err
+				return flarecloudflare.NetworkRoute{}, false, err
 			}
 			if conflict := validateAdoptedNetworkRoute(input, observed); conflict != "" {
-				return observed, privateInvalid("Conflict", "%s", conflict)
+				return observed, false, privateInvalid("Conflict", "%s", conflict)
 			}
 			remote = observed
 		case object.Spec.ExternalRef != nil:
-			return flarecloudflare.NetworkRoute{}, privateInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
+			return flarecloudflare.NetworkRoute{}, false, privateInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
 		default:
 			recovered, found, err := findOwnedNetworkRoute(ctx, api, input.Comment)
 			if err != nil {
-				return flarecloudflare.NetworkRoute{}, err
+				return flarecloudflare.NetworkRoute{}, false, err
 			}
 			if found {
 				id, remote = recovered.ID, recovered
@@ -224,46 +231,67 @@ func (r *NetworkRouteReconciler) ensureManaged(ctx context.Context, api flareclo
 			}
 			created, createErr := api.CreateNetworkRoute(ctx, input)
 			if createErr != nil {
-				return flarecloudflare.NetworkRoute{}, createErr
+				return flarecloudflare.NetworkRoute{}, false, createErr
 			}
 			id, remote = created.ID, created
 		}
 	} else {
 		if !object.Status.OwnershipVerified {
-			return flarecloudflare.NetworkRoute{}, privateInvalid("Conflict", "remote network route ID is not verified as owned or adopted")
+			return flarecloudflare.NetworkRoute{}, false, privateInvalid("Conflict", "remote network route ID is not verified as owned or adopted")
 		}
 		observed, err := api.GetNetworkRoute(ctx, id)
 		if err != nil {
-			return flarecloudflare.NetworkRoute{}, err
+			return flarecloudflare.NetworkRoute{}, false, err
 		}
 		if !privateCommentOwnedBy(observed.Comment, input.Comment) {
-			return observed, privateInvalid("Conflict", "remote network route %q no longer carries this object's ownership comment", id)
+			return observed, false, privateInvalid("Conflict", "remote network route %q no longer carries this object's ownership comment", id)
 		}
 		remote = observed
 	}
 	if id == "" || remote.ID == "" {
-		return remote, privateInvalid("Conflict", "the Cloudflare service returned a network route without an ID")
+		return remote, false, privateInvalid("Conflict", "the Cloudflare service returned a network route without an ID")
 	}
 	if remote.Deleted {
-		return remote, privateInvalid("Conflict", "remote network route %q is deleted", id)
+		return remote, false, privateInvalid("Conflict", "remote network route %q is deleted", id)
 	}
 	if conflict := validatePrivateTunnelType(input.TunnelType, remote.TunnelType, "network route", remote.ID); conflict != "" {
-		return remote, privateInvalid("Conflict", "%s", conflict)
+		return remote, false, privateInvalid("Conflict", "%s", conflict)
 	}
 	if !networkRouteNeedsUpdate(input, remote) {
-		return remote, nil
+		return remote, false, nil
+	}
+	if priorID != "" {
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "NetworkRoute", object, "ReconcileNetworkRoute",
+			fmt.Sprintf("Network route changed out of band: remote route %s", id),
+			object.Generation, object.Status.Applied.ObservedGeneration, object.Status.Applied.AccountID, accountID,
+			object.Status.Conditions, v1alpha1.PrivateNetworkConditionReady,
+		)
+		if shouldHold {
+			if !alreadyHeld {
+				base := client.MergeFrom(object.DeepCopy())
+				object.Status.ObservedGeneration = object.Generation
+				object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.PrivateNetworkConditionAccepted, v1alpha1.PrivateNetworkConditionReady, "DriftHold", holdMessage, nil, r.now())
+				if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+					return remote, false, patchErr
+				}
+			}
+			return remote, true, nil
+		}
+	} else if patchErr := r.patchStatus(ctx, object, accountID, remote, true, false, metav1.ConditionFalse, "Updating", "Checkpointing recovered network route before update"); patchErr != nil {
+		return remote, false, patchErr
 	}
 	updated, err := api.UpdateNetworkRoute(ctx, id, input)
 	if err != nil {
-		return flarecloudflare.NetworkRoute{}, err
+		return flarecloudflare.NetworkRoute{}, false, err
 	}
 	// The update re-reads the route. A read-back that differs from what was
 	// written means another writer changed the route between the write and
 	// the read; recording it would claim a target this pass never applied.
 	if networkRouteNeedsUpdate(input, updated) {
-		return flarecloudflare.NetworkRoute{}, fmt.Errorf("remote network route %q changed while it was being updated; retrying", id)
+		return flarecloudflare.NetworkRoute{}, false, fmt.Errorf("remote network route %q changed while it was being updated; retrying", id)
 	}
-	return updated, nil
+	return updated, false, nil
 }
 
 func findOwnedNetworkRoute(ctx context.Context, api flarecloudflare.NetworkRouteAPI, comment string) (flarecloudflare.NetworkRoute, bool, error) {
@@ -380,6 +408,9 @@ func (r *NetworkRouteReconciler) reconcileDelete(ctx context.Context, object *v1
 		object.Status.RouteID != "" && object.Status.OwnershipVerified {
 		account, err := loadPrivateAccount(ctx, r.Client, object.Spec.AccountRef.Name)
 		if err != nil {
+			return err
+		}
+		if err = checkDeleteAccountMatch("NetworkRoute", object.Status.Applied.AccountID, account.Spec.AccountID); err != nil {
 			return err
 		}
 		ownerComment, err := privateOwnerComment(ctx, r.Client, object, object.Spec.Comment)
@@ -595,6 +626,8 @@ func (r *NetworkRouteReconciler) patchStatusInternal(ctx context.Context, object
 			AccountID:          accountID,
 			ObservedGeneration: object.Generation,
 		}
+	} else if reason == "Updating" && accountID != "" && object.Status.Applied.AccountID == "" {
+		object.Status.Applied.AccountID = accountID
 	}
 	if updateLookup {
 		object.Status.IPLookup = lookup
@@ -631,6 +664,9 @@ func (r *NetworkRouteReconciler) now() time.Time {
 
 // SetupWithManager registers the NetworkRoute controller and dependency watches.
 func (r *NetworkRouteReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("network-route")
+	}
 	indexer := manager.GetFieldIndexer()
 	if err := indexer.IndexField(context.Background(), &v1alpha1.NetworkRoute{}, networkRouteAccountIndex, func(object client.Object) []string {
 		return []string{object.(*v1alpha1.NetworkRoute).Spec.AccountRef.Name}

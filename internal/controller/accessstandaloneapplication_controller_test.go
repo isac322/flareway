@@ -414,12 +414,12 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 			Application: v1alpha1.AccessApplicationSettings{Name: "bookmark", Tags: []string{"invalid tag"}},
 			Bookmark:    &v1alpha1.AccessBookmarkApplicationSpec{URL: "https://bookmark.example.test/"},
 		}}
-		_, err := fixture.reconciler.applicationInput(testContext, bookmark, account, fixture.remote)
+		_, _, err := fixture.reconciler.applicationInput(testContext, bookmark, account, fixture.remote)
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("unsupported character")))
 		gomega.Expect(accessValidationReason(err)).To(gomega.Equal("Invalid"))
 
 		bookmark.Spec.Application.Tags = []string{""}
-		_, err = fixture.reconciler.applicationInput(testContext, bookmark, account, fixture.remote)
+		_, _, err = fixture.reconciler.applicationInput(testContext, bookmark, account, fixture.remote)
 		gomega.Expect(err).To(gomega.MatchError("access tag name is required"))
 		gomega.Expect(accessValidationReason(err)).To(gomega.Equal("Invalid"))
 
@@ -427,7 +427,7 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 		for index := range bookmark.Spec.Application.Tags {
 			bookmark.Spec.Application.Tags[index] = fmt.Sprintf("tag-%d", index)
 		}
-		_, err = fixture.reconciler.applicationInput(testContext, bookmark, account, fixture.remote)
+		_, _, err = fixture.reconciler.applicationInput(testContext, bookmark, account, fixture.remote)
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("at most 25")))
 		gomega.Expect(accessValidationReason(err)).To(gomega.Equal("Invalid"))
 
@@ -458,25 +458,25 @@ var _ = ginkgo.Describe("AccessStandaloneApplication Controller", func() {
 			Application: v1alpha1.AccessApplicationSettings{Tags: []string{"unsupported"}},
 			WARP:        &v1alpha1.AccessWARPApplicationSpec{},
 		}}
-		_, err = fixture.reconciler.applicationInput(testContext, warp, account, fixture.remote)
+		_, _, err = fixture.reconciler.applicationInput(testContext, warp, account, fixture.remote)
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("does not support tags")))
 		gomega.Expect(accessValidationReason(err)).To(gomega.Equal("UnsupportedField"))
 
 		warp.Spec.Application.Tags = nil
 		warp.Spec.Application.Name = "terraform-warp"
-		_, err = fixture.reconciler.applicationInput(testContext, warp, account, fixture.remote)
+		_, _, err = fixture.reconciler.applicationInput(testContext, warp, account, fixture.remote)
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("adoption.expect.name")))
 		gomega.Expect(accessValidationReason(err)).To(gomega.Equal("UnsupportedField"))
 
 		warp.Spec.Application.Name = ""
 		warp.Spec.Adoption = v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID}
-		_, err = fixture.reconciler.applicationInput(testContext, warp, account, fixture.remote)
+		_, _, err = fixture.reconciler.applicationInput(testContext, warp, account, fixture.remote)
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("require adoption.expect.name")))
 		gomega.Expect(accessValidationReason(err)).To(gomega.Equal("Invalid"))
 
 		warp.Spec.Adoption = v1alpha1.AdoptionSpec{}
 		warp.Spec.ManagementPolicy = v1alpha1.ManagementPolicyObserveOnly
-		_, err = fixture.reconciler.applicationInput(testContext, warp, account, fixture.remote)
+		_, _, err = fixture.reconciler.applicationInput(testContext, warp, account, fixture.remote)
 		gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("require adoption.expect.name")))
 		gomega.Expect(accessValidationReason(err)).To(gomega.Equal("Invalid"))
 		gomega.Expect(fixture.remote.mutations()).To(gomega.BeZero())

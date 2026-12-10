@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -46,6 +47,7 @@ import (
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/dataplane"
+	"github.com/isac322/flareway/internal/faults"
 	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/ownership"
 )
@@ -62,7 +64,10 @@ const (
 // AccessStandaloneApplicationReconciler manages non-Gateway Cloudflare Access applications.
 type AccessStandaloneApplicationReconciler struct {
 	client.Client
+	APIReader           client.Reader
 	Scheme              *runtime.Scheme
+	DriftPolicy         DriftPolicy
+	Recorder            recorder.EventRecorder
 	OperatorNamespace   string
 	NewCloudflareClient NewAccessCloudflareClient
 	Now                 func() time.Time
@@ -72,6 +77,13 @@ type AccessStandaloneApplicationReconciler struct {
 
 	pendingUpdateMu          sync.Mutex
 	pendingUpdateGenerations map[types.UID]standaloneApplicationUpdate
+}
+
+func (r *AccessStandaloneApplicationReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=accessstandaloneapplications;accesspolicies;identityproviders;accesscustompages;servicetokens;cloudflareaccounts,verbs=get;list;watch
@@ -113,18 +125,17 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 	if err != nil {
 		return r.finishError(ctx, object, "Invalid", err)
 	}
-	input, err := r.applicationInput(ctx, object, account, api)
+	input, customPageCheck, err := r.applicationInput(ctx, object, account, api)
 	if err != nil {
 		var pendingErr accessReferencePendingError
-		if errors.As(err, &pendingErr) {
-			if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, "Pending", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+		if errors.As(err, &pendingErr) || isAccessDependencyPendingError(err) || faults.ClassOf(err) == faults.ClassPending {
+			if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, "Pending", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, ""); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
 			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 		}
-		var validation accessValidationError
-		if errors.As(err, &validation) || standaloneApplicationIsValidationError(err) {
-			return r.finishError(ctx, object, accessValidationReason(err), err)
+		if standaloneIsValidationOrSecurityError(err) {
+			return r.finishError(ctx, object, standaloneErrorReason(err), err)
 		}
 		return r.finishRemoteError(ctx, object, err)
 	}
@@ -132,6 +143,12 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.ApplicationID == "" {
 			return r.finishError(ctx, object, "Invalid", errors.New("management policy ObserveOnly requires externalRef.applicationId"))
+		}
+		if err := customPageCheck.verify(ctx, api); err != nil {
+			if standaloneIsValidationOrSecurityError(err) {
+				return r.finishError(ctx, object, standaloneErrorReason(err), err)
+			}
+			return r.finishRemoteError(ctx, object, err)
 		}
 		remote, getErr := api.GetAccessApplication(ctx, scope, object.Spec.ExternalRef.ApplicationID)
 		if getErr != nil {
@@ -164,21 +181,31 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 		ObservedGeneration: object.Status.ObservedGeneration,
 		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
-	if decision.Open {
+	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
 
-	remote, secretRef, err := r.ensureManaged(ctx, api, scope, object, input)
-	if err != nil {
-		if standaloneApplicationIsValidationError(err) {
-			return r.finishError(ctx, object, standaloneApplicationErrorReason(err), err)
+	if err := customPageCheck.verify(ctx, api); err != nil {
+		if standaloneIsValidationOrSecurityError(err) {
+			return r.finishError(ctx, object, standaloneErrorReason(err), err)
 		}
 		return r.finishRemoteError(ctx, object, err)
 	}
-	if !flarecloudflare.AccessApplicationMatchesInput(remote, input) {
-		return ctrl.Result{RequeueAfter: accessStandaloneApplicationRequeue}, r.patchStatus(ctx, object, remote, scope, true, secretRef, metav1.ConditionTrue, metav1.ConditionFalse, "Updating", "Waiting for the updated standalone Access application to be observed", object.Status.AppliedHash, object.Status.AppliedAt)
+
+	remote, secretRef, driftHeld, err := r.ensureManaged(ctx, api, scope, account.Spec.AccountID, object, input, decision.DesiredHash)
+	if err != nil {
+		if standaloneIsValidationOrSecurityError(err) {
+			return r.finishError(ctx, object, standaloneErrorReason(err), err)
+		}
+		return r.finishRemoteError(ctx, object, err)
 	}
-	if err := r.patchStatus(ctx, object, remote, scope, true, secretRef, metav1.ConditionTrue, metav1.ConditionTrue, "Ready", "Standalone Access application is synchronized", object.Status.AppliedHash, object.Status.AppliedAt); err != nil {
+	if driftHeld {
+		return ctrl.Result{}, nil
+	}
+	if !flarecloudflare.AccessApplicationMatchesInput(remote, input) {
+		return ctrl.Result{RequeueAfter: accessStandaloneApplicationRequeue}, r.patchStatus(ctx, object, remote, scope, true, secretRef, metav1.ConditionTrue, metav1.ConditionFalse, "Updating", "Waiting for the updated standalone Access application to be observed", object.Status.AppliedHash, object.Status.AppliedAt, account.Spec.AccountID)
+	}
+	if err := r.patchStatus(ctx, object, remote, scope, true, secretRef, metav1.ConditionTrue, metav1.ConditionTrue, "Ready", "Standalone Access application is synchronized", object.Status.AppliedHash, object.Status.AppliedAt, account.Spec.AccountID); err != nil {
 		return ctrl.Result{}, err
 	}
 	stamp := newGateStamp(decision.DesiredHash, r.now())
@@ -219,19 +246,19 @@ func accessStandaloneScope(account *v1alpha1.CloudflareAccount, zoneName string)
 	return flarecloudflare.AccessScope{}, fmt.Errorf("zone %q is not verified for CloudflareAccount %q", zoneName, account.Name)
 }
 
-func (r *AccessStandaloneApplicationReconciler) ensureManaged(ctx context.Context, api flarecloudflare.AccessAPI, scope flarecloudflare.AccessScope, object *v1alpha1.AccessStandaloneApplication, input flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplication, *corev1.LocalObjectReference, error) {
+func (r *AccessStandaloneApplicationReconciler) ensureManaged(ctx context.Context, api flarecloudflare.AccessAPI, scope flarecloudflare.AccessScope, accountID string, object *v1alpha1.AccessStandaloneApplication, input flarecloudflare.AccessApplicationInput, desiredHash string) (flarecloudflare.AccessApplication, *corev1.LocalObjectReference, bool, error) {
 	id := object.Status.ApplicationID
 	secretRef, err := r.existingSaaSSecretRef(ctx, object)
 	if err != nil {
-		return flarecloudflare.AccessApplication{}, nil, err
+		return flarecloudflare.AccessApplication{}, nil, false, err
 	}
 	if object.Status.SaaS != nil && object.Status.SaaS.ClientSecretRef != nil && secretRef == nil {
-		return flarecloudflare.AccessApplication{}, nil, standaloneApplicationInvalid("SecretMissing", "the SaaS client Secret %q is missing; Cloudflare does not return this one-time secret again", object.Status.SaaS.ClientSecretRef.Name)
+		return flarecloudflare.AccessApplication{}, nil, false, standaloneApplicationInvalid("SecretMissing", "the SaaS client Secret %q is missing; Cloudflare does not return this one-time secret again", object.Status.SaaS.ClientSecretRef.Name)
 	}
 	if id == "" && secretRef != nil {
 		secretID, err := r.recoverApplicationID(ctx, object)
 		if err != nil {
-			return flarecloudflare.AccessApplication{}, secretRef, err
+			return flarecloudflare.AccessApplication{}, secretRef, false, err
 		}
 		id = secretID
 	}
@@ -240,71 +267,111 @@ func (r *AccessStandaloneApplicationReconciler) ensureManaged(ctx context.Contex
 		switch {
 		case object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID:
 			if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.ApplicationID == "" {
-				return remote, secretRef, standaloneApplicationInvalid("Invalid", "adoption mode AdoptById requires externalRef.applicationId")
+				return remote, secretRef, false, standaloneApplicationInvalid("Invalid", "adoption mode AdoptById requires externalRef.applicationId")
 			}
 			id = object.Spec.ExternalRef.ApplicationID
 			observed, err := api.GetAccessApplication(ctx, scope, id)
 			if err != nil {
-				return remote, secretRef, err
+				return remote, secretRef, false, err
 			}
 			if expectationErr := verifyAccessApplicationExpectation(observed, object.Spec.Adoption.Expect); expectationErr != nil {
-				return remote, secretRef, standaloneApplicationInvalid("Conflict", "%s", expectationErr)
+				return remote, secretRef, false, standaloneApplicationInvalid("Conflict", "%s", expectationErr)
+			}
+			if observed.Type != input.Type {
+				return observed, secretRef, false, standaloneApplicationInvalid("Conflict", "remote application type %q does not match immutable desired type %q", observed.Type, input.Type)
+			}
+			before := object.DeepCopy()
+			object.Status.ApplicationID = observed.ID
+			object.Status.OwnershipVerified = true
+			if accountID != "" {
+				object.Status.AppliedAccountID = accountID
+			}
+			if err := r.Status().Patch(ctx, object, client.MergeFrom(before)); err != nil {
+				return observed, secretRef, false, err
 			}
 			remote = observed
 		case object.Spec.ExternalRef != nil:
-			return remote, secretRef, standaloneApplicationInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
+			return remote, secretRef, false, standaloneApplicationInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
 		default:
 			if len(input.Tags) != 0 {
 				if err := ensureAccessTags(ctx, api, input.Tags...); err != nil {
-					return remote, secretRef, err
+					return remote, secretRef, false, err
 				}
 			}
 			created, err := api.CreateAccessApplication(ctx, scope, input)
 			if err != nil {
-				return remote, secretRef, err
+				return remote, secretRef, false, err
 			}
 			remote = created.Application
 			if remote.ID == "" {
-				return remote, secretRef, errors.New("create Access application returned an empty application ID")
+				return remote, secretRef, false, errors.New("create Access application returned an empty application ID")
 			}
 			if created.SaaSClientSecret != "" {
 				secretRef, err = r.writeSaaSSecret(ctx, object, remote.ID, created.SaaSClientSecret)
 				if err != nil {
-					return remote, nil, err
+					return remote, nil, false, err
 				}
 			}
-			return remote, secretRef, nil
+			return remote, secretRef, false, nil
 		}
 	} else {
 		if !object.Status.OwnershipVerified && object.Status.ApplicationID != "" {
-			return remote, secretRef, standaloneApplicationInvalid("Conflict", "remote application ID is not verified as owned or adopted")
+			return remote, secretRef, false, standaloneApplicationInvalid("Conflict", "remote application ID is not verified as owned or adopted")
 		}
 		observed, err := api.GetAccessApplication(ctx, scope, id)
 		if err != nil {
-			return remote, secretRef, err
+			return remote, secretRef, false, err
 		}
 		remote = observed
 	}
 	if remote.Type != input.Type {
-		return remote, secretRef, standaloneApplicationInvalid("Conflict", "remote application type %q does not match immutable desired type %q", remote.Type, input.Type)
+		return remote, secretRef, false, standaloneApplicationInvalid("Conflict", "remote application type %q does not match immutable desired type %q", remote.Type, input.Type)
 	}
-	if flarecloudflare.AccessApplicationMatchesInput(remote, input) {
+	scimSecretRotated := object.Spec.Application.SCIMConfig != nil &&
+		object.Spec.Application.SCIMConfig.Authentication != nil &&
+		object.Status.AppliedHash != "" && desiredHash != "" && desiredHash != object.Status.AppliedHash &&
+		object.Generation == object.Status.AppliedGeneration
+	if flarecloudflare.AccessApplicationMatchesInput(remote, input) && !scimSecretRotated {
 		r.clearStandaloneApplicationUpdate(object)
-		return remote, secretRef, nil
+		return remote, secretRef, false, nil
 	}
-	if standaloneApplicationStatusUpdatePending(object) || r.standaloneApplicationGenerationUpdatePending(object) {
-		return remote, secretRef, nil
+	if !scimSecretRotated {
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "AccessStandaloneApplication", object, "ReconcileAccessStandaloneApplication",
+			fmt.Sprintf("Standalone Access application changed out of band: remote application %s", id),
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, accountID, object.Status.Conditions, "Ready",
+		)
+		if shouldHold {
+			if alreadyHeld {
+				return remote, secretRef, true, nil
+			}
+			before := object.DeepCopy()
+			object.Status.ObservedGeneration = object.Generation
+			object.Status.OwnershipVerified = true
+			object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", "DriftHold", holdMessage, nil, r.now())
+			if err := r.Status().Patch(ctx, object, client.MergeFrom(before)); err != nil {
+				return remote, secretRef, false, err
+			}
+			return remote, secretRef, true, nil
+		}
+	}
+	if !scimSecretRotated && (standaloneApplicationStatusUpdatePending(object) || r.standaloneApplicationGenerationUpdatePending(object)) {
+		return remote, secretRef, false, nil
 	}
 	if len(input.Tags) != 0 {
 		if err := ensureAccessTags(ctx, api, input.Tags...); err != nil {
-			return remote, secretRef, err
+			return remote, secretRef, false, err
 		}
 	}
-	if _, err := api.UpdateAccessApplication(ctx, scope, id, input); err != nil {
-		return remote, secretRef, err
+	updated, err := api.UpdateAccessApplication(ctx, scope, id, input)
+	if err != nil {
+		return remote, secretRef, false, err
+	}
+	if updated.ID != "" {
+		remote = updated
 	}
 	r.markStandaloneApplicationUpdate(object)
-	return remote, secretRef, nil
+	return remote, secretRef, false, nil
 }
 
 type standaloneApplicationUpdate struct {
@@ -387,14 +454,14 @@ func (r *AccessStandaloneApplicationReconciler) deleteStandaloneApplicationUpdat
 	}
 }
 
-func (r *AccessStandaloneApplicationReconciler) applicationInput(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI) (flarecloudflare.AccessApplicationInput, error) {
+func (r *AccessStandaloneApplicationReconciler) applicationInput(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI) (flarecloudflare.AccessApplicationInput, standaloneCustomPageCheck, error) {
 	settings := object.Spec.Application
 	tags, err := desiredStandaloneAccessTags(object.Spec.Type, settings.Tags)
 	if err != nil {
-		return flarecloudflare.AccessApplicationInput{}, err
+		return flarecloudflare.AccessApplicationInput{}, standaloneCustomPageCheck{}, err
 	}
 	if object.Spec.Type == v1alpha1.AccessStandaloneApplicationTypeWARP && settings.Name != "" {
-		return flarecloudflare.AccessApplicationInput{}, accessValidationError{
+		return flarecloudflare.AccessApplicationInput{}, standaloneCustomPageCheck{}, accessValidationError{
 			reason:  "UnsupportedField",
 			message: "WARP application.name is unsupported; use adoption.expect.name to identify an existing enrollment",
 		}
@@ -403,7 +470,7 @@ func (r *AccessStandaloneApplicationReconciler) applicationInput(ctx context.Con
 		(effectiveManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly ||
 			object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID) &&
 		object.Spec.Adoption.Expect.Name == "" {
-		return flarecloudflare.AccessApplicationInput{}, accessValidationError{
+		return flarecloudflare.AccessApplicationInput{}, standaloneCustomPageCheck{}, accessValidationError{
 			reason:  "Invalid",
 			message: "WARP ObserveOnly and AdoptById require adoption.expect.name to identify the existing enrollment",
 		}
@@ -414,7 +481,7 @@ func (r *AccessStandaloneApplicationReconciler) applicationInput(ctx context.Con
 		if name == "" {
 			generated, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Name)
 			if err != nil {
-				return flarecloudflare.AccessApplicationInput{}, err
+				return flarecloudflare.AccessApplicationInput{}, standaloneCustomPageCheck{}, err
 			}
 			name = generated
 		}
@@ -436,24 +503,25 @@ func (r *AccessStandaloneApplicationReconciler) applicationInput(ctx context.Con
 	}
 	input.Policies, err = r.resolveStandalonePolicies(ctx, object, account, api)
 	if err != nil {
-		return input, err
+		return input, standaloneCustomPageCheck{}, err
 	}
 	input.AllowedIDPs, err = r.resolveStandaloneIDPs(ctx, object.Namespace, account, api, settings.AllowedIDPRefs)
 	if err != nil {
-		return input, err
+		return input, standaloneCustomPageCheck{}, err
 	}
-	input.CustomPages, err = r.resolveStandaloneCustomPages(ctx, object.Namespace, account, api, settings.CustomPageRefs)
+	var pageCheck standaloneCustomPageCheck
+	input.CustomPages, pageCheck, err = r.resolveStandaloneCustomPages(ctx, object.Namespace, account, settings.CustomPageRefs)
 	if err != nil {
-		return input, err
+		return input, standaloneCustomPageCheck{}, err
 	}
 	input.SCIMConfig, err = r.resolveStandaloneSCIM(ctx, object.Namespace, account, api, settings.SCIMConfig)
 	if err != nil {
-		return input, err
+		return input, standaloneCustomPageCheck{}, err
 	}
 	if err := r.applyStandaloneVariant(ctx, object, account, api, &input); err != nil {
-		return input, err
+		return input, standaloneCustomPageCheck{}, err
 	}
-	return input, nil
+	return input, pageCheck, nil
 }
 
 func (r *AccessStandaloneApplicationReconciler) applyStandaloneVariant(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, input *flarecloudflare.AccessApplicationInput) error {
@@ -616,45 +684,102 @@ func (r *AccessStandaloneApplicationReconciler) resolveStandaloneIDP(ctx context
 	return provider.Status.IDPID, nil
 }
 
-func (r *AccessStandaloneApplicationReconciler) resolveStandaloneCustomPages(ctx context.Context, namespace string, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, references []v1alpha1.AccessCustomPageReference) ([]string, error) {
+type standaloneCustomPageCheck struct {
+	externalIDs []string
+	pageTypes   map[v1alpha1.AccessCustomPageType]string
+}
+
+func (c standaloneCustomPageCheck) verify(ctx context.Context, api flarecloudflare.AccessAPI) error {
+	if len(c.externalIDs) == 0 {
+		return nil
+	}
+	pageTypes := make(map[v1alpha1.AccessCustomPageType]string, len(c.pageTypes))
+	for k, v := range c.pageTypes {
+		pageTypes[k] = v
+	}
+	for _, id := range c.externalIDs {
+		page, err := api.GetAccessCustomPage(ctx, id)
+		if err != nil {
+			if flarecloudflare.IsNotFound(err) {
+				return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external AccessCustomPage %q was not found: %v", id, err)}
+			}
+			return err
+		}
+		if page.ID != "" && page.ID != id {
+			return standaloneApplicationInvalid("Conflict", "external AccessCustomPage %q resolved unexpected ID %q", id, page.ID)
+		}
+		if existing, found := pageTypes[page.Type]; found {
+			return standaloneApplicationInvalid("Conflict", "the Access custom pages %q and %q both have type %s", existing, page.ID, page.Type)
+		}
+		pageTypes[page.Type] = id
+	}
+	return nil
+}
+
+func (r *AccessStandaloneApplicationReconciler) resolveStandaloneCustomPages(ctx context.Context, namespace string, account *v1alpha1.CloudflareAccount, references []v1alpha1.AccessCustomPageReference) ([]string, standaloneCustomPageCheck, error) {
 	result := make([]string, 0, len(references))
+	check := standaloneCustomPageCheck{
+		pageTypes: make(map[v1alpha1.AccessCustomPageType]string, len(references)),
+	}
+	var audit faults.Audit
 	for _, reference := range references {
 		if reference.ExternalID != "" {
-			if _, err := api.GetAccessCustomPage(ctx, reference.ExternalID); err != nil {
-				if flarecloudflare.IsNotFound(err) {
-					return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external AccessCustomPage %q was not found: %v", reference.ExternalID, err)}
-				}
-				return nil, err
+			if err := authorizeAccessNamespacePlatformObject(ctx, r.Client, namespace, account, authz.Request{PlatformObject: true}); err != nil {
+				recordAuditDependencyError(&audit, false, err)
+				continue
 			}
+			check.externalIDs = append(check.externalIDs, reference.ExternalID)
 			result = append(result, reference.ExternalID)
 			continue
 		}
 		if reference.ObjectRef == nil {
-			return nil, accessValidationError{reason: "Invalid", message: "custom page reference is empty"}
+			recordAuditDependencyError(&audit, false, accessValidationError{reason: "Invalid", message: "custom page reference is empty"})
+			continue
 		}
 		targetNamespace := reference.ObjectRef.Namespace
 		if targetNamespace == "" {
 			targetNamespace = namespace
 		}
 		if err := authorizeAccessReference(ctx, r.Client, namespace, targetNamespace, account, "AccessCustomPage"); err != nil {
-			return nil, err
+			recordAuditDependencyError(&audit, false, err)
+			continue
 		}
 		var page v1alpha1.AccessCustomPage
 		if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: reference.ObjectRef.Name}, &page); err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("get AccessCustomPage %s/%s: %v", targetNamespace, reference.ObjectRef.Name, err)}
+				recordAuditDependencyError(&audit, false, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("get AccessCustomPage %s/%s: %v", targetNamespace, reference.ObjectRef.Name, err)})
+				continue
 			}
-			return nil, err
+			recordAuditDependencyError(&audit, false, err)
+			continue
 		}
 		if err := validateAccessReference(namespace, targetNamespace, "AccessCustomPage", account.Name, page.DeletionTimestamp, page.Status.Conditions, page.Spec.AccountRef.Name); err != nil {
-			return nil, err
+			recordAuditDependencyError(&audit, false, err)
+			continue
 		}
 		if page.Status.CustomPageID == "" {
-			return nil, accessValidationError{reason: "Pending", message: fmt.Sprintf("the AccessCustomPage %s/%s is not ready", targetNamespace, page.Name)}
+			recordAuditDependencyError(&audit, false, unacceptedDependencyFault(fmt.Sprintf("the AccessCustomPage %s/%s is not ready", targetNamespace, page.Name), page.Status.Conditions, "Pending"))
+			continue
 		}
+		if !appliedCheckpointCurrent(page.Generation, page.Status.AppliedGeneration, page.Status.AppliedAccountID, account.Spec.AccountID) {
+			recordAuditDependencyError(&audit, false, accessValidationError{reason: "Pending", message: fmt.Sprintf("the AccessCustomPage %s/%s is not ready", targetNamespace, page.Name)})
+			continue
+		}
+		if existing, found := check.pageTypes[page.Spec.Type]; found {
+			recordAuditDependencyError(&audit, false, faults.New(faults.ClassInvalid, "Conflict", fmt.Sprintf("the Access custom pages %q and %q both have type %s", existing, page.Status.CustomPageID, page.Spec.Type)))
+			continue
+		}
+		check.pageTypes[page.Spec.Type] = page.Status.CustomPageID
 		result = append(result, page.Status.CustomPageID)
 	}
-	return result, nil
+	if dominant, ok := audit.Dominant(); ok {
+		return nil, standaloneCustomPageCheck{}, dominant
+	}
+	slices.Sort(result)
+	result = slices.Compact(result)
+	slices.Sort(check.externalIDs)
+	check.externalIDs = slices.Compact(check.externalIDs)
+	return result, check, nil
 }
 
 func (r *AccessStandaloneApplicationReconciler) resolveInfrastructurePolicies(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI) ([]flarecloudflare.AccessInfrastructurePolicyInput, error) {
@@ -807,12 +932,14 @@ func (r *AccessStandaloneApplicationReconciler) resolveStandaloneSCIM(ctx contex
 	}
 	if value.Authentication != nil {
 		methods := standaloneSCIMMethods(value.Authentication)
+		var audit faults.Audit
 		for _, method := range methods {
 			resolved, err := r.resolveSCIMMethod(ctx, namespace, account, api, method)
-			if err != nil {
-				return nil, err
-			}
+			recordAuditDependencyError(&audit, false, err)
 			result.Authentication = append(result.Authentication, resolved)
+		}
+		if dominant, ok := audit.Dominant(); ok {
+			return nil, dominant
 		}
 	}
 	return result, nil
@@ -844,20 +971,42 @@ func (r *AccessStandaloneApplicationReconciler) resolveSCIMMethod(ctx context.Co
 		result.ClientSecret = value
 		return result, err
 	case method.AccessServiceToken != nil:
-		return resolveSCIMServiceTokenCredentials(ctx, r.Client, "AccessStandaloneApplication", namespace, account, method.AccessServiceToken.ServiceTokenRef, nil)
+		ref := method.AccessServiceToken.ServiceTokenRef
+		targetNamespace := ref.Namespace
+		if targetNamespace == "" {
+			targetNamespace = namespace
+		}
+		return resolveSCIMServiceTokenCredentials(ctx, r.apiReader(), "AccessStandaloneApplication", namespace, account, ref, func(ctx context.Context, token *v1alpha1.ServiceToken) error {
+			if err := authorizeAccessNamespacePlatformObject(ctx, r.Client, targetNamespace, account, authz.Request{Zone: token.Spec.Zone, PlatformObject: true}); err != nil {
+				return err
+			}
+			generationCurrent := token.Status.AppliedGeneration == 0 || token.Status.AppliedGeneration == token.Generation
+			if conditionTrueAtGeneration(token.Status.Conditions, "Accepted", token.Generation) &&
+				dependencyAccountMatches(token.Status.AppliedAccountID, account.Spec.AccountID) &&
+				generationCurrent {
+				return nil
+			}
+			return accessValidationError{
+				reason:  "Pending",
+				message: fmt.Sprintf("the ServiceToken %s/%s is not accepted for CloudflareAccount %q", targetNamespace, token.Name, account.Name),
+			}
+		})
 	default:
-		return result, errors.New("the SCIM authentication method is empty")
+		return result, accessValidationError{reason: "Invalid", message: "the SCIM authentication method is empty"}
 	}
 }
 
 func (r *AccessStandaloneApplicationReconciler) readApplicationSecret(ctx context.Context, namespace string, reference v1alpha1.AccessApplicationSecretKeyReference) (string, error) {
 	var secret corev1.Secret
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: reference.Name}, &secret); err != nil {
+	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: reference.Name}, &secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the Secret %s/%s was not found", namespace, reference.Name)}
+		}
 		return "", err
 	}
 	value := trimSecret(secret.Data[reference.Key])
 	if value == "" {
-		return "", fmt.Errorf("the Secret %s/%s has no non-empty %q key", namespace, reference.Name, reference.Key)
+		return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the Secret %s/%s has no non-empty %q key", namespace, reference.Name, reference.Key)}
 	}
 	return value, nil
 }
@@ -1042,13 +1191,12 @@ func (r *AccessStandaloneApplicationReconciler) reconcileDelete(ctx context.Cont
 }
 
 func (r *AccessStandaloneApplicationReconciler) finishError(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, reason string, err error) (ctrl.Result, error) {
-	var validation accessValidationError
-	terminal := errors.As(err, &validation) || standaloneApplicationIsValidationError(err)
+	terminal := standaloneIsValidationOrSecurityError(err)
 	if terminal {
 		r.clearStandaloneApplicationUpdate(object)
 	}
 	remote := standaloneApplicationFromStatus(object.Status)
-	if patchErr := r.patchStatus(ctx, object, remote, flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, reason, err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, remote, flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, reason, err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, ""); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	if terminal {
@@ -1062,7 +1210,7 @@ func (r *AccessStandaloneApplicationReconciler) finishRemoteError(ctx context.Co
 	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, "Accepted") {
 		accepted = metav1.ConditionTrue
 	}
-	if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), accepted, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), accepted, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, ""); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
@@ -1070,16 +1218,22 @@ func (r *AccessStandaloneApplicationReconciler) finishRemoteError(ctx context.Co
 
 func (r *AccessStandaloneApplicationReconciler) finishObserved(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, remote flarecloudflare.AccessApplication, scope flarecloudflare.AccessScope, ready metav1.ConditionStatus, reason, message string) (ctrl.Result, error) {
 	owned := object.Status.OwnershipVerified && object.Status.ApplicationID == remote.ID
-	return ctrl.Result{}, r.patchStatus(ctx, object, remote, scope, owned, standaloneStatusSecretRef(object.Status), metav1.ConditionTrue, ready, reason, message, object.Status.AppliedHash, object.Status.AppliedAt)
+	return ctrl.Result{}, r.patchStatus(ctx, object, remote, scope, owned, standaloneStatusSecretRef(object.Status), metav1.ConditionTrue, ready, reason, message, object.Status.AppliedHash, object.Status.AppliedAt, "")
 }
 
-func (r *AccessStandaloneApplicationReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, remote flarecloudflare.AccessApplication, scope flarecloudflare.AccessScope, owned bool, secretRef *corev1.LocalObjectReference, accepted, ready metav1.ConditionStatus, reason, message, appliedHash string, appliedAt *metav1.Time) error {
+func (r *AccessStandaloneApplicationReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, remote flarecloudflare.AccessApplication, scope flarecloudflare.AccessScope, owned bool, secretRef *corev1.LocalObjectReference, accepted, ready metav1.ConditionStatus, reason, message, appliedHash string, appliedAt *metav1.Time, appliedAccountID string) error {
 	if accepted != metav1.ConditionTrue || ready != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "AccessStandaloneApplication", client.ObjectKeyFromObject(object))
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	object.Status.AppliedHash = appliedHash
 	object.Status.AppliedAt = appliedAt
+	if accepted == metav1.ConditionTrue && ready == metav1.ConditionTrue && effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly {
+		object.Status.AppliedGeneration = object.Generation
+		if appliedAccountID != "" {
+			object.Status.AppliedAccountID = appliedAccountID
+		}
+	}
 	if remote.ID != "" {
 		object.Status.ApplicationID = remote.ID
 	}
@@ -1250,13 +1404,32 @@ func standaloneApplicationIsValidationError(err error) bool {
 	var target standaloneApplicationValidationError
 	return errors.As(err, &target)
 }
-func standaloneApplicationErrorReason(err error) string {
+
+func standaloneIsValidationOrSecurityError(err error) bool {
+	var validation accessValidationError
+	if errors.As(err, &validation) || standaloneApplicationIsValidationError(err) || privateIsValidationError(err) {
+		return true
+	}
+	if f, ok := faults.Classify(err); ok {
+		return f.Class.IsSecurity() || f.Class == faults.ClassInvalid
+	}
+	return false
+}
+
+func standaloneErrorReason(err error) string {
 	var target standaloneApplicationValidationError
-	if errors.As(err, &target) {
+	if errors.As(err, &target) && target.reason != "" {
 		return target.reason
 	}
-	return "Pending"
+	if reason := accessValidationReason(err); reason != "Invalid" {
+		return reason
+	}
+	if privateIsValidationError(err) {
+		return privateErrorReason(err)
+	}
+	return "Invalid"
 }
+
 func effectiveStandaloneDeletionPolicy(policy v1alpha1.DeletionPolicy) v1alpha1.DeletionPolicy {
 	if policy == "" {
 		return v1alpha1.DeletionPolicyOrphan
@@ -1272,6 +1445,12 @@ func (r *AccessStandaloneApplicationReconciler) now() time.Time {
 
 // SetupWithManager registers dependency indexes and watches.
 func (r *AccessStandaloneApplicationReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.APIReader == nil {
+		r.APIReader = manager.GetAPIReader()
+	}
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("access-standalone-application")
+	}
 	if r.OperatorNamespace == "" {
 		r.OperatorNamespace = dataplane.DefaultOperatorNamespace
 	}
@@ -1297,7 +1476,7 @@ func (r *AccessStandaloneApplicationReconciler) SetupWithManager(manager ctrl.Ma
 	}); err != nil {
 		return fmt.Errorf("index AccessStandaloneApplication policy refs: %w", err)
 	}
-	appBuilder := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessStandaloneApplication{}).Owns(&corev1.Secret{}).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForAccount)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForPolicy)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&gatewayv1.ReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications))
+	appBuilder := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessStandaloneApplication{}).Owns(&corev1.Secret{}).Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForSecret)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForAccount)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForPolicy)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&gatewayv1.ReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications))
 	if r.SweepEvents != nil {
 		appBuilder = appBuilder.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
@@ -1323,4 +1502,50 @@ func (r *AccessStandaloneApplicationReconciler) listStandaloneApplicationRequest
 		result = append(result, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
 	}
 	return result
+}
+
+func (r *AccessStandaloneApplicationReconciler) standaloneApplicationsForSecret(ctx context.Context, object client.Object) []reconcile.Request {
+	secretKey := client.ObjectKeyFromObject(object)
+	var list v1alpha1.AccessStandaloneApplicationList
+	if err := r.List(ctx, &list); err != nil {
+		return nil
+	}
+	var result []reconcile.Request
+	for i := range list.Items {
+		app := &list.Items[i]
+		if standaloneAppReferencesSecret(ctx, r.Client, app, secretKey) {
+			result = append(result, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(app)})
+		}
+	}
+	return result
+}
+
+func standaloneAppReferencesSecret(ctx context.Context, reader client.Reader, app *v1alpha1.AccessStandaloneApplication, secretKey types.NamespacedName) bool {
+	scim := app.Spec.Application.SCIMConfig
+	if scim == nil || scim.Authentication == nil {
+		return false
+	}
+	for _, method := range standaloneSCIMMethods(scim.Authentication) {
+		switch {
+		case method.HTTPBasic != nil && app.Namespace == secretKey.Namespace && method.HTTPBasic.PasswordSecretRef.Name == secretKey.Name:
+			return true
+		case method.OAuthBearerToken != nil && app.Namespace == secretKey.Namespace && method.OAuthBearerToken.TokenSecretRef.Name == secretKey.Name:
+			return true
+		case method.OAuth2 != nil && app.Namespace == secretKey.Namespace && method.OAuth2.ClientSecretRef.Name == secretKey.Name:
+			return true
+		case method.AccessServiceToken != nil:
+			ns := method.AccessServiceToken.ServiceTokenRef.Namespace
+			if ns == "" {
+				ns = app.Namespace
+			}
+			if ns != secretKey.Namespace || reader == nil {
+				continue
+			}
+			var tok v1alpha1.ServiceToken
+			if err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: method.AccessServiceToken.ServiceTokenRef.Name}, &tok); err == nil && tok.Spec.SecretRef.Name == secretKey.Name {
+				return true
+			}
+		}
+	}
+	return false
 }

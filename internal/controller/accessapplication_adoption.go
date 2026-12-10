@@ -138,8 +138,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 			}
 			return flarecloudflare.AccessApplication{}, err
 		}
-		managedRecovery := observed.Name == input.Name &&
-			hasAccessTag(observed.Tags, accessManagedTag) &&
+		managedRecovery := hasAccessTag(observed.Tags, accessManagedTag) &&
 			hasAnyAccessTag(observed.Tags, ownerTags)
 		if !managedRecovery {
 			if err := verifyAccessApplicationExpectation(observed, application.Spec.Adoption.Expect); err != nil {
@@ -1106,8 +1105,11 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 			}
 			return flarecloudflare.AccessApplication{}, err
 		}
-		if err := verifyAccessApplicationExpectation(observed, application.Spec.Adoption.Expect); err != nil {
-			return flarecloudflare.AccessApplication{}, err
+		managedRecovery := checkpoint != nil && checkpoint.ApplicationID == id
+		if !managedRecovery {
+			if err := verifyAccessApplicationExpectation(observed, application.Spec.Adoption.Expect); err != nil {
+				return flarecloudflare.AccessApplication{}, err
+			}
 		}
 		if err := verifyProxyEndpointType(observed, id); err != nil {
 			return flarecloudflare.AccessApplication{}, err

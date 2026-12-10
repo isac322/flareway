@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -45,6 +46,8 @@ type ZeroTrustListReconciler struct {
 	APIReader           client.Reader
 	NewCloudflareClient NewGatewayCloudflareClient
 	Now                 func() time.Time
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -111,9 +114,12 @@ func (r *ZeroTrustListReconciler) Reconcile(ctx context.Context, request ctrl.Re
 	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
-	remote, err := r.ensureManaged(ctx, api, object, desiredItems)
+	remote, driftHeld, err := r.ensureManaged(ctx, api, account.Spec.AccountID, object, desiredItems)
 	if err != nil {
 		return r.finishRemoteOrValidationError(ctx, object, err)
+	}
+	if driftHeld {
+		return ctrl.Result{}, nil
 	}
 	clearGate(r.Invalidator, "ZeroTrustList", request.NamespacedName)
 	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, true, nil, metav1.ConditionTrue, "Ready", "Zero Trust list is synchronized"); err != nil {
@@ -175,21 +181,24 @@ func observeGatewayList(ctx context.Context, api flarecloudflare.GatewayListAPI,
 	return api.GetGatewayList(ctx, matches[0].ID)
 }
 
-func (r *ZeroTrustListReconciler) ensureManaged(ctx context.Context, api flarecloudflare.GatewayListAPI, object *v1alpha1.ZeroTrustList, items []string) (flarecloudflare.GatewayList, error) {
-	id := object.Status.ListID
+func (r *ZeroTrustListReconciler) ensureManaged(ctx context.Context, api flarecloudflare.GatewayListAPI, accountID string, object *v1alpha1.ZeroTrustList, items []string) (flarecloudflare.GatewayList, bool, error) {
+	priorID := object.Status.ListID
+	id := priorID
 	adopting := object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID
 	acquiring := adopting && !object.Status.OwnershipVerified
+	var remote flarecloudflare.GatewayList
+	var err error
 	if adopting {
 		if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.ListID == "" {
-			return flarecloudflare.GatewayList{}, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.listId")
+			return flarecloudflare.GatewayList{}, false, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.listId")
 		}
 		if id != "" && id != object.Spec.ExternalRef.ListID {
-			return flarecloudflare.GatewayList{}, privateInvalid("Conflict", "status list ID %q does not match adoption target %q", id, object.Spec.ExternalRef.ListID)
+			return flarecloudflare.GatewayList{}, false, privateInvalid("Conflict", "status list ID %q does not match adoption target %q", id, object.Spec.ExternalRef.ListID)
 		}
 		id = object.Spec.ExternalRef.ListID
-		remote, err := api.GetGatewayList(ctx, id)
+		remote, err = api.GetGatewayList(ctx, id)
 		if err != nil {
-			return flarecloudflare.GatewayList{}, err
+			return flarecloudflare.GatewayList{}, false, err
 		}
 		if acquiring {
 			expected := object.Spec.Adoption.Expect.Name
@@ -197,48 +206,78 @@ func (r *ZeroTrustListReconciler) ensureManaged(ctx context.Context, api flarecl
 				expected = object.Spec.Name
 			}
 			if remote.Name != expected {
-				return flarecloudflare.GatewayList{}, privateInvalid("Conflict", "remote list name %q does not match adoption expectation %q", remote.Name, expected)
+				return flarecloudflare.GatewayList{}, false, privateInvalid("Conflict", "remote list name %q does not match adoption expectation %q", remote.Name, expected)
 			}
 		}
 		if remote.Type != flarecloudflare.GatewayListType(object.Spec.Type) {
-			return flarecloudflare.GatewayList{}, privateInvalid("Conflict", "remote list type %q does not match immutable spec.type %q", remote.Type, object.Spec.Type)
+			return flarecloudflare.GatewayList{}, false, privateInvalid("Conflict", "remote list type %q does not match immutable spec.type %q", remote.Type, object.Spec.Type)
 		}
 	} else if object.Spec.ExternalRef != nil {
-		return flarecloudflare.GatewayList{}, privateInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
+		return flarecloudflare.GatewayList{}, false, privateInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
 	}
 	if id == "" {
 		lists, err := api.ListGatewayLists(ctx)
 		if err != nil {
-			return flarecloudflare.GatewayList{}, err
+			return flarecloudflare.GatewayList{}, false, err
 		}
 		for _, list := range lists {
 			if list.Name == object.Spec.Name {
-				return flarecloudflare.GatewayList{}, privateInvalid("Conflict", "the Cloudflare Gateway list %q already exists and cannot be adopted without AdoptById", object.Spec.Name)
+				return flarecloudflare.GatewayList{}, false, privateInvalid("Conflict", "the Cloudflare Gateway list %q already exists and cannot be adopted without AdoptById", object.Spec.Name)
 			}
 		}
 		input := flarecloudflare.GatewayListInput{Name: object.Spec.Name, Type: flarecloudflare.GatewayListType(object.Spec.Type), Items: gatewayListItems(items)}
-		return api.CreateGatewayList(ctx, input)
+		created, err := api.CreateGatewayList(ctx, input)
+		return created, false, err
 	}
 	if !adopting && !object.Status.OwnershipVerified {
-		return flarecloudflare.GatewayList{}, privateInvalid("Conflict", "remote Gateway list ID is not verified as owned")
+		return flarecloudflare.GatewayList{}, false, privateInvalid("Conflict", "remote Gateway list ID is not verified as owned")
 	}
-	remote, err := api.GetGatewayList(ctx, id)
-	if err != nil {
-		return flarecloudflare.GatewayList{}, err
-	}
-	if remote.Type != flarecloudflare.GatewayListType(object.Spec.Type) {
-		return flarecloudflare.GatewayList{}, privateInvalid("Conflict", "remote list type %q does not match immutable spec.type %q", remote.Type, object.Spec.Type)
-	}
-	if remote.Name != object.Spec.Name {
-		remote, err = api.UpdateGatewayList(ctx, id, object.Spec.Name)
+	if !adopting {
+		remote, err = api.GetGatewayList(ctx, id)
 		if err != nil {
-			return flarecloudflare.GatewayList{}, err
+			return flarecloudflare.GatewayList{}, false, err
+		}
+		if remote.Type != flarecloudflare.GatewayListType(object.Spec.Type) {
+			return flarecloudflare.GatewayList{}, false, privateInvalid("Conflict", "remote list type %q does not match immutable spec.type %q", remote.Type, object.Spec.Type)
 		}
 	}
-	if !equalGatewayListItems(remote.Items, items) {
-		return api.ReplaceGatewayListItems(ctx, id, object.Spec.Name, gatewayListItems(items))
+	needsNameUpdate := remote.Name != object.Spec.Name
+	needsItemsUpdate := !equalGatewayListItems(remote.Items, items)
+	if !needsNameUpdate && !needsItemsUpdate {
+		return remote, false, nil
 	}
-	return remote, nil
+	if priorID != "" {
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "ZeroTrustList", object, "ReconcileZeroTrustList",
+			fmt.Sprintf("Zero Trust list changed out of band: remote list %s", id),
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, accountID,
+			object.Status.Conditions, v1alpha1.ZeroTrustListConditionReady,
+		)
+		if shouldHold {
+			if !alreadyHeld {
+				base := client.MergeFrom(object.DeepCopy())
+				object.Status.ObservedGeneration = object.Generation
+				object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.ZeroTrustListConditionAccepted, v1alpha1.ZeroTrustListConditionReady, "DriftHold", holdMessage, nil, r.now())
+				if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+					return remote, false, patchErr
+				}
+			}
+			return remote, true, nil
+		}
+	} else if patchErr := r.patchStatus(ctx, object, accountID, remote, true, nil, metav1.ConditionFalse, "Updating", "Checkpointing adopted Zero Trust list before update"); patchErr != nil {
+		return remote, false, patchErr
+	}
+	if needsNameUpdate {
+		remote, err = api.UpdateGatewayList(ctx, id, object.Spec.Name)
+		if err != nil {
+			return flarecloudflare.GatewayList{}, false, err
+		}
+	}
+	if needsItemsUpdate || !equalGatewayListItems(remote.Items, items) {
+		replaced, err := api.ReplaceGatewayListItems(ctx, id, object.Spec.Name, gatewayListItems(items))
+		return replaced, false, err
+	}
+	return remote, false, nil
 }
 
 func (r *ZeroTrustListReconciler) checkSingleWriter(ctx context.Context, object *v1alpha1.ZeroTrustList, accountID string) error {
@@ -339,6 +378,9 @@ func (r *ZeroTrustListReconciler) reconcileDelete(ctx context.Context, object *v
 		if err != nil {
 			return r.cleanupFailure(ctx, object, "CredentialsUnavailable", err)
 		}
+		if err = checkDeleteAccountMatch("ZeroTrustList", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
+			return r.cleanupFailure(ctx, object, "AccountMismatch", err)
+		}
 		if r.NewCloudflareClient == nil {
 			return r.cleanupFailure(ctx, object, "CredentialsUnavailable", fmt.Errorf("cloudflare Gateway client factory is required"))
 		}
@@ -426,6 +468,11 @@ func (r *ZeroTrustListReconciler) patchStatus(ctx context.Context, object *v1alp
 		if accountID != "" {
 			object.Status.AppliedAccountID = accountID
 		}
+	} else if reason == "Updating" && owned {
+		object.Status.OwnershipVerified = owned
+		if accountID != "" && object.Status.AppliedAccountID == "" {
+			object.Status.AppliedAccountID = accountID
+		}
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = globalConditions(object.Status.Conditions, object.Generation, status, reason, message, r.now())
@@ -441,6 +488,9 @@ func (r *ZeroTrustListReconciler) now() time.Time {
 
 // SetupWithManager registers the ZeroTrustList controller and singleton watches.
 func (r *ZeroTrustListReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("zero-trust-list")
+	}
 	if err := manager.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.ZeroTrustList{}, zeroTrustListAccountIndex, func(object client.Object) []string {
 		return []string{object.(*v1alpha1.ZeroTrustList).Spec.AccountRef.Name}
 	}); err != nil {

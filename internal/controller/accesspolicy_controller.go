@@ -23,7 +23,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,7 +41,6 @@ import (
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/freshness"
-	"github.com/isac322/flareway/internal/observability"
 )
 
 const accessPolicyAccountIndex = accessAccountIndex + ".accessPolicy"
@@ -210,7 +208,8 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	owned := object.Status.OwnershipVerified
 	var remote flarecloudflare.AccessPolicy
 	if policyID == "" {
-		if object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID {
+		switch {
+		case object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID:
 			if object.Spec.ExternalRef == nil {
 				return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, false, nil, metav1.ConditionFalse, "Invalid", "AdoptById AccessPolicy requires externalRef")
 			}
@@ -224,12 +223,17 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			policyID = remote.ID
 			owned = true
 			if !flarecloudflare.AccessPolicyMatchesInput(remote, input) {
+				if err = r.persistAccessPolicyIdentity(ctx, object, account.Spec.AccountID, policyID, true); err != nil {
+					return ctrl.Result{}, err
+				}
 				remote, err = api.UpdateAccessPolicy(ctx, policyID, input)
 				if err != nil {
 					return r.finishAccessPolicyError(ctx, object, accessPolicyErrorReason(err), err)
 				}
 			}
-		} else {
+		case object.Spec.ExternalRef != nil:
+			return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, false, nil, metav1.ConditionFalse, "Invalid", "Managed externalRef requires adoption.mode AdoptById")
+		default:
 			recovered, found, err := findAccessPolicyByName(ctx, api, input.Name)
 			if err != nil {
 				return r.finishAccessPolicyError(ctx, object, accessPolicyErrorReason(err), err)
@@ -239,6 +243,9 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				policyID = remote.ID
 				owned = true
 				if !flarecloudflare.AccessPolicyMatchesInput(remote, input) {
+					if err = r.persistAccessPolicyIdentity(ctx, object, account.Spec.AccountID, policyID, true); err != nil {
+						return ctrl.Result{}, err
+					}
 					remote, err = api.UpdateAccessPolicy(ctx, policyID, input)
 					if err != nil {
 						return r.finishAccessPolicyError(ctx, object, accessPolicyErrorReason(err), err)
@@ -262,31 +269,20 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			return r.finishAccessPolicyError(ctx, object, "CloudflareError", err)
 		}
 		if !flarecloudflare.AccessPolicyMatchesInput(remote, input) {
-			// A previously synchronized policy that no longer matches the desired
-			// input was changed out of band; surface it before overwriting.
-			if metaConditionTrue(object.Status.Conditions, "Ready") {
-				action := "overwriting with desired configuration"
-				if r.DriftPolicy == DriftPolicyHold {
-					action = "automatic overwrite held by drift policy"
-				}
-				message := fmt.Sprintf("Access policy changed out of band: remote policy %s differs from applied state; %s", policyID, action)
-				if r.Recorder != nil {
-					r.Recorder.Eventf(object, nil, corev1.EventTypeWarning, observability.EventReasonOutOfBandChange, "ReconcileAccessPolicy", "%s", message)
-				}
-				observability.ObserveDrift("AccessPolicy", observability.DriftCaseMismatch)
-				if r.DriftPolicy == DriftPolicyHold {
-					if err := r.patchAccessPolicyDriftHold(ctx, object, owned, message); err != nil {
-						return ctrl.Result{}, err
-					}
+			shouldHold, alreadyHeld, message := evaluateOutOfBandDrift(
+				r.DriftPolicy, r.Recorder, r.Invalidator, "AccessPolicy", object, "ReconcileAccessPolicy",
+				fmt.Sprintf("Access policy changed out of band: remote policy %s", policyID),
+				object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID,
+				object.Status.Conditions, "Ready",
+			)
+			if shouldHold {
+				if alreadyHeld {
 					return ctrl.Result{}, nil
 				}
-			} else if r.DriftPolicy == DriftPolicyHold {
-				// A DriftHold latched at this generation keeps holding until the
-				// spec changes (stale condition ObservedGeneration) or the
-				// remote state is repaired to match the desired input.
-				if held := meta.FindStatusCondition(object.Status.Conditions, "Ready"); held != nil && held.Reason == "DriftHold" && held.ObservedGeneration == object.Generation {
-					return ctrl.Result{}, nil
+				if err := r.patchAccessPolicyDriftHold(ctx, object, owned, message); err != nil {
+					return ctrl.Result{}, err
 				}
+				return ctrl.Result{}, nil
 			}
 			remote, err = api.UpdateAccessPolicy(ctx, policyID, input)
 			if err != nil {
@@ -623,8 +619,11 @@ func (r *AccessPolicyReconciler) reconcileDelete(ctx context.Context, object *v1
 		return nil
 	}
 	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete && object.Status.PolicyID != "" && object.Status.OwnershipVerified {
-		api, _, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
+			return err
+		}
+		if err = checkDeleteAccountMatch("AccessPolicy", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
 			return err
 		}
 		if err = ignoreRemoteNotFound(api.DeleteAccessPolicy(ctx, object.Status.PolicyID)); err != nil {
@@ -653,7 +652,7 @@ func (r *AccessPolicyReconciler) patchAccessPolicyStatus(ctx context.Context, ob
 		}
 	}
 	if persistIdentity {
-		if err := r.persistAccessPolicyIdentity(ctx, object, remote.ID, owned); err != nil {
+		if err := r.persistAccessPolicyIdentity(ctx, object, accountID, remote.ID, owned); err != nil {
 			return err
 		}
 	}
@@ -690,19 +689,30 @@ func (r *AccessPolicyReconciler) patchAccessPolicyStatus(ctx context.Context, ob
 	})
 }
 
-func (r *AccessPolicyReconciler) persistAccessPolicyIdentity(ctx context.Context, object *v1alpha1.AccessPolicy, id string, owned bool) error {
+func (r *AccessPolicyReconciler) persistAccessPolicyIdentity(ctx context.Context, object *v1alpha1.AccessPolicy, accountID, id string, owned bool) error {
+	if r.Client == nil {
+		object.Status.PolicyID = id
+		object.Status.OwnershipVerified = owned
+		if accountID != "" && object.Status.AppliedAccountID == "" {
+			object.Status.AppliedAccountID = accountID
+		}
+		return nil
+	}
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		current := new(v1alpha1.AccessPolicy)
 		if err := r.Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
 			return err
 		}
-		if current.Status.PolicyID == id && current.Status.OwnershipVerified == owned {
+		if current.Status.PolicyID == id && current.Status.OwnershipVerified == owned && (accountID == "" || current.Status.AppliedAccountID != "") {
 			*object = *current
 			return nil
 		}
 		base := client.MergeFrom(current.DeepCopy())
 		current.Status.PolicyID = id
 		current.Status.OwnershipVerified = owned
+		if accountID != "" && current.Status.AppliedAccountID == "" {
+			current.Status.AppliedAccountID = accountID
+		}
 		if err := r.Status().Patch(ctx, current, base); err != nil {
 			return err
 		}

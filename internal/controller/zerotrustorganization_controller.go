@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -52,6 +53,8 @@ type ZeroTrustOrganizationReconciler struct {
 	APIReader           client.Reader
 	NewCloudflareClient NewOrganizationCloudflareClient
 	Now                 func() time.Time
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -133,7 +136,7 @@ func (r *ZeroTrustOrganizationReconciler) Reconcile(ctx context.Context, request
 			ObservedGeneration: object.Status.ObservedGeneration,
 			Conditions:         object.Status.Conditions,
 		}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
-		if decision.Open {
+		if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 			return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 		}
 	}
@@ -175,7 +178,27 @@ func (r *ZeroTrustOrganizationReconciler) Reconcile(ctx context.Context, request
 		if absent {
 			return r.finishError(ctx, object, privateInvalid("TargetNotFound", "the Cloudflare Zero Trust organization was not found"))
 		}
-		return ctrl.Result{}, r.patchStatus(ctx, object, observed, observedDOH, wouldApply, object.Status.ObservedUserRevocationRequest, metav1.ConditionTrue, "Observed", "Zero Trust organization is observed without mutation")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, observed, observedDOH, wouldApply, object.Status.ObservedUserRevocationRequest, metav1.ConditionTrue, "Observed", "Zero Trust organization is observed without mutation")
+	}
+
+	if organizationWouldApply != nil || dohWouldApply != nil {
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "ZeroTrustOrganization", object, "ReconcileZeroTrustOrganization",
+			"Zero Trust organization changed out of band: remote settings",
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID,
+			object.Status.Conditions, "Ready",
+		)
+		if shouldHold {
+			if !alreadyHeld {
+				base := client.MergeFrom(object.DeepCopy())
+				object.Status.ObservedGeneration = object.Generation
+				object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", "DriftHold", holdMessage, nil, r.now())
+				if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+			}
+			return ctrl.Result{}, nil
+		}
 	}
 
 	if organizationWouldApply != nil {
@@ -224,7 +247,7 @@ func (r *ZeroTrustOrganizationReconciler) Reconcile(ctx context.Context, request
 	}
 
 	clearGate(r.Invalidator, "ZeroTrustOrganization", request.NamespacedName)
-	if err := r.patchStatus(ctx, object, observed, observedDOH, nil, observedRevocation, metav1.ConditionTrue, "Ready", "Zero Trust organization is synchronized"); err != nil {
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, observed, observedDOH, nil, observedRevocation, metav1.ConditionTrue, "Ready", "Zero Trust organization is synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := persistGateStamp(ctx, r.Client, r.Invalidator, object, newGateStamp(decision.DesiredHash, r.now())); err != nil {
@@ -642,7 +665,7 @@ func (r *ZeroTrustOrganizationReconciler) reconcileDelete(ctx context.Context, o
 }
 
 func (r *ZeroTrustOrganizationReconciler) finishError(ctx context.Context, object *v1alpha1.ZeroTrustOrganization, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, flarecloudflare.Organization{}, nil, nil, object.Status.ObservedUserRevocationRequest, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.Organization{}, nil, nil, object.Status.ObservedUserRevocationRequest, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	if privateIsValidationError(err) {
@@ -665,13 +688,13 @@ func (r *ZeroTrustOrganizationReconciler) finishRemoteError(ctx context.Context,
 		}
 		return ctrl.Result{}, err
 	}
-	if patchErr := r.patchStatus(ctx, object, flarecloudflare.Organization{}, nil, nil, object.Status.ObservedUserRevocationRequest, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.Organization{}, nil, nil, object.Status.ObservedUserRevocationRequest, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
 }
 
-func (r *ZeroTrustOrganizationReconciler) patchStatus(ctx context.Context, object *v1alpha1.ZeroTrustOrganization, remote flarecloudflare.Organization, doh *flarecloudflare.OrganizationDOHSettings, wouldApply *v1alpha1.ZeroTrustOrganizationValues, observedRevocation *metav1.Time, status metav1.ConditionStatus, reason, message string) error {
+func (r *ZeroTrustOrganizationReconciler) patchStatus(ctx context.Context, object *v1alpha1.ZeroTrustOrganization, accountID string, remote flarecloudflare.Organization, doh *flarecloudflare.OrganizationDOHSettings, wouldApply *v1alpha1.ZeroTrustOrganizationValues, observedRevocation *metav1.Time, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "ZeroTrustOrganization", client.ObjectKeyFromObject(object))
 	}
@@ -681,6 +704,12 @@ func (r *ZeroTrustOrganizationReconciler) patchStatus(ctx context.Context, objec
 		object.Status.Observed = organizationObserved(remote, doh)
 		object.Status.WouldApply = wouldApply
 		object.Status.ObservedUserRevocationRequest = copyOrganizationTime(observedRevocation)
+		if effectiveGlobalManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly {
+			object.Status.AppliedGeneration = object.Generation
+			if accountID != "" {
+				object.Status.AppliedAccountID = accountID
+			}
+		}
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = globalConditions(object.Status.Conditions, object.Generation, status, reason, message, r.now())
@@ -696,6 +725,9 @@ func (r *ZeroTrustOrganizationReconciler) now() time.Time {
 
 // SetupWithManager registers the ZeroTrustOrganization controller and dependency watches.
 func (r *ZeroTrustOrganizationReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("zero-trust-organization")
+	}
 	if err := manager.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.ZeroTrustOrganization{}, organizationAccountIndex, func(object client.Object) []string {
 		return []string{object.(*v1alpha1.ZeroTrustOrganization).Spec.AccountRef.Name}
 	}); err != nil {

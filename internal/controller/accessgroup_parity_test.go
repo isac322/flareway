@@ -61,7 +61,7 @@ func TestAccessGroupEnsureManagedSkipsConvergedUpdate(t *testing.T) {
 	}
 	scope := flarecloudflare.AccessScope{ZoneID: "zone-id"}
 
-	observed, owned, conflict, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, scope, object, input)
+	observed, owned, conflict, _, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, "acct-1", scope, object, input)
 	if err != nil || conflict != "" || !owned {
 		t.Fatalf("ensure managed = remote %#v, owned %t, conflict %q, err %v", observed, owned, conflict, err)
 	}
@@ -86,7 +86,7 @@ func TestAccessGroupEnsureManagedAppliesUnobservableDefaultOncePerSpecGeneration
 		},
 	}
 
-	_, owned, conflict, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, flarecloudflare.AccessScope{}, object, input)
+	_, owned, conflict, _, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, "acct-1", flarecloudflare.AccessScope{}, object, input)
 	if err != nil || conflict != "" || !owned {
 		t.Fatalf("ensure managed = owned %t, conflict %q, err %v", owned, conflict, err)
 	}
@@ -113,7 +113,7 @@ func TestAccessGroupEnsureManagedTreatsDefaultRuleResponseAsConverged(t *testing
 		},
 	}
 
-	_, owned, conflict, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, flarecloudflare.AccessScope{}, object, input)
+	_, owned, conflict, _, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, "acct-1", flarecloudflare.AccessScope{}, object, input)
 	if err != nil || conflict != "" || !owned {
 		t.Fatalf("ensure managed = owned %t, conflict %q, err %v", owned, conflict, err)
 	}
@@ -135,7 +135,7 @@ func TestAccessGroupRecoveryUsesExactNameFilterWithoutUpdatingConvergedState(t *
 	}
 	scope := flarecloudflare.AccessScope{ZoneID: "zone-id"}
 
-	got, owned, conflict, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, scope, object, input)
+	got, owned, conflict, _, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, "acct-1", scope, object, input)
 	if err != nil || conflict != "" || !owned || got.ID != remote.ID {
 		t.Fatalf("recovery = %#v, owned %t, conflict %q, err %v", got, owned, conflict, err)
 	}
@@ -162,7 +162,7 @@ func TestAccessGroupAdoptionVerifiesNameAndAppliesDesiredState(t *testing.T) {
 		},
 	}
 
-	got, owned, conflict, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, flarecloudflare.AccessScope{}, object, input)
+	got, owned, conflict, _, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, "acct-1", flarecloudflare.AccessScope{}, object, input)
 	if err != nil || conflict != "" || !owned || got.ID != remote.ID {
 		t.Fatalf("adoption = %#v, owned %t, conflict %q, err %v", got, owned, conflict, err)
 	}
@@ -172,7 +172,7 @@ func TestAccessGroupAdoptionVerifiesNameAndAppliesDesiredState(t *testing.T) {
 
 	fake.groups[remote.ID] = flarecloudflare.AccessGroup{ID: remote.ID, Name: "unexpected"}
 	object.Status = v1alpha1.AccessGroupStatus{}
-	_, owned, conflict, err = (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, flarecloudflare.AccessScope{}, object, input)
+	_, owned, conflict, _, err = (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, "acct-1", flarecloudflare.AccessScope{}, object, input)
 	if err != nil || conflict == "" || owned {
 		t.Fatalf("mismatched adoption = owned %t, conflict %q, err %v", owned, conflict, err)
 	}
@@ -246,7 +246,7 @@ func TestAccessGroupRemoteRuleDecodeFailureRemainsVisible(t *testing.T) {
 	decodeErr := &flarecloudflare.UnsupportedAccessPolicyFieldError{Field: "rule variant", Value: "mystery"}
 	fake := &accessGroupParityCloudflare{getErr: decodeErr}
 	object := &v1alpha1.AccessGroup{Status: v1alpha1.AccessGroupStatus{GroupID: "group-id", OwnershipVerified: true}}
-	_, _, conflict, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, flarecloudflare.AccessScope{}, object, accessGroupParityInput("managed"))
+	_, _, conflict, _, err := (&AccessGroupReconciler{}).ensureManaged(context.Background(), fake, "acct-1", flarecloudflare.AccessScope{}, object, accessGroupParityInput("managed"))
 	if !errors.Is(err, decodeErr) || conflict != "" {
 		t.Fatalf("decode failure = conflict %q, err %v", conflict, err)
 	}

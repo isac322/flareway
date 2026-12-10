@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -53,6 +54,8 @@ type AccessGroupReconciler struct {
 	Scheme              *runtime.Scheme
 	NewCloudflareClient NewAccessCloudflareClient
 	Now                 func() time.Time
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -184,7 +187,8 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 				}
 				return ctrl.Result{}, getErr
 			}
-			if patchErr := r.patchStatus(ctx, object, "", scope, flarecloudflare.AccessGroup{ID: object.Spec.ExternalRef.GroupID}, false, metav1.ConditionFalse, reason, getErr.Error()); patchErr != nil {
+			recorded := flarecloudflare.AccessGroup{ID: object.Status.GroupID}
+			if patchErr := r.patchStatus(ctx, object, "", recordedScope, recorded, false, metav1.ConditionFalse, reason, getErr.Error()); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
 			if reason == "Unsupported" {
@@ -220,7 +224,7 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
 
-	remote, owned, conflict, ensureErr := r.ensureManaged(ctx, api, scope, object, input)
+	remote, owned, conflict, driftHeld, ensureErr := r.ensureManaged(ctx, api, account.Spec.AccountID, scope, object, input)
 	if ensureErr != nil {
 		reason := accessGroupErrorReason(ensureErr)
 		if reason == "CloudflareError" && metaConditionTrue(object.Status.Conditions, "Accepted") && !flarecloudflare.IsNotFound(ensureErr) {
@@ -241,6 +245,9 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		}
 		return ctrl.Result{}, ensureErr
 	}
+	if driftHeld {
+		return ctrl.Result{}, nil
+	}
 	if conflict != "" {
 		return ctrl.Result{}, r.patchStatus(ctx, object, "", scope, remote, false, metav1.ConditionFalse, "Conflict", conflict)
 	}
@@ -259,7 +266,7 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	clearGate(r.Invalidator, "AccessGroup", request.NamespacedName)
 	return ctrl.Result{RequeueAfter: r.Freshness.TTL(freshness.GradeAuthz)}, nil
 }
-func (r *AccessGroupReconciler) ensureManaged(ctx context.Context, api flarecloudflare.AccessGroupAPI, scope flarecloudflare.AccessScope, object *v1alpha1.AccessGroup, input flarecloudflare.AccessGroupInput) (flarecloudflare.AccessGroup, bool, string, error) {
+func (r *AccessGroupReconciler) ensureManaged(ctx context.Context, api flarecloudflare.AccessGroupAPI, accountID string, scope flarecloudflare.AccessScope, object *v1alpha1.AccessGroup, input flarecloudflare.AccessGroupInput) (flarecloudflare.AccessGroup, bool, string, bool, error) {
 	id := object.Status.GroupID
 	var remote flarecloudflare.AccessGroup
 	forceUpdate := false
@@ -267,55 +274,77 @@ func (r *AccessGroupReconciler) ensureManaged(ctx context.Context, api flareclou
 		switch {
 		case object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID:
 			if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.GroupID == "" {
-				return remote, false, "AdoptById requires externalRef.groupId", nil
+				return remote, false, "AdoptById requires externalRef.groupId", false, nil
 			}
 			id = object.Spec.ExternalRef.GroupID
 			observed, err := api.GetAccessGroup(ctx, scope, id)
 			if err != nil {
-				return remote, false, "", err
+				return remote, false, "", false, err
 			}
 			expectedName := object.Spec.Adoption.Expect.Name
 			if expectedName == "" {
 				expectedName = input.Name
 			}
 			if observed.Name != expectedName {
-				return observed, false, fmt.Sprintf("remote Access group name %q does not match adoption expectation %q", observed.Name, expectedName), nil
+				return observed, false, fmt.Sprintf("remote Access group name %q does not match adoption expectation %q", observed.Name, expectedName), false, nil
 			}
 			remote = observed
+			if persistErr := r.persistIdentity(ctx, object, scope, accountID, id, true); persistErr != nil {
+				return remote, false, "", false, persistErr
+			}
 			forceUpdate = true
 		case object.Spec.ExternalRef != nil:
-			return remote, false, "Managed externalRef requires adoption.mode AdoptById", nil
+			return remote, false, "Managed externalRef requires adoption.mode AdoptById", false, nil
 		default:
 			recovered, found, err := findAccessGroupByName(ctx, api, scope, input.Name)
 			if err != nil {
-				return remote, false, "", err
+				return remote, false, "", false, err
 			}
 			if !found {
 				created, err := api.CreateAccessGroup(ctx, scope, input)
-				return created, created.ID != "", "", err
+				return created, created.ID != "", "", false, err
 			}
 			id, remote = recovered.ID, recovered
+			if persistErr := r.persistIdentity(ctx, object, scope, accountID, id, true); persistErr != nil {
+				return remote, false, "", false, persistErr
+			}
 			forceUpdate = object.Status.ObservedGeneration != object.Generation
 		}
 	} else {
 		if !object.Status.OwnershipVerified {
-			return remote, false, "remote Access group ID is not verified as owned or adopted", nil
+			return remote, false, "remote Access group ID is not verified as owned or adopted", false, nil
 		}
 		observed, err := api.GetAccessGroup(ctx, scope, id)
 		if err != nil {
-			return remote, false, "", err
+			return remote, false, "", false, err
 		}
 		remote = observed
 		forceUpdate = remote.IsDefault == nil && (object.Status.ObservedGeneration != object.Generation || !metaConditionTrue(object.Status.Conditions, "Ready"))
+		if !accessGroupMatchesInput(remote, input) {
+			shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+				r.DriftPolicy, r.Recorder, r.Invalidator, "AccessGroup", object, "ReconcileAccessGroup",
+				fmt.Sprintf("Access group changed out of band: remote group %s", id),
+				object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, accountID,
+				object.Status.Conditions, "Ready",
+			)
+			if shouldHold {
+				if !alreadyHeld {
+					if patchErr := r.patchReadyError(ctx, object, "DriftHold", holdMessage); patchErr != nil {
+						return remote, true, "", false, patchErr
+					}
+				}
+				return remote, true, "", true, nil
+			}
+		}
 	}
 	if !forceUpdate && accessGroupMatchesInput(remote, input) {
-		return remote, true, "", nil
+		return remote, true, "", false, nil
 	}
 	updated, err := api.UpdateAccessGroup(ctx, scope, id, input)
 	if updated.ID == "" {
 		updated.ID = id
 	}
-	return updated, id != "", "", err
+	return updated, id != "", "", false, err
 }
 
 func findAccessGroupByName(ctx context.Context, api flarecloudflare.AccessGroupAPI, scope flarecloudflare.AccessScope, name string) (flarecloudflare.AccessGroup, bool, error) {
@@ -461,7 +490,7 @@ func (r *AccessGroupReconciler) patchStatus(ctx context.Context, object *v1alpha
 		return fmt.Errorf("remote Access group response omitted ID")
 	}
 	if persistIdentity {
-		if err := r.persistIdentity(ctx, object, scope, remote.ID, owned); err != nil {
+		if err := r.persistIdentity(ctx, object, scope, accountID, remote.ID, owned); err != nil {
 			return err
 		}
 	}
@@ -511,13 +540,22 @@ func (r *AccessGroupReconciler) patchStatus(ctx context.Context, object *v1alpha
 	})
 }
 
-func (r *AccessGroupReconciler) persistIdentity(ctx context.Context, object *v1alpha1.AccessGroup, scope flarecloudflare.AccessScope, id string, owned bool) error {
+func (r *AccessGroupReconciler) persistIdentity(ctx context.Context, object *v1alpha1.AccessGroup, scope flarecloudflare.AccessScope, accountID, id string, owned bool) error {
+	if r.Client == nil && r.APIReader == nil {
+		object.Status.GroupID = id
+		object.Status.ZoneID = scope.ZoneID
+		object.Status.OwnershipVerified = owned
+		if accountID != "" && object.Status.AppliedAccountID == "" {
+			object.Status.AppliedAccountID = accountID
+		}
+		return nil
+	}
 	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		current := new(v1alpha1.AccessGroup)
 		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
 			return err
 		}
-		if current.Status.GroupID == id && current.Status.ZoneID == scope.ZoneID && current.Status.OwnershipVerified == owned {
+		if current.Status.GroupID == id && current.Status.ZoneID == scope.ZoneID && current.Status.OwnershipVerified == owned && (accountID == "" || current.Status.AppliedAccountID != "") {
 			*object = *current
 			return nil
 		}
@@ -525,6 +563,9 @@ func (r *AccessGroupReconciler) persistIdentity(ctx context.Context, object *v1a
 		current.Status.GroupID = id
 		current.Status.ZoneID = scope.ZoneID
 		current.Status.OwnershipVerified = owned
+		if accountID != "" && current.Status.AppliedAccountID == "" {
+			current.Status.AppliedAccountID = accountID
+		}
 		if err := r.Status().Patch(ctx, current, base); err != nil {
 			return err
 		}
@@ -570,6 +611,9 @@ func (r *AccessGroupReconciler) reader() client.Reader {
 
 // SetupWithManager registers the AccessGroup controller and dependency watches.
 func (r *AccessGroupReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("access-group")
+	}
 	if r.APIReader == nil {
 		r.APIReader = manager.GetAPIReader()
 	}
