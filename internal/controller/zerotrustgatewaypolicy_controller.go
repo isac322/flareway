@@ -373,7 +373,11 @@ func gatewayRuleMatchesInput(remote flarecloudflare.GatewayRule, input flareclou
 		!slices.Equal(remote.Filters, input.Filters) {
 		return false
 	}
-	if input.Description != nil && remote.Description != *input.Description {
+	if input.Description != nil {
+		if remote.Description != *input.Description {
+			return false
+		}
+	} else if remote.Description != "" {
 		return false
 	}
 	if input.Enabled != nil && remote.Enabled != *input.Enabled {
@@ -382,13 +386,118 @@ func gatewayRuleMatchesInput(remote flarecloudflare.GatewayRule, input flareclou
 	if input.Precedence != nil && remote.Precedence != *input.Precedence {
 		return false
 	}
-	if input.Identity != nil && remote.Identity != *input.Identity {
+	if input.Identity != nil {
+		if remote.Identity != *input.Identity {
+			return false
+		}
+	} else if remote.Identity != "" {
 		return false
 	}
-	if input.DevicePosture != nil && remote.DevicePosture != *input.DevicePosture {
+	if input.DevicePosture != nil {
+		if remote.DevicePosture != *input.DevicePosture {
+			return false
+		}
+	} else if remote.DevicePosture != "" {
 		return false
 	}
-	return input.RuleSettings == nil || reflect.DeepEqual(remote.RuleSettings, *input.RuleSettings)
+	return gatewayRuleSettingsEqual(remote.RuleSettings, input.RuleSettings)
+}
+
+func gatewayRuleSettingsEqual(remote flarecloudflare.GatewayRuleSettings, desired *flarecloudflare.GatewayRuleSettings) bool {
+	if desired == nil {
+		desired = &flarecloudflare.GatewayRuleSettings{}
+	}
+	if !optionalBoolZeroEqual(remote.BlockPageEnabled, desired.BlockPageEnabled) ||
+		!optionalStringZeroEqual(remote.BlockReason, desired.BlockReason) ||
+		!optionalBoolZeroEqual(remote.IgnoreCNAMECategoryMatches, desired.IgnoreCNAMECategoryMatches) ||
+		!optionalBoolZeroEqual(remote.InsecureDisableDNSSECValidation, desired.InsecureDisableDNSSECValidation) ||
+		!optionalBoolZeroEqual(remote.IPCategories, desired.IPCategories) ||
+		!optionalBoolZeroEqual(remote.IPIndicatorFeeds, desired.IPIndicatorFeeds) ||
+		!optionalStringZeroEqual(remote.OverrideHost, desired.OverrideHost) ||
+		!optionalStringSliceZeroEqual(remote.OverrideIPs, desired.OverrideIPs) {
+		return false
+	}
+	if !gatewayAuditSSHEqual(remote.AuditSSH, desired.AuditSSH) ||
+		!gatewayCheckSessionEqual(remote.CheckSession, desired.CheckSession) ||
+		!gatewayL4OverrideEqual(remote.L4Override, desired.L4Override) ||
+		!gatewayNotificationEqual(remote.Notification, desired.Notification) {
+		return false
+	}
+	return true
+}
+
+func optionalBoolZeroEqual(left, right *bool) bool {
+	lb := left != nil && *left
+	rb := right != nil && *right
+	return lb == rb
+}
+
+func optionalStringZeroEqual(left, right *string) bool {
+	ls, rs := "", ""
+	if left != nil {
+		ls = *left
+	}
+	if right != nil {
+		rs = *right
+	}
+	return ls == rs
+}
+
+func optionalStringSliceZeroEqual(left, right *[]string) bool {
+	var lv, rv []string
+	if left != nil {
+		lv = *left
+	}
+	if right != nil {
+		rv = *right
+	}
+	if len(lv) == 0 && len(rv) == 0 {
+		return true
+	}
+	return slices.Equal(lv, rv)
+}
+
+func gatewayAuditSSHEqual(left, right *flarecloudflare.GatewayRuleAuditSSH) bool {
+	if left == nil {
+		left = &flarecloudflare.GatewayRuleAuditSSH{}
+	}
+	if right == nil {
+		right = &flarecloudflare.GatewayRuleAuditSSH{}
+	}
+	return optionalBoolZeroEqual(left.CommandLogging, right.CommandLogging)
+}
+
+func gatewayCheckSessionEqual(left, right *flarecloudflare.GatewayRuleCheckSession) bool {
+	if left == nil {
+		left = &flarecloudflare.GatewayRuleCheckSession{}
+	}
+	if right == nil {
+		right = &flarecloudflare.GatewayRuleCheckSession{}
+	}
+	return optionalBoolZeroEqual(left.Enforce, right.Enforce) && optionalStringZeroEqual(left.Duration, right.Duration)
+}
+
+func gatewayL4OverrideEqual(left, right *flarecloudflare.GatewayRuleL4Override) bool {
+	if left == nil {
+		left = &flarecloudflare.GatewayRuleL4Override{}
+	}
+	if right == nil {
+		right = &flarecloudflare.GatewayRuleL4Override{}
+	}
+	return left.IP == right.IP && left.Port == right.Port
+}
+
+func gatewayNotificationEqual(left, right *flarecloudflare.GatewayRuleNotification) bool {
+	if left == nil {
+		left = &flarecloudflare.GatewayRuleNotification{}
+	}
+	if right == nil {
+		right = &flarecloudflare.GatewayRuleNotification{}
+	}
+	return optionalBoolZeroEqual(left.Enabled, right.Enabled) &&
+		optionalBoolZeroEqual(left.IncludeContext, right.IncludeContext) &&
+		optionalStringZeroEqual(left.Message, right.Message) &&
+		optionalStringZeroEqual(left.SupportURL, right.SupportURL)
 }
 
 func (r *ZeroTrustGatewayPolicyReconciler) checkSingleWriter(ctx context.Context, object *v1alpha1.ZeroTrustGatewayPolicy, accountID string) error {
@@ -494,13 +603,26 @@ func gatewayPolicyWouldApply(desired, observed v1alpha1.ZeroTrustGatewayPolicyDe
 	if desired.Precedence != nil && (observed.Precedence == nil || *desired.Precedence != *observed.Precedence) {
 		changed = true
 	}
-	if desired.Identity != nil && (observed.Identity == nil || *desired.Identity != *observed.Identity) {
+	if desired.Identity != nil {
+		if observed.Identity == nil || *desired.Identity != *observed.Identity {
+			changed = true
+		}
+	} else if observed.Identity != nil && *observed.Identity != "" {
 		changed = true
 	}
-	if desired.DevicePosture != nil && (observed.DevicePosture == nil || *desired.DevicePosture != *observed.DevicePosture) {
+	if desired.DevicePosture != nil {
+		if observed.DevicePosture == nil || *desired.DevicePosture != *observed.DevicePosture {
+			changed = true
+		}
+	} else if observed.DevicePosture != nil && *observed.DevicePosture != "" {
 		changed = true
 	}
-	if desired.RuleSettings != nil && !reflect.DeepEqual(desired.RuleSettings, observed.RuleSettings) {
+	desiredSettings := gatewayRuleSettingsInput(desired.RuleSettings)
+	var observedSettings flarecloudflare.GatewayRuleSettings
+	if converted := gatewayRuleSettingsInput(observed.RuleSettings); converted != nil {
+		observedSettings = *converted
+	}
+	if !gatewayRuleSettingsEqual(observedSettings, desiredSettings) {
 		changed = true
 	}
 	if !changed {

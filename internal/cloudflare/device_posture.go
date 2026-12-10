@@ -23,6 +23,7 @@ import (
 	"strconv"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 	"k8s.io/apimachinery/pkg/api/resource"
 
@@ -99,7 +100,7 @@ func (client *Client) CreateDevicePostureRule(ctx context.Context, input DeviceP
 	if err != nil {
 		return DevicePostureRule{}, err
 	}
-	result, err := client.sdk.ZeroTrust.Devices.Posture.New(ctx, params)
+	result, err := client.sdk.ZeroTrust.Devices.Posture.New(ctx, params, option.WithMaxRetries(0))
 	if err != nil {
 		return DevicePostureRule{}, fmt.Errorf("create device posture rule: %w", err)
 	}
@@ -130,14 +131,15 @@ func (client *Client) GetDevicePostureRule(ctx context.Context, id string) (Devi
 
 // ListDevicePostureRules is part of the Flareway API.
 func (client *Client) ListDevicePostureRules(ctx context.Context) ([]DevicePostureRule, error) {
-	pager := client.sdk.ZeroTrust.Devices.Posture.ListAutoPaging(ctx, zero_trust.DevicePostureListParams{AccountID: cloudflaresdk.F(client.accountID)})
-	var result []DevicePostureRule
-	for pager.Next() {
-		value := pager.Current()
-		result = append(result, devicePostureRuleFromSDK(&value))
-	}
-	if err := pager.Err(); err != nil {
+	page, err := client.sdk.ZeroTrust.Devices.Posture.List(ctx, zero_trust.DevicePostureListParams{AccountID: cloudflaresdk.F(client.accountID)})
+	if err != nil {
 		return nil, fmt.Errorf("list device posture rules: %w", err)
+	}
+	result := make([]DevicePostureRule, 0)
+	if page != nil {
+		for i := range page.Result {
+			result = append(result, devicePostureRuleFromSDK(&page.Result[i]))
+		}
 	}
 	return result, nil
 }
@@ -193,21 +195,15 @@ func devicePostureUpdateParams(accountID string, input DevicePostureRuleInput) (
 		return zero_trust.DevicePostureUpdateParams{}, err
 	}
 	params := zero_trust.DevicePostureUpdateParams{
-		AccountID: cloudflaresdk.F(accountID),
-		Name:      cloudflaresdk.F(input.Name),
-		Type:      cloudflaresdk.F(zero_trust.DevicePostureUpdateParamsType(wireType)),
-	}
-	if input.Description != "" {
-		params.Description = cloudflaresdk.F(input.Description)
+		AccountID:   cloudflaresdk.F(accountID),
+		Name:        cloudflaresdk.F(input.Name),
+		Type:        cloudflaresdk.F(zero_trust.DevicePostureUpdateParamsType(wireType)),
+		Description: cloudflaresdk.F(input.Description),
+		Expiration:  cloudflaresdk.F(input.Expiration),
+		Match:       cloudflaresdk.F(deviceMatches(input.Match)),
 	}
 	if input.Schedule != "" {
 		params.Schedule = cloudflaresdk.F(input.Schedule)
-	}
-	if input.Expiration != "" {
-		params.Expiration = cloudflaresdk.F(input.Expiration)
-	}
-	if len(input.Match) != 0 {
-		params.Match = cloudflaresdk.F(deviceMatches(input.Match))
 	}
 	if present {
 		params.Input = cloudflaresdk.F[zero_trust.DeviceInputUnionParam](body)
@@ -623,7 +619,7 @@ func (client *Client) CreateDevicePostureIntegration(ctx context.Context, input 
 	if err != nil {
 		return DevicePostureIntegration{}, err
 	}
-	result, err := client.sdk.ZeroTrust.Devices.Posture.Integrations.New(ctx, zero_trust.DevicePostureIntegrationNewParams{AccountID: cloudflaresdk.F(client.accountID), Config: cloudflaresdk.F[zero_trust.DevicePostureIntegrationNewParamsConfigUnion](config), Interval: cloudflaresdk.F(input.Interval), Name: cloudflaresdk.F(input.Name), Type: cloudflaresdk.F(zero_trust.DevicePostureIntegrationNewParamsType(wireType))})
+	result, err := client.sdk.ZeroTrust.Devices.Posture.Integrations.New(ctx, zero_trust.DevicePostureIntegrationNewParams{AccountID: cloudflaresdk.F(client.accountID), Config: cloudflaresdk.F[zero_trust.DevicePostureIntegrationNewParamsConfigUnion](config), Interval: cloudflaresdk.F(input.Interval), Name: cloudflaresdk.F(input.Name), Type: cloudflaresdk.F(zero_trust.DevicePostureIntegrationNewParamsType(wireType))}, option.WithMaxRetries(0))
 	if err != nil {
 		return DevicePostureIntegration{}, fmt.Errorf("create device posture integration: %w", err)
 	}
@@ -658,14 +654,15 @@ func (client *Client) GetDevicePostureIntegration(ctx context.Context, id string
 
 // ListDevicePostureIntegrations lists posture integrations.
 func (client *Client) ListDevicePostureIntegrations(ctx context.Context) ([]DevicePostureIntegration, error) {
-	pager := client.sdk.ZeroTrust.Devices.Posture.Integrations.ListAutoPaging(ctx, zero_trust.DevicePostureIntegrationListParams{AccountID: cloudflaresdk.F(client.accountID)})
-	var result []DevicePostureIntegration
-	for pager.Next() {
-		value := pager.Current()
-		result = append(result, devicePostureIntegrationFromSDK(&value))
-	}
-	if err := pager.Err(); err != nil {
+	page, err := client.sdk.ZeroTrust.Devices.Posture.Integrations.List(ctx, zero_trust.DevicePostureIntegrationListParams{AccountID: cloudflaresdk.F(client.accountID)})
+	if err != nil {
 		return nil, fmt.Errorf("list device posture integrations: %w", err)
+	}
+	result := make([]DevicePostureIntegration, 0)
+	if page != nil {
+		for i := range page.Result {
+			result = append(result, devicePostureIntegrationFromSDK(&page.Result[i]))
+		}
 	}
 	return result, nil
 }

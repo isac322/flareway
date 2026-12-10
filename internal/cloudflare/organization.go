@@ -230,7 +230,7 @@ func (client *Client) CreateAccessOrganization(ctx context.Context, scope Access
 		return Organization{}, fmt.Errorf("create Cloudflare Zero Trust organization: %w", err)
 	}
 	if input.CustomPages != nil {
-		created, updateErr := client.UpdateAccessOrganization(ctx, scope, OrganizationInput{CustomPages: input.CustomPages})
+		created, updateErr := client.UpdateAccessOrganization(ctx, scope, input.OrganizationInput)
 		if updateErr != nil {
 			return Organization{}, fmt.Errorf("set custom pages after creating Cloudflare Zero Trust organization: %w", updateErr)
 		}

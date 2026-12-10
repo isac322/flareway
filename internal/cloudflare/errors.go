@@ -132,17 +132,19 @@ func IsTransient(err error) bool {
 		return true
 	}
 	var (
-		netErr      net.Error
-		urlErr      *url.Error
-		syntaxErr   *json.SyntaxError
-		tlsErr      *tls.CertificateVerificationError
-		authority   x509.UnknownAuthorityError
-		hostname    x509.HostnameError
-		certificate x509.CertificateInvalidError
+		netErr       net.Error
+		urlErr       *url.Error
+		syntaxErr    *json.SyntaxError
+		transientErr *TransientTransportError
+		tlsErr       *tls.CertificateVerificationError
+		authority    x509.UnknownAuthorityError
+		hostname     x509.HostnameError
+		certificate  x509.CertificateInvalidError
 	)
 	return errors.As(err, &netErr) ||
 		errors.As(err, &urlErr) ||
 		errors.As(err, &syntaxErr) ||
+		errors.As(err, &transientErr) ||
 		errors.As(err, &tlsErr) ||
 		errors.As(err, &authority) ||
 		errors.As(err, &hostname) ||

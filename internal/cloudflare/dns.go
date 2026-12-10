@@ -25,6 +25,8 @@ import (
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/dns"
+	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 )
 
 // DNSAPI is the public DNS record surface used by the tunnel controller.
@@ -77,23 +79,26 @@ func (client *Client) ListDNSRecords(ctx context.Context, zoneID, name string) (
 	if err != nil {
 		return nil, err
 	}
-	pager := client.sdk.DNS.Records.ListAutoPaging(ctx, dns.RecordListParams{
-		ZoneID: cloudflaresdk.F(zoneID),
-		Name: cloudflaresdk.F(dns.RecordListParamsName{
-			Exact: cloudflaresdk.F(normalizedName),
-		}),
-		PerPage: cloudflaresdk.F(float64(dnsListPerPage)),
-	})
-
-	result := make([]DNSRecord, 0)
-	for pager.Next() {
-		record := pager.Current()
-		result = append(result, dnsRecordFromSDK(record))
-	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list Cloudflare DNS records: %w", err)
-	}
-	return result, nil
+	return paginateV4Pages[dns.RecordResponse, DNSRecord](
+		ctx,
+		client.logger,
+		"list Cloudflare DNS records",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[dns.RecordResponse], error) {
+			return client.sdk.DNS.Records.List(ctx, dns.RecordListParams{
+				ZoneID: cloudflaresdk.F(zoneID),
+				Name: cloudflaresdk.F(dns.RecordListParamsName{
+					Exact: cloudflaresdk.F(normalizedName),
+				}),
+				Page:    cloudflaresdk.F(float64(page)),
+				PerPage: cloudflaresdk.F(float64(dnsListPerPage)),
+			})
+		},
+		func(record dns.RecordResponse) string { return record.ID + "\x00" + record.Name },
+		func(record dns.RecordResponse) (DNSRecord, bool, error) {
+			return dnsRecordFromSDK(record), true, nil
+		},
+	)
 }
 
 // ListDNSRecordsByComment returns records of any type whose comment contains
@@ -105,23 +110,26 @@ func (client *Client) ListDNSRecordsByComment(ctx context.Context, zoneID, comme
 	if strings.TrimSpace(commentContains) == "" {
 		return nil, fmt.Errorf("comment filter substring cannot be empty")
 	}
-	pager := client.sdk.DNS.Records.ListAutoPaging(ctx, dns.RecordListParams{
-		ZoneID: cloudflaresdk.F(zoneID),
-		Comment: cloudflaresdk.F(dns.RecordListParamsComment{
-			Contains: cloudflaresdk.F(commentContains),
-		}),
-		PerPage: cloudflaresdk.F(float64(dnsListPerPage)),
-	})
-
-	result := make([]DNSRecord, 0)
-	for pager.Next() {
-		record := pager.Current()
-		result = append(result, dnsRecordFromSDK(record))
-	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list Cloudflare DNS records by comment: %w", err)
-	}
-	return result, nil
+	return paginateV4Pages[dns.RecordResponse, DNSRecord](
+		ctx,
+		client.logger,
+		"list Cloudflare DNS records by comment",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[dns.RecordResponse], error) {
+			return client.sdk.DNS.Records.List(ctx, dns.RecordListParams{
+				ZoneID: cloudflaresdk.F(zoneID),
+				Comment: cloudflaresdk.F(dns.RecordListParamsComment{
+					Contains: cloudflaresdk.F(commentContains),
+				}),
+				Page:    cloudflaresdk.F(float64(page)),
+				PerPage: cloudflaresdk.F(float64(dnsListPerPage)),
+			})
+		},
+		func(record dns.RecordResponse) string { return record.ID + "\x00" + record.Name },
+		func(record dns.RecordResponse) (DNSRecord, bool, error) {
+			return dnsRecordFromSDK(record), true, nil
+		},
+	)
 }
 
 // CreateCNAME creates a complete CNAME record using cloudflare-go's typed union payload.
@@ -133,7 +141,7 @@ func (client *Client) CreateCNAME(ctx context.Context, zoneID string, input DNSR
 	result, err := client.sdk.DNS.Records.New(ctx, dns.RecordNewParams{
 		ZoneID: cloudflaresdk.F(zoneID),
 		Body:   body,
-	})
+	}, option.WithMaxRetries(0))
 	if err != nil {
 		return DNSRecord{}, fmt.Errorf("create Cloudflare DNS record: %w", err)
 	}
@@ -142,7 +150,7 @@ func (client *Client) CreateCNAME(ctx context.Context, zoneID string, input DNSR
 
 // UpdateCNAME updates the desired CNAME fields.
 func (client *Client) UpdateCNAME(ctx context.Context, zoneID, recordID string, input DNSRecordInput) (DNSRecord, error) {
-	body, err := cnameParams(input)
+	body, err := cnameUpdateParams(input)
 	if err != nil {
 		return DNSRecord{}, err
 	}
@@ -219,6 +227,28 @@ func validateCNAMEInput(input DNSRecordInput) error {
 		return fmt.Errorf("cloudflare DNS ipv4Only and ipv6Only settings require proxied=true")
 	}
 	return nil
+}
+
+func cnameUpdateParams(input DNSRecordInput) (dns.CNAMERecordParam, error) {
+	body, err := cnameParams(input)
+	if err != nil {
+		return dns.CNAMERecordParam{}, err
+	}
+	// On PUT/PATCH updates, explicitly clear ipv4_only / ipv6_only when unset so
+	// toggling between them or clearing spec.dns.settings resets remote flags.
+	proxied := input.Proxied == nil || *input.Proxied
+	if proxied || input.Settings != nil {
+		var ipv4Only, ipv6Only bool
+		if input.Settings != nil {
+			ipv4Only = input.Settings.IPv4Only != nil && *input.Settings.IPv4Only
+			ipv6Only = input.Settings.IPv6Only != nil && *input.Settings.IPv6Only
+		}
+		body.Settings = cloudflaresdk.F(dns.CNAMERecordSettingsParam{
+			IPV4Only: cloudflaresdk.F(ipv4Only),
+			IPV6Only: cloudflaresdk.F(ipv6Only),
+		})
+	}
+	return body, nil
 }
 
 func cnameSettingsParams(settings *DNSRecordSettings) (dns.CNAMERecordSettingsParam, bool) {

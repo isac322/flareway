@@ -258,11 +258,12 @@ func accessCustomPageDrift(desired flarecloudflare.AccessCustomPageInput, observ
 	if desired.HTML != observed.HTML {
 		fields = append(fields, "html")
 	}
-	contractVersion := int64(0)
 	if desired.ContractVersion != nil {
-		contractVersion = *desired.ContractVersion
-	}
-	if contractVersion != observed.ContractVersion {
+		if *desired.ContractVersion != observed.ContractVersion {
+			fields = append(fields, "contractVersion")
+		}
+	} else if observed.ContractVersion != 0 && observed.ContractVersion != 1 {
+		// Cloudflare defaults omitted contractVersion to 1.
 		fields = append(fields, "contractVersion")
 	}
 	return fields

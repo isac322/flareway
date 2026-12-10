@@ -736,23 +736,13 @@ func remoteProfileRef(kind v1alpha1.DeviceProfileKind, id string) flarecloudflar
 func syncDeviceProfile(ctx context.Context, api flarecloudflare.DeviceProfileAPI, ref flarecloudflare.DeviceProfileRef, mode v1alpha1.DeviceProfileSplitTunnelMode, input flarecloudflare.DeviceProfileInput, remoteInclude, remoteExclude []flarecloudflare.SplitTunnelEntry, remoteFallback []flarecloudflare.FallbackDomain, desired aggregatedDeviceProfile, diff v1alpha1.DeviceProfileWouldApplyStatus) error {
 	switch mode {
 	case v1alpha1.DeviceProfileSplitTunnelModeInclude:
-		if len(remoteExclude) > 0 {
-			if _, err := api.ReplaceDeviceProfileExclude(ctx, ref, []flarecloudflare.SplitTunnelEntry{}); err != nil {
-				return fmt.Errorf("clear inactive device profile exclude list: %w", err)
-			}
-		}
-		if !splitTunnelEntriesEqual(remoteInclude, desired.include) {
+		if len(remoteExclude) > 0 || !splitTunnelEntriesEqual(remoteInclude, desired.include) {
 			if _, err := api.ReplaceDeviceProfileInclude(ctx, ref, desired.include); err != nil {
 				return fmt.Errorf("replace device profile include list: %w", err)
 			}
 		}
 	case v1alpha1.DeviceProfileSplitTunnelModeExclude:
-		if len(remoteInclude) > 0 {
-			if _, err := api.ReplaceDeviceProfileInclude(ctx, ref, []flarecloudflare.SplitTunnelEntry{}); err != nil {
-				return fmt.Errorf("clear inactive device profile include list: %w", err)
-			}
-		}
-		if !splitTunnelEntriesEqual(remoteExclude, desired.exclude) {
+		if len(remoteInclude) > 0 || !splitTunnelEntriesEqual(remoteExclude, desired.exclude) {
 			if _, err := api.ReplaceDeviceProfileExclude(ctx, ref, desired.exclude); err != nil {
 				return fmt.Errorf("replace device profile exclude list: %w", err)
 			}

@@ -24,6 +24,8 @@ import (
 	"time"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
 
@@ -184,7 +186,7 @@ func (client *Client) CreateWARPConnector(ctx context.Context, input WARPConnect
 	if input.HighlyAvailable != nil {
 		params.Ha = cloudflaresdk.F(*input.HighlyAvailable)
 	}
-	result, err := client.sdk.ZeroTrust.Tunnels.WARPConnector.New(ctx, params)
+	result, err := client.sdk.ZeroTrust.Tunnels.WARPConnector.New(ctx, params, option.WithMaxRetries(0))
 	if err != nil {
 		return WARPConnector{}, fmt.Errorf("create WARP Connector: %w", err)
 	}
@@ -241,21 +243,36 @@ func (client *Client) ListWARPConnectors(ctx context.Context, filter WARPConnect
 		params.WasInactiveAt = cloudflaresdk.F(*filter.WasInactiveAt)
 	}
 
-	pager := client.sdk.ZeroTrust.Tunnels.WARPConnector.ListAutoPaging(ctx, params)
-	result := make([]WARPConnector, 0)
-	for pager.Next() {
-		item := pager.Current()
-		if item.ID == "" || item.Name == "" {
-			continue
-		}
-		converted, err := warpConnectorFromList(&item)
-		if err != nil {
-			return nil, fmt.Errorf("list WARP Connectors: %w", err)
-		}
-		result = append(result, converted)
+	startPage := int64(1)
+	if filter.Page != nil {
+		startPage = *filter.Page
 	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list WARP Connectors: %w", err)
+	result, err := paginateV4Pages[zero_trust.TunnelWARPConnectorListResponse, WARPConnector](
+		ctx,
+		client.logger,
+		"list WARP Connectors",
+		startPage,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.TunnelWARPConnectorListResponse], error) {
+			pageParams := params
+			if filter.Page != nil || page > 1 {
+				pageParams.Page = cloudflaresdk.F(float64(page))
+			}
+			return client.sdk.ZeroTrust.Tunnels.WARPConnector.List(ctx, pageParams)
+		},
+		func(item zero_trust.TunnelWARPConnectorListResponse) string { return item.ID + "\x00" + item.Name },
+		func(item zero_trust.TunnelWARPConnectorListResponse) (WARPConnector, bool, error) {
+			if item.ID == "" || item.Name == "" {
+				return WARPConnector{}, false, nil
+			}
+			converted, err := warpConnectorFromList(&item)
+			if err != nil {
+				return WARPConnector{}, false, err
+			}
+			return converted, true, nil
+		},
+	)
+	if err != nil {
+		return nil, err
 	}
 	slices.SortFunc(result, func(left, right WARPConnector) int {
 		if compared := strings.Compare(left.Name, right.Name); compared != 0 {
@@ -367,18 +384,22 @@ func (client *Client) GetWARPConnectorConfiguration(ctx context.Context, tunnelI
 
 // ListWARPConnectorClients calls the connections endpoint and consumes its single page.
 func (client *Client) ListWARPConnectorClients(ctx context.Context, tunnelID string) ([]WARPConnectorClient, error) {
-	pager := client.sdk.ZeroTrust.Tunnels.WARPConnector.Connections.GetAutoPaging(ctx, tunnelID, zero_trust.TunnelWARPConnectorConnectionGetParams{AccountID: cloudflaresdk.F(client.accountID)})
-	result := make([]WARPConnectorClient, 0)
-	for pager.Next() {
-		item := pager.Current()
-		converted, err := warpConnectorClientFromConnection(&item)
-		if err != nil {
-			return nil, fmt.Errorf("list WARP Connector clients: %w", err)
-		}
-		result = append(result, converted)
-	}
-	if err := pager.Err(); err != nil {
+	page, err := client.sdk.ZeroTrust.Tunnels.WARPConnector.Connections.Get(ctx, tunnelID, zero_trust.TunnelWARPConnectorConnectionGetParams{AccountID: cloudflaresdk.F(client.accountID)})
+	if err != nil {
 		return nil, fmt.Errorf("list WARP Connector clients: %w", err)
+	}
+	result := make([]WARPConnectorClient, 0)
+	if page != nil {
+		for i := range page.Result {
+			item := page.Result[i]
+			converted, decodeErr := warpConnectorClientFromConnection(&item)
+			if decodeErr != nil {
+				client.logger.Info("Skipping unrecognized brownfield WARP Connector client during list decode",
+					"tunnelID", tunnelID, "clientID", item.ID, "errorType", fmt.Sprintf("%T", decodeErr))
+				continue
+			}
+			result = append(result, converted)
+		}
 	}
 	slices.SortFunc(result, func(left, right WARPConnectorClient) int {
 		return strings.Compare(left.ID, right.ID)

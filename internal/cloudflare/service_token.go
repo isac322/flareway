@@ -18,11 +18,13 @@ package cloudflare
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
 
@@ -74,7 +76,17 @@ func (client *Client) CreateServiceToken(ctx context.Context, scope AccessScope,
 	if err != nil {
 		return ServiceTokenSecret{}, fmt.Errorf("create Access service token: %w", err)
 	}
-	return ServiceTokenSecret{ServiceToken: ServiceToken{ID: result.ID, ClientID: result.ClientID, Name: result.Name, Duration: result.Duration, Enabled: result.Enabled}, ClientSecret: result.ClientSecret}, nil
+	return ServiceTokenSecret{
+		ServiceToken: ServiceToken{
+			ID:        result.ID,
+			ClientID:  result.ClientID,
+			Name:      result.Name,
+			Duration:  result.Duration,
+			Enabled:   result.Enabled,
+			ExpiresAt: serviceTokenExpiresAtFromRawJSON(result.JSON.RawJSON()),
+		},
+		ClientSecret: result.ClientSecret,
+	}, nil
 }
 
 // UpdateServiceToken is part of the Flareway API.
@@ -107,18 +119,23 @@ func (client *Client) GetServiceToken(ctx context.Context, scope AccessScope, id
 
 // ListServiceTokens is part of the Flareway API.
 func (client *Client) ListServiceTokens(ctx context.Context, scope AccessScope) ([]ServiceToken, error) {
-	params := zero_trust.AccessServiceTokenListParams{}
+	params := zero_trust.AccessServiceTokenListParams{PerPage: cloudflaresdk.F(int64(accessListPerPage))}
 	applyAccessScope(client.accountID, scope, func(value string) { params.AccountID = cloudflaresdk.F(value) }, func(value string) { params.ZoneID = cloudflaresdk.F(value) })
-	pager := client.sdk.ZeroTrust.Access.ServiceTokens.ListAutoPaging(ctx, params)
-	result := make([]ServiceToken, 0)
-	for pager.Next() {
-		value := pager.Current()
-		result = append(result, serviceTokenFromSDK(&value))
-	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list Access service tokens: %w", err)
-	}
-	return result, nil
+	return paginateV4Pages[zero_trust.ServiceToken, ServiceToken](
+		ctx,
+		client.logger,
+		"list Access service tokens",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.ServiceToken], error) {
+			pageParams := params
+			pageParams.Page = cloudflaresdk.F(page)
+			return client.sdk.ZeroTrust.Access.ServiceTokens.List(ctx, pageParams)
+		},
+		func(value zero_trust.ServiceToken) string { return value.ID + "\x00" + value.ClientID },
+		func(value zero_trust.ServiceToken) (ServiceToken, bool, error) {
+			return serviceTokenFromSDK(&value), true, nil
+		},
+	)
 }
 
 // DeleteServiceToken is part of the Flareway API.
@@ -147,7 +164,17 @@ func (client *Client) RotateServiceToken(ctx context.Context, id string, previou
 	if err != nil {
 		return ServiceTokenSecret{}, fmt.Errorf("rotate Access service token: %w", err)
 	}
-	return ServiceTokenSecret{ServiceToken: ServiceToken{ID: result.ID, ClientID: result.ClientID, Name: result.Name, Duration: result.Duration, Enabled: result.Enabled}, ClientSecret: result.ClientSecret}, nil
+	return ServiceTokenSecret{
+		ServiceToken: ServiceToken{
+			ID:        result.ID,
+			ClientID:  result.ClientID,
+			Name:      result.Name,
+			Duration:  result.Duration,
+			Enabled:   result.Enabled,
+			ExpiresAt: serviceTokenExpiresAtFromRawJSON(result.JSON.RawJSON()),
+		},
+		ClientSecret: result.ClientSecret,
+	}, nil
 }
 
 // RefreshServiceToken is part of the Flareway API.
@@ -161,4 +188,17 @@ func (client *Client) RefreshServiceToken(ctx context.Context, id string) (Servi
 
 func serviceTokenFromSDK(value *zero_trust.ServiceToken) ServiceToken {
 	return ServiceToken{ID: value.ID, ClientID: value.ClientID, Name: value.Name, Duration: value.Duration, Enabled: value.Enabled, ExpiresAt: value.ExpiresAt}
+}
+
+func serviceTokenExpiresAtFromRawJSON(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	var parsed struct {
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return time.Time{}
+	}
+	return parsed.ExpiresAt
 }

@@ -282,15 +282,15 @@ func TestSyncDeviceProfileUsesSafeWholeListOrderAndExactPayload(t *testing.T) {
 		[]flarecloudflare.SplitTunnelEntry{{Host: "old.example.com"}}, []flarecloudflare.SplitTunnelEntry{{Address: "192.0.2.0/24"}}, []flarecloudflare.FallbackDomain{{Suffix: "old.example"}}, desired, diff); err != nil {
 		t.Fatal(err)
 	}
-	wantCalls := []string{"ReplaceExclude", "ReplaceInclude", "ReplaceFallback", "UpdateDefault"}
+	wantCalls := []string{"ReplaceInclude", "ReplaceFallback", "UpdateDefault"}
 	if diff := cmp.Diff(wantCalls, fake.callsSnapshot()); diff != "" {
 		t.Fatalf("unsafe update order (-want +got):\n%s", diff)
 	}
 	if diff := cmp.Diff(desired.include, fake.include[deviceProfileRefKey(ref)]); diff != "" {
 		t.Fatalf("include whole-list payload mismatch (-want +got):\n%s", diff)
 	}
-	if diff := cmp.Diff([]flarecloudflare.SplitTunnelEntry{}, fake.exclude[deviceProfileRefKey(ref)]); diff != "" {
-		t.Fatalf("inactive exclude list was not cleared (-want +got):\n%s", diff)
+	if len(fake.exclude[deviceProfileRefKey(ref)]) != 0 {
+		t.Fatalf("inactive exclude list was not cleared atomically: %#v", fake.exclude[deviceProfileRefKey(ref)])
 	}
 	if diff := cmp.Diff(desired.fallback, fake.fallback[deviceProfileRefKey(ref)]); diff != "" {
 		t.Fatalf("fallback whole-list payload mismatch (-want +got):\n%s", diff)
@@ -860,6 +860,7 @@ func (f *fakeDeviceProfileCloudflare) ReplaceDeviceProfileInclude(_ context.Cont
 	}
 	f.calls = append(f.calls, "ReplaceInclude")
 	f.include[deviceProfileRefKey(ref)] = slices.Clone(entries)
+	f.exclude[deviceProfileRefKey(ref)] = nil
 	return slices.Clone(entries), nil
 }
 
@@ -874,6 +875,7 @@ func (f *fakeDeviceProfileCloudflare) ReplaceDeviceProfileExclude(_ context.Cont
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "ReplaceExclude")
 	f.exclude[deviceProfileRefKey(ref)] = slices.Clone(entries)
+	f.include[deviceProfileRefKey(ref)] = nil
 	return slices.Clone(entries), nil
 }
 

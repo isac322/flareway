@@ -1142,9 +1142,13 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 	// it runs, ownership and content must be re-verified live so a stale
 	// checkpoint cannot delete or overwrite a record that changed hands
 	// (safety condition 1).
+	type dnsRecordKey struct {
+		ZoneID   string
+		Hostname string
+	}
 	result := make([]v1alpha1.CloudflareTunnelDNSRecordStatus, 0, len(hosts))
-	previousByHostname := make(map[string]v1alpha1.CloudflareTunnelDNSRecordStatus, len(tunnel.Status.DNSRecords))
-	desiredHostnames := make(map[string]bool, len(hosts))
+	previousByRecord := make(map[dnsRecordKey]v1alpha1.CloudflareTunnelDNSRecordStatus, len(tunnel.Status.DNSRecords))
+	desiredRecords := make(map[dnsRecordKey]bool, len(hosts))
 	ownershipComment := dnsOwnershipComment(tunnel, clusterID, gatewayName)
 	currentOwnerMarkers := flarecloudflare.DNSRecordOwnershipMarkers(nil, clusterID, tunnel.Namespace, gatewayName)
 	ownershipMarkers := dnsOwnershipMarkers(tunnel, clusterID, gatewayName)
@@ -1154,7 +1158,7 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 		if err != nil {
 			return nil, "", fmt.Errorf("normalize previous DNS hostname %q: %w", previous.Hostname, err)
 		}
-		previousByHostname[normalized] = previous
+		previousByRecord[dnsRecordKey{ZoneID: previous.ZoneID, Hostname: normalized}] = previous
 	}
 	for index := range hosts {
 		normalized, err := flarecloudflare.NormalizeDNSHostname(hosts[index].Hostname)
@@ -1162,11 +1166,11 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 			return nil, "", fmt.Errorf("normalize desired DNS hostname %q: %w", hosts[index].Hostname, err)
 		}
 		hosts[index].Hostname = normalized
-		desiredHostnames[normalized] = true
+		desiredRecords[dnsRecordKey{ZoneID: hosts[index].ZoneID, Hostname: normalized}] = true
 	}
 	conflicts := make([]string, 0)
 	appendConflict := func(host publicHostname) {
-		previous, found := previousByHostname[host.Hostname]
+		previous, found := previousByRecord[dnsRecordKey{ZoneID: host.ZoneID, Hostname: host.Hostname}]
 		if !found {
 			// Project the conflict without claiming the foreign record's
 			// identity or ownership as a managed DNS checkpoint.
@@ -1174,23 +1178,6 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 		}
 		previous.State = dnsRecordStateConflict
 		result = append(result, previous)
-	}
-	for _, previous := range tunnel.Status.DNSRecords {
-		normalized, err := flarecloudflare.NormalizeDNSHostname(previous.Hostname)
-		if err != nil {
-			return nil, "", fmt.Errorf("normalize stale DNS hostname %q: %w", previous.Hostname, err)
-		}
-		if desiredHostnames[normalized] {
-			continue
-		}
-		deleted, conflict, err := deleteDNSRecordIfOwned(ctx, cf, ownershipMarkers, expectedTargets, previous)
-		if err != nil {
-			return nil, "", fmt.Errorf("delete stale DNS record %s: %w", previous.Hostname, err)
-		}
-		if !deleted {
-			result = append(result, previous)
-			conflicts = append(conflicts, conflict)
-		}
 	}
 
 	proxied := true
@@ -1228,8 +1215,8 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 			owned, reason := dnsRecordOwnedByGateway(record, currentOwnerMarkers)
 			if !owned {
 				markers := ownershipMarkers
-				if previous, hasPrevious := previousByHostname[host.Hostname]; hasPrevious &&
-					previous.RecordID == record.ID && previous.ZoneID == host.ZoneID {
+				if previous, hasPrevious := previousByRecord[dnsRecordKey{ZoneID: host.ZoneID, Hostname: host.Hostname}]; hasPrevious &&
+					previous.RecordID == record.ID {
 					if marker := checkpointOverflowSHA256Marker(previous.OwnershipComment); marker != "" {
 						markers = append(slices.Clone(markers), marker)
 					}
@@ -1250,8 +1237,30 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 		}
 		result = append(result, dnsRecordStatus(host.ZoneID, record))
 	}
+	// Delete stale records (including prior-zone records when a subzone takes
+	// over) after provisioning desired records so zone transitions have no gap.
+	for _, previous := range tunnel.Status.DNSRecords {
+		normalized, err := flarecloudflare.NormalizeDNSHostname(previous.Hostname)
+		if err != nil {
+			return nil, "", fmt.Errorf("normalize stale DNS hostname %q: %w", previous.Hostname, err)
+		}
+		if desiredRecords[dnsRecordKey{ZoneID: previous.ZoneID, Hostname: normalized}] {
+			continue
+		}
+		deleted, conflict, err := deleteDNSRecordIfOwned(ctx, cf, ownershipMarkers, expectedTargets, previous)
+		if err != nil {
+			return nil, "", fmt.Errorf("delete stale DNS record %s: %w", previous.Hostname, err)
+		}
+		if !deleted {
+			result = append(result, previous)
+			conflicts = append(conflicts, conflict)
+		}
+	}
 	slices.SortFunc(result, func(a, b v1alpha1.CloudflareTunnelDNSRecordStatus) int {
-		return strings.Compare(a.Hostname, b.Hostname)
+		if cmp := strings.Compare(a.Hostname, b.Hostname); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.ZoneID, b.ZoneID)
 	})
 	return result, strings.Join(conflicts, "; "), nil
 }
@@ -1274,18 +1283,16 @@ func dnsSettingsInput(settings *v1alpha1.DNSRecordSettings) *flarecloudflare.DNS
 }
 
 func dnsSettingsEqual(observed, desired *flarecloudflare.DNSRecordSettings) bool {
-	if desired == nil {
-		return true
+	var obsIPv4, obsIPv6, desIPv4, desIPv6 bool
+	if observed != nil {
+		obsIPv4 = observed.IPv4Only != nil && *observed.IPv4Only
+		obsIPv6 = observed.IPv6Only != nil && *observed.IPv6Only
 	}
-	if observed == nil {
-		return desired.IPv4Only == nil && desired.IPv6Only == nil
+	if desired != nil {
+		desIPv4 = desired.IPv4Only != nil && *desired.IPv4Only
+		desIPv6 = desired.IPv6Only != nil && *desired.IPv6Only
 	}
-	return optionalDesiredBoolEqual(observed.IPv4Only, desired.IPv4Only) &&
-		optionalDesiredBoolEqual(observed.IPv6Only, desired.IPv6Only)
-}
-
-func optionalDesiredBoolEqual(observed, desired *bool) bool {
-	return desired == nil || observed != nil && *observed == *desired
+	return obsIPv4 == desIPv4 && obsIPv6 == desIPv6
 }
 
 func dnsRecordStatus(zoneID string, record RemoteDNSRecord) v1alpha1.CloudflareTunnelDNSRecordStatus {

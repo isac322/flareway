@@ -25,6 +25,7 @@ import (
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/shared"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
@@ -182,7 +183,7 @@ func (client *Client) CreateTunnel(ctx context.Context, name string) (Tunnel, er
 		AccountID: cloudflaresdk.F(client.accountID),
 		Name:      cloudflaresdk.F(name),
 		ConfigSrc: cloudflaresdk.F(zero_trust.TunnelCloudflaredNewParamsConfigSrcCloudflare),
-	})
+	}, option.WithMaxRetries(0))
 	if err != nil {
 		return Tunnel{}, fmt.Errorf("create Cloudflare tunnel: %w", err)
 	}
@@ -268,20 +269,31 @@ func (client *Client) ListTunnels(ctx context.Context, options TunnelListOptions
 		params.WasInactiveAt = cloudflaresdk.F(*options.WasInactiveAt)
 	}
 
-	pager := client.sdk.ZeroTrust.Tunnels.Cloudflared.ListAutoPaging(ctx, params)
-	result := make([]Tunnel, 0)
-	for pager.Next() {
-		remote := pager.Current()
-		tunnel, err := tunnelFromSDK(&remote)
-		if err != nil {
-			return nil, fmt.Errorf("list Cloudflare tunnels: %w", err)
-		}
-		result = append(result, tunnel)
+	startPage := int64(1)
+	if options.Page != nil {
+		startPage = *options.Page
 	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list Cloudflare tunnels: %w", err)
-	}
-	return result, nil
+	return paginateV4Pages[shared.CloudflareTunnel, Tunnel](
+		ctx,
+		client.logger,
+		"list Cloudflare tunnels",
+		startPage,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[shared.CloudflareTunnel], error) {
+			pageParams := params
+			if options.Page != nil || page > 1 {
+				pageParams.Page = cloudflaresdk.F(float64(page))
+			}
+			return client.sdk.ZeroTrust.Tunnels.Cloudflared.List(ctx, pageParams)
+		},
+		func(remote shared.CloudflareTunnel) string { return remote.ID + "\x00" + remote.Name },
+		func(remote shared.CloudflareTunnel) (Tunnel, bool, error) {
+			tunnel, err := tunnelFromSDK(&remote)
+			if err != nil {
+				return Tunnel{}, false, err
+			}
+			return tunnel, true, nil
+		},
+	)
 }
 
 // UpdateTunnelName updates the mutable name of an existing tunnel.
@@ -478,7 +490,9 @@ func (client *Client) ListTunnelConnections(ctx context.Context, tunnelID string
 	for i := range values {
 		connector, err := tunnelConnectorFromSDK(&values[i], bound)
 		if err != nil {
-			return nil, false, fmt.Errorf("list Cloudflare tunnel connections: %w", err)
+			client.logger.Info("Skipping unrecognized brownfield tunnel connector during list decode",
+				"tunnelID", tunnelID, "connectorID", values[i].ID, "errorType", fmt.Sprintf("%T", err))
+			continue
 		}
 		result = append(result, connector)
 	}

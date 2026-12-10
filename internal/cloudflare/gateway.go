@@ -21,6 +21,8 @@ import (
 	"fmt"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
 
@@ -175,7 +177,7 @@ func (client *Client) CreateGatewayRule(ctx context.Context, input GatewayRuleIn
 	if err != nil {
 		return GatewayRule{}, err
 	}
-	remote, err := client.sdk.ZeroTrust.Gateway.Rules.New(ctx, params)
+	remote, err := client.sdk.ZeroTrust.Gateway.Rules.New(ctx, params, option.WithMaxRetries(0))
 	if err != nil {
 		return GatewayRule{}, fmt.Errorf("create Cloudflare Gateway rule: %w", err)
 	}
@@ -206,14 +208,15 @@ func (client *Client) GetGatewayRule(ctx context.Context, ruleID string) (Gatewa
 
 // ListGatewayRules is part of the Cloudflare adapter API.
 func (client *Client) ListGatewayRules(ctx context.Context) ([]GatewayRule, error) {
-	pager := client.sdk.ZeroTrust.Gateway.Rules.ListAutoPaging(ctx, zero_trust.GatewayRuleListParams{AccountID: cloudflaresdk.F(client.accountID)})
-	result := make([]GatewayRule, 0)
-	for pager.Next() {
-		remote := pager.Current()
-		result = append(result, gatewayRuleFromSDK(&remote))
-	}
-	if err := pager.Err(); err != nil {
+	page, err := client.sdk.ZeroTrust.Gateway.Rules.List(ctx, zero_trust.GatewayRuleListParams{AccountID: cloudflaresdk.F(client.accountID)})
+	if err != nil {
 		return nil, fmt.Errorf("list Cloudflare Gateway rules: %w", err)
+	}
+	result := make([]GatewayRule, 0)
+	if page != nil {
+		for i := range page.Result {
+			result = append(result, gatewayRuleFromSDK(&page.Result[i]))
+		}
 	}
 	return result, nil
 }
@@ -240,7 +243,7 @@ func (client *Client) CreateGatewayList(ctx context.Context, input GatewayListIn
 		Name:      cloudflaresdk.F(input.Name),
 		Type:      cloudflaresdk.F(zero_trust.GatewayListNewParamsType(input.Type)),
 		Items:     cloudflaresdk.F(gatewayListNewItems(input.Items)),
-	})
+	}, option.WithMaxRetries(0))
 	if err != nil {
 		return GatewayList{}, fmt.Errorf("create Cloudflare Gateway list: %w", err)
 	}
@@ -286,14 +289,15 @@ func (client *Client) ListGatewayLists(ctx context.Context) ([]GatewayList, erro
 	if err := client.waitGatewayList(ctx); err != nil {
 		return nil, err
 	}
-	pager := client.sdk.ZeroTrust.Gateway.Lists.ListAutoPaging(ctx, zero_trust.GatewayListListParams{AccountID: cloudflaresdk.F(client.accountID)})
-	result := make([]GatewayList, 0)
-	for pager.Next() {
-		remote := pager.Current()
-		result = append(result, gatewayListFromSDK(&remote))
-	}
-	if err := pager.Err(); err != nil {
+	page, err := client.sdk.ZeroTrust.Gateway.Lists.List(ctx, zero_trust.GatewayListListParams{AccountID: cloudflaresdk.F(client.accountID)})
+	if err != nil {
 		return nil, fmt.Errorf("list Cloudflare Gateway lists: %w", err)
+	}
+	result := make([]GatewayList, 0)
+	if page != nil {
+		for i := range page.Result {
+			result = append(result, gatewayListFromSDK(&page.Result[i]))
+		}
 	}
 	return result, nil
 }
@@ -364,22 +368,26 @@ func (client *Client) ReplaceGatewayListItems(ctx context.Context, listID, name 
 }
 
 func (client *Client) listGatewayListItems(ctx context.Context, listID string) ([]GatewayListItem, error) {
-	if err := client.waitGatewayList(ctx); err != nil {
-		return nil, err
-	}
-	// cloudflare-go v7.12.0 switched this endpoint to page-number pagination,
-	// whose auto-pager requests page N+1 until a page comes back empty. Keep the
-	// single request Flareway has always made so the call count and result stay
-	// the same as before the SDK upgrade.
-	page, err := client.sdk.ZeroTrust.Gateway.Lists.Items.List(ctx, listID, zero_trust.GatewayListItemListParams{AccountID: cloudflaresdk.F(client.accountID)})
-	if err != nil {
-		return nil, fmt.Errorf("list Cloudflare Gateway list items: %w", err)
-	}
-	result := make([]GatewayListItem, 0, len(page.Result))
-	for _, item := range page.Result {
-		result = append(result, GatewayListItem{Value: item.Value, Description: item.Description})
-	}
-	return result, nil
+	return paginateV4Pages[zero_trust.GatewayItem, GatewayListItem](
+		ctx,
+		client.logger,
+		"list Cloudflare Gateway list items",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.GatewayItem], error) {
+			if err := client.waitGatewayList(ctx); err != nil {
+				return nil, err
+			}
+			return client.sdk.ZeroTrust.Gateway.Lists.Items.List(ctx, listID, zero_trust.GatewayListItemListParams{
+				AccountID: cloudflaresdk.F(client.accountID),
+				Page:      cloudflaresdk.F(page),
+				PerPage:   cloudflaresdk.F(int64(accessListPerPage)),
+			})
+		},
+		func(item zero_trust.GatewayItem) string { return item.Value + "\x00" + item.Description },
+		func(item zero_trust.GatewayItem) (GatewayListItem, bool, error) {
+			return GatewayListItem{Value: item.Value, Description: item.Description}, true, nil
+		},
+	)
 }
 
 func (client *Client) waitGatewayList(ctx context.Context) error {
@@ -387,7 +395,7 @@ func (client *Client) waitGatewayList(ctx context.Context) error {
 		return nil
 	}
 	if err := client.listLimiter.Wait(ctx); err != nil {
-		return fmt.Errorf("wait for Cloudflare Gateway list rate limit: %w", err)
+		return fmt.Errorf("%w (Gateway list): %w", ErrRateLimitWait, err)
 	}
 	return nil
 }
@@ -456,6 +464,8 @@ func setGatewayRuleNewOptional(params *zero_trust.GatewayRuleNewParams, input Ga
 func setGatewayRuleUpdateOptional(params *zero_trust.GatewayRuleUpdateParams, input GatewayRuleInput) {
 	if input.Description != nil {
 		params.Description = cloudflaresdk.F(*input.Description)
+	} else {
+		params.Description = cloudflaresdk.F("")
 	}
 	if input.Enabled != nil {
 		params.Enabled = cloudflaresdk.F(*input.Enabled)
@@ -465,12 +475,18 @@ func setGatewayRuleUpdateOptional(params *zero_trust.GatewayRuleUpdateParams, in
 	}
 	if input.Identity != nil {
 		params.Identity = cloudflaresdk.F(*input.Identity)
+	} else {
+		params.Identity = cloudflaresdk.F("")
 	}
 	if input.DevicePosture != nil {
 		params.DevicePosture = cloudflaresdk.F(*input.DevicePosture)
+	} else {
+		params.DevicePosture = cloudflaresdk.F("")
 	}
 	if input.RuleSettings != nil {
 		params.RuleSettings = cloudflaresdk.F(gatewayRuleSettingsToSDK(input.RuleSettings))
+	} else {
+		params.RuleSettings = cloudflaresdk.F(zero_trust.RuleSettingParam{})
 	}
 }
 
@@ -567,7 +583,7 @@ func gatewayRuleFromSDK(remote *zero_trust.GatewayRule) GatewayRule {
 	if settings.L4override.IP != "" || settings.L4override.Port != 0 {
 		result.RuleSettings.L4Override = &GatewayRuleL4Override{IP: settings.L4override.IP, Port: int32(settings.L4override.Port)}
 	}
-	if settings.NotificationSettings.Enabled || settings.NotificationSettings.Msg != "" || settings.NotificationSettings.SupportURL != "" {
+	if settings.NotificationSettings.Enabled || settings.NotificationSettings.IncludeContext || settings.NotificationSettings.Msg != "" || settings.NotificationSettings.SupportURL != "" {
 		result.RuleSettings.Notification = &GatewayRuleNotification{Enabled: boolPointer(settings.NotificationSettings.Enabled), IncludeContext: boolPointer(settings.NotificationSettings.IncludeContext), Message: stringPointer(settings.NotificationSettings.Msg), SupportURL: stringPointer(settings.NotificationSettings.SupportURL)}
 	}
 	return result

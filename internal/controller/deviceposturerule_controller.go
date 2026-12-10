@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -307,7 +308,31 @@ func devicePostureRuleMatches(input flarecloudflare.DevicePostureRuleInput, remo
 	if input.ConnectionID != "" {
 		desiredInput.IntegrationRef = &v1alpha1.DevicePostureIntegrationReference{ExternalID: input.ConnectionID}
 	}
-	return remote.Name == input.Name && remote.Type == input.Type && remote.Description == input.Description && remote.Schedule == input.Schedule && remote.Expiration == input.Expiration && slices.Equal(remote.Match, input.Match) && devicePostureInputsEqual(remote.Input, desiredInput)
+	scheduleMatches := remote.Schedule == input.Schedule || (input.Schedule == "" && remote.Schedule == "5m")
+	return remote.Name == input.Name &&
+		remote.Type == input.Type &&
+		remote.Description == input.Description &&
+		scheduleMatches &&
+		remote.Expiration == input.Expiration &&
+		devicePostureMatchesEqual(remote.Match, input.Match) &&
+		devicePostureInputsEqual(remote.Input, desiredInput)
+}
+
+func devicePostureMatchesEqual(left, right []v1alpha1.DevicePostureMatch) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	if len(left) == 0 {
+		return true
+	}
+	l := slices.Clone(left)
+	r := slices.Clone(right)
+	less := func(a, b v1alpha1.DevicePostureMatch) int {
+		return strings.Compare(string(a.Platform), string(b.Platform))
+	}
+	slices.SortFunc(l, less)
+	slices.SortFunc(r, less)
+	return slices.Equal(l, r)
 }
 
 func normalizeDevicePostureInput(value v1alpha1.DevicePostureInput) v1alpha1.DevicePostureInput {

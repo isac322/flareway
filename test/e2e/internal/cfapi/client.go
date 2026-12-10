@@ -589,11 +589,19 @@ func (c *Client) RestoreDefaultDeviceProfile(ctx context.Context, snapshot Defau
 	if err := c.doJSON(ctx, http.MethodPatch, "/accounts/"+url.PathEscape(c.accountID)+"/devices/policy", body, nil); err != nil {
 		return fmt.Errorf("restore default device profile fields: %w", err)
 	}
-	if err := c.ReplaceDeviceProfileIncludes(ctx, "", true, snapshot.Include); err != nil {
-		return fmt.Errorf("restore default device profile include list: %w", err)
-	}
-	if err := c.ReplaceDeviceProfileExcludes(ctx, "", true, snapshot.Exclude); err != nil {
-		return fmt.Errorf("restore default device profile exclude list: %w", err)
+	switch {
+	case len(snapshot.Include) > 0:
+		if err := c.ReplaceDeviceProfileIncludes(ctx, "", true, snapshot.Include); err != nil {
+			return fmt.Errorf("restore default device profile include list: %w", err)
+		}
+	case len(snapshot.Exclude) > 0:
+		if err := c.ReplaceDeviceProfileExcludes(ctx, "", true, snapshot.Exclude); err != nil {
+			return fmt.Errorf("restore default device profile exclude list: %w", err)
+		}
+	default:
+		if err := c.ReplaceDeviceProfileExcludes(ctx, "", true, []SplitTunnelEntry{}); err != nil {
+			return fmt.Errorf("restore default device profile exclude list: %w", err)
+		}
 	}
 	if err := c.ReplaceDeviceProfileFallbackDomains(ctx, "", true, snapshot.FallbackDomains); err != nil {
 		return fmt.Errorf("restore default device profile fallback domains: %w", err)

@@ -362,7 +362,7 @@ The Secret uses `CF-Access-Client-Id` and `CF-Access-Client-Secret`. During a gr
 
 ### Custom pages
 
-`AccessCustomPage.type` is `IdentityDenied`, `Forbidden`, `Login`, or `Interstitial`. `html` contains the HTML/Liquid template; `contractVersion` selects Cloudflare's sanitized template contract.
+`AccessCustomPage.type` is `IdentityDenied`, `Forbidden`, `Login`, or `Interstitial`. `html` contains the HTML/Liquid template; `contractVersion` selects Cloudflare's sanitized template contract (when omitted, Flareway treats Cloudflare's default `1` as converged).
 
 ### Device posture integrations
 
@@ -380,7 +380,7 @@ The Secret uses `CF-Access-Client-Id` and `CF-Access-Client-Secret`. During a gr
 
 ### `DeviceProfile`
 
-`DeviceProfile` is the aggregate writer for one Cloudflare device profile. `profile.kind` is `Default` or `Custom`; custom profiles require `match`, `precedence`, and `fields.name`, while the default profile cannot use `externalRef` or adoption. `splitTunnel.mode` is `Include` or `Exclude` and owns the complete static list plus selected `NetworkRoute`, `HostnameRoute`, private-hostname-range, and public `AccessApplication` sources. The same resource owns fallback domains, DNS search suffixes, service mode, tunnel protocol, virtual-network access, and the remaining mutable profile fields.
+`DeviceProfile` is the aggregate writer for one Cloudflare device profile. `profile.kind` is `Default` or `Custom`; custom profiles require `match`, `precedence`, and `fields.name`, while the default profile cannot use `externalRef`, adoption, or custom-profile-only fields (`lanAllowMinutes`, `lanAllowSubnetSize`). `splitTunnel.mode` is `Include` or `Exclude` and owns the complete static list plus selected `NetworkRoute`, `HostnameRoute`, private-hostname-range, and public `AccessApplication` sources. Switching between `Include` and `Exclude` replaces the new active list atomically without pre-clearing the inactive list to an empty array. The same resource owns fallback domains, DNS search suffixes, service mode, tunnel protocol, virtual-network access, and the remaining mutable profile fields.
 
 ### `DeviceSettings`
 
@@ -487,8 +487,9 @@ The complete Direct `originRequest` surface is `access` (`audTags`, `teamName`, 
 
 - A proxied record requires automatic TTL (`1`).
 - `ipv4Only` and `ipv6Only` are mutually exclusive.
-- Either IP-family setting requires `proxied: true`.
+- Either IP-family setting requires `proxied: true`. Clearing `settings` or toggling between `ipv4Only` and `ipv6Only` sends explicit `false` values on update.
 - Flareway uses the DNS comment as the ownership ledger and does not overwrite a foreign record.
+- When a managed hostname moves from a parent zone to a delegated subzone, Flareway creates the new zone's CNAME before deleting the stale record from the prior zone.
 
 ## WARP Connector and private routes
 

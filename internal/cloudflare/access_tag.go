@@ -23,6 +23,7 @@ import (
 	"slices"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
 
@@ -67,43 +68,25 @@ func (client *Client) GetAccessTag(ctx context.Context, name string) (AccessTag,
 
 // ListAccessTags is part of the Flareway API.
 func (client *Client) ListAccessTags(ctx context.Context) ([]AccessTag, error) {
-	result := make([]AccessTag, 0)
-	var previousPage []string
-	complete := false
-	for pageNumber := int64(1); pageNumber <= accessTagListMaxPages; pageNumber++ {
-		page, err := client.sdk.ZeroTrust.Access.Tags.List(ctx, zero_trust.AccessTagListParams{
-			AccountID: cloudflaresdk.F(client.accountID),
-			Page:      cloudflaresdk.F(pageNumber),
-			PerPage:   cloudflaresdk.F(accessTagListPerPage),
-		})
-		if err != nil {
-			return nil, fmt.Errorf("list Access tags: %w", err)
-		}
-		if len(page.Result) == 0 {
-			complete = true
-			break
-		}
-		nonAdvancing := len(previousPage) == len(page.Result)
-		for index, tag := range page.Result {
-			if nonAdvancing && previousPage[index] != tag.Name {
-				nonAdvancing = false
-			}
-			result = append(result, AccessTag{Name: tag.Name})
-		}
-		if pageNumber > 1 && nonAdvancing {
-			return nil, fmt.Errorf("list Access tags: pagination did not advance at page %d", pageNumber)
-		}
-		if int64(len(page.Result)) < accessTagListPerPage {
-			complete = true
-			break
-		}
-		previousPage = previousPage[:0]
-		for _, tag := range page.Result {
-			previousPage = append(previousPage, tag.Name)
-		}
-	}
-	if !complete {
-		return nil, fmt.Errorf("list Access tags: exceeded pagination limit of %d pages", accessTagListMaxPages)
+	result, err := paginateV4Pages[zero_trust.Tag, AccessTag](
+		ctx,
+		client.logger,
+		"list Access tags",
+		1,
+		func(ctx context.Context, pageNumber int64) (*pagination.V4PagePaginationArray[zero_trust.Tag], error) {
+			return client.sdk.ZeroTrust.Access.Tags.List(ctx, zero_trust.AccessTagListParams{
+				AccountID: cloudflaresdk.F(client.accountID),
+				Page:      cloudflaresdk.F(pageNumber),
+				PerPage:   cloudflaresdk.F(accessTagListPerPage),
+			})
+		},
+		func(tag zero_trust.Tag) string { return tag.Name },
+		func(tag zero_trust.Tag) (AccessTag, bool, error) {
+			return AccessTag{Name: tag.Name}, true, nil
+		},
+	)
+	if err != nil {
+		return nil, err
 	}
 	slices.SortFunc(result, func(left, right AccessTag) int {
 		return compareString(left.Name, right.Name)
