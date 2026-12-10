@@ -134,6 +134,10 @@ Access revocation is not instant. Cloudflare propagates a revoked session to its
 - Tunnel connector tokens, WARP Connector tokens, Access AUD tags, and service-token client secrets live only in Kubernetes Secrets.
 - Credentials that Cloudflare returns only once, such as a service-token secret or a SaaS application client secret, are written to a controller-owned Secret before the object reports ready. Flareway cannot recover them from Cloudflare later, so restore a lost one from its original source or rotate it deliberately.
 
+## xDS mTLS and certificate rotation
+
+Envoy connects to the controller's xDS server over TLS 1.3 mutual authentication (`SessionTicketsDisabled` on the server) using a per-Gateway client certificate (`flareway-xds-<gateway>`) signed by the operator CA (`flareway-xds-ca`). Both the in-memory xDS server certificate and each Gateway's client certificate have 90-day lifetimes and rotate automatically at two thirds of their validity interval (day 60); reconciled Gateways schedule the next rotation deadline directly, and a leader-elected background certificate watcher wakes idle, account-unready, or timed-out Gateways when rotation or CA alignment is due. Envoy watches `/etc/flareway/xds` via file-SDS `watched_directory` to reload rotated certificates without restarting dataplane Pods. When `flareway-xds-ca` changes, the server keeps both the previous and new CAs trusted across a two-phase rollover grace window while clients adopt dual-CA `ca.crt` bundles before cutting over the server certificate and retiring the old CA.
+
 ## `Programmed` means converged
 
 A Gateway reports `Programmed=True` only after the tunnel is healthy, Envoy has applied the configuration in every active data-plane Pod, `cloudflared` has applied the desired tunnel configuration, and, with managed DNS, each required hostname has exactly one `state: Ready` record. A listener waiting for an unready Access application, a revocation hold, or an Access block-first transition reports `Programmed=False` with reason `Pending` while independent domains keep forwarding.
@@ -149,8 +153,6 @@ The Helm chart grants the controller access to:
 - Gateway API resources, their status subresources, and `Gateway` finalizers;
 - Flareway CRDs, their status, and finalizers;
 - Secrets for Cloudflare credentials, tunnel tokens, xDS certificates, Access AUDs, listener certificates, and service tokens;
-
-Envoy connects to the controller's xDS server over TLS 1.3 mutual authentication (`SessionTicketsDisabled` on the server) using a per-Gateway client certificate (`flareway-xds-<gateway>`) signed by the operator CA (`flareway-xds-ca`). Both the in-memory xDS server certificate and each Gateway's client certificate have 90-day lifetimes and rotate automatically at two thirds of their validity interval (day 60); Envoy watches `/etc/flareway/xds` via file-SDS `watched_directory` to reload rotated certificates without restarting dataplane Pods.
 - Deployments, Services, ConfigMaps, PodDisruptionBudgets, NetworkPolicies, Pods, EndpointSlices, Namespaces, Events, and leader-election Leases.
 
 The controller's ServiceAccount lives in the operator namespace (`flareway-system` by default, or the configured `--operator-namespace` / Helm release namespace), and a ClusterRoleBinding gives it cluster-wide permissions because `GatewayClass`, `GatewayClassConfig`, `CloudflareAccount`, namespace grants, cross-namespace backend checks, and Gateway API watches all cross namespace boundaries. Do not bind the controller's ClusterRole to tenant users.

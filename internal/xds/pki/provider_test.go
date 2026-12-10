@@ -17,10 +17,12 @@ limitations under the License.
 package pki
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,10 +123,16 @@ func TestServerTLSProviderRotatesCAAndFailsClosed(t *testing.T) {
 		t.Fatal("server cert serial did not change after crossing 2/3 lifetime")
 	}
 
-	// Out-of-band CA replacement immediately refreshes server leaf and ClientCAs.
+	// Out-of-band CA replacement enters two-phase rollover:
+	// Phase 1 keeps the old-CA-signed server leaf so unsynced Envoys stay happy,
+	// while trusting both old and new CAs in ClientCAs and ExtraTrustedCAs.
 	caKey := types.NamespacedName{Namespace: SystemNamespace, Name: CASecretName}
 	existingCA := &corev1.Secret{}
 	if err := kube.Get(ctx, caKey, existingCA); err != nil {
+		t.Fatal(err)
+	}
+	oldCACert, _, err := parseCA(existingCA)
+	if err != nil {
 		t.Fatal(err)
 	}
 	replacementCA, err := newCASecretInNamespace(SystemNamespace, clock())
@@ -135,8 +143,54 @@ func TestServerTLSProviderRotatesCAAndFailsClosed(t *testing.T) {
 	if err := kube.Update(ctx, existingCA); err != nil {
 		t.Fatal(err)
 	}
+	var stateChanges atomic.Int32
+	provider.onStateChange = func() { stateChanges.Add(1) }
 	if err := provider.Refresh(ctx); err != nil {
-		t.Fatalf("Refresh() after CA replacement error = %v", err)
+		t.Fatalf("Refresh() Phase 1 error = %v", err)
+	}
+	phase1Cfg, err := cfg.GetConfigForClient(&tls.ClientHelloInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase1Leaf, err := x509.ParseCertificate(phase1Cfg.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if phase1Leaf.SerialNumber.Cmp(rotatedLeaf.SerialNumber) != 0 {
+		t.Fatalf("Phase 1 switched server leaf prematurely before clients synced: %v -> %v", rotatedLeaf.SerialNumber, phase1Leaf.SerialNumber)
+	}
+	extras := provider.ExtraTrustedCAs(clock())
+	if len(extras) != 1 || !bytes.Equal(extras[0].Raw, oldCACert.Raw) {
+		t.Fatalf("Phase 1 ExtraTrustedCAs = %v, want old CA", len(extras))
+	}
+
+	// Client Secret minted during Phase 1/2 carries BOTH CA certificates in ca.crt.
+	phase1Secret, err := EnsureClientCertInNamespaceWithTrustAt(
+		ctx, kube,
+		types.NamespacedName{Namespace: "apps", Name: "rollover"},
+		metav1.OwnerReference{
+			APIVersion: "gateway.networking.k8s.io/v1", Kind: "Gateway",
+			Name: "rollover", UID: "roll-uid",
+			Controller: func() *bool { b := true; return &b }(),
+		},
+		SystemNamespace, clock(), extras,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCACert, _, err := parseCA(replacementCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(phase1Secret.Data["ca.crt"], caSecretCertificatePEM(newCACert)) ||
+		!bytes.Contains(phase1Secret.Data["ca.crt"], caSecretCertificatePEM(oldCACert)) {
+		t.Fatal("client Secret ca.crt during rollover missing dual-CA bundle")
+	}
+
+	// Phase 2 (after 5m rollover grace): server leaf switches to replacement CA while keeping old CA trusted.
+	advance(defaultCARolloverGrace)
+	if err := provider.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh() Phase 2 error = %v", err)
 	}
 	caRotatedCfg, err := cfg.GetConfigForClient(&tls.ClientHelloInfo{})
 	if err != nil {
@@ -147,14 +201,36 @@ func TestServerTLSProviderRotatesCAAndFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	if caRotatedLeaf.SerialNumber.Cmp(rotatedLeaf.SerialNumber) == 0 {
-		t.Fatal("server cert did not rotate after CA replacement")
-	}
-	newCACert, _, err := parseCA(replacementCA)
-	if err != nil {
-		t.Fatal(err)
+		t.Fatal("server cert did not switch to replacement CA in Phase 2")
 	}
 	if err := caRotatedLeaf.CheckSignatureFrom(newCACert); err != nil {
-		t.Fatalf("rotated server leaf was not signed by replacement CA: %v", err)
+		t.Fatalf("Phase 2 server leaf was not signed by replacement CA: %v", err)
+	}
+	if extras2 := provider.ExtraTrustedCAs(clock()); len(extras2) != 1 {
+		t.Fatalf("Phase 2 should still retain old CA in ExtraTrustedCAs, got %d", len(extras2))
+	}
+
+	// Phase 3 (after another 5m): old CA is retired cleanly.
+	advance(defaultCARolloverGrace)
+	if err := provider.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh() Phase 3 error = %v", err)
+	}
+	if extras3 := provider.ExtraTrustedCAs(clock()); len(extras3) != 0 {
+		t.Fatalf("Phase 3 should have retired old CA, got %d extras", len(extras3))
+	}
+	if stateChanges.Load() < 3 {
+		t.Fatalf("expected onStateChange notifications across rollover phases, got %d", stateChanges.Load())
+	}
+
+	// Notify wakes Start loop immediately.
+	notifyCtx, cancelNotify := context.WithCancel(context.Background())
+	defer cancelNotify()
+	startDone := make(chan error, 1)
+	go func() { startDone <- provider.Start(notifyCtx) }()
+	provider.Notify()
+	cancelNotify()
+	if err := <-startDone; err != nil {
+		t.Fatalf("provider.Start() after Notify = %v", err)
 	}
 
 	// Advancing past leaf NotAfter fails closed on both GetConfigForClient and Ready.

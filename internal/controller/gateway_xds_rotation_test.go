@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -218,5 +219,37 @@ func TestConformanceGatewaySchedulesAndRotatesXDSClientCertWithoutRestart(t *tes
 	}
 	if !found {
 		t.Fatalf("mapSecretToGateways(CA Secret) = %#v, want enqueue of %s", reqs, gatewayKey)
+	}
+
+	// Verify GatewayXDSCertWatcher wakes an otherwise unscheduled (account-unready /
+	// Programmed=False) Gateway when its client cert passes day 60, and coordinates
+	// PrepareXDSClientTrust so dual-CA trust bundles sync cleanly.
+	nowMu.Lock()
+	now = now.Add(61 * 24 * time.Hour)
+	nowMu.Unlock()
+
+	provider := pki.NewServerTLSProvider(backing, dataplane.DefaultOperatorNamespace, pki.WithNow(clock))
+	if err := provider.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	watcher := NewGatewayXDSCertWatcher(
+		backing,
+		dataplane.DefaultOperatorNamespace,
+		provider.Refresh,
+		provider.ExtraTrustedCAs,
+		nil,
+		logr.Discard(),
+	)
+	watcher.Now = clock
+	if err := watcher.scanOnce(ctx); err != nil {
+		t.Fatalf("watcher.scanOnce() error = %v", err)
+	}
+	select {
+	case ev := <-watcher.Events():
+		if ev.Object.GetNamespace() != gatewayKey.Namespace || ev.Object.GetName() != gatewayKey.Name {
+			t.Fatalf("unexpected wakeup event target %s/%s", ev.Object.GetNamespace(), ev.Object.GetName())
+		}
+	default:
+		t.Fatal("GatewayXDSCertWatcher did not emit wakeup for due xDS client cert")
 	}
 }

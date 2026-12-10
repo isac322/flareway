@@ -35,6 +35,7 @@ import (
 const (
 	defaultServerCertRenewInterval = time.Hour
 	defaultServerCertRetryInterval = time.Minute
+	defaultCARolloverGrace         = 5 * time.Minute
 )
 
 // ServerTLSProviderOption configures a ServerTLSProvider.
@@ -67,6 +68,26 @@ func WithRetryInterval(interval time.Duration) ServerTLSProviderOption {
 	}
 }
 
+// WithCARolloverGrace configures the two-phase overlap window when the xDS CA
+// Secret is replaced. Zero or negative switches immediately.
+func WithCARolloverGrace(grace time.Duration) ServerTLSProviderOption {
+	return func(p *ServerTLSProvider) {
+		if grace <= 0 {
+			p.caRolloverGrace = 0
+			return
+		}
+		p.caRolloverGrace = grace
+	}
+}
+
+// WithOnStateChange registers a callback invoked after the provider updates
+// its active TLS state (for example entering or retiring a dual-CA rollover).
+func WithOnStateChange(fn func()) ServerTLSProviderOption {
+	return func(p *ServerTLSProvider) {
+		p.onStateChange = fn
+	}
+}
+
 // WithLogger configures the logger used for rotation lifecycle messages.
 func WithLogger(logger logr.Logger) ServerTLSProviderOption {
 	return func(p *ServerTLSProvider) {
@@ -77,21 +98,30 @@ func WithLogger(logger logr.Logger) ServerTLSProviderOption {
 }
 
 type serverTLSState struct {
-	tlsConfig *tls.Config
-	leaf      *x509.Certificate
-	caRaw     []byte
+	tlsConfig        *tls.Config
+	leaf             *x509.Certificate
+	caRaw            []byte
+	caCert           *x509.Certificate
+	prevCA           *x509.Certificate
+	leafSignedByPrev bool
+	switchLeafAt     time.Time
+	retirePrevAt     time.Time
 }
 
 // ServerTLSProvider maintains an automatically rotated xDS server leaf
-// certificate and CA trust pool in memory for every incoming mTLS handshake.
+// certificate and CA trust pool in memory for every incoming mTLS handshake,
+// coordinating two-phase dual-CA rollovers when the CA Secret changes.
 type ServerTLSProvider struct {
 	client            client.Client
 	operatorNamespace string
 	now               func() time.Time
 	renewInterval     time.Duration
 	retryInterval     time.Duration
+	caRolloverGrace   time.Duration
+	onStateChange     func()
 	logger            logr.Logger
 
+	notifyCh  chan struct{}
 	refreshMu sync.Mutex
 	state     atomic.Pointer[serverTLSState]
 }
@@ -111,7 +141,9 @@ func NewServerTLSProvider(c client.Client, operatorNamespace string, opts ...Ser
 		now:               time.Now,
 		renewInterval:     defaultServerCertRenewInterval,
 		retryInterval:     defaultServerCertRetryInterval,
+		caRolloverGrace:   defaultCARolloverGrace,
 		logger:            logr.Discard(),
+		notifyCh:          make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -127,43 +159,162 @@ func (*ServerTLSProvider) NeedLeaderElection() bool {
 	return false
 }
 
-// Refresh loads the current xDS CA Secret and rotates the in-memory server
-// certificate when absent, near its 2/3 lifetime threshold, or signed by a new CA.
+// Notify wakes Start promptly so an out-of-band CA Secret change is processed
+// without waiting for the periodic renewal timer.
+func (p *ServerTLSProvider) Notify() {
+	if p == nil || p.notifyCh == nil {
+		return
+	}
+	select {
+	case p.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
+// ExtraTrustedCAs returns valid previous CA certificates that must remain in
+// client ca.crt trust bundles during the current rollover phase.
+func (p *ServerTLSProvider) ExtraTrustedCAs(now time.Time) []*x509.Certificate {
+	st := p.state.Load()
+	if st == nil || st.prevCA == nil {
+		return nil
+	}
+	if !now.IsZero() && !st.prevCA.NotAfter.After(now) {
+		return nil
+	}
+	return []*x509.Certificate{st.prevCA}
+}
+
+// Refresh loads the current xDS CA Secret and rotates or advances the two-phase
+// dual-CA rollover state as needed.
 func (p *ServerTLSProvider) Refresh(ctx context.Context) error {
+	changed, err := p.refreshLocked(ctx)
+	if err != nil {
+		return err
+	}
+	if changed && p.onStateChange != nil {
+		p.onStateChange()
+	}
+	return nil
+}
+
+func (p *ServerTLSProvider) refreshLocked(ctx context.Context) (bool, error) {
 	p.refreshMu.Lock()
 	defer p.refreshMu.Unlock()
 
 	if p.client == nil {
-		return errors.New("xDS PKI provider requires a Kubernetes client")
+		return false, errors.New("xDS PKI provider requires a Kubernetes client")
 	}
 	caSecret, err := EnsureCAInNamespace(ctx, p.client, p.operatorNamespace)
 	if err != nil {
-		return err
+		return false, err
 	}
 	caCert, _, err := parseCA(caSecret)
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := p.now()
 	if !caCert.NotAfter.After(now) {
-		return fmt.Errorf("xDS CA certificate expired at %s", caCert.NotAfter.Format(time.RFC3339))
+		return false, fmt.Errorf("xDS CA certificate expired at %s", caCert.NotAfter.Format(time.RFC3339))
 	}
 
-	if cur := p.state.Load(); cur != nil && bytes.Equal(cur.caRaw, caCert.Raw) && !NeedsRotation(cur.leaf, now) {
-		return nil
+	cur := p.state.Load()
+	if cur != nil && !bytes.Equal(cur.caRaw, caCert.Raw) {
+		signingCA := cur.caCert
+		if cur.leafSignedByPrev && cur.prevCA != nil {
+			signingCA = cur.prevCA
+		}
+		if signingCA != nil && cur.leaf != nil && len(cur.tlsConfig.Certificates) > 0 &&
+			signingCA.NotAfter.After(now) && cur.leaf.NotAfter.After(now) && p.caRolloverGrace > 0 {
+			switchAt := minTime(now.Add(p.caRolloverGrace), cur.leaf.NotAfter.Add(-certificateClockSkew))
+			if switchAt.Before(now) {
+				switchAt = now
+			}
+			// Keep presenting the previous-CA-signed server leaf during Phase 1
+			// while accepting clients signed by either CA until Envoy trust bundles sync.
+			if switchAt.After(now) {
+				cfg := buildServerTLSConfig(caCert, []*x509.Certificate{signingCA}, cur.tlsConfig.Certificates[0])
+				p.state.Store(&serverTLSState{
+					tlsConfig:        cfg,
+					leaf:             cur.leaf,
+					caRaw:            append([]byte(nil), caCert.Raw...),
+					caCert:           caCert,
+					prevCA:           signingCA,
+					leafSignedByPrev: true,
+					switchLeafAt:     switchAt,
+					retirePrevAt:     switchAt.Add(p.caRolloverGrace),
+				})
+				p.logger.Info("started xDS dual-CA rollover overlap phase", "switchLeafAt", switchAt.UTC().Format(time.RFC3339))
+				return true, nil
+			}
+		}
+	}
+
+	if cur != nil && bytes.Equal(cur.caRaw, caCert.Raw) {
+		if cur.prevCA != nil && !cur.leafSignedByPrev && (!now.Before(cur.retirePrevAt) || !cur.prevCA.NotAfter.After(now)) {
+			// Phase 3: retire previous CA from ClientCAs once clients trust the new CA.
+			if NeedsRotation(cur.leaf, now) {
+				cfg, leaf, caRaw, err := mintServerTLSConfig(caSecret, p.operatorNamespace, now)
+				if err != nil {
+					return false, err
+				}
+				p.state.Store(&serverTLSState{
+					tlsConfig: cfg,
+					leaf:      leaf,
+					caRaw:     caRaw,
+					caCert:    caCert,
+				})
+				p.logger.Info("completed xDS CA rollover and rotated server certificate", "serial", leaf.SerialNumber.String())
+				return true, nil
+			}
+			cfg := buildServerTLSConfig(caCert, nil, cur.tlsConfig.Certificates[0])
+			p.state.Store(&serverTLSState{
+				tlsConfig: cfg,
+				leaf:      cur.leaf,
+				caRaw:     append([]byte(nil), caCert.Raw...),
+				caCert:    caCert,
+			})
+			p.logger.Info("retired previous xDS CA from server trust store")
+			return true, nil
+		}
+
+		if cur.leafSignedByPrev && now.Before(cur.switchLeafAt) && cur.leaf.NotAfter.After(now) {
+			return false, nil
+		}
+		if !cur.leafSignedByPrev && !NeedsRotation(cur.leaf, now) {
+			return false, nil
+		}
 	}
 
 	cfg, leaf, caRaw, err := mintServerTLSConfig(caSecret, p.operatorNamespace, now)
 	if err != nil {
-		return err
+		return false, err
+	}
+	var prevCA *x509.Certificate
+	var retireAt time.Time
+	if cur != nil {
+		if cur.leafSignedByPrev && cur.prevCA != nil && cur.prevCA.NotAfter.After(now) {
+			prevCA = cur.prevCA
+			retireAt = now.Add(p.caRolloverGrace)
+			if cur.retirePrevAt.After(retireAt) {
+				retireAt = cur.retirePrevAt
+			}
+			cfg = buildServerTLSConfig(caCert, []*x509.Certificate{prevCA}, cfg.Certificates[0])
+		} else if cur.prevCA != nil && bytes.Equal(cur.caRaw, caCert.Raw) && cur.prevCA.NotAfter.After(now) && now.Before(cur.retirePrevAt) {
+			prevCA = cur.prevCA
+			retireAt = cur.retirePrevAt
+			cfg = buildServerTLSConfig(caCert, []*x509.Certificate{prevCA}, cfg.Certificates[0])
+		}
 	}
 	p.state.Store(&serverTLSState{
-		tlsConfig: cfg,
-		leaf:      leaf,
-		caRaw:     caRaw,
+		tlsConfig:    cfg,
+		leaf:         leaf,
+		caRaw:        caRaw,
+		caCert:       caCert,
+		prevCA:       prevCA,
+		retirePrevAt: retireAt,
 	})
-	p.logger.Info("refreshed xDS server TLS certificate", "serial", leaf.SerialNumber.String(), "notAfter", leaf.NotAfter.UTC().Format(time.RFC3339))
-	return nil
+	p.logger.Info("refreshed xDS server TLS certificate", "serial", leaf.SerialNumber.String(), "notAfter", leaf.NotAfter.UTC().Format(time.RFC3339), "dualCA", prevCA != nil)
+	return true, nil
 }
 
 // TLSConfig returns a TLS configuration whose GetConfigForClient dynamically
@@ -209,7 +360,8 @@ func (p *ServerTLSProvider) Ready() error {
 	return nil
 }
 
-// Start refreshes the server certificate periodically until ctx is canceled.
+// Start refreshes the server certificate periodically or immediately on Notify
+// until ctx is canceled.
 func (p *ServerTLSProvider) Start(ctx context.Context) error {
 	lastFailed := false
 	if p.state.Load() == nil {
@@ -222,18 +374,30 @@ func (p *ServerTLSProvider) Start(ctx context.Context) error {
 	timer := time.NewTimer(p.nextDelay(lastFailed))
 	defer timer.Stop()
 
+	runRefresh := func() {
+		if err := p.Refresh(ctx); err != nil {
+			lastFailed = true
+			p.logger.Error(err, "xDS server TLS refresh failed")
+		} else {
+			lastFailed = false
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(p.nextDelay(lastFailed))
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-p.notifyCh:
+			runRefresh()
 		case <-timer.C:
-			if err := p.Refresh(ctx); err != nil {
-				lastFailed = true
-				p.logger.Error(err, "periodic xDS server TLS refresh failed")
-			} else {
-				lastFailed = false
-			}
-			timer.Reset(p.nextDelay(lastFailed))
+			runRefresh()
 		}
 	}
 }
@@ -243,21 +407,32 @@ func (p *ServerTLSProvider) nextDelay(lastFailed bool) time.Duration {
 		return p.retryInterval
 	}
 	delay := p.renewInterval
-	if st := p.state.Load(); st != nil && st.leaf != nil {
-		rt := RotationTime(st.leaf)
-		if rt.IsZero() {
-			return p.retryInterval
+	now := p.now()
+	considerDeadline := func(deadline time.Time) {
+		if deadline.IsZero() {
+			return
 		}
-		until := rt.Sub(p.now())
+		until := deadline.Sub(now)
 		if until <= 0 {
-			return p.retryInterval
+			until = p.retryInterval
 		}
 		if until < delay {
 			delay = until
 		}
 	}
-	if delay < p.retryInterval {
-		return p.retryInterval
+	if st := p.state.Load(); st != nil {
+		if st.leaf != nil {
+			if rt := RotationTime(st.leaf); !rt.IsZero() {
+				considerDeadline(rt)
+			} else {
+				return p.retryInterval
+			}
+		}
+		if st.leafSignedByPrev {
+			considerDeadline(st.switchLeafAt)
+		} else if st.prevCA != nil {
+			considerDeadline(st.retirePrevAt)
+		}
 	}
 	return delay
 }

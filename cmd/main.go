@@ -20,6 +20,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"net/http"
@@ -325,9 +326,16 @@ func main() {
 			setupLog.Error(err, "Failed to create startup Kubernetes client")
 			os.Exit(1)
 		}
+		certTrigger := make(chan struct{}, 1)
 		tlsProvider = pki.NewServerTLSProvider(
 			bootstrapClient,
 			operatorNamespace,
+			pki.WithOnStateChange(func() {
+				select {
+				case certTrigger <- struct{}{}:
+				default:
+				}
+			}),
 			pki.WithLogger(ctrl.Log.WithName("xds-pki")),
 		)
 		startupCtx, cancelStartup := context.WithTimeout(context.Background(), 30*time.Second)
@@ -355,6 +363,18 @@ func main() {
 			setupLog.Error(err, "Failed to register xDS server")
 			os.Exit(1)
 		}
+		certWatcher := controller.NewGatewayXDSCertWatcher(
+			observedClient,
+			operatorNamespace,
+			tlsProvider.Refresh,
+			tlsProvider.ExtraTrustedCAs,
+			certTrigger,
+			ctrl.Log.WithName("xds-cert-watcher"),
+		)
+		if err := mgr.Add(certWatcher); err != nil {
+			setupLog.Error(err, "Failed to register xDS client certificate watcher")
+			os.Exit(1)
+		}
 
 		if err := (&controller.GatewayClassReconciler{
 			Client: observedClient,
@@ -376,6 +396,14 @@ func main() {
 			Invalidator:       gateLatch,
 			SweepEvents:       sweepEventsFor("CloudflareTunnel"),
 			XDSEvents:         xdsServer.Events(),
+			XDSCertEvents:     certWatcher.Events(),
+			PrepareXDSClientTrust: func(ctx context.Context) ([]*x509.Certificate, error) {
+				if err := tlsProvider.Refresh(ctx); err != nil {
+					return nil, err
+				}
+				return tlsProvider.ExtraTrustedCAs(time.Now()), nil
+			},
+			OnXDSCASecretChange: tlsProvider.Notify,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to set up Gateway controller")
 			os.Exit(1)

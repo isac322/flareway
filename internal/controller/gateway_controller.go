@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -141,6 +142,17 @@ type GatewayReconciler struct {
 	// Programmed drops when a dataplane stream closes. When nil no raw source
 	// is registered in SetupWithManager.
 	XDSEvents <-chan event.GenericEvent
+	// XDSCertEvents carries certificate rotation and CA rollover alignment
+	// wakeups so idle Gateways (including watch-only outage/timed-out states)
+	// rotate client certificates promptly. When nil no raw source is registered.
+	XDSCertEvents <-chan event.GenericEvent
+	// PrepareXDSClientTrust refreshes the xDS server trust store before issuing or
+	// updating client certificates and returns any previous CA certificates that
+	// must remain in client trust bundles during an active rollover.
+	PrepareXDSClientTrust func(context.Context) ([]*x509.Certificate, error)
+	// OnXDSCASecretChange wakes the xDS server TLS provider when the operator CA
+	// Secret changes.
+	OnXDSCASecretChange func()
 
 	deviceSettingsMu    sync.RWMutex
 	deviceSettingsCache map[string]cachedDeviceSettings
@@ -1519,8 +1531,16 @@ func (r *GatewayReconciler) cleanupOwnedPlatformHostnameRoutes(ctx context.Conte
 
 func (r *GatewayReconciler) ensureXDSClientCertificate(ctx context.Context, gateway *gatewayv1.Gateway) (time.Duration, error) {
 	owner := metav1.NewControllerRef(gateway, schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway"))
+	var extraTrustedCAs []*x509.Certificate
+	if r.PrepareXDSClientTrust != nil {
+		var err error
+		extraTrustedCAs, err = r.PrepareXDSClientTrust(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("prepare xDS server trust store: %w", err)
+		}
+	}
 	now := r.gatewayNow()
-	secret, err := pki.EnsureClientCertInNamespaceAt(ctx, r.Client, client.ObjectKeyFromObject(gateway), *owner, r.operatorNamespace(), now)
+	secret, err := pki.EnsureClientCertInNamespaceWithTrustAt(ctx, r.Client, client.ObjectKeyFromObject(gateway), *owner, r.operatorNamespace(), now, extraTrustedCAs)
 	if err != nil {
 		return 0, fmt.Errorf("ensure xDS client certificate: %w", err)
 	}
@@ -2956,6 +2976,14 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(object)}}
 		})))
 	}
+	if r.XDSCertEvents != nil {
+		blder = blder.WatchesRawSource(source.Channel(r.XDSCertEvents, handler.EnqueueRequestsFromMapFunc(func(_ context.Context, object client.Object) []reconcile.Request {
+			if object == nil || object.GetNamespace() == "" || object.GetName() == "" {
+				return nil
+			}
+			return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(object)}}
+		})))
+	}
 	return blder.Complete(observedReconciler("gateway", r))
 }
 
@@ -3715,6 +3743,9 @@ func (r *GatewayReconciler) mapSecretToGateways(ctx context.Context, object clie
 		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(gateway)})
 	}
 	if secret.Namespace == r.operatorNamespace() && secret.Name == pki.CASecretName {
+		if r.OnXDSCASecretChange != nil {
+			r.OnXDSCASecretChange()
+		}
 		var allGateways gatewayv1.GatewayList
 		if err := r.List(ctx, &allGateways); err != nil {
 			ctrl.LoggerFrom(ctx).Error(err, "Unable to list Gateways after xDS CA Secret change", "secret", client.ObjectKeyFromObject(secret))

@@ -824,6 +824,11 @@ func (c *orderedDeltaCache) CreateDeltaWatch(request *cachev3.DeltaRequest, sub 
 	st.mu.Lock()
 	if st.closed {
 		st.mu.Unlock()
+		if node != nil {
+			node.mu.Lock()
+			delete(node.streams, st)
+			node.mu.Unlock()
+		}
 		return func() {}, nil
 	}
 	st.watches[typeURL] = watch

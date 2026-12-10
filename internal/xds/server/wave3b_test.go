@@ -19,6 +19,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"sync"
@@ -43,6 +44,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -199,6 +201,153 @@ func TestServerLiveTLSProviderRotationAndReadyLifecycle(t *testing.T) {
 	}
 	if err := srv.Ready(); err == nil {
 		t.Fatal("Ready() still nil after cancellation")
+	}
+}
+
+func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	kube := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	var clockMu sync.Mutex
+	now := time.Now().UTC()
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		now = now.Add(d)
+	}
+
+	provider := pki.NewServerTLSProvider(kube, pki.SystemNamespace, pki.WithNow(clock), pki.WithCARolloverGrace(5*time.Minute))
+	if err := provider.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	gwKey := types.NamespacedName{Namespace: "apps", Name: "edge"}
+	owner := metav1.OwnerReference{
+		APIVersion: "gateway.networking.k8s.io/v1", Kind: "Gateway",
+		Name: gwKey.Name, UID: "gw-uid", Controller: ptr.To(true),
+	}
+	oldSecret, err := pki.EnsureClientCertInNamespaceAt(context.Background(), kube, gwKey, owner, pki.SystemNamespace, clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldClientPair, _ := tls.X509KeyPair(oldSecret.Data["tls.crt"], oldSecret.Data["tls.key"])
+	oldPool := x509.NewCertPool()
+	oldPool.AppendCertsFromPEM(oldSecret.Data["ca.crt"])
+
+	addr := reserveLoopbackAddr(t)
+	srv, err := New(Options{Address: addr, TLSConfig: provider.TLSConfig()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := cachev3.NewSnapshot("v1", map[resourcev3.Type][]cachetypes.Resource{
+		resourcev3.ListenerType: {&listenerv3.Listener{Name: "l1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.SetSnapshot(context.Background(), gwKey.String(), snap); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx) }()
+	for srv.Ready() != nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	tryADS := func(pair tls.Certificate, rootCAs *x509.CertPool) error {
+		creds := credentials.NewTLS(&tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			ServerName:   "flareway-xds.flareway-system.svc.cluster.local",
+			RootCAs:      rootCAs,
+			Certificates: []tls.Certificate{pair},
+			Time:         clock,
+		})
+		conn, dialErr := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+		if dialErr != nil {
+			return dialErr
+		}
+		defer func() { _ = conn.Close() }()
+		reqCtx, reqCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer reqCancel()
+		stream, serr := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).DeltaAggregatedResources(reqCtx)
+		if serr != nil {
+			return serr
+		}
+		if err := stream.Send(&discoveryv3.DeltaDiscoveryRequest{
+			Node:    &corev3.Node{Cluster: gwKey.String(), Id: "apps/edge/pod-1"},
+			TypeUrl: resourcev3.ListenerType,
+		}); err != nil {
+			return err
+		}
+		_, rerr := stream.Recv()
+		return rerr
+	}
+
+	// Replace CA Secret with a fresh self-signed CA.
+	oldCASecret := &corev1.Secret{}
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: pki.SystemNamespace, Name: pki.CASecretName}, oldCASecret); err != nil {
+		t.Fatal(err)
+	}
+	_ = kube.Delete(ctx, oldCASecret)
+	if _, err := pki.EnsureCAInNamespace(ctx, kube, pki.SystemNamespace); err != nil {
+		t.Fatal(err)
+	}
+
+	// Phase 1: server refreshes FIRST (keeping old leaf + trusting old+new CAs).
+	if err := provider.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newSecret, err := pki.EnsureClientCertInNamespaceWithTrustAt(ctx, kube, gwKey, owner, pki.SystemNamespace, clock(), provider.ExtraTrustedCAs(clock()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newClientPair, _ := tls.X509KeyPair(newSecret.Data["tls.crt"], newSecret.Data["tls.key"])
+	dualPool := x509.NewCertPool()
+	dualPool.AppendCertsFromPEM(newSecret.Data["ca.crt"])
+
+	// Both unsynced old Envoy AND synced new Envoy succeed in Phase 1!
+	if err := tryADS(oldClientPair, oldPool); err != nil {
+		t.Fatalf("Phase 1 unsynced old client failed mTLS: %v", err)
+	}
+	if err := tryADS(newClientPair, dualPool); err != nil {
+		t.Fatalf("Phase 1 synced new client failed mTLS: %v", err)
+	}
+
+	// Phase 2: after rollover grace, server switches leaf to new CA while still accepting old client cert.
+	advance(5 * time.Minute)
+	if err := provider.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tryADS(newClientPair, dualPool); err != nil {
+		t.Fatalf("Phase 2 new client failed mTLS: %v", err)
+	}
+	if err := tryADS(oldClientPair, dualPool); err != nil {
+		t.Fatalf("Phase 2 lagging client cert rejected prematurely: %v", err)
+	}
+
+	// Phase 3: after retiring old CA, new client succeeds while old client cert fails closed.
+	advance(5 * time.Minute)
+	if err := provider.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tryADS(newClientPair, dualPool); err != nil {
+		t.Fatalf("Phase 3 new client failed mTLS: %v", err)
+	}
+	if err := tryADS(oldClientPair, dualPool); err == nil {
+		t.Fatal("Phase 3 unexpectedly accepted retired old CA client certificate")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Server.Start() = %v", err)
 	}
 }
 
