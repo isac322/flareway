@@ -3319,6 +3319,9 @@ func (r *AccessApplicationReconciler) tunnel403Verified(ctx context.Context, app
 		return false, err
 	}
 	if tunnel != nil {
+		if tunnelTeardownDrained(tunnel, application) {
+			return true, nil
+		}
 		for _, host := range tunnel.Status.Hostnames {
 			if host.AccessApplication == applicationKey && host.Guard != v1alpha1.HostnameGuardBlocked {
 				return false, nil
@@ -3465,7 +3468,7 @@ func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context
 		if err != nil {
 			return false, "", "", err
 		}
-		if tunnel == nil || tunnelTeardownDrained(tunnel) {
+		if tunnel == nil || tunnelTeardownDrained(tunnel, application) {
 			continue
 		}
 		if !claimAcknowledgedOnTunnel(tunnel, application, previouslyAcknowledged, claim, applicationKey) {
@@ -3491,7 +3494,7 @@ func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context
 		if err != nil {
 			return false, "", "", err
 		}
-		if tunnel == nil || tunnelTeardownDrained(tunnel) {
+		if tunnel == nil || tunnelTeardownDrained(tunnel, application) {
 			continue
 		}
 		if hostname := dataPlaneForwardingOnTunnel(tunnel, dataPlane, applicationKey); hostname != "" {
@@ -3503,8 +3506,10 @@ func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context
 
 // tunnelTeardownDrained reports whether tunnel is actively tearing down and
 // has already completed DNS removal, local dataplane drain, and remote
-// connection eviction before waiting for AccessApplication cleanup.
-func tunnelTeardownDrained(tunnel *v1alpha1.CloudflareTunnel) bool {
+// connection eviction before waiting for AccessApplication cleanup. When the
+// tunnel retains remote state (Orphan, ObserveOnly, or unverified), drain
+// unblocks only AccessApplications that likewise preserve remote protection.
+func tunnelTeardownDrained(tunnel *v1alpha1.CloudflareTunnel, application *v1alpha1.AccessApplication) bool {
 	if tunnel == nil || tunnel.DeletionTimestamp.IsZero() {
 		return false
 	}
@@ -3522,7 +3527,10 @@ func tunnelTeardownDrained(tunnel *v1alpha1.CloudflareTunnel) bool {
 		tunnel.Status.OwnershipVerified &&
 		tunnel.Spec.DeletionPolicy != v1alpha1.DeletionPolicyOrphan
 	if !needsRemote {
-		return true
+		appDeletesRemote := application != nil &&
+			effectiveManagementPolicy(application.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged &&
+			effectiveDeletionPolicy(application.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete
+		return !appDeletesRemote
 	}
 	for _, record := range tunnel.Status.DNSRecords {
 		if record.RecordID != "" {

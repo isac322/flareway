@@ -716,8 +716,8 @@ func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1
 				return ctrl.Result{}, err
 			}
 			if len(references) > 0 {
-				msgErr := fmt.Errorf("ServiceToken is still referenced by %s", strings.Join(references, ", "))
-				if patchErr := r.patchCleanupBlocked(ctx, object, "Referenced", msgErr); patchErr != nil && !errors.Is(patchErr, msgErr) {
+				msg := fmt.Sprintf("ServiceToken is still referenced by %s", strings.Join(references, ", "))
+				if patchErr := r.patchCleanupBlockedStatus(ctx, object, "Referenced", msg); patchErr != nil {
 					return ctrl.Result{}, patchErr
 				}
 				return ctrl.Result{RequeueAfter: serviceTokenDeleteRequeue}, nil
@@ -985,17 +985,20 @@ func serviceTokenCleanupErrorReason(err error) string {
 }
 
 func (r *ServiceTokenReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.ServiceToken, reason string, cause error) error {
+	if patchErr := r.patchCleanupBlockedStatus(ctx, object, reason, cause.Error()); patchErr != nil {
+		return errors.Join(cause, patchErr)
+	}
+	return cause
+}
+
+func (r *ServiceTokenReconciler) patchCleanupBlockedStatus(ctx context.Context, object *v1alpha1.ServiceToken, reason, message string) error {
 	base := client.MergeFrom(object.DeepCopy())
-	message := cause.Error()
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
 		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
 		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
 	)
-	if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
-		return errors.Join(cause, patchErr)
-	}
-	return cause
+	return r.Status().Patch(ctx, object, base)
 }
 
 func serviceTokenRefreshWindow(duration string) time.Duration {

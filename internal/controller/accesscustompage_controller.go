@@ -549,24 +549,48 @@ func (r *AccessCustomPageReconciler) pagesForStandaloneApplication(_ context.Con
 	return pagesForCustomPageRefs(application.Namespace, application.Spec.Application.CustomPageRefs)
 }
 
-func (r *AccessCustomPageReconciler) pagesForOrganization(_ context.Context, object client.Object) []reconcile.Request {
+func (r *AccessCustomPageReconciler) pagesForOrganization(ctx context.Context, object client.Object) []reconcile.Request {
 	org, ok := object.(*v1alpha1.ZeroTrustOrganization)
 	if !ok || org.Spec.CustomPages == nil {
 		return nil
 	}
 	var requests []reconcile.Request
+	var externalIDs []string
 	for _, ref := range []*v1alpha1.AccessObjectReference{
 		org.Spec.CustomPages.Forbidden,
 		org.Spec.CustomPages.IdentityDenied,
 	} {
-		if ref == nil || ref.Name == "" {
+		if ref == nil {
 			continue
 		}
-		ns := ref.Namespace
-		if ns == "" {
-			ns = org.Namespace
+		if ref.Name != "" {
+			ns := ref.Namespace
+			if ns == "" {
+				ns = org.Namespace
+			}
+			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: ref.Name}})
+			continue
 		}
-		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: ref.Name}})
+		if ref.ExternalID != "" {
+			externalIDs = append(externalIDs, ref.ExternalID)
+		}
+	}
+	if len(externalIDs) > 0 {
+		var list v1alpha1.AccessCustomPageList
+		if err := r.List(ctx, &list); err == nil {
+			for i := range list.Items {
+				page := &list.Items[i]
+				if page.DeletionTimestamp.IsZero() || page.Status.CustomPageID == "" {
+					continue
+				}
+				for _, id := range externalIDs {
+					if page.Status.CustomPageID == id {
+						requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: page.Namespace, Name: page.Name}})
+						break
+					}
+				}
+			}
+		}
 	}
 	return requests
 }

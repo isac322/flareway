@@ -80,17 +80,22 @@ var _ = ginkgo.Describe("Wave 3C acyclic teardown DAG", func() {
 			forceDeleteTunnelNamespace(nsName)
 		})
 
-		gomega.Expect(testClient.Create(testContext, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: nsName},
+		credSecretName := "cf-token-" + nsName
+		credSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: credSecretName, Namespace: dataplane.DefaultOperatorNamespace},
 			Data:       map[string][]byte{"token": []byte("api-token")},
-		})).To(gomega.Succeed())
+		}
+		gomega.Expect(testClient.Create(testContext, credSecret)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() {
+			_ = client.IgnoreNotFound(testClient.Delete(context.Background(), credSecret))
+		})
 
 		account := &v1alpha1.CloudflareAccount{
 			ObjectMeta: metav1.ObjectMeta{Name: accountName},
 			Spec: v1alpha1.CloudflareAccountSpec{
 				AccountID: fmt.Sprintf("%032x", id+1000),
 				Credentials: v1alpha1.CloudflareAccountCredentials{
-					APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Name: "cf-token", Namespace: nsName, Key: "token"},
+					APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Name: credSecretName, Namespace: dataplane.DefaultOperatorNamespace, Key: "token"},
 				},
 				Grants: []v1alpha1.CloudflareAccountGrant{{
 					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"wave3c": nsName}},
@@ -423,17 +428,22 @@ var _ = ginkgo.Describe("Wave 3C acyclic teardown DAG", func() {
 			forceDeleteTunnelNamespace(nsName)
 		})
 
-		gomega.Expect(testClient.Create(testContext, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: nsName},
+		credSecretName := "cf-token-" + nsName
+		credSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: credSecretName, Namespace: dataplane.DefaultOperatorNamespace},
 			Data:       map[string][]byte{"token": []byte("api-token")},
-		})).To(gomega.Succeed())
+		}
+		gomega.Expect(testClient.Create(testContext, credSecret)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() {
+			_ = client.IgnoreNotFound(testClient.Delete(context.Background(), credSecret))
+		})
 
 		account := &v1alpha1.CloudflareAccount{
 			ObjectMeta: metav1.ObjectMeta{Name: accountName},
 			Spec: v1alpha1.CloudflareAccountSpec{
 				AccountID: fmt.Sprintf("%032x", id+2000),
 				Credentials: v1alpha1.CloudflareAccountCredentials{
-					APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Name: "cf-token", Namespace: nsName, Key: "token"},
+					APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Name: credSecretName, Namespace: dataplane.DefaultOperatorNamespace, Key: "token"},
 				},
 				Grants: []v1alpha1.CloudflareAccountGrant{{
 					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"wave3c-orphan": nsName}},
@@ -840,7 +850,7 @@ func TestWave3CTunnelAccessThreeWayDeadlockAndPublisherGuard(t *testing.T) {
 		Type: v1alpha1.CloudflareTunnelConditionCleanupBlocked, Status: metav1.ConditionTrue,
 		Reason: "WaitingForAccessCleanup", ObservedGeneration: drainingTunnel.Generation,
 	}}
-	if tunnelTeardownDrained(drainingTunnel) {
+	if tunnelTeardownDrained(drainingTunnel, app1) {
 		t.Fatal("tunnelTeardownDrained returned true while remote connections remain")
 	}
 
@@ -857,6 +867,40 @@ func TestWave3CTunnelAccessThreeWayDeadlockAndPublisherGuard(t *testing.T) {
 	}
 	if err := kube2.Get(ctx, client.ObjectKeyFromObject(app2), &v1alpha1.AccessApplication{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected AccessApplication finalizer removed on drained deleting tunnel, got err = %v", err)
+	}
+
+	// 4. An Orphan/ObserveOnly/unverified tunnel with retained DNS/connections must NOT unblock
+	// a Managed+Delete AccessApplication whose Gateway is already gone (fail-closed G2).
+	orphanTunnel := drainingTunnel.DeepCopy()
+	orphanTunnel.Spec.DeletionPolicy = v1alpha1.DeletionPolicyOrphan
+	appMixed := mkApp()
+	appMixed.Spec.ManagementPolicy = v1alpha1.ManagementPolicyManaged
+	appMixed.Spec.DeletionPolicy = v1alpha1.DeletionPolicyDelete
+	if tunnelTeardownDrained(orphanTunnel, appMixed) {
+		t.Fatal("tunnelTeardownDrained returned true for Orphan tunnel paired with Managed+Delete AccessApplication")
+	}
+	kubeMixed := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AccessApplication{}).WithObjects(orphanTunnel, appMixed).Build()
+	rMixed := &AccessApplicationReconciler{Client: kubeMixed, Scheme: scheme, Now: func() time.Time { return now.Time }}
+	if _, err := rMixed.reconcileDelete(ctx, appMixed); err != nil {
+		t.Fatalf("reconcileDelete mixed Orphan tunnel + Delete app error = %v", err)
+	}
+	var blockedApp v1alpha1.AccessApplication
+	if err := kubeMixed.Get(ctx, client.ObjectKeyFromObject(appMixed), &blockedApp); err != nil {
+		t.Fatalf("expected Managed+Delete AccessApplication retained when Orphan tunnel keeps remote state: %v", err)
+	}
+	if cb := meta.FindStatusCondition(blockedApp.Status.Conditions, accessApplicationConditionCleanupBlocked); cb == nil || cb.Status != metav1.ConditionTrue || cb.Reason != accessRevocationPublisherUnavailable {
+		t.Fatalf("CleanupBlocked = %#v, want True/%q", cb, accessRevocationPublisherUnavailable)
+	}
+
+	// 5. Partial multi-tunnel drain (tunnel403Verified) also honors tunnelTeardownDrained for
+	// drained Delete tunnels while staying False for Orphan tunnels paired with Managed+Delete apps.
+	okDrained, err := r2.tunnel403Verified(ctx, app2, drainedTunnel.Namespace+"/"+drainedTunnel.Name)
+	if err != nil || !okDrained {
+		t.Fatalf("tunnel403Verified on drained Delete tunnel = (%v, %v), want (true, nil)", okDrained, err)
+	}
+	okOrphanMixed, err := rMixed.tunnel403Verified(ctx, appMixed, orphanTunnel.Namespace+"/"+orphanTunnel.Name)
+	if err != nil || okOrphanMixed {
+		t.Fatalf("tunnel403Verified on Orphan tunnel + Managed+Delete app = (%v, %v), want (false, nil)", okOrphanMixed, err)
 	}
 }
 
