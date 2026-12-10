@@ -36,6 +36,7 @@ func TestRenderDeltaMTLSBootstrap(t *testing.T) {
 		"exact: \"/healthz\"",
 		"path: /etc/flareway/xds/client-secret.yaml",
 		"path: /etc/flareway/xds/ca-secret.yaml",
+		"watched_directory: {path: /etc/flareway/xds}",
 		"tls_minimum_protocol_version: TLSv1_3",
 		"tls_maximum_protocol_version: TLSv1_3",
 		"cds_config: {ads: {}, resource_api_version: V3, initial_fetch_timeout: 0s}",

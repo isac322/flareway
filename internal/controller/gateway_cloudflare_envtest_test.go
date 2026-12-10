@@ -344,7 +344,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			beforeVersion := collision.ResourceVersion
 
 			reconciler := &GatewayReconciler{Client: testClient, Scheme: testClient.Scheme()}
-			err := reconciler.ensureXDSClientCertificate(testContext, gateway)
+			_, err := reconciler.ensureXDSClientCertificate(testContext, gateway)
 			gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("not controlled by expected Gateway")))
 
 			var preserved corev1.Secret

@@ -21,9 +21,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -35,11 +38,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/sweep"
+	"github.com/isac322/flareway/internal/xds/pki"
+	xdsserver "github.com/isac322/flareway/internal/xds/server"
 )
 
 func TestProductionSweeperCompositionSelectsConfiguredGroups(t *testing.T) {
@@ -272,5 +278,151 @@ func TestOperatorNamespaceFlagSupported(t *testing.T) {
 	// flag.Parse exits with code 2 on --help, so inspect output regardless of error.
 	if !strings.Contains(string(out), "-operator-namespace") {
 		t.Fatalf("cmd binary --help missing -operator-namespace flag (err=%v):\n%s", err, string(out))
+	}
+}
+
+type testHealthRegistry struct {
+	healthz map[string]healthz.Checker
+	readyz  map[string]healthz.Checker
+}
+
+func (r *testHealthRegistry) AddHealthzCheck(name string, check healthz.Checker) error {
+	if r.healthz == nil {
+		r.healthz = make(map[string]healthz.Checker)
+	}
+	r.healthz[name] = check
+	return nil
+}
+
+func (r *testHealthRegistry) AddReadyzCheck(name string, check healthz.Checker) error {
+	if r.readyz == nil {
+		r.readyz = make(map[string]healthz.Checker)
+	}
+	r.readyz[name] = check
+	return nil
+}
+
+func probeStatus(checks map[string]healthz.Checker) int {
+	h := &healthz.Handler{Checks: checks}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	return rec.Code
+}
+
+func TestRegisterHealthChecks(t *testing.T) {
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).Build()
+
+	var nowMu sync.Mutex
+	now := time.Now().UTC()
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	provider := pki.NewServerTLSProvider(kube, pki.SystemNamespace, pki.WithNow(clock))
+	if err := provider.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := xdsserver.New(xdsserver.Options{
+		Address:   "127.0.0.1:0",
+		TLSConfig: provider.TLSConfig(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var cacheSynced atomic.Bool
+	reg := &testHealthRegistry{}
+	if err := registerHealthChecks(reg, &cacheSynced, true, provider, srv); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Before cache sync: healthz=200, readyz=500.
+	if code := probeStatus(reg.healthz); code != http.StatusOK {
+		t.Fatalf("/healthz before cache sync = %d, want 200", code)
+	}
+	if code := probeStatus(reg.readyz); code != http.StatusInternalServerError {
+		t.Fatalf("/readyz before cache sync = %d, want 500", code)
+	}
+
+	// 2. Cache synced, standby (xdsServer not started): healthz=200, readyz=500.
+	cacheSynced.Store(true)
+	if code := probeStatus(reg.healthz); code != http.StatusOK {
+		t.Fatalf("/healthz on standby = %d, want 200", code)
+	}
+	if code := probeStatus(reg.readyz); code != http.StatusInternalServerError {
+		t.Fatalf("/readyz before xDS listener starts = %d, want 500", code)
+	}
+
+	// 3. Start xDS server -> readyz=200; cancel ctx -> readyz=500.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.Ready() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("xDS server did not become Ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if code := probeStatus(reg.readyz); code != http.StatusOK {
+		t.Fatalf("/readyz with active xDS server = %d, want 200", code)
+	}
+
+	// 4. Expired PKI fails /readyz even while server is running.
+	nowMu.Lock()
+	now = now.Add(91 * 24 * time.Hour)
+	nowMu.Unlock()
+	if code := probeStatus(reg.readyz); code != http.StatusInternalServerError {
+		t.Fatalf("/readyz with expired PKI = %d, want 500", code)
+	}
+
+	// 5. Canceling server context flips /readyz back to 500.
+	nowMu.Lock()
+	now = time.Now().UTC()
+	nowMu.Unlock()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("srv.Start() = %v", err)
+	}
+	if code := probeStatus(reg.readyz); code != http.StatusInternalServerError {
+		t.Fatalf("/readyz after xDS shutdown = %d, want 500", code)
+	}
+
+	// 6. --enable-gateway-controllers=false skips xDS checks and turns ready on cache sync.
+	noGWReg := &testHealthRegistry{}
+	var syncedNoGW atomic.Bool
+	if err := registerHealthChecks(noGWReg, &syncedNoGW, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if code := probeStatus(noGWReg.readyz); code != http.StatusInternalServerError {
+		t.Fatalf("/readyz (no-gateway) before cache sync = %d, want 500", code)
+	}
+	syncedNoGW.Store(true)
+	if code := probeStatus(noGWReg.readyz); code != http.StatusOK {
+		t.Fatalf("/readyz (no-gateway) after cache sync = %d, want 200", code)
+	}
+}
+
+func TestDeploymentsUseRecreateAndProbes(t *testing.T) {
+	for _, relPath := range []string{
+		"../config/manager/manager.yaml",
+		"../charts/flareway/templates/deployment.yaml",
+	} {
+		data, err := os.ReadFile(relPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", relPath, err)
+		}
+		content := string(data)
+		for _, want := range []string{
+			"type: Recreate",
+			"path: /healthz",
+			"path: /readyz",
+		} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("%s missing %q", relPath, want)
+			}
+		}
 	}
 }

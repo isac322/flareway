@@ -503,7 +503,8 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 	}
 
-	if err := r.ensureXDSClientCertificate(ctx, &gateway); err != nil {
+	certRotationRequeue, err := r.ensureXDSClientCertificate(ctx, &gateway)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 	key := req.Namespace + "/" + req.Name
@@ -640,7 +641,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if cloudflareResult.accountUnready && !teardownWaitingLocalACK {
 				return ctrl.Result{}, nil
 			}
-			return ctrl.Result{RequeueAfter: programmedRequeue}, nil
+			return ctrl.Result{RequeueAfter: minPositiveDuration(programmedRequeue, certRotationRequeue)}, nil
 		}
 	}
 
@@ -838,9 +839,17 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 
 	if pending {
-		return ctrl.Result{RequeueAfter: requeueDelay}, nil
+		requeue := requeueDelay
+		if requeue > 0 {
+			requeue = minPositiveDuration(requeue, certRotationRequeue)
+		}
+		return ctrl.Result{RequeueAfter: requeue}, nil
 	}
-	return ctrl.Result{RequeueAfter: cloudflareResult.requeue}, nil
+	requeue := cloudflareResult.requeue
+	if meta.IsStatusConditionTrue(statuses.Gateway.Conditions, string(gatewayv1.GatewayConditionProgrammed)) {
+		requeue = minPositiveDuration(requeue, certRotationRequeue)
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 func (r *GatewayReconciler) rejectDirectTunnelAttachment(
@@ -1508,12 +1517,33 @@ func (r *GatewayReconciler) cleanupOwnedPlatformHostnameRoutes(ctx context.Conte
 	return remaining, nil
 }
 
-func (r *GatewayReconciler) ensureXDSClientCertificate(ctx context.Context, gateway *gatewayv1.Gateway) error {
+func (r *GatewayReconciler) ensureXDSClientCertificate(ctx context.Context, gateway *gatewayv1.Gateway) (time.Duration, error) {
 	owner := metav1.NewControllerRef(gateway, schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway"))
-	if _, err := pki.EnsureClientCertInNamespace(ctx, r.Client, client.ObjectKeyFromObject(gateway), *owner, r.operatorNamespace()); err != nil {
-		return fmt.Errorf("ensure xDS client certificate: %w", err)
+	now := r.gatewayNow()
+	secret, err := pki.EnsureClientCertInNamespaceAt(ctx, r.Client, client.ObjectKeyFromObject(gateway), *owner, r.operatorNamespace(), now)
+	if err != nil {
+		return 0, fmt.Errorf("ensure xDS client certificate: %w", err)
 	}
-	return nil
+	delay, ok := pki.NextClientCertRotationDelay(secret, now)
+	if !ok || delay < time.Minute {
+		return time.Minute, nil
+	}
+	return delay, nil
+}
+
+func minPositiveDuration(a, b time.Duration) time.Duration {
+	switch {
+	case a <= 0 && b <= 0:
+		return 0
+	case a <= 0:
+		return b
+	case b <= 0:
+		return a
+	case a < b:
+		return a
+	default:
+		return b
+	}
 }
 
 func (r *GatewayReconciler) desiredResources(gateway *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) ([]client.Object, error) {
@@ -3683,6 +3713,14 @@ func (r *GatewayReconciler) mapSecretToGateways(ctx context.Context, object clie
 	}
 	if gateway, _, trusted := liveAUDSecretBinding(ctx, r.Client, r.operatorNamespace(), secret); trusted {
 		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(gateway)})
+	}
+	if secret.Namespace == r.operatorNamespace() && secret.Name == pki.CASecretName {
+		var allGateways gatewayv1.GatewayList
+		if err := r.List(ctx, &allGateways); err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "Unable to list Gateways after xDS CA Secret change", "secret", client.ObjectKeyFromObject(secret))
+		} else {
+			requests = append(requests, requestsFromGateways(allGateways.Items)...)
+		}
 	}
 	return deduplicateRequests(requests)
 }

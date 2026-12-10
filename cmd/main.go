@@ -20,8 +20,11 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
+	"net/http"
 	"os"
+	"sync/atomic"
 	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -36,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	ctrlrecorder "sigs.k8s.io/controller-runtime/pkg/recorder"
@@ -313,26 +317,35 @@ func main() {
 		return sweeper.EventsForKind(kind)
 	}
 
+	var tlsProvider *pki.ServerTLSProvider
+	var xdsServer *xdsserver.Server
 	if enableGatewayControllers {
 		bootstrapClient, err := client.New(mgr.GetConfig(), client.Options{Scheme: scheme})
 		if err != nil {
 			setupLog.Error(err, "Failed to create startup Kubernetes client")
 			os.Exit(1)
 		}
-		caSecret, err := pki.EnsureCAInNamespace(context.Background(), bootstrapClient, operatorNamespace)
+		tlsProvider = pki.NewServerTLSProvider(
+			bootstrapClient,
+			operatorNamespace,
+			pki.WithLogger(ctrl.Log.WithName("xds-pki")),
+		)
+		startupCtx, cancelStartup := context.WithTimeout(context.Background(), 30*time.Second)
+		err = tlsProvider.Refresh(startupCtx)
+		cancelStartup()
 		if err != nil {
-			setupLog.Error(err, "Failed to ensure the xDS certificate authority")
+			setupLog.Error(err, "Failed to initialize xDS TLS PKI")
 			os.Exit(1)
 		}
-		xdsTLSConfig, err := pki.ServerTLSConfigInNamespace(caSecret, operatorNamespace)
-		if err != nil {
-			setupLog.Error(err, "Failed to configure xDS mTLS")
+		if err := mgr.Add(tlsProvider); err != nil {
+			setupLog.Error(err, "Failed to register xDS TLS provider")
 			os.Exit(1)
 		}
-		xdsServer, err := xdsserver.New(xdsserver.Options{
-			Address:   xdsAddr,
-			TLSConfig: xdsTLSConfig,
-			Logger:    ctrl.Log.WithName("xds"),
+		xdsServer, err = xdsserver.New(xdsserver.Options{
+			Address:      xdsAddr,
+			TLSConfig:    tlsProvider.TLSConfig(),
+			BeforeListen: tlsProvider.Refresh,
+			Logger:       ctrl.Log.WithName("xds"),
 		})
 		if err != nil {
 			setupLog.Error(err, "Failed to construct xDS server")
@@ -640,12 +653,13 @@ func main() {
 
 	// +kubebuilder:scaffold:builder
 
-	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-		setupLog.Error(err, "Failed to set up health check")
+	var cacheSynced atomic.Bool
+	if err := mgr.Add(&cacheSyncSignal{synced: &cacheSynced}); err != nil {
+		setupLog.Error(err, "Failed to register cache sync signal")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		setupLog.Error(err, "Failed to set up ready check")
+	if err := registerHealthChecks(mgr, &cacheSynced, enableGatewayControllers, tlsProvider, xdsServer); err != nil {
+		setupLog.Error(err, "Failed to set up health and readiness checks")
 		os.Exit(1)
 	}
 
@@ -654,6 +668,65 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+type cacheSyncSignal struct {
+	synced *atomic.Bool
+}
+
+var _ manager.Runnable = (*cacheSyncSignal)(nil)
+var _ manager.LeaderElectionRunnable = (*cacheSyncSignal)(nil)
+
+func (*cacheSyncSignal) NeedLeaderElection() bool { return false }
+
+func (s *cacheSyncSignal) Start(ctx context.Context) error {
+	// controller-runtime starts non-leader runnables only after informer caches sync.
+	s.synced.Store(true)
+	defer s.synced.Store(false)
+	<-ctx.Done()
+	return nil
+}
+
+type healthCheckerRegistry interface {
+	AddHealthzCheck(name string, check healthz.Checker) error
+	AddReadyzCheck(name string, check healthz.Checker) error
+}
+
+func registerHealthChecks(
+	mgr healthCheckerRegistry,
+	cacheSynced *atomic.Bool,
+	enableGatewayControllers bool,
+	tlsProvider *pki.ServerTLSProvider,
+	xdsServer *xdsserver.Server,
+) error {
+	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		return err
+	}
+	if err := mgr.AddReadyzCheck("informer-cache", func(*http.Request) error {
+		if cacheSynced == nil || !cacheSynced.Load() {
+			return errors.New("informer caches not synced")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !enableGatewayControllers {
+		return nil
+	}
+	if err := mgr.AddReadyzCheck("xds-pki", func(*http.Request) error {
+		if tlsProvider == nil {
+			return errors.New("xDS PKI provider is not configured")
+		}
+		return tlsProvider.Ready()
+	}); err != nil {
+		return err
+	}
+	return mgr.AddReadyzCheck("xds-server", func(*http.Request) error {
+		if xdsServer == nil {
+			return errors.New("xDS server is not configured")
+		}
+		return xdsServer.Ready()
+	})
 }
 
 func defaultOperatorNamespace() string {

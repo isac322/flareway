@@ -167,6 +167,18 @@ func (t *AckTracker) ExpectSnapshotResources(node, version string, fingerprints 
 	for streamID, streamNode := range t.nodes {
 		if streamNode == node {
 			delete(t.nacks, streamID)
+			if byAckType := t.acked[streamID]; byAckType != nil {
+				for typeURL, ack := range byAckType {
+					curFP := current[typeURL]
+					if curFP == "" || ack.fingerprint != curFP {
+						delete(byAckType, typeURL)
+						continue
+					}
+					if expectedRes, tracked := copiedExpected[typeURL]; tracked && !sameStringMap(t.acceptedResources[streamID][typeURL], expectedRes) {
+						delete(byAckType, typeURL)
+					}
+				}
+			}
 			for typeURL, byNonce := range t.pending[streamID] {
 				if len(byNonce) > 0 {
 					if byAckType := t.acked[streamID]; byAckType != nil {
@@ -319,7 +331,7 @@ func (t *AckTracker) OnRequest(streamID int64, req *discoveryv3.DeltaDiscoveryRe
 			version:     expected.version,
 			fingerprint: currentFingerprint,
 		}
-	} else if trackByResource {
+	} else {
 		if byAckType := t.acked[streamID]; byAckType != nil {
 			delete(byAckType, typeURL)
 		}
@@ -501,11 +513,8 @@ func (t *AckTracker) IsACKed(node, version string) bool {
 		return false
 	}
 	present := t.fingerprints[node]
-	if len(present) == 0 {
-		return true
-	}
 	if !t.hasStreamLocked(node) {
-		return false
+		return len(present) == 0
 	}
 	for streamID, streamNode := range t.nodes {
 		if streamNode != node {
@@ -522,7 +531,8 @@ func (t *AckTracker) IsACKed(node, version string) bool {
 // live stream on node and every live stream for those node IDs has ACKed the
 // current snapshot fingerprints. Streams belonging to node IDs outside nodeIDs
 // (such as terminating Pods) are excluded, while empty entries in nodeIDs or an
-// empty slice for a non-empty snapshot never converge.
+// empty slice for a non-empty snapshot never converge. An empty snapshot with
+// active nodeIDs requires connected pods to finish any pending removals/NACKs.
 func (t *AckTracker) IsACKedForNodes(node, version string, nodeIDs []string) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -531,11 +541,8 @@ func (t *AckTracker) IsACKedForNodes(node, version string, nodeIDs []string) boo
 		return false
 	}
 	present := t.fingerprints[node]
-	if len(present) == 0 {
-		return true
-	}
 	if len(nodeIDs) == 0 {
-		return false
+		return len(present) == 0
 	}
 	byNodeID := t.nodeStreamsLocked(node)
 	for _, wantNodeID := range nodeIDs {
@@ -570,6 +577,11 @@ func (t *AckTracker) streamConvergedLocked(node string, streamID int64, expected
 			continue
 		}
 		if acked[typeURL].fingerprint != fingerprint {
+			return false
+		}
+	}
+	for typeURL, accepted := range t.acceptedResources[streamID] {
+		if _, exists := present[typeURL]; !exists && len(accepted) > 0 {
 			return false
 		}
 	}
@@ -647,8 +659,11 @@ func (t *AckTracker) ConvergenceDetails(node, version string) string {
 	}
 	streams := t.streamIDsLocked(node)
 	present := t.fingerprints[node]
-	if len(present) > 0 && len(streams) == 0 {
-		return "no live xDS stream"
+	if len(streams) == 0 {
+		if len(present) > 0 {
+			return "no live xDS stream"
+		}
+		return ""
 	}
 	if nackDetail := t.firstNACKDetailLocked(node, streams, version); nackDetail != "" {
 		return nackDetail
@@ -678,11 +693,11 @@ func (t *AckTracker) ConvergenceDetailsForNodes(node, version string, nodeIDs []
 		return fmt.Sprintf("expected version %s, requested %s", shortVersion(expected.version), shortVersion(version))
 	}
 	present := t.fingerprints[node]
-	if len(present) == 0 {
-		return ""
-	}
 	if len(nodeIDs) == 0 {
-		return "no active dataplane Pods"
+		if len(present) > 0 {
+			return "no active dataplane Pods"
+		}
+		return ""
 	}
 	wantIDs, missingUIDCount := uniqueNodeIDs(nodeIDs)
 	totalWant := len(wantIDs) + missingUIDCount
@@ -755,6 +770,7 @@ func (t *AckTracker) missingTypesLocked(expected expectedSnapshot, present map[s
 	const (
 		staleAck = iota
 		noAck
+		removalPending
 		notSubscribed
 	)
 	worst := make(map[string]int, len(present))
@@ -780,6 +796,13 @@ func (t *AckTracker) missingTypesLocked(expected expectedSnapshot, present map[s
 				worst[typeURL] = state
 			}
 		}
+		for typeURL, accepted := range t.acceptedResources[streamID] {
+			if _, exists := present[typeURL]; !exists && len(accepted) > 0 {
+				if removalPending > worst[typeURL] {
+					worst[typeURL] = removalPending
+				}
+			}
+		}
 	}
 	missing := make([]string, 0, len(worst))
 	for typeURL, state := range worst {
@@ -787,6 +810,8 @@ func (t *AckTracker) missingTypesLocked(expected expectedSnapshot, present map[s
 		switch state {
 		case notSubscribed:
 			detail = "not subscribed"
+		case removalPending:
+			detail = "removal pending"
 		case staleAck:
 			detail = "stale ACK"
 		default:

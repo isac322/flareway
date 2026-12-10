@@ -149,6 +149,8 @@ The Helm chart grants the controller access to:
 - Gateway API resources, their status subresources, and `Gateway` finalizers;
 - Flareway CRDs, their status, and finalizers;
 - Secrets for Cloudflare credentials, tunnel tokens, xDS certificates, Access AUDs, listener certificates, and service tokens;
+
+Envoy connects to the controller's xDS server over TLS 1.3 mutual authentication (`SessionTicketsDisabled` on the server) using a per-Gateway client certificate (`flareway-xds-<gateway>`) signed by the operator CA (`flareway-xds-ca`). Both the in-memory xDS server certificate and each Gateway's client certificate have 90-day lifetimes and rotate automatically at two thirds of their validity interval (day 60); Envoy watches `/etc/flareway/xds` via file-SDS `watched_directory` to reload rotated certificates without restarting dataplane Pods.
 - Deployments, Services, ConfigMaps, PodDisruptionBudgets, NetworkPolicies, Pods, EndpointSlices, Namespaces, Events, and leader-election Leases.
 
 The controller's ServiceAccount lives in the operator namespace (`flareway-system` by default, or the configured `--operator-namespace` / Helm release namespace), and a ClusterRoleBinding gives it cluster-wide permissions because `GatewayClass`, `GatewayClassConfig`, `CloudflareAccount`, namespace grants, cross-namespace backend checks, and Gateway API watches all cross namespace boundaries. Do not bind the controller's ClusterRole to tenant users.

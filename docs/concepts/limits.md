@@ -6,7 +6,7 @@ Most boundaries appear as a condition on the object you applied, with a reason a
 
 ## Controller
 
-The controller runs as one replica with leader election enabled, and Gateways are reconciled by one worker, one at a time. The chart's controller Deployment uses the `Recreate` strategy. The `cloudflared` connector is separate: each tunnel runs two connector replicas by default (`connector.replicas` in the Gateway class configuration).
+The controller runs as one replica with leader election enabled, and Gateways are reconciled by one worker, one at a time. Both the Helm chart and Kustomize manager Deployment use the `Recreate` strategy. `/healthz` responds unconditionally for liveness probes, while `/readyz` fails (`500`) until informer caches sync and, when Gateway controllers are enabled, until the active leader initializes the xDS server certificate and binds the `:18000` xDS listener. The `cloudflared` connector is separate: each tunnel runs two connector replicas by default (`connector.replicas` in the Gateway class configuration).
 
 ## Gateway API scope
 

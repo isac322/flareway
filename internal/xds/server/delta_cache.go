@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"sort"
@@ -29,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	cachetypes "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
@@ -224,6 +226,7 @@ func (rs *typeRejectionState) prune(resources map[string]cachetypes.Resource, is
 }
 
 type deltaStreamState struct {
+	mu                       sync.Mutex
 	node                     string
 	streamID                 int64
 	streamSeq                int64
@@ -233,6 +236,8 @@ type deltaStreamState struct {
 	sentProvisionalEndpoints map[string]provisionalEndpointRecord
 	typeRejections           map[string]*typeRejectionState
 	cdsSeen                  bool
+	deferredSend             bool
+	closed                   bool
 }
 
 func (st *deltaStreamState) rejectionState(typeURL string) *typeRejectionState {
@@ -321,27 +326,53 @@ func (r *orderedDeltaResponse) GetContext() context.Context {
 	return r.ctx
 }
 
-// orderedDeltaCache wraps go-control-plane's SnapshotCache to enforce
-// per-stream CDS-before-EDS ordering on Delta ADS streams. Updating an existing
-// Cluster's version never pushes its rebound EDS version ahead of that
-// Cluster's CDS update, while new/warming Clusters from earlier CDS responses
-// still receive their EDS assignments immediately so warming cannot deadlock.
+// orderedDeltaCache implements go-control-plane's SnapshotCache for Delta ADS
+// with sharded per-node and per-stream locking plus per-stream CDS-before-EDS
+// ordering. Updating an existing Cluster's version never pushes its rebound EDS
+// version ahead of that Cluster's CDS update, while new/warming Clusters from
+// earlier CDS responses still receive their EDS assignments immediately so
+// warming cannot deadlock.
+//
+// Lock ordering (strict DAG, never reversed):
+//   - nodesMu -> node.mu (never held across streamsMu or st.mu)
+//   - streamsMu (never held across nodesMu, node.mu, or st.mu)
+//   - st.mu (leaf lock; never acquires nodesMu, streamsMu, or node.mu)
 type orderedDeltaCache struct {
-	base          cachev3.SnapshotCache
 	hash          cachev3.NodeHash
 	instanceNonce string
 
 	nextWatchID   atomic.Int64
 	nextStreamSeq atomic.Int64
 
-	mu               sync.Mutex
-	snapshots        map[string]*orderedSnapshot
+	nodesMu sync.RWMutex
+	nodes   map[string]*nodeDeltaCache
+
+	streamsMu        sync.RWMutex
 	streams          map[chan cachev3.DeltaResponse]*deltaStreamState
 	streamByID       map[int64]*deltaStreamState
 	pendingReqStream map[*discoveryv3.DeltaDiscoveryRequest]int64
 
 	fpMu             sync.Mutex
 	sentFingerprints map[*discoveryv3.DeltaDiscoveryResponse]string
+}
+
+type nodeDeltaCache struct {
+	mu         sync.Mutex
+	latestSnap atomic.Pointer[orderedSnapshot]
+	streams    map[*deltaStreamState]struct{}
+}
+
+type deltaStatusInfo struct {
+	node            string
+	numDeltaWatches int
+}
+
+func (s deltaStatusInfo) GetNode() *corev3.Node             { return &corev3.Node{Cluster: s.node} }
+func (s deltaStatusInfo) GetNumWatches() int                { return 0 }
+func (s deltaStatusInfo) GetNumDeltaWatches() int           { return s.numDeltaWatches }
+func (s deltaStatusInfo) GetLastWatchRequestTime() time.Time { return time.Time{} }
+func (s deltaStatusInfo) GetLastDeltaWatchRequestTime() time.Time {
+	return time.Time{}
 }
 
 var _ cachev3.SnapshotCache = (*orderedDeltaCache)(nil)
@@ -354,17 +385,47 @@ func newInstanceNonce() string {
 	return strconv.FormatInt(time.Now().UnixNano(), 16)
 }
 
-func newOrderedDeltaCache(base cachev3.SnapshotCache, hash cachev3.NodeHash) *orderedDeltaCache {
+func newOrderedDeltaCache(_ cachev3.SnapshotCache, hash cachev3.NodeHash) *orderedDeltaCache {
 	return &orderedDeltaCache{
-		base:             base,
 		hash:             hash,
 		instanceNonce:    newInstanceNonce(),
-		snapshots:        make(map[string]*orderedSnapshot),
+		nodes:            make(map[string]*nodeDeltaCache),
 		streams:          make(map[chan cachev3.DeltaResponse]*deltaStreamState),
 		streamByID:       make(map[int64]*deltaStreamState),
 		pendingReqStream: make(map[*discoveryv3.DeltaDiscoveryRequest]int64),
 		sentFingerprints: make(map[*discoveryv3.DeltaDiscoveryResponse]string),
 	}
+}
+
+func (c *orderedDeltaCache) getNode(nodeID string) *nodeDeltaCache {
+	c.nodesMu.RLock()
+	node := c.nodes[nodeID]
+	c.nodesMu.RUnlock()
+	return node
+}
+
+func (c *orderedDeltaCache) ensureNode(nodeID string) *nodeDeltaCache {
+	c.nodesMu.RLock()
+	node := c.nodes[nodeID]
+	c.nodesMu.RUnlock()
+	if node != nil {
+		return node
+	}
+	c.nodesMu.Lock()
+	defer c.nodesMu.Unlock()
+	if node = c.nodes[nodeID]; node != nil {
+		return node
+	}
+	node = &nodeDeltaCache{streams: make(map[*deltaStreamState]struct{})}
+	c.nodes[nodeID] = node
+	return node
+}
+
+func (c *orderedDeltaCache) getStreamByID(streamID int64) *deltaStreamState {
+	c.streamsMu.RLock()
+	st := c.streamByID[streamID]
+	c.streamsMu.RUnlock()
+	return st
 }
 
 func (c *orderedDeltaCache) recordSentFingerprint(resp *discoveryv3.DeltaDiscoveryResponse, fingerprint string) {
@@ -396,9 +457,9 @@ func (c *orderedDeltaCache) BindRequestStream(req *discoveryv3.DeltaDiscoveryReq
 	if req == nil || streamID == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.streamsMu.Lock()
 	c.pendingReqStream[req] = streamID
+	c.streamsMu.Unlock()
 }
 
 // OnResponse records delivered Delta resources and removals by nonce for any
@@ -410,30 +471,85 @@ func (c *orderedDeltaCache) OnResponse(streamID int64, _ *discoveryv3.DeltaDisco
 	}
 	resources := resp.GetResources()
 	removedList := resp.GetRemovedResources()
-	if len(resources) == 0 && len(removedList) == 0 {
+	st := c.getStreamByID(streamID)
+	if st == nil {
 		return
 	}
-	sent := make(map[string]string, len(resources))
-	for _, res := range resources {
-		if res.GetName() != "" {
-			sent[res.GetName()] = res.GetVersion()
+	var sent map[string]string
+	if len(resources) > 0 {
+		sent = make(map[string]string, len(resources))
+		for _, res := range resources {
+			if res.GetName() != "" {
+				sent[res.GetName()] = res.GetVersion()
+			}
 		}
 	}
-	removed := make(map[string]struct{}, len(removedList))
-	for _, name := range removedList {
-		if name != "" {
-			removed[name] = struct{}{}
+	var removed map[string]struct{}
+	if len(removedList) > 0 {
+		removed = make(map[string]struct{}, len(removedList))
+		for _, name := range removedList {
+			if name != "" {
+				removed[name] = struct{}{}
+			}
 		}
 	}
-	if len(sent) == 0 && len(removed) == 0 {
+
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if st, ok := c.streamByID[streamID]; ok {
+	if len(sent) > 0 || len(removed) > 0 {
 		st.rejectionState(resp.GetTypeUrl()).pending[resp.GetNonce()] = inFlightDeltaBatch{
 			resources: sent,
 			removed:   removed,
+		}
+	}
+	shouldDrain := st.deferredSend && st.node != ""
+	nodeID := st.node
+	st.mu.Unlock()
+
+	if shouldDrain {
+		c.drainStreamDeferredWatches(st, nodeID)
+	}
+}
+
+func (c *orderedDeltaCache) drainStreamDeferredWatches(st *deltaStreamState, nodeID string) {
+	node := c.getNode(nodeID)
+	if node == nil {
+		return
+	}
+	snap := node.latestSnap.Load()
+	if snap == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed {
+		return
+	}
+	st.deferredSend = false
+	c.evaluateStreamWatchesLocked(context.Background(), st, snap)
+}
+
+func (c *orderedDeltaCache) evaluateStreamWatchesLocked(ctx context.Context, st *deltaStreamState, snap *orderedSnapshot) {
+	if st.closed || snap == nil || len(st.watches) == 0 {
+		return
+	}
+	typeURLs := make([]string, 0, len(st.watches))
+	for typeURL := range st.watches {
+		typeURLs = append(typeURLs, typeURL)
+	}
+	sort.Slice(typeURLs, func(i, j int) bool {
+		return cachev3.GetResponseType(typeURLs[i]) < cachev3.GetResponseType(typeURLs[j])
+	})
+	for _, typeURL := range typeURLs {
+		watch, exists := st.watches[typeURL]
+		if !exists {
+			continue
+		}
+		if c.evaluateWatchLocked(ctx, st, snap, typeURL, watch) {
+			delete(st.watches, typeURL)
 		}
 	}
 }
@@ -444,10 +560,13 @@ func (c *orderedDeltaCache) OnRequest(streamID int64, req *discoveryv3.DeltaDisc
 	if streamID == 0 || req == nil || req.GetTypeUrl() == "" {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	st, ok := c.streamByID[streamID]
-	if !ok {
+	st := c.getStreamByID(streamID)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed {
 		return
 	}
 	rs := st.typeRejections[req.GetTypeUrl()]
@@ -477,101 +596,162 @@ func (c *orderedDeltaCache) OnStreamClosed(streamID int64) {
 	if streamID == 0 {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.streamsMu.Lock()
 	for req, id := range c.pendingReqStream {
 		if id == streamID {
 			delete(c.pendingReqStream, req)
 		}
 	}
 	st, ok := c.streamByID[streamID]
-	if !ok {
+	if ok {
+		delete(c.streamByID, streamID)
+		delete(c.streams, st.value)
+	}
+	c.streamsMu.Unlock()
+	if !ok || st == nil {
 		return
 	}
-	delete(c.streamByID, streamID)
-	delete(c.streams, st.value)
+
+	st.mu.Lock()
+	st.closed = true
 	clear(st.watches)
+	nodeID := st.node
+	st.mu.Unlock()
+
+	if nodeID != "" {
+		if node := c.getNode(nodeID); node != nil {
+			node.mu.Lock()
+			delete(node.streams, st)
+			node.mu.Unlock()
+		}
+	}
 }
 
-func (c *orderedDeltaCache) CreateWatch(req *cachev3.Request, sub cachev3.Subscription, value chan cachev3.Response) (func(), error) {
-	return c.base.CreateWatch(req, sub, value)
+func (c *orderedDeltaCache) CreateWatch(_ *cachev3.Request, _ cachev3.Subscription, _ chan cachev3.Response) (func(), error) {
+	return func() {}, errors.New("SOTW watches are not supported by orderedDeltaCache")
 }
 
-func (c *orderedDeltaCache) Fetch(ctx context.Context, req *cachev3.Request) (cachev3.Response, error) {
-	return c.base.Fetch(ctx, req)
+func (c *orderedDeltaCache) Fetch(_ context.Context, _ *cachev3.Request) (cachev3.Response, error) {
+	return nil, errors.New("SOTW fetch is not supported by orderedDeltaCache")
 }
 
-func (c *orderedDeltaCache) GetSnapshot(node string) (cachev3.ResourceSnapshot, error) {
-	return c.base.GetSnapshot(node)
+func (c *orderedDeltaCache) GetSnapshot(nodeID string) (cachev3.ResourceSnapshot, error) {
+	node := c.getNode(nodeID)
+	if node == nil {
+		return nil, fmt.Errorf("no snapshot found for node %s", nodeID)
+	}
+	snap := node.latestSnap.Load()
+	if snap == nil || snap.snapshot == nil {
+		return nil, fmt.Errorf("no snapshot found for node %s", nodeID)
+	}
+	return snap.snapshot, nil
 }
 
-func (c *orderedDeltaCache) GetStatusInfo(node string) cachev3.StatusInfo {
-	return c.base.GetStatusInfo(node)
+func (c *orderedDeltaCache) GetStatusInfo(nodeID string) cachev3.StatusInfo {
+	node := c.getNode(nodeID)
+	if node == nil {
+		return nil
+	}
+	node.mu.Lock()
+	streams := make([]*deltaStreamState, 0, len(node.streams))
+	for st := range node.streams {
+		streams = append(streams, st)
+	}
+	hasSnap := node.latestSnap.Load() != nil
+	node.mu.Unlock()
+	if !hasSnap && len(streams) == 0 {
+		return nil
+	}
+	watches := 0
+	for _, st := range streams {
+		st.mu.Lock()
+		watches += len(st.watches)
+		st.mu.Unlock()
+	}
+	return deltaStatusInfo{node: nodeID, numDeltaWatches: watches}
 }
 
 func (c *orderedDeltaCache) GetStatusKeys() []string {
-	return c.base.GetStatusKeys()
-}
-
-func (c *orderedDeltaCache) ClearSnapshot(node string) {
-	c.base.ClearSnapshot(node)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.snapshots, node)
-}
-
-func (c *orderedDeltaCache) SetSnapshot(ctx context.Context, node string, snapshot cachev3.ResourceSnapshot) error {
-	if snapshot == nil {
-		return fmt.Errorf("nil snapshot for node %s", node)
+	c.nodesMu.RLock()
+	candidates := make([]struct {
+		id   string
+		node *nodeDeltaCache
+	}, 0, len(c.nodes))
+	for id, node := range c.nodes {
+		candidates = append(candidates, struct {
+			id   string
+			node *nodeDeltaCache
+		}{id: id, node: node})
 	}
-	if err := snapshot.ConstructVersionMap(); err != nil {
+	c.nodesMu.RUnlock()
+
+	keys := make([]string, 0, len(candidates))
+	for _, item := range candidates {
+		item.node.mu.Lock()
+		active := item.node.latestSnap.Load() != nil || len(item.node.streams) > 0
+		item.node.mu.Unlock()
+		if active {
+			keys = append(keys, item.id)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (c *orderedDeltaCache) ClearSnapshot(nodeID string) {
+	node := c.getNode(nodeID)
+	if node == nil {
+		return
+	}
+	node.mu.Lock()
+	node.latestSnap.Store(nil)
+	node.mu.Unlock()
+}
+
+func (c *orderedDeltaCache) SetSnapshot(ctx context.Context, nodeID string, snapshot cachev3.ResourceSnapshot) error {
+	if snapshot == nil {
+		return fmt.Errorf("nil snapshot for node %s", nodeID)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ensureSnapshotVersionMap(snapshot); err != nil {
 		return fmt.Errorf("construct Delta version map: %w", err)
 	}
 	osnap, err := buildOrderedSnapshot(snapshot)
 	if err != nil {
 		return err
 	}
-	if err := c.base.SetSnapshot(ctx, node, snapshot); err != nil {
+
+	node := c.ensureNode(nodeID)
+	node.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		node.mu.Unlock()
 		return err
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.snapshots[node] = osnap
-
-	// Collect matching streams deterministically so ADS evaluation runs in strict
-	// resource type order per stream: Cluster -> Endpoint -> Listener -> Route -> Secret.
-	var matching []*deltaStreamState
-	for _, st := range c.streams {
-		if st.node == node {
-			matching = append(matching, st)
-		}
+	node.latestSnap.Store(osnap)
+	matching := make([]*deltaStreamState, 0, len(node.streams))
+	for st := range node.streams {
+		matching = append(matching, st)
 	}
+	node.mu.Unlock()
+
 	sort.Slice(matching, func(i, j int) bool { return matching[i].streamID < matching[j].streamID })
 
+	// Never drop fan-out on later streams because of one slow stream or ctx
+	// timeout: evaluateWatchLocked sends non-blockingly under per-stream st.mu.
 	for _, st := range matching {
-		if len(st.watches) == 0 {
-			continue
-		}
-		typeURLs := make([]string, 0, len(st.watches))
-		for typeURL := range st.watches {
-			typeURLs = append(typeURLs, typeURL)
-		}
-		sort.Slice(typeURLs, func(i, j int) bool {
-			return cachev3.GetResponseType(typeURLs[i]) < cachev3.GetResponseType(typeURLs[j])
-		})
-		for _, typeURL := range typeURLs {
-			watch, exists := st.watches[typeURL]
-			if !exists {
-				continue
-			}
-			responded, err := c.evaluateWatchLocked(ctx, st, osnap, typeURL, watch)
-			if err != nil {
-				return err
-			}
-			if responded {
-				delete(st.watches, typeURL)
-			}
+		st.mu.Lock()
+		c.evaluateStreamWatchesLocked(ctx, st, osnap)
+		st.mu.Unlock()
+	}
+	return nil
+}
+
+func ensureSnapshotVersionMap(snapshot cachev3.ResourceSnapshot) error {
+	for _, typeURL := range snapshotResourceTypes {
+		if len(snapshot.GetResources(typeURL)) > 0 && len(snapshot.GetVersionMap(string(typeURL))) == 0 {
+			return snapshot.ConstructVersionMap()
 		}
 	}
 	return nil
@@ -581,9 +761,7 @@ func (c *orderedDeltaCache) CreateDeltaWatch(request *cachev3.DeltaRequest, sub 
 	nodeID := c.hash.ID(request.GetNode())
 	typeURL := request.GetTypeUrl()
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	c.streamsMu.Lock()
 	streamID := c.pendingReqStream[request]
 	delete(c.pendingReqStream, request)
 
@@ -600,18 +778,24 @@ func (c *orderedDeltaCache) CreateDeltaWatch(request *cachev3.DeltaRequest, sub 
 			typeRejections:           make(map[string]*typeRejectionState),
 		}
 		c.streams[value] = st
-	} else {
-		if st.node == "" && nodeID != "" {
-			st.node = nodeID
-		}
-		if st.streamID == 0 && streamID != 0 {
-			st.streamID = streamID
-		}
 	}
-	if st.streamID != 0 {
-		c.streamByID[st.streamID] = st
+	if streamID != 0 {
+		c.streamByID[streamID] = st
 	}
+	c.streamsMu.Unlock()
 
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return func() {}, errors.New("stream already closed")
+	}
+	if st.node == "" && nodeID != "" {
+		st.node = nodeID
+	}
+	if st.streamID == 0 && streamID != 0 {
+		st.streamID = streamID
+	}
+	effectiveNodeID := st.node
 	seededClusterState := false
 	if typeURL == resourcev3.ClusterType {
 		st.cdsSeen = true
@@ -620,50 +804,77 @@ func (c *orderedDeltaCache) CreateDeltaWatch(request *cachev3.DeltaRequest, sub 
 			seededClusterState = true
 		}
 	}
+	st.mu.Unlock()
 
-	snap := c.snapshots[st.node]
-	if snap != nil {
-		watch := openDeltaWatch{request: request, sub: sub}
-		responded, err := c.evaluateWatchLocked(context.Background(), st, snap, typeURL, watch)
-		if err != nil {
-			return nil, err
-		}
-		if typeURL == resourcev3.ClusterType && (responded || seededClusterState) {
-			if edsWatch, ok := st.watches[resourcev3.EndpointType]; ok {
-				edsSent, err := c.evaluateWatchLocked(context.Background(), st, snap, resourcev3.EndpointType, edsWatch)
-				if err != nil {
-					return nil, err
-				}
-				if edsSent {
-					delete(st.watches, resourcev3.EndpointType)
-				}
-			}
-		}
-		if responded {
-			return func() {}, nil
-		}
+	var node *nodeDeltaCache
+	if effectiveNodeID != "" {
+		node = c.ensureNode(effectiveNodeID)
+		node.mu.Lock()
+		node.streams[st] = struct{}{}
+		node.mu.Unlock()
 	}
 
 	watchID := c.nextWatchID.Add(1)
-	st.watches[typeURL] = openDeltaWatch{
+	watch := openDeltaWatch{
 		id:      watchID,
 		request: request,
 		sub:     sub,
 	}
+
+	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return func() {}, nil
+	}
+	st.watches[typeURL] = watch
+	var snap *orderedSnapshot
+	if node != nil {
+		snap = node.latestSnap.Load()
+	}
+	responded := false
+	if snap != nil {
+		if st.deferredSend {
+			st.deferredSend = false
+			c.evaluateStreamWatchesLocked(context.Background(), st, snap)
+			// Re-check whether the new watch itself was already dispatched.
+			if _, stillOpen := st.watches[typeURL]; !stillOpen {
+				responded = true
+			}
+		} else {
+			responded = c.evaluateWatchLocked(context.Background(), st, snap, typeURL, watch)
+			if responded {
+				delete(st.watches, typeURL)
+			}
+		}
+		if typeURL == resourcev3.ClusterType && (responded || seededClusterState) {
+			if edsWatch, ok := st.watches[resourcev3.EndpointType]; ok {
+				if c.evaluateWatchLocked(context.Background(), st, snap, resourcev3.EndpointType, edsWatch) {
+					delete(st.watches, resourcev3.EndpointType)
+				}
+			}
+		}
+	}
+	st.mu.Unlock()
+
+	if responded {
+		return func() {}, nil
+	}
 	return func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		cur, ok := c.streams[value]
-		if !ok || cur != st {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if st.closed {
 			return
 		}
-		if w, ok := cur.watches[typeURL]; ok && w.id == watchID {
-			delete(cur.watches, typeURL)
+		if w, ok := st.watches[typeURL]; ok && w.id == watchID {
+			delete(st.watches, typeURL)
 		}
 	}, nil
 }
 
-func (c *orderedDeltaCache) evaluateWatchLocked(ctx context.Context, st *deltaStreamState, snap *orderedSnapshot, typeURL string, watch openDeltaWatch) (bool, error) {
+// evaluateWatchLocked MUST be called with st.mu held and performs strictly
+// non-blocking channel sends so one wedged client cannot stall any other client
+// or self-deadlock processDelta on full watches.deltaMuxedResponses buffers.
+func (c *orderedDeltaCache) evaluateWatchLocked(ctx context.Context, st *deltaStreamState, snap *orderedSnapshot, typeURL string, watch openDeltaWatch) bool {
 	if typeURL == resourcev3.EndpointType {
 		return c.evaluateEndpointWatchLocked(ctx, st, snap, watch)
 	}
@@ -686,7 +897,7 @@ func (c *orderedDeltaCache) evaluateWatchLocked(ctx context.Context, st *deltaSt
 	}
 	if !shouldSendDeltaResponse(resp, watch.request, sub) {
 		rs.prune(resources, sub.IsWildcard(), sub.SubscribedResources(), removedSet)
-		return false, nil
+		return false
 	}
 	select {
 	case st.value <- resp:
@@ -697,13 +908,14 @@ func (c *orderedDeltaCache) evaluateWatchLocked(ctx context.Context, st *deltaSt
 		if typeURL == resourcev3.ClusterType {
 			updateSentClusterVersions(st.sentClusterVersions, sub, resp.returnedResources)
 		}
-		return true, nil
-	case <-ctx.Done():
-		return false, context.Canceled
+		return true
+	default:
+		st.deferredSend = true
+		return false
 	}
 }
 
-func (c *orderedDeltaCache) evaluateEndpointWatchLocked(ctx context.Context, st *deltaStreamState, snap *orderedSnapshot, watch openDeltaWatch) (bool, error) {
+func (c *orderedDeltaCache) evaluateEndpointWatchLocked(ctx context.Context, st *deltaStreamState, snap *orderedSnapshot, watch openDeltaWatch) bool {
 	resources := snap.snapshot.GetResources(resourcev3.EndpointType)
 	sub := watch.sub
 	prevMap := sub.ReturnedResources()
@@ -714,7 +926,7 @@ func (c *orderedDeltaCache) evaluateEndpointWatchLocked(ctx context.Context, st 
 
 	if len(filtered) == 0 && len(removed) == 0 && (!sub.IsWildcard() || watch.request.GetResponseNonce() != "") {
 		rs.prune(resources, sub.IsWildcard(), sub.SubscribedResources(), removedSet)
-		return false, nil
+		return false
 	}
 
 	systemVersion := ""
@@ -748,9 +960,10 @@ func (c *orderedDeltaCache) evaluateEndpointWatchLocked(ctx context.Context, st 
 		for _, name := range removed {
 			delete(st.sentProvisionalEndpoints, name)
 		}
-		return true, nil
-	case <-ctx.Done():
-		return false, context.Canceled
+		return true
+	default:
+		st.deferredSend = true
+		return false
 	}
 }
 
@@ -890,12 +1103,23 @@ func buildOrderedSnapshot(snapshot cachev3.ResourceSnapshot) (*orderedSnapshot, 
 		}
 		rawEndpoints[name] = cachev3.HashResource(raw)
 	}
+	var referencedSecrets map[string]struct{}
+	if len(snapshot.GetResources(resourcev3.SecretType)) > 0 {
+		referencedSecrets = snapshotReferencedSecrets(snapshot)
+	}
 	typeFingerprints := make(map[string]string, len(snapshotResourceTypes))
 	for _, typeURL := range snapshotResourceTypes {
 		if len(snapshot.GetResources(typeURL)) == 0 {
 			continue
 		}
-		fp, err := fingerprintVersionMap(snapshot.GetVersionMap(string(typeURL)))
+		versionMap := snapshot.GetVersionMap(string(typeURL))
+		if typeURL == resourcev3.SecretType {
+			versionMap = filterVersionMapByNames(versionMap, referencedSecrets)
+			if len(versionMap) == 0 {
+				continue
+			}
+		}
+		fp, err := fingerprintVersionMap(versionMap)
 		if err != nil {
 			return nil, fmt.Errorf("fingerprint %s: %w", typeURL, err)
 		}

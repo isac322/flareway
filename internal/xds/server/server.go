@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -41,8 +42,8 @@ import (
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	discoverygrpc "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
-	xdslog "github.com/envoyproxy/go-control-plane/pkg/log"
 	resourcev3 "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+	serverconfig "github.com/envoyproxy/go-control-plane/pkg/server/config"
 	serverv3 "github.com/envoyproxy/go-control-plane/pkg/server/v3"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -59,6 +60,9 @@ const (
 	// HTTP/2 keepalive PINGs before ENHANCE_YOUR_CALM triggers. It stays below
 	// Envoy's 30s default keepalive interval to absorb timer jitter.
 	DefaultKeepaliveMinTime = 15 * time.Second
+	// DefaultGracefulStopTimeout bounds gRPC GracefulStop so wedged streams
+	// cannot prevent timely shutdown or leader Lease release.
+	DefaultGracefulStopTimeout = 5 * time.Second
 )
 
 var snapshotResourceTypes = []resourcev3.Type{
@@ -71,26 +75,31 @@ var snapshotResourceTypes = []resourcev3.Type{
 
 // Options configures a Delta ADS server.
 type Options struct {
-	Address          string
-	TLSConfig        *tls.Config
-	Logger           logr.Logger
-	KeepaliveTime    *time.Duration
-	KeepaliveTimeout *time.Duration
-	KeepaliveMinTime *time.Duration
+	Address             string
+	TLSConfig           *tls.Config
+	Logger              logr.Logger
+	BeforeListen        func(context.Context) error
+	KeepaliveTime       *time.Duration
+	KeepaliveTimeout    *time.Duration
+	KeepaliveMinTime    *time.Duration
+	GracefulStopTimeout *time.Duration
 }
 
 // Server owns the snapshot cache, ACK tracker, and leader-elected gRPC
 // lifecycle. It is safe to publish snapshots before Start is called.
 type Server struct {
-	address          string
-	tlsConfig        *tls.Config
-	logger           logr.Logger
-	cache            *orderedDeltaCache
-	tracker          *AckTracker
-	events           chan event.GenericEvent
-	keepaliveTime    time.Duration
-	keepaliveTimeout time.Duration
-	keepaliveMinTime time.Duration
+	address             string
+	tlsConfig           *tls.Config
+	logger              logr.Logger
+	beforeListen        func(context.Context) error
+	cache               *orderedDeltaCache
+	tracker             *AckTracker
+	events              chan event.GenericEvent
+	ready               atomic.Bool
+	keepaliveTime       time.Duration
+	keepaliveTimeout    time.Duration
+	keepaliveMinTime    time.Duration
+	gracefulStopTimeout time.Duration
 }
 
 var _ manager.Runnable = (*Server)(nil)
@@ -126,6 +135,13 @@ func New(opts Options) (*Server, error) {
 		}
 		keepaliveMinTime = *opts.KeepaliveMinTime
 	}
+	gracefulStopTimeout := DefaultGracefulStopTimeout
+	if opts.GracefulStopTimeout != nil {
+		if *opts.GracefulStopTimeout <= 0 {
+			return nil, fmt.Errorf("xDS graceful stop timeout %s must be positive", *opts.GracefulStopTimeout)
+		}
+		gracefulStopTimeout = *opts.GracefulStopTimeout
+	}
 	address := opts.Address
 	if address == "" {
 		address = DefaultAddress
@@ -135,24 +151,39 @@ func New(opts Options) (*Server, error) {
 		logger = logr.Discard()
 	}
 	tracker := NewAckTracker()
-	baseCache := cachev3.NewSnapshotCache(true, gatewayNodeHash{}, loggerAdapter{logger: logger.WithName("cache")})
-	cache := newOrderedDeltaCache(baseCache, gatewayNodeHash{})
+	cache := newOrderedDeltaCache(nil, gatewayNodeHash{})
 	return &Server{
-		address:          address,
-		tlsConfig:        opts.TLSConfig.Clone(),
-		logger:           logger,
-		cache:            cache,
-		tracker:          tracker,
-		events:           make(chan event.GenericEvent, 256),
-		keepaliveTime:    keepaliveTime,
-		keepaliveTimeout: keepaliveTimeout,
-		keepaliveMinTime: keepaliveMinTime,
+		address:             address,
+		tlsConfig:           opts.TLSConfig.Clone(),
+		logger:              logger,
+		beforeListen:        opts.BeforeListen,
+		cache:               cache,
+		tracker:             tracker,
+		events:              make(chan event.GenericEvent, 256),
+		keepaliveTime:       keepaliveTime,
+		keepaliveTimeout:    keepaliveTimeout,
+		keepaliveMinTime:    keepaliveMinTime,
+		gracefulStopTimeout: gracefulStopTimeout,
 	}, nil
+}
+
+// Ready reports whether the leader-elected xDS gRPC listener has bound and is
+// actively serving requests.
+func (s *Server) Ready() error {
+	if s == nil || !s.ready.Load() {
+		return errors.New("xDS server is not listening")
+	}
+	return nil
 }
 
 // Start serves Delta ADS until ctx is canceled. It implements
 // controller-runtime manager.Runnable.
 func (s *Server) Start(ctx context.Context) error {
+	if s.beforeListen != nil {
+		if err := s.beforeListen(ctx); err != nil {
+			return fmt.Errorf("prepare xDS server before listen: %w", err)
+		}
+	}
 	listener, err := net.Listen("tcp", s.address)
 	if err != nil {
 		return fmt.Errorf("listen for xDS on %s: %w", s.address, err)
@@ -194,7 +225,16 @@ func (s *Server) Start(ctx context.Context) error {
 			s.tracker.OnResponseWithFingerprint(streamID, req, resp, fp, ok)
 		},
 	}
-	xdsServer := serverv3.NewServer(ctx, s.cache, callbacks)
+	xdsServer := serverv3.NewServer(
+		ctx,
+		s.cache,
+		callbacks,
+		serverconfig.DeactivateLegacyWildcardForTypes([]string{
+			resourcev3.RouteType,
+			resourcev3.EndpointType,
+			resourcev3.SecretType,
+		}),
+	)
 	grpcServer := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(s.tlsConfig.Clone())),
 		grpc.StreamInterceptor(sanAuthorizationInterceptor()),
@@ -208,10 +248,15 @@ func (s *Server) Start(ctx context.Context) error {
 	go func() {
 		select {
 		case <-ctx.Done():
+			s.ready.Store(false)
+			timer := time.AfterFunc(s.gracefulStopTimeout, grpcServer.Stop)
 			grpcServer.GracefulStop()
+			timer.Stop()
 		case <-stopped:
 		}
 	}()
+	s.ready.Store(true)
+	defer s.ready.Store(false)
 	s.logger.Info("starting Delta ADS server", "address", s.address)
 	err = grpcServer.Serve(listener)
 	close(stopped)
@@ -323,6 +368,10 @@ func snapshotVersionAndFingerprints(snapshot *cachev3.Snapshot) (string, map[str
 	if version == "" {
 		return "", nil, nil, errors.New("snapshot has no version")
 	}
+	var referencedSecrets map[string]struct{}
+	if len(snapshot.GetResources(resourcev3.SecretType)) > 0 {
+		referencedSecrets = snapshotReferencedSecrets(snapshot)
+	}
 	fingerprints := make(map[string]string)
 	expectedResources := make(map[string]map[string]string)
 	for _, typeURL := range snapshotResourceTypes {
@@ -334,20 +383,37 @@ func snapshotVersionAndFingerprints(snapshot *cachev3.Snapshot) (string, map[str
 			continue
 		}
 		versionMap := snapshot.GetVersionMap(string(typeURL))
+		if typeURL == resourcev3.SecretType {
+			versionMap = filterVersionMapByNames(versionMap, referencedSecrets)
+			if len(versionMap) == 0 {
+				continue
+			}
+		}
 		fingerprint, err := fingerprintVersionMap(versionMap)
 		if err != nil {
 			return "", nil, nil, fmt.Errorf("fingerprint resources for %s: %w", typeURL, err)
 		}
 		fingerprints[string(typeURL)] = fingerprint
-		if typeURL != resourcev3.SecretType {
-			copied := make(map[string]string, len(versionMap))
-			for k, v := range versionMap {
-				copied[k] = v
-			}
-			expectedResources[string(typeURL)] = copied
+		copied := make(map[string]string, len(versionMap))
+		for k, v := range versionMap {
+			copied[k] = v
 		}
+		expectedResources[string(typeURL)] = copied
 	}
 	return version, fingerprints, expectedResources, nil
+}
+
+func filterVersionMapByNames(versionMap map[string]string, allow map[string]struct{}) map[string]string {
+	if len(versionMap) == 0 || len(allow) == 0 {
+		return nil
+	}
+	filtered := make(map[string]string, len(allow))
+	for name, ver := range versionMap {
+		if _, ok := allow[name]; ok {
+			filtered[name] = ver
+		}
+	}
+	return filtered
 }
 
 func fingerprintVersionMap(versionMap map[string]string) (string, error) {
@@ -371,27 +437,38 @@ func snapshotRequiredTypes(snapshot *cachev3.Snapshot) map[string]struct{} {
 			required[string(typeURL)] = struct{}{}
 		}
 	}
-	for _, item := range snapshot.GetResources(resourcev3.ListenerType) {
-		if listener, ok := item.(*listenerv3.Listener); ok {
-			listenerSDSRequired(listener, snapshot, required)
-		}
-	}
-	for _, item := range snapshot.GetResources(resourcev3.ClusterType) {
-		if cluster, ok := item.(*clusterv3.Cluster); ok {
-			clusterSDSRequired(cluster, snapshot, required)
-		}
+	if len(snapshotReferencedSecrets(snapshot)) > 0 {
+		required[string(resourcev3.SecretType)] = struct{}{}
 	}
 	return required
 }
 
-func markSecretReference(name string, snapshot *cachev3.Snapshot, required map[string]struct{}) {
-	if _, ok := snapshot.GetResources(resourcev3.SecretType)[name]; ok {
-		required[string(resourcev3.SecretType)] = struct{}{}
+func snapshotReferencedSecrets(snapshot cachev3.ResourceSnapshot) map[string]struct{} {
+	referenced := make(map[string]struct{})
+	secretResources := snapshot.GetResources(resourcev3.SecretType)
+	if len(secretResources) == 0 {
+		return referenced
 	}
+	record := func(name string) {
+		if _, ok := secretResources[name]; ok {
+			referenced[name] = struct{}{}
+		}
+	}
+	for _, item := range snapshot.GetResources(resourcev3.ListenerType) {
+		if listener, ok := item.(*listenerv3.Listener); ok {
+			listenerSDSRequired(listener, record)
+		}
+	}
+	for _, item := range snapshot.GetResources(resourcev3.ClusterType) {
+		if cluster, ok := item.(*clusterv3.Cluster); ok {
+			clusterSDSRequired(cluster, record)
+		}
+	}
+	return referenced
 }
 
-func listenerSDSRequired(listener *listenerv3.Listener, snapshot *cachev3.Snapshot, required map[string]struct{}) {
-	chains := listener.GetFilterChains()
+func listenerSDSRequired(listener *listenerv3.Listener, mark func(string)) {
+	chains := append([]*listenerv3.FilterChain(nil), listener.GetFilterChains()...)
 	if listener.GetDefaultFilterChain() != nil {
 		chains = append(chains, listener.GetDefaultFilterChain())
 	}
@@ -409,20 +486,20 @@ func listenerSDSRequired(listener *listenerv3.Listener, snapshot *cachev3.Snapsh
 			continue
 		}
 		for _, cfg := range ctx.GetCommonTlsContext().GetTlsCertificateSdsSecretConfigs() {
-			markSecretReference(cfg.GetName(), snapshot, required)
+			mark(cfg.GetName())
 		}
 		if cfg := ctx.GetCommonTlsContext().GetValidationContextSdsSecretConfig(); cfg != nil {
-			markSecretReference(cfg.GetName(), snapshot, required)
+			mark(cfg.GetName())
 		}
 		if combined := ctx.GetCommonTlsContext().GetCombinedValidationContext(); combined != nil {
 			if cfg := combined.GetValidationContextSdsSecretConfig(); cfg != nil {
-				markSecretReference(cfg.GetName(), snapshot, required)
+				mark(cfg.GetName())
 			}
 		}
 	}
 }
 
-func clusterSDSRequired(cluster *clusterv3.Cluster, snapshot *cachev3.Snapshot, required map[string]struct{}) {
+func clusterSDSRequired(cluster *clusterv3.Cluster, mark func(string)) {
 	socket := cluster.GetTransportSocket()
 	if socket == nil {
 		return
@@ -437,36 +514,14 @@ func clusterSDSRequired(cluster *clusterv3.Cluster, snapshot *cachev3.Snapshot, 
 	}
 	common := ctx.GetCommonTlsContext()
 	for _, cfg := range common.GetTlsCertificateSdsSecretConfigs() {
-		markSecretReference(cfg.GetName(), snapshot, required)
+		mark(cfg.GetName())
 	}
 	if cfg := common.GetValidationContextSdsSecretConfig(); cfg != nil {
-		markSecretReference(cfg.GetName(), snapshot, required)
+		mark(cfg.GetName())
 	}
 	if combined := common.GetCombinedValidationContext(); combined != nil {
 		if cfg := combined.GetValidationContextSdsSecretConfig(); cfg != nil {
-			markSecretReference(cfg.GetName(), snapshot, required)
+			mark(cfg.GetName())
 		}
 	}
-}
-
-type loggerAdapter struct {
-	logger logr.Logger
-}
-
-var _ xdslog.Logger = loggerAdapter{}
-
-func (l loggerAdapter) Debugf(format string, args ...interface{}) {
-	l.logger.V(1).Info(fmt.Sprintf(format, args...))
-}
-
-func (l loggerAdapter) Infof(format string, args ...interface{}) {
-	l.logger.Info(fmt.Sprintf(format, args...))
-}
-
-func (l loggerAdapter) Warnf(format string, args ...interface{}) {
-	l.logger.Info(fmt.Sprintf(format, args...))
-}
-
-func (l loggerAdapter) Errorf(format string, args ...interface{}) {
-	l.logger.Error(errors.New("go-control-plane"), fmt.Sprintf(format, args...))
 }

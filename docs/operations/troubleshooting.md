@@ -77,6 +77,8 @@ A security-weakening Access binding change (`Required -> Disabled` or disjoint A
 
 ## xDS convergence after a controller restart
 
+The controller Deployment uses `Recreate`, and its `/readyz` probe waits for informer cache synchronization, xDS PKI initialization, and the leader-elected `:18000` xDS listener before joining `Service/flareway-xds` endpoints (`/healthz` stays `200` on standby replicas so kubelet does not restart pods waiting on leader election, while `/readyz` returns `500` until those gates pass).
+
 Envoy reconnects with the resource versions it already holds. Flareway
 retains that initial proof even if it arrives before the controller publishes
 its first snapshot. Matching versions count toward convergence separately
