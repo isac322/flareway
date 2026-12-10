@@ -304,8 +304,10 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 		t.Fatalf("tunnel.Status.Hostnames overwrote secret.example.com before deferred remote push succeeded: %#v", deferredTunnel.Status.Hostnames)
 	}
 
-	// Clear remote drift and nudge Gateway: now Cloudflare remote push succeeds
-	// and tunnel.Status.Hostnames updates to omit secret.example.com while keeping healthy.example.com.
+	// Clear remote drift while holding Pod /config on baselineVersion (and not ACKing
+	// the new snapshot): Cloudflare remote Desired advances, but ConfigVersion.Applied
+	// and tunnel.Status.Hostnames still preserve secret.example.com until convergence.
+	h.prober.set(true, func() int64 { return baselineVersion })
 	h.remote.mu.Lock()
 	restored := h.remote.configs[convergedTunnel.Status.TunnelID]
 	restored.Version = baselineVersion
@@ -321,9 +323,31 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 		t.Fatal(err)
 	}
 
-	h.waitFor(t, 20*time.Second, "bounded status written once remote Cloudflare push completes", func() (bool, error) {
+	h.waitFor(t, 20*time.Second, "remote Desired advances while un-converged hostnames preserve secret.example.com", func() (bool, error) {
 		tun := h.getTunnel(t, f.tunnelKey)
-		if tun.Status.ConfigVersion.Desired <= convergedTunnel.Status.ConfigVersion.Desired {
+		return tun.Status.ConfigVersion.Desired > convergedTunnel.Status.ConfigVersion.Desired, nil
+	})
+	preConvergenceTunnel := h.getTunnel(t, f.tunnelKey)
+	if preConvergenceTunnel.Status.ConfigVersion.Applied != baselineVersion {
+		t.Fatalf("ConfigVersion.Applied advanced before dataplane convergence: got %d, want %d", preConvergenceTunnel.Status.ConfigVersion.Applied, baselineVersion)
+	}
+	if !hasHost(preConvergenceTunnel.Status.Hostnames, "secret.example.com") {
+		t.Fatalf("tunnel.Status.Hostnames dropped secret.example.com before Envoy and cloudflared converged: %#v", preConvergenceTunnel.Status.Hostnames)
+	}
+
+	// Acknowledge Envoy snapshot and let Pod /config converge to Desired: now
+	// ConfigVersion.Applied advances and tunnel.Status.Hostnames updates to omit secret.example.com.
+	h.prober.set(true, h.liveConfigVersionFn(f))
+	h.snapshots.ack(gwKey)
+	curGW = h.getGateway(t, f.gatewayKey)
+	curGW.Annotations["test.flareway.bhyoo.com/retrigger"] = "2"
+	if err := h.direct.Update(h.ctx, curGW); err != nil {
+		t.Fatal(err)
+	}
+
+	h.waitFor(t, 20*time.Second, "bounded status written once remote push, Envoy, and cloudflared converge", func() (bool, error) {
+		tun := h.getTunnel(t, f.tunnelKey)
+		if tun.Status.ConfigVersion.Applied != tun.Status.ConfigVersion.Desired || tun.Status.ConfigVersion.Applied <= baselineVersion {
 			return false, nil
 		}
 		if hasHost(tun.Status.Hostnames, "secret.example.com") || !hasHost(tun.Status.Hostnames, "healthy.example.com") {

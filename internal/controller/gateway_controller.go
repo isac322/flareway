@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1916,11 +1917,11 @@ func (r *GatewayReconciler) failCloudflaredCompile(
 // publishBoundedSecurityBlocks pushes a bounded xDS snapshot and remote
 // cloudflared config containing active security blocks (for example revocation
 // tombstones or grant denials) before compile rejection so LKG preservation
-// never leaves a revoked domain open. It updates tunnel.Status data only when
-// Cloudflare remote config was actually confirmed/applied (demoted == true);
-// deferred writes (AccountUnavailable, DriftHold, ObserveOnly) preserve
-// existing tunnel.Status.Hostnames so recovery still detects and pushes the
-// security block.
+// never leaves a revoked domain open. It checkpoints Desired/listeners when a
+// remote write proceeds, preserves applied tunnel.Status.Hostnames until both
+// Envoy and every active cloudflared Pod acknowledge the new configuration,
+// and leaves tunnel.Status unchanged across deferred remote writes
+// (AccountUnavailable, DriftHold, ObserveOnly).
 func (r *GatewayReconciler) publishBoundedSecurityBlocks(
 	ctx context.Context,
 	key types.NamespacedName,
@@ -1936,6 +1937,10 @@ func (r *GatewayReconciler) publishBoundedSecurityBlocks(
 	if err != nil {
 		return false, err
 	}
+	boundedVersion, err := translator.SnapshotVersion(boundedSnapshot)
+	if err != nil {
+		return false, fmt.Errorf("read bounded security snapshot version for %s: %w", key, err)
+	}
 	if err := r.Snapshots.SetSnapshot(ctx, key.String(), boundedSnapshot); err != nil {
 		return false, fmt.Errorf("publish bounded security snapshot for %s: %w", key, err)
 	}
@@ -1947,7 +1952,7 @@ func (r *GatewayReconciler) publishBoundedSecurityBlocks(
 		}
 		return false, err
 	}
-	if result.accountUnready || result.held || result.drift || result.pending != "" || result.version == 0 {
+	if result.accountUnready || result.held || result.pending != "" || result.version == 0 {
 		return false, nil
 	}
 	config := tunnel.Status.ConfigVersion
@@ -1960,10 +1965,22 @@ func (r *GatewayReconciler) publishBoundedSecurityBlocks(
 	}
 	config.Remote = result.remoteVersion
 	config.CreatedAt = result.remoteCreatedAt
+	converged, _, _, err := r.cloudflareConverged(ctx, bounded, tunnel, strconv.FormatInt(result.version, 10), boundedVersion)
+	if err != nil {
+		if demoteErr := r.demoteTunnelConfigApplied(ctx, bounded, tunnel, r.gatewayNow(), "GateError", "Cloudflare programming gate observation failed; see controller logs"); demoteErr != nil {
+			return false, fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", err, demoteErr)
+		}
+		return false, err
+	}
+	hostnames := tunnel.Status.Hostnames
+	if converged {
+		config.Applied = result.version
+		hostnames = desiredTunnelHostnames(bounded, result.version)
+	}
 	if err := r.demoteTunnelConfigApplied(ctx, bounded, tunnel, r.gatewayNow(), "ConfigurationError", compileErr.Error()); err != nil {
 		return false, err
 	}
-	if err := r.patchTunnelGatewayData(ctx, bounded, tunnel, config, desiredTunnelHostnames(bounded, tunnel.Status.ConfigVersion.Applied), desiredTunnelListeners(bounded)); err != nil {
+	if err := r.patchTunnelGatewayData(ctx, bounded, tunnel, config, hostnames, desiredTunnelListeners(bounded)); err != nil {
 		return false, err
 	}
 	return true, nil
