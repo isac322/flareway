@@ -690,7 +690,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			},
 		}
 		gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() { _ = testClient.Delete(testContext, account) })
+		ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
 
 		tunnel := &v1alpha1.CloudflareTunnel{
 			ObjectMeta: metav1.ObjectMeta{Name: tunnelName, Namespace: namespaceName},
@@ -922,7 +922,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			},
 		}
 		gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() { _ = testClient.Delete(testContext, account) })
+		ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
 
 		tunnel := &v1alpha1.CloudflareTunnel{
 			ObjectMeta: metav1.ObjectMeta{Name: tunnelName, Namespace: namespaceName},

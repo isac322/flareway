@@ -162,7 +162,7 @@ func (f *infrastructureTargetFixture) createPrerequisites() {
 		Grants:      []v1alpha1.CloudflareAccountGrant{{NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"infrastructure-target": f.namespace}}, Hostnames: []string{"*"}, Zones: []string{"*"}, Exposures: []v1alpha1.Exposure{v1alpha1.ExposurePrivate}, PlatformObjects: v1alpha1.GrantPermissionAllowed}},
 	}}
 	gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
-	ginkgo.DeferCleanup(func() { _ = testClient.Delete(context.Background(), account) })
+	ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
 	waitForCloudflareAccountReady(testContext, f.accountName)
 }
 

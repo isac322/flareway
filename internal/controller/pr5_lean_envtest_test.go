@@ -103,7 +103,7 @@ var _ = ginkgo.Describe("Lean PR5 Gateway finalizer & HostnameRoute teardown (4C
 			},
 		}
 		gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() { _ = client.IgnoreNotFound(testClient.Delete(testContext, account)) })
+		ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
 		waitForCloudflareAccountReady(testContext, accountName)
 
 		deviceSettings := &v1alpha1.DeviceSettings{
