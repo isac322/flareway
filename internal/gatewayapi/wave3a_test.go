@@ -316,4 +316,49 @@ func TestWave3A_InjectBlockedPathGuardsMirrorsPostTranslationBlocks(t *testing.T
 			t.Fatalf("overlay routes should not receive parent /: %#v", overlayRoutes)
 		}
 	})
+
+	t.Run("InjectBlockedPathGuards still guards parent with both / and contained /admin/health against child /admin", func(t *testing.T) {
+		nested := &ir.Gateway{
+			Domains: []ir.ProtectionDomain{
+				{
+					Name:         "parent",
+					ListenerName: "https",
+					Protected:    true,
+					Guard:        ir.GuardForwarding,
+					IngressPaths: []ir.PathMatch{
+						{Type: ir.PathMatchPathPrefix, Value: "/"},
+						{Type: ir.PathMatchPathPrefix, Value: "/admin/health"},
+					},
+					VirtualHosts: []ir.VirtualHost{{
+						Name:     "app",
+						Hostname: "app.example.com",
+						Routes: []ir.Route{
+							{Name: "health", Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/admin/health"}},
+							{Name: "root", Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"}},
+						},
+					}},
+				},
+				{
+					Name:         "child",
+					ListenerName: "https",
+					Protected:    true,
+					Guard:        ir.GuardForwarding,
+					IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/admin"}},
+					VirtualHosts: []ir.VirtualHost{{
+						Name:     "app-admin",
+						Hostname: "app.example.com",
+						Routes:   []ir.Route{{Name: "admin", Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/admin"}}},
+					}},
+				},
+			},
+		}
+		InjectBlockedPathGuards(nested)
+		parentRoutes := nested.Domains[0].VirtualHosts[0].Routes
+		if len(parentRoutes) != 3 ||
+			parentRoutes[0].Name != "health" || parentRoutes[0].AccessDenied ||
+			!parentRoutes[1].AccessDenied || parentRoutes[1].Match.Value != "/admin" ||
+			parentRoutes[2].Name != "root" {
+			t.Fatalf("parent routes = %#v, want [health, AccessDenied /admin, root]", parentRoutes)
+		}
+	})
 }

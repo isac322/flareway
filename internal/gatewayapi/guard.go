@@ -63,9 +63,9 @@ func InjectBlockedPathGuards(gw *ir.Gateway) {
 		if domain.Guard == ir.GuardBlocked {
 			continue
 		}
-		targetPaths := domain.IngressPaths
-		if domain.Protected && len(targetPaths) == 0 {
-			targetPaths = []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/"}}
+		baseScopes := domain.IngressPaths
+		if domain.Protected && len(baseScopes) == 0 {
+			baseScopes = []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/"}}
 		}
 		for j := range domain.VirtualHosts {
 			vh := &domain.VirtualHosts[j]
@@ -77,6 +77,13 @@ func InjectBlockedPathGuards(gw *ir.Gateway) {
 			if len(sources) == 0 {
 				continue
 			}
+			targetScopes := make([]ir.PathMatch, 0, len(baseScopes)+len(vh.Routes))
+			targetScopes = append(targetScopes, baseScopes...)
+			for _, route := range vh.Routes {
+				if !route.AccessDenied {
+					targetScopes = append(targetScopes, route.Match)
+				}
+			}
 			var toInject []ir.PathMatch
 			for _, src := range sources {
 				if src.domainName == domain.Name {
@@ -87,14 +94,14 @@ func InjectBlockedPathGuards(gw *ir.Gateway) {
 					continue
 				}
 				for _, srcPath := range src.paths {
-					contained := false
-					for _, targetPath := range targetPaths {
-						if srcPath.Contains(targetPath) {
-							contained = true
+					needsGuard := false
+					for _, targetPath := range targetScopes {
+						if targetPath.Overlaps(srcPath) && !srcPath.Contains(targetPath) {
+							needsGuard = true
 							break
 						}
 					}
-					if !contained {
+					if needsGuard {
 						toInject = append(toInject, srcPath)
 					}
 				}
