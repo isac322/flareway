@@ -1566,6 +1566,8 @@ func (f *accessFixture) create() {
 	gomega.Expect(testClient.Create(testContext, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: f.credential.Name, Namespace: f.credential.Namespace}, Data: map[string][]byte{"token": []byte("api-token")}})).To(gomega.Succeed())
 
 	testAccountCloudflare.mu.Lock()
+	testAccountCloudflare.verifyErr = nil
+	testAccountCloudflare.verification = flarecloudflare.TokenVerification{ID: "test-token", Status: "active"}
 	testAccountCloudflare.zones = []flarecloudflare.Zone{{ID: "zone-example", Name: "example.test"}}
 	testAccountCloudflare.organization = flarecloudflare.Organization{AuthDomain: "team.cloudflareaccess.com", Name: "team"}
 	testAccountCloudflare.mu.Unlock()
@@ -1588,18 +1590,7 @@ func (f *accessFixture) create() {
 	}
 	gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
 	ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
-	gomega.Eventually(func(g gomega.Gomega) {
-		var current v1alpha1.CloudflareAccount
-		g.Expect(testClient.Get(testContext, types.NamespacedName{Name: f.account}, &current)).To(gomega.Succeed())
-		current.Status.Verified.AuthDomain = "team.cloudflareaccess.com"
-		current.Status.Verified.TeamName = "team"
-		current.Status.Verified.Zones = []v1alpha1.CloudflareVerifiedZone{{ID: "zone-example", Name: "example.test"}}
-		current.Status.Conditions = []metav1.Condition{
-			{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: current.Generation, LastTransitionTime: metav1.Now()},
-			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: current.Generation, LastTransitionTime: metav1.Now()},
-		}
-		g.Expect(testClient.Status().Update(testContext, &current)).To(gomega.Succeed())
-	}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+	waitForCloudflareAccountReady(testContext, f.account)
 
 	config := &v1alpha1.GatewayClassConfig{ObjectMeta: metav1.ObjectMeta{Name: f.config}, Spec: v1alpha1.GatewayClassConfigSpec{AccountRef: &corev1.LocalObjectReference{Name: f.account}}}
 	gomega.Expect(testClient.Create(testContext, config)).To(gomega.Succeed())
