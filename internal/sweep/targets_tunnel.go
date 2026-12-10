@@ -52,6 +52,10 @@ func sweepCloudflareTunnels(ctx context.Context, as *AccountSweeper) ([]DriftIte
 	if err != nil {
 		return nil, err
 	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var list v1alpha1.CloudflareTunnelList
 	if err := as.client.List(ctx, &list); err != nil {
@@ -61,7 +65,13 @@ func sweepCloudflareTunnels(ctx context.Context, as *AccountSweeper) ([]DriftIte
 	expectedNames := make(map[string]bool)
 	for i := range list.Items {
 		tunnel := &list.Items[i]
-		if tunnel.Spec.AccountRef.Name != as.accountName || deleting(tunnel) || observeOnly(tunnel.Spec.ManagementPolicy) {
+		if deleting(tunnel) || observeOnly(tunnel.Spec.ManagementPolicy) {
+			continue
+		}
+		if tunnel.Spec.AccountRef.Name != as.accountName {
+			if siblings[tunnel.Spec.AccountRef.Name] {
+				expectedNames[desiredTunnelName(tunnel, clusterID)] = true
+			}
 			continue
 		}
 		expected := desiredTunnelName(tunnel, clusterID)

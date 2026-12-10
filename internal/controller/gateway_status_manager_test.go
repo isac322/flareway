@@ -2075,7 +2075,7 @@ func (h *managerHarness) ensureDataplane(t *testing.T, f *managerFixture) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      f.podName,
 			Namespace: f.namespace,
-			Labels:    map[string]string{dataplane.StandardGatewayLabelKey: f.gatewayName},
+			Labels:    map[string]string{"app.kubernetes.io/name": "flareway-gateway", dataplane.StandardGatewayLabelKey: f.gatewayName},
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "pause", Image: "example.invalid/pause"}}},
 	})

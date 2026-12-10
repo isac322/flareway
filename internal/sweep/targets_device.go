@@ -84,19 +84,31 @@ func sweepDevicePostureRules(ctx context.Context, as *AccountSweeper) ([]DriftIt
 	if err != nil {
 		return nil, err
 	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var list v1alpha1.DevicePostureRuleList
 	if err := as.client.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list DevicePostureRules: %w", err)
 	}
 	var refs []localRef
+	var siblingRefs []localRef
 	for i := range list.Items {
 		rule := &list.Items[i]
-		if rule.Spec.AccountRef.Name != as.accountName || deleting(rule) || observeOnly(rule.Spec.ManagementPolicy) {
+		if deleting(rule) || observeOnly(rule.Spec.ManagementPolicy) {
+			continue
+		}
+		key := types.NamespacedName{Namespace: rule.Namespace, Name: rule.Name}
+		if rule.Spec.AccountRef.Name != as.accountName {
+			if siblings[rule.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{key: key, specName: rule.Spec.Name})
+			}
 			continue
 		}
 		refs = append(refs, localRef{
-			kind: "DevicePostureRule", key: types.NamespacedName{Namespace: rule.Namespace, Name: rule.Name},
+			kind: "DevicePostureRule", key: key,
 			uid: rule.UID, remoteID: rule.Status.RuleID,
 			expectedName: accessRemoteNameValue(clusterID, rule.Namespace, rule.Spec.Name),
 			specName:     rule.Spec.Name,
@@ -108,7 +120,7 @@ func sweepDevicePostureRules(ctx context.Context, as *AccountSweeper) ([]DriftIt
 		idOf:    func(r flarecloudflare.DevicePostureRule) string { return r.ID },
 		listed:  accountScopeListed,
 		nameOf:  func(r flarecloudflare.DevicePostureRule) string { return r.Name },
-		orphan: accessNamedOrphan(clusterID, refs,
+		orphan: accessNamedOrphan(clusterID, refs, siblingRefs,
 			func(r flarecloudflare.DevicePostureRule) string { return r.ID },
 			func(r flarecloudflare.DevicePostureRule) string { return r.Name }),
 	}), nil
@@ -130,19 +142,31 @@ func sweepDevicePostureIntegrations(ctx context.Context, as *AccountSweeper) ([]
 	if err != nil {
 		return nil, err
 	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var list v1alpha1.DevicePostureIntegrationList
 	if err := as.client.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list DevicePostureIntegrations: %w", err)
 	}
 	var refs []localRef
+	var siblingRefs []localRef
 	for i := range list.Items {
 		integration := &list.Items[i]
-		if integration.Spec.AccountRef.Name != as.accountName || deleting(integration) || observeOnly(integration.Spec.ManagementPolicy) {
+		if deleting(integration) || observeOnly(integration.Spec.ManagementPolicy) {
+			continue
+		}
+		key := types.NamespacedName{Namespace: integration.Namespace, Name: integration.Name}
+		if integration.Spec.AccountRef.Name != as.accountName {
+			if siblings[integration.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{key: key, specName: integration.Spec.Name})
+			}
 			continue
 		}
 		refs = append(refs, localRef{
-			kind: "DevicePostureIntegration", key: types.NamespacedName{Namespace: integration.Namespace, Name: integration.Name},
+			kind: "DevicePostureIntegration", key: key,
 			uid: integration.UID, remoteID: integration.Status.IntegrationID,
 			expectedName: accessRemoteNameValue(clusterID, integration.Namespace, integration.Spec.Name),
 			specName:     integration.Spec.Name,
@@ -154,7 +178,7 @@ func sweepDevicePostureIntegrations(ctx context.Context, as *AccountSweeper) ([]
 		idOf:    func(i flarecloudflare.DevicePostureIntegration) string { return i.ID },
 		listed:  accountScopeListed,
 		nameOf:  func(i flarecloudflare.DevicePostureIntegration) string { return i.Name },
-		orphan: accessNamedOrphan(clusterID, refs,
+		orphan: accessNamedOrphan(clusterID, refs, siblingRefs,
 			func(i flarecloudflare.DevicePostureIntegration) string { return i.ID },
 			func(i flarecloudflare.DevicePostureIntegration) string { return i.Name }),
 	}), nil

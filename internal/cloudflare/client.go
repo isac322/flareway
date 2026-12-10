@@ -172,10 +172,13 @@ func (factory *DefaultFactory) Client(token, accountID string) API {
 
 // SweepClient creates an SDK adapter for the drift sweep. Every request is
 // paced by the supplied sweep limiter instead of the account's reconciler
-// limiter, so the sweep runs on its own budget. The per-account Gateway Lists
-// limiter and tunnel locks stay shared with reconciler clients.
+// limiter, so the sweep runs on its own budget, and automatic SDK retries are
+// disabled so periodic fail-closed reads do not amplify 429/5xx load. The
+// per-account Gateway Lists limiter and tunnel locks stay shared with reconciler clients.
 func (factory *DefaultFactory) SweepClient(token, accountID string, limiter *rate.Limiter) API {
-	return factory.client(token, accountID, WithLimiter(limiter))
+	return factory.client(token, accountID, WithLimiter(limiter), func(options *clientOptions) {
+		options.requestOptions = append(options.requestOptions, option.WithMaxRetries(0))
+	})
 }
 
 // client builds an account-scoped adapter. Overrides apply after the factory

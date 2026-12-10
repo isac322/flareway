@@ -1124,7 +1124,7 @@ func newQA92Fixture(t ginkgo.GinkgoTInterface, opts qa92FixtureOptions) *qa92Fix
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "dataplane-0", Namespace: namespaceName,
-			Labels: map[string]string{dataplane.StandardGatewayLabelKey: gatewayName},
+			Labels: map[string]string{"app.kubernetes.io/name": "flareway-gateway", dataplane.StandardGatewayLabelKey: gatewayName},
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "cloudflared", Image: "example.invalid/cloudflared:latest"}}},
 	}

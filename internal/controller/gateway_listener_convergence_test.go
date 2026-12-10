@@ -452,7 +452,7 @@ func TestGatewayReconcilerTimeoutAndStopsSteady2sPolling(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "dp-0", Namespace: "default", UID: "pod-uid",
-			Labels: map[string]string{dataplane.StandardGatewayLabelKey: "edge"},
+			Labels: map[string]string{"app.kubernetes.io/name": "flareway-gateway", dataplane.StandardGatewayLabelKey: "edge"},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.2"},
 	}

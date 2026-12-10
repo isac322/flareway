@@ -137,6 +137,11 @@ func resourceLabels(gw *ir.Gateway) map[string]string {
 	}
 }
 
+// SelectorLabels returns the Pod selector labels identifying a Gateway's dataplane Pods.
+func SelectorLabels(gw *ir.Gateway) map[string]string {
+	return selectorLabels(gw)
+}
+
 func selectorLabels(gw *ir.Gateway) map[string]string {
 	return map[string]string{
 		"app.kubernetes.io/name": "flareway-gateway",

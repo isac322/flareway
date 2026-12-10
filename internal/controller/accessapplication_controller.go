@@ -5638,6 +5638,9 @@ func (r *AccessApplicationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index AccessApplication accountRef: %w", err)
 	}
+	if err := ensureGatewayClassIndexes(context.Background(), mgr); err != nil {
+		return err
+	}
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.Secret{}, accessApplicationHandoffOwnerIndex, accessHandoffOwnerIndexKeys(r.operatorNamespace())); err != nil {
 		return fmt.Errorf("index Access handoff Secret owners: %w", err)
 	}

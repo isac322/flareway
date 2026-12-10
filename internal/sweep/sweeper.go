@@ -118,6 +118,9 @@ type Sweeper struct {
 	accounts map[string]*AccountSweeper
 	// limiters holds the sweep budget per Cloudflare account ID.
 	limiters map[string]*rate.Limiter
+	// cooldowns shares per-account HTTP 429 cooldown state across sibling
+	// CloudflareAccount CRs targeting the same Cloudflare account ID.
+	cooldowns map[string]*sweepCooldown
 }
 
 var _ manager.Runnable = (*Sweeper)(nil)
@@ -164,6 +167,7 @@ func NewSweeper(opts SweeperOptions) *Sweeper {
 		kindSubs:          make(map[string][]chan event.GenericEvent),
 		accounts:          make(map[string]*AccountSweeper),
 		limiters:          make(map[string]*rate.Limiter),
+		cooldowns:         make(map[string]*sweepCooldown),
 	}
 }
 
@@ -302,13 +306,18 @@ func (s *Sweeper) ensureAccountSweeper(ctx context.Context, account *v1alpha1.Cl
 		existing.Stop()
 		delete(s.accounts, account.Name)
 	}
-	// Every sweeper for the same Cloudflare account shares one budget, so
-	// several CloudflareAccount objects naming that account still stay
-	// within the sweep's share of the account limit.
+	// Every sweeper for the same Cloudflare account shares one budget and 429
+	// cooldown, so sibling CloudflareAccount objects naming that account
+	// honor account-wide rate limits and backoff together.
 	limiter := s.limiters[account.Spec.AccountID]
 	if limiter == nil {
 		limiter = rate.NewLimiter(rate.Limit(s.rateLimit), s.rateBurst)
 		s.limiters[account.Spec.AccountID] = limiter
+	}
+	cooldown := s.cooldowns[account.Spec.AccountID]
+	if cooldown == nil {
+		cooldown = newSweepCooldown()
+		s.cooldowns[account.Spec.AccountID] = cooldown
 	}
 
 	accountSweeper := NewAccountSweeper(AccountSweeperOptions{
@@ -322,6 +331,7 @@ func (s *Sweeper) ensureAccountSweeper(ctx context.Context, account *v1alpha1.Cl
 		Policy:            s.policy,
 		OperatorNamespace: s.operatorNamespace,
 		Limiter:           limiter,
+		Cooldown:          cooldown,
 		Targets:           s.targets,
 		EventSink:         s.dispatchEvent,
 		Logger:            s.logger.WithValues("account", account.Name),

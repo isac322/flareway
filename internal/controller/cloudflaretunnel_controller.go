@@ -258,6 +258,10 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 			// No Gateway claims this Tunnel: the binding is authoritatively
 			// unbound, so clearing gatewayRef/gatewayUid is explicit intent.
 			clearIntent.GatewayBinding = true
+			if hasPriorGatewayTunnelState(tunnel) {
+				clearIntent.GatewayOwnershipReset = true
+				set(tunnelCondition(v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "WaitingForGateway", "No Gateway owns this CloudflareTunnel", tunnel.Generation, now))
+			}
 			set(tunnelCondition(v1alpha1.CloudflareTunnelConditionAccepted, metav1.ConditionFalse, "TargetNotFound", "No Gateway references this CloudflareTunnel", tunnel.Generation, now))
 			set(tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "Pending", "Waiting for an owning Gateway", tunnel.Generation, now))
 			set(tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "Pending", "Waiting for an owning Gateway", tunnel.Generation, now))
@@ -279,6 +283,10 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 		}
 		if !tunnelGatewayStatusIdentityMatches(tunnel, gateway) {
 			message := fmt.Sprintf("Recorded Gateway %s/%s UID %s as the Tunnel owner", gateway.Namespace, gateway.Name, gateway.UID)
+			if hasPriorGatewayTunnelState(tunnel) {
+				clearIntent.GatewayOwnershipReset = true
+				set(tunnelCondition(v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "OwnershipCheckpoint", message, tunnel.Generation, now))
+			}
 			set(tunnelCondition(v1alpha1.CloudflareTunnelConditionAccepted, metav1.ConditionFalse, "OwnershipCheckpoint", message, tunnel.Generation, now))
 			set(tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "OwnershipCheckpoint", "Waiting for the exact Gateway UID ownership checkpoint", tunnel.Generation, now))
 			set(tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "OwnershipCheckpoint", "Waiting for the exact Gateway UID ownership checkpoint", tunnel.Generation, now))
@@ -2856,6 +2864,10 @@ type tunnelStatusClear struct {
 	// Gateway mode with no owning Gateway, and Direct mode where no Gateway
 	// binding is valid. Drain, delete, and stale paths must preserve them.
 	GatewayBinding bool
+	// GatewayOwnershipReset clears stale Gateway-owned status fields and
+	// demotes ConfigApplied=False when a Gateway unbinds or hands off to a new
+	// Gateway UID after draining, keeping G3 AUD revocations untouched.
+	GatewayOwnershipReset bool
 	// DeletedAt allows deletedAt to be emptied: only applies carrying a fresh
 	// remote projection may rewrite it; a stale apply must never erase a
 	// recorded remote deletion because deletedAt gates fail-closed handling
@@ -2898,18 +2910,23 @@ func (r *CloudflareTunnelReconciler) patchOwnedStatus(ctx context.Context, tunne
 	}
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeDirect {
 		for _, condition := range status.Conditions {
-			if condition.Type == v1alpha1.CloudflareTunnelConditionConfigApplied {
-				return fmt.Errorf("the tunnel reconciler cannot author ConfigApplied outside Direct mode for %s/%s", tunnel.Namespace, tunnel.Name)
+			if condition.Type != v1alpha1.CloudflareTunnelConditionConfigApplied {
+				continue
 			}
+			if clearIntent.GatewayOwnershipReset && condition.Status == metav1.ConditionFalse {
+				continue
+			}
+			return fmt.Errorf("the tunnel reconciler cannot author ConfigApplied outside Direct mode for %s/%s", tunnel.Namespace, tunnel.Name)
 		}
 	}
-	clearGatewayConditions := clearIntent.GatewayBinding && tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeDirect
+	clearGatewayConditions := (clearIntent.GatewayBinding && tunnelConfigurationMode(tunnel) == v1alpha1.CloudflareTunnelConfigurationModeDirect) || clearIntent.GatewayOwnershipReset
 	if clearGatewayConditions {
-		// Gateway -> Direct transition after dataplane drain: remove stale
-		// flareway-gateway map-list fields (hostnames, listeners) and
-		// Gateway-only conditions via JSON Patch before conditions SSA, because
-		// SSA omits leave entries owned/co-owned by flareway-gateway intact.
-		// G3 audRevocations and audRevocationSequence stay untouched.
+		// Gateway -> Direct transition or drained Gateway handoff/unbind:
+		// remove stale flareway-gateway map-list fields (hostnames, listeners,
+		// observedDeviceSettings) and Gateway-only conditions via JSON Patch
+		// before conditions SSA, because SSA omits leave entries owned or
+		// co-owned by flareway-gateway intact. G3 audRevocations and
+		// audRevocationSequence stay untouched.
 		if err := r.clearGatewayOwnedTunnelStatus(ctx, tunnel); err != nil {
 			return err
 		}
@@ -2917,33 +2934,72 @@ func (r *CloudflareTunnelReconciler) patchOwnedStatus(ctx context.Context, tunne
 	if err := r.commitTunnelConditionsWithClear(ctx, tunnel, status.Conditions, true, clearGatewayConditions); err != nil {
 		return err
 	}
-	statusMap, err := tunnelOwnedStatusMap(tunnel, status)
-	if err != nil {
+	if err := r.applyOwnedTunnelDataStatus(ctx, tunnel, status, clearIntent); err != nil {
 		return err
-	}
-	if clearIntent.Ownership {
-		// The identity checkpoint can also own this field through an Update.
-		// Omitting false from an apply would leave that claim's true value.
-		statusMap["ownershipVerified"] = status.OwnershipVerified
-	}
-	if err := r.preserveTunnelStatusFields(ctx, tunnel, statusMap, clearIntent); err != nil {
-		return err
-	}
-	apply := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": v1alpha1.GroupVersion.String(),
-		"kind":       "CloudflareTunnel",
-		"metadata": map[string]any{
-			"name": tunnel.Name, "namespace": tunnel.Namespace,
-		},
-		"status": statusMap,
-	}}
-	if err := r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(apply), client.FieldOwner(tunnelFieldManager), client.ForceOwnership); err != nil {
-		return fmt.Errorf("apply tunnel-owned status for %s/%s: %w", tunnel.Namespace, tunnel.Name, err)
 	}
 	if !tunnelAuthoredPromotion(status.Conditions) {
 		return nil
 	}
 	return r.commitTunnelConditionsWithClear(ctx, tunnel, status.Conditions, false, clearGatewayConditions)
+}
+
+func hasPriorGatewayTunnelState(tunnel *v1alpha1.CloudflareTunnel) bool {
+	if tunnel == nil {
+		return false
+	}
+	// Only an already-bound Tunnel has a prior Gateway owner whose stale
+	// Gateway status must be reset on unbind or handoff. Leaving initial
+	// unbound / Direct -> Gateway transitions untouched preserves prior
+	// Direct-mode ConfigApplied.ObservedGeneration (QA-2E-1) until the
+	// Gateway writes its current-generation status.
+	return tunnel.Status.GatewayRef != nil || tunnel.Status.GatewayUID != ""
+}
+
+func (r *CloudflareTunnelReconciler) applyOwnedTunnelDataStatus(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel, status v1alpha1.CloudflareTunnelStatus, clearIntent tunnelStatusClear) error {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	key := client.ObjectKeyFromObject(tunnel)
+	var lastErr error
+	for range tunnelConditionMaxAttempts {
+		var live v1alpha1.CloudflareTunnel
+		if err := reader.Get(ctx, key, &live); err != nil {
+			return fmt.Errorf("read live CloudflareTunnel %s/%s for owned status: %w", tunnel.Namespace, tunnel.Name, err)
+		}
+		if err := tunnelConditionIdentityCheck(tunnel, &live); err != nil {
+			return err
+		}
+		statusMap, err := tunnelOwnedStatusMap(tunnel, status)
+		if err != nil {
+			return err
+		}
+		if clearIntent.Ownership {
+			// The identity checkpoint can also own this field through an Update.
+			// Omitting false from an apply would leave that claim's true value.
+			statusMap["ownershipVerified"] = status.OwnershipVerified
+		}
+		applyLiveTunnelStatusPreservation(tunnel, &live, statusMap, clearIntent)
+		apply := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": v1alpha1.GroupVersion.String(),
+			"kind":       "CloudflareTunnel",
+			"metadata": map[string]any{
+				"name":            tunnel.Name,
+				"namespace":       tunnel.Namespace,
+				"resourceVersion": live.ResourceVersion,
+			},
+			"status": statusMap,
+		}}
+		err = r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(apply), client.FieldOwner(tunnelFieldManager), client.ForceOwnership)
+		if err == nil {
+			return nil
+		}
+		if !apierrors.IsConflict(err) {
+			return fmt.Errorf("apply tunnel-owned status for %s/%s: %w", tunnel.Namespace, tunnel.Name, err)
+		}
+		lastErr = err
+	}
+	return fmt.Errorf("apply tunnel-owned status for %s/%s after %d attempts: %w", tunnel.Namespace, tunnel.Name, tunnelConditionMaxAttempts, lastErr)
 }
 
 // tunnelAuthoredPromotion reports whether the authored set asserts a True
@@ -3141,8 +3197,11 @@ func (r *CloudflareTunnelReconciler) clearGatewayOwnedTunnelStatus(ctx context.C
 		if err := tunnelConditionIdentityCheck(tunnel, &live); err != nil {
 			return err
 		}
-		ops := make([]map[string]any, 0, 4+2*len(live.Status.Conditions))
-		ops = append(ops, map[string]any{"op": "test", "path": "/metadata/uid", "value": string(live.UID)})
+		ops := make([]map[string]any, 0, 5+2*len(live.Status.Conditions))
+		ops = append(ops,
+			map[string]any{"op": "test", "path": "/metadata/uid", "value": string(live.UID)},
+			map[string]any{"op": "test", "path": "/metadata/resourceVersion", "value": live.ResourceVersion},
+		)
 		if len(live.Status.Hostnames) > 0 {
 			ops = append(ops, map[string]any{"op": "remove", "path": "/status/hostnames"})
 		}
@@ -3164,7 +3223,7 @@ func (r *CloudflareTunnelReconciler) clearGatewayOwnedTunnelStatus(ctx context.C
 				map[string]any{"op": "remove", "path": fmt.Sprintf("/status/conditions/%d", i)},
 			)
 		}
-		if len(ops) == 1 {
+		if len(ops) == 2 {
 			return nil
 		}
 		patch, err := json.Marshal(ops)
@@ -3219,7 +3278,7 @@ func tunnelOwnedStatusMap(tunnel *v1alpha1.CloudflareTunnel, status v1alpha1.Clo
 // connectionsActiveAt and connectionsInactiveAt are deliberately unprotected:
 // they are legitimately empty on live tunnels and are authoritatively
 // rewritten by each fresh remote projection.
-func (r *CloudflareTunnelReconciler) preserveTunnelStatusFields(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel, statusMap map[string]any, clearIntent tunnelStatusClear) error {
+func protectedTunnelStatusFields(tunnel *v1alpha1.CloudflareTunnel, clearIntent tunnelStatusClear) []string {
 	protected := []string{
 		"tunnelId", "accountId", "name", "tunnelType", "configSource",
 		"connectorState", "createdAt", "observedGeneration",
@@ -3251,6 +3310,11 @@ func (r *CloudflareTunnelReconciler) preserveTunnelStatusFields(ctx context.Cont
 	if !clearIntent.Addresses {
 		protected = append(protected, "addresses")
 	}
+	return protected
+}
+
+func (r *CloudflareTunnelReconciler) preserveTunnelStatusFields(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel, statusMap map[string]any, clearIntent tunnelStatusClear) error {
+	protected := protectedTunnelStatusFields(tunnel, clearIntent)
 	// ownershipVerified=false and deletedAt=nil are the legitimate state of a
 	// tunnel that was never adopted; only treat them as possible regressions
 	// when the cached object shows a prior adoption. A fully stale cache still
@@ -3283,17 +3347,21 @@ func (r *CloudflareTunnelReconciler) preserveTunnelStatusFields(ctx context.Cont
 		}
 		return fmt.Errorf("read live CloudflareTunnel %s/%s for status preservation: %w", tunnel.Namespace, tunnel.Name, err)
 	}
+	applyLiveTunnelStatusPreservation(tunnel, &live, statusMap, clearIntent)
+	return nil
+}
+
+func applyLiveTunnelStatusPreservation(tunnel, live *v1alpha1.CloudflareTunnel, statusMap map[string]any, clearIntent tunnelStatusClear) {
 	liveMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&live.Status)
 	if err != nil {
-		return fmt.Errorf("convert live CloudflareTunnel status: %w", err)
+		return
 	}
-	for _, field := range protected {
+	for _, field := range protectedTunnelStatusFields(tunnel, clearIntent) {
 		if statusFieldEmpty(statusMap[field]) && !statusFieldEmpty(liveMap[field]) {
 			statusMap[field] = liveMap[field]
 		}
 	}
 	restoreTunnelConfigVersion(tunnel, statusMap, liveMap)
-	return nil
 }
 
 // statusFieldEmpty reports whether an unstructured status field is absent or

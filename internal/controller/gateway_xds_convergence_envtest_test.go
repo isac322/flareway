@@ -595,7 +595,7 @@ func TestEnvtestCloudflareModePerPodXDSConvergenceAndDisconnectWakeup(t *testing
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: ns,
-				Labels:    map[string]string{dataplane.StandardGatewayLabelKey: gwName},
+				Labels:    map[string]string{"app.kubernetes.io/name": "flareway-gateway", dataplane.StandardGatewayLabelKey: gwName},
 			},
 			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "pause", Image: "example.invalid/pause"}}},
 		}
@@ -722,7 +722,7 @@ func TestEnvtestConformanceModeAndTeardownDenyConvergence(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      name,
 				Namespace: namespace,
-				Labels:    map[string]string{dataplane.StandardGatewayLabelKey: gw},
+				Labels:    map[string]string{"app.kubernetes.io/name": "flareway-gateway", dataplane.StandardGatewayLabelKey: gw},
 			},
 			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "pause", Image: "example.invalid/pause"}}},
 		}

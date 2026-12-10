@@ -32,8 +32,10 @@ import (
 // remote objects carry a comment ownership marker ("flareway <clusterID>/
 // <ns>/<name>", the signed hmac: form, or the truncated sha256: form).
 // Legacy markers attribute by parsing; signed markers verify against every
-// live CR; unattributable markers are skipped rather than guessed.
-func privateOrphan[R any](clusterID string, key []byte, refs []localRef, idOf, commentOf func(R) string) func(R, map[string]bool) (types.NamespacedName, bool) {
+// live CR; unattributable markers are skipped rather than guessed. Remote objects
+// matching sibling CloudflareAccount CRs sharing the same Cloudflare account
+// are left to that sibling's sweeper instead of reporting false orphans.
+func privateOrphan[R any](clusterID string, key []byte, refs, siblingRefs []localRef, idOf, commentOf func(R) string) func(R, map[string]bool) (types.NamespacedName, bool) {
 	return func(remote R, _ map[string]bool) (types.NamespacedName, bool) {
 		comment := commentOf(remote)
 		ownerCluster, namespace, name, ok := parsePrivateOwnerComment(comment)
@@ -47,6 +49,11 @@ func privateOrphan[R any](clusterID string, key []byte, refs []localRef, idOf, c
 					return types.NamespacedName{}, false
 				}
 			}
+			for _, ref := range siblingRefs {
+				if flarecloudflare.IsOwnedPrivateResourceSigned(comment, key, clusterID, ref.key.Namespace, ref.specName) {
+					return types.NamespacedName{}, false
+				}
+			}
 			return types.NamespacedName{}, false
 		}
 		if ownerCluster != clusterID {
@@ -57,6 +64,11 @@ func privateOrphan[R any](clusterID string, key []byte, refs []localRef, idOf, c
 				if ref.remoteID != idOf(remote) {
 					return ref.key, true
 				}
+				return types.NamespacedName{}, false
+			}
+		}
+		for _, ref := range siblingRefs {
+			if ref.key.Namespace == namespace && ref.specName == name {
 				return types.NamespacedName{}, false
 			}
 		}
@@ -82,19 +94,30 @@ func sweepVirtualNetworks(ctx context.Context, as *AccountSweeper) ([]DriftItem,
 	if err != nil {
 		return nil, err
 	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var list v1alpha1.VirtualNetworkList
 	if err := as.client.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list VirtualNetworks: %w", err)
 	}
 	var refs []localRef
+	var siblingRefs []localRef
 	defaults := make(map[types.NamespacedName]bool)
 	for i := range list.Items {
 		network := &list.Items[i]
-		if network.Spec.AccountRef.Name != as.accountName || deleting(network) || observeOnly(network.Spec.ManagementPolicy) {
+		if deleting(network) || observeOnly(network.Spec.ManagementPolicy) {
 			continue
 		}
 		nn := types.NamespacedName{Namespace: network.Namespace, Name: network.Name}
+		if network.Spec.AccountRef.Name != as.accountName {
+			if siblings[network.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{key: nn, specName: network.Name})
+			}
+			continue
+		}
 		refs = append(refs, localRef{
 			kind: "VirtualNetwork", key: nn,
 			uid: network.UID, remoteID: network.Status.VirtualNetworkID,
@@ -121,7 +144,7 @@ func sweepVirtualNetworks(ctx context.Context, as *AccountSweeper) ([]DriftItem,
 			}
 			return ""
 		},
-		orphan: privateOrphan(clusterID, key, refs,
+		orphan: privateOrphan(clusterID, key, refs, siblingRefs,
 			func(v flarecloudflare.VirtualNetwork) string { return v.ID },
 			func(v flarecloudflare.VirtualNetwork) string { return v.Comment }),
 	}), nil
@@ -145,19 +168,30 @@ func sweepNetworkRoutes(ctx context.Context, as *AccountSweeper) ([]DriftItem, e
 	if err != nil {
 		return nil, err
 	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var list v1alpha1.NetworkRouteList
 	if err := as.client.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list NetworkRoutes: %w", err)
 	}
 	var refs []localRef
+	var siblingRefs []localRef
 	networks := make(map[types.NamespacedName]string)
 	for i := range list.Items {
 		route := &list.Items[i]
-		if route.Spec.AccountRef.Name != as.accountName || deleting(route) || observeOnly(route.Spec.ManagementPolicy) {
+		if deleting(route) || observeOnly(route.Spec.ManagementPolicy) {
 			continue
 		}
 		nn := types.NamespacedName{Namespace: route.Namespace, Name: route.Name}
+		if route.Spec.AccountRef.Name != as.accountName {
+			if siblings[route.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{key: nn, specName: route.Name})
+			}
+			continue
+		}
 		refs = append(refs, localRef{
 			kind: "NetworkRoute", key: nn,
 			uid: route.UID, remoteID: route.Status.RouteID, specName: route.Name,
@@ -192,7 +226,7 @@ func sweepNetworkRoutes(ctx context.Context, as *AccountSweeper) ([]DriftItem, e
 			}
 			return ""
 		},
-		orphan: privateOrphan(clusterID, key, refs,
+		orphan: privateOrphan(clusterID, key, refs, siblingRefs,
 			func(r flarecloudflare.NetworkRoute) string { return r.ID },
 			func(r flarecloudflare.NetworkRoute) string { return r.Comment }),
 	}), nil
@@ -216,19 +250,30 @@ func sweepHostnameRoutes(ctx context.Context, as *AccountSweeper) ([]DriftItem, 
 	if err != nil {
 		return nil, err
 	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	var list v1alpha1.HostnameRouteList
 	if err := as.client.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list HostnameRoutes: %w", err)
 	}
 	var refs []localRef
+	var siblingRefs []localRef
 	hostnames := make(map[types.NamespacedName]string)
 	for i := range list.Items {
 		route := &list.Items[i]
-		if route.Spec.AccountRef.Name != as.accountName || deleting(route) || observeOnly(route.Spec.ManagementPolicy) {
+		if deleting(route) || observeOnly(route.Spec.ManagementPolicy) {
 			continue
 		}
 		nn := types.NamespacedName{Namespace: route.Namespace, Name: route.Name}
+		if route.Spec.AccountRef.Name != as.accountName {
+			if siblings[route.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{key: nn, specName: route.Name})
+			}
+			continue
+		}
 		refs = append(refs, localRef{
 			kind: "HostnameRoute", key: nn,
 			uid: route.UID, remoteID: route.Status.RouteID, specName: route.Name,
@@ -256,7 +301,7 @@ func sweepHostnameRoutes(ctx context.Context, as *AccountSweeper) ([]DriftItem, 
 			}
 			return ""
 		},
-		orphan: privateOrphan(clusterID, key, refs,
+		orphan: privateOrphan(clusterID, key, refs, siblingRefs,
 			func(r flarecloudflare.HostnameRoute) string { return r.ID },
 			func(r flarecloudflare.HostnameRoute) string { return r.Comment }),
 	}), nil

@@ -19,27 +19,51 @@ package sweep
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 )
 
-// accessScopes returns the account scope followed by every zone scope.
-func (as *AccountSweeper) accessScopes(ctx context.Context) ([]flarecloudflare.AccessScope, error) {
+// accessScopesAndZones returns the account scope followed by permitted/referenced
+// zone scopes and the full zone-name -> zone-ID map from a single zones(ctx) call.
+func (as *AccountSweeper) accessScopesAndZones(ctx context.Context, specZones, checkpointZones map[string]bool) ([]flarecloudflare.AccessScope, map[string]string, error) {
+	var account v1alpha1.CloudflareAccount
+	if err := as.client.Get(ctx, types.NamespacedName{Name: as.accountName}, &account); err != nil {
+		return nil, nil, fmt.Errorf("get CloudflareAccount %s: %w", as.accountName, err)
+	}
 	zones, err := as.zones(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	scopes := make([]flarecloudflare.AccessScope, 0, 1+len(zones))
+	scanZones := accessScanZones(zones, account.Spec.Grants, specZones, checkpointZones)
+	scopes := make([]flarecloudflare.AccessScope, 0, 1+len(scanZones))
 	scopes = append(scopes, flarecloudflare.AccessScope{})
-	for _, zone := range zones {
+	for _, zone := range scanZones {
 		scopes = append(scopes, flarecloudflare.AccessScope{ZoneID: zone.ID})
 	}
-	return scopes, nil
+	return scopes, zoneIDByName(zones), nil
+}
+
+// accessScanZones filters the account's zone inventory to zones covered by
+// the account's grants or explicitly referenced by spec.zone / checkpointed
+// status.zoneId, preventing 403 partials on ungranted zones while still
+// detecting revoked-grant drift.
+func accessScanZones(inventory []flarecloudflare.Zone, grants []v1alpha1.CloudflareAccountGrant, specZones, checkpointZones map[string]bool) []flarecloudflare.Zone {
+	scan := make([]flarecloudflare.Zone, 0, len(inventory))
+	for _, zone := range inventory {
+		if checkpointZones[zone.ID] || specZones[normalizeZoneName(zone.Name)] || slices.ContainsFunc(grants, func(grant v1alpha1.CloudflareAccountGrant) bool {
+			return authz.ZoneMatches(grant.Zones, zone.Name)
+		}) {
+			scan = append(scan, zone)
+		}
+	}
+	return scan
 }
 
 // listAccessScoped lists account and zone scopes for Access resources. Account
@@ -162,8 +186,27 @@ type scopedAccessApplication struct {
 // sweepAccessApplications covers AccessApplication CRs. Remote ownership
 // is proven by the managed tag plus an owner tag (HMAC or legacy).
 func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftItem, error) {
+	var list v1alpha1.AccessApplicationList
+	if err := as.client.List(ctx, &list); err != nil {
+		return nil, fmt.Errorf("list AccessApplications: %w", err)
+	}
+	specZones := make(map[string]bool)
+	checkpointZones := make(map[string]bool)
+	for i := range list.Items {
+		app := &list.Items[i]
+		if app.Spec.AccountRef.Name != as.accountName || deleting(app) || observeOnly(app.Spec.ManagementPolicy) {
+			continue
+		}
+		if app.Spec.Zone != "" {
+			specZones[normalizeZoneName(app.Spec.Zone)] = true
+		}
+		if app.Status.ZoneID != "" {
+			checkpointZones[app.Status.ZoneID] = true
+		}
+	}
+
 	api, wait := as.remote()
-	scopes, err := as.accessScopes(ctx)
+	scopes, byName, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
 	if err != nil {
 		return nil, err
 	}
@@ -190,16 +233,6 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 	key, err := as.ownershipKey(ctx)
 	if err != nil {
 		return nil, err
-	}
-	zones, err := as.zones(ctx)
-	if err != nil {
-		return nil, err
-	}
-	byName := zoneIDByName(zones)
-
-	var list v1alpha1.AccessApplicationList
-	if err := as.client.List(ctx, &list); err != nil {
-		return nil, fmt.Errorf("list AccessApplications: %w", err)
 	}
 	partial := scopedErr != nil
 	scopePredicate := accessScopeListed(listed, partial)
@@ -338,8 +371,31 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 // CRs. They carry no owner tags, so matching is by status ID and the
 // generated "flareway/<clusterID>/<ns>/<name>" remote name.
 func sweepAccessStandaloneApplications(ctx context.Context, as *AccountSweeper) ([]DriftItem, error) {
+	var list v1alpha1.AccessStandaloneApplicationList
+	if err := as.client.List(ctx, &list); err != nil {
+		return nil, fmt.Errorf("list AccessStandaloneApplications: %w", err)
+	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	specZones := make(map[string]bool)
+	checkpointZones := make(map[string]bool)
+	for i := range list.Items {
+		app := &list.Items[i]
+		if app.Spec.AccountRef.Name != as.accountName || deleting(app) || observeOnly(app.Spec.ManagementPolicy) {
+			continue
+		}
+		if app.Spec.Zone != "" {
+			specZones[normalizeZoneName(app.Spec.Zone)] = true
+		}
+		if app.Status.ZoneID != "" {
+			checkpointZones[app.Status.ZoneID] = true
+		}
+	}
+
 	api, wait := as.remote()
-	scopes, err := as.accessScopes(ctx)
+	scopes, byName, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
 	if err != nil {
 		return nil, err
 	}
@@ -353,20 +409,20 @@ func sweepAccessStandaloneApplications(ctx context.Context, as *AccountSweeper) 
 	if err != nil {
 		return nil, err
 	}
-	zones, err := as.zones(ctx)
-	if err != nil {
-		return nil, err
-	}
-	byName := zoneIDByName(zones)
-
-	var list v1alpha1.AccessStandaloneApplicationList
-	if err := as.client.List(ctx, &list); err != nil {
-		return nil, fmt.Errorf("list AccessStandaloneApplications: %w", err)
-	}
 	var refs []localRef
+	var siblingRefs []localRef
 	for i := range list.Items {
 		app := &list.Items[i]
-		if app.Spec.AccountRef.Name != as.accountName || deleting(app) || observeOnly(app.Spec.ManagementPolicy) {
+		if deleting(app) || observeOnly(app.Spec.ManagementPolicy) {
+			continue
+		}
+		if app.Spec.AccountRef.Name != as.accountName {
+			if siblings[app.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{
+					key: types.NamespacedName{Namespace: app.Namespace, Name: app.Name},
+					specName: app.Name,
+				})
+			}
 			continue
 		}
 		scope, ok := resolveScope(app.Spec.Zone, byName)
@@ -390,7 +446,7 @@ func sweepAccessStandaloneApplications(ctx context.Context, as *AccountSweeper) 
 		idOf:    func(a flarecloudflare.AccessApplication) string { return a.ID },
 		listed:  accessScopeListed(listed, scopedErr != nil),
 		nameOf:  func(a flarecloudflare.AccessApplication) string { return a.Name },
-		orphan: accessNamedOrphan(clusterID, refs,
+		orphan: accessNamedOrphan(clusterID, refs, siblingRefs,
 			func(a flarecloudflare.AccessApplication) string { return a.ID },
 			func(a flarecloudflare.AccessApplication) string { return a.Name }),
 	}), scopedErr
@@ -398,10 +454,11 @@ func sweepAccessStandaloneApplications(ctx context.Context, as *AccountSweeper) 
 
 // accessNamedOrphan builds the orphan predicate for kinds whose remote
 // name is accessRemoteName(clusterID, ns, specName). A remote whose name
-// parses with our cluster ID and matches no live CR's specName is an
-// orphan candidate; a remote matching a CR whose recorded ID points
-// elsewhere is an orphan attributed to that CR.
-func accessNamedOrphan[R any](clusterID string, refs []localRef, idOf, nameOf func(R) string) func(R, map[string]bool) (types.NamespacedName, bool) {
+// parses with our cluster ID and matches no live CR's specName (including
+// sibling CloudflareAccount CRs sharing this Cloudflare account) is an orphan
+// candidate; a remote matching our CR whose recorded ID points elsewhere is
+// an orphan attributed to that CR.
+func accessNamedOrphan[R any](clusterID string, refs, siblingRefs []localRef, idOf, nameOf func(R) string) func(R, map[string]bool) (types.NamespacedName, bool) {
 	return func(remote R, _ map[string]bool) (types.NamespacedName, bool) {
 		ownerCluster, namespace, specName, ok := parseAccessRemoteName(nameOf(remote))
 		if !ok || ownerCluster != clusterID {
@@ -412,6 +469,11 @@ func accessNamedOrphan[R any](clusterID string, refs []localRef, idOf, nameOf fu
 				if ref.remoteID != idOf(remote) {
 					return ref.key, true
 				}
+				return types.NamespacedName{}, false
+			}
+		}
+		for _, ref := range siblingRefs {
+			if ref.key.Namespace == namespace && ref.specName == specName {
 				return types.NamespacedName{}, false
 			}
 		}
@@ -432,18 +494,29 @@ func sweepAccessPolicies(ctx context.Context, as *AccountSweeper) ([]DriftItem, 
 	if err != nil {
 		return nil, err
 	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var list v1alpha1.AccessPolicyList
 	if err := as.client.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list AccessPolicies: %w", err)
 	}
 	var refs []localRef
+	var siblingRefs []localRef
 	decisions := make(map[types.NamespacedName]string)
 	for i := range list.Items {
 		policy := &list.Items[i]
-		if policy.Spec.AccountRef.Name != as.accountName || deleting(policy) || observeOnly(policy.Spec.ManagementPolicy) {
+		if deleting(policy) || observeOnly(policy.Spec.ManagementPolicy) {
 			continue
 		}
 		key := types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}
+		if policy.Spec.AccountRef.Name != as.accountName {
+			if siblings[policy.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{key: key, specName: policy.Spec.Name})
+			}
+			continue
+		}
 		refs = append(refs, localRef{
 			kind: "AccessPolicy", key: key,
 			uid: policy.UID, remoteID: policy.Status.PolicyID,
@@ -464,15 +537,38 @@ func sweepAccessPolicies(ctx context.Context, as *AccountSweeper) ([]DriftItem, 
 			}
 			return ""
 		},
-		orphan: accessNamedOrphan(clusterID, refs,
+		orphan: accessNamedOrphan(clusterID, refs, siblingRefs,
 			func(p flarecloudflare.AccessPolicy) string { return p.ID },
 			func(p flarecloudflare.AccessPolicy) string { return p.Name }),
 	}), nil
 }
 
 func sweepAccessGroups(ctx context.Context, as *AccountSweeper) ([]DriftItem, error) {
+	var list v1alpha1.AccessGroupList
+	if err := as.client.List(ctx, &list); err != nil {
+		return nil, fmt.Errorf("list AccessGroups: %w", err)
+	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	specZones := make(map[string]bool)
+	checkpointZones := make(map[string]bool)
+	for i := range list.Items {
+		group := &list.Items[i]
+		if group.Spec.AccountRef.Name != as.accountName || deleting(group) || observeOnly(group.Spec.ManagementPolicy) {
+			continue
+		}
+		if group.Spec.Zone != "" {
+			specZones[normalizeZoneName(group.Spec.Zone)] = true
+		}
+		if group.Status.ZoneID != "" {
+			checkpointZones[group.Status.ZoneID] = true
+		}
+	}
+
 	api, wait := as.remote()
-	scopes, err := as.accessScopes(ctx)
+	scopes, byName, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
 	if err != nil {
 		return nil, err
 	}
@@ -488,20 +584,20 @@ func sweepAccessGroups(ctx context.Context, as *AccountSweeper) ([]DriftItem, er
 	if err != nil {
 		return nil, err
 	}
-	zones, err := as.zones(ctx)
-	if err != nil {
-		return nil, err
-	}
-	byName := zoneIDByName(zones)
-
-	var list v1alpha1.AccessGroupList
-	if err := as.client.List(ctx, &list); err != nil {
-		return nil, fmt.Errorf("list AccessGroups: %w", err)
-	}
 	var refs []localRef
+	var siblingRefs []localRef
 	for i := range list.Items {
 		group := &list.Items[i]
-		if group.Spec.AccountRef.Name != as.accountName || deleting(group) || observeOnly(group.Spec.ManagementPolicy) {
+		if deleting(group) || observeOnly(group.Spec.ManagementPolicy) {
+			continue
+		}
+		if group.Spec.AccountRef.Name != as.accountName {
+			if siblings[group.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{
+					key: types.NamespacedName{Namespace: group.Namespace, Name: group.Name},
+					specName: group.Spec.Name,
+				})
+			}
 			continue
 		}
 		scope, ok := resolveScope(group.Spec.Zone, byName)
@@ -522,15 +618,38 @@ func sweepAccessGroups(ctx context.Context, as *AccountSweeper) ([]DriftItem, er
 		idOf:    func(g flarecloudflare.AccessGroup) string { return g.ID },
 		listed:  accessScopeListed(listed, scopedErr != nil),
 		nameOf:  func(g flarecloudflare.AccessGroup) string { return g.Name },
-		orphan: accessNamedOrphan(clusterID, refs,
+		orphan: accessNamedOrphan(clusterID, refs, siblingRefs,
 			func(g flarecloudflare.AccessGroup) string { return g.ID },
 			func(g flarecloudflare.AccessGroup) string { return g.Name }),
 	}), scopedErr
 }
 
 func sweepServiceTokens(ctx context.Context, as *AccountSweeper) ([]DriftItem, error) {
+	var list v1alpha1.ServiceTokenList
+	if err := as.client.List(ctx, &list); err != nil {
+		return nil, fmt.Errorf("list ServiceTokens: %w", err)
+	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	specZones := make(map[string]bool)
+	checkpointZones := make(map[string]bool)
+	for i := range list.Items {
+		token := &list.Items[i]
+		if token.Spec.AccountRef.Name != as.accountName || deleting(token) || observeOnly(token.Spec.ManagementPolicy) {
+			continue
+		}
+		if token.Spec.Zone != "" {
+			specZones[normalizeZoneName(token.Spec.Zone)] = true
+		}
+		if token.Status.ZoneID != "" {
+			checkpointZones[token.Status.ZoneID] = true
+		}
+	}
+
 	api, wait := as.remote()
-	scopes, err := as.accessScopes(ctx)
+	scopes, byName, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
 	if err != nil {
 		return nil, err
 	}
@@ -544,20 +663,20 @@ func sweepServiceTokens(ctx context.Context, as *AccountSweeper) ([]DriftItem, e
 	if err != nil {
 		return nil, err
 	}
-	zones, err := as.zones(ctx)
-	if err != nil {
-		return nil, err
-	}
-	byName := zoneIDByName(zones)
-
-	var list v1alpha1.ServiceTokenList
-	if err := as.client.List(ctx, &list); err != nil {
-		return nil, fmt.Errorf("list ServiceTokens: %w", err)
-	}
 	var refs []localRef
+	var siblingRefs []localRef
 	for i := range list.Items {
 		token := &list.Items[i]
-		if token.Spec.AccountRef.Name != as.accountName || deleting(token) || observeOnly(token.Spec.ManagementPolicy) {
+		if deleting(token) || observeOnly(token.Spec.ManagementPolicy) {
+			continue
+		}
+		if token.Spec.AccountRef.Name != as.accountName {
+			if siblings[token.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{
+					key: types.NamespacedName{Namespace: token.Namespace, Name: token.Name},
+					specName: token.Spec.Name,
+				})
+			}
 			continue
 		}
 		scope, ok := resolveScope(token.Spec.Zone, byName)
@@ -577,7 +696,7 @@ func sweepServiceTokens(ctx context.Context, as *AccountSweeper) ([]DriftItem, e
 		idOf:    func(t flarecloudflare.ServiceToken) string { return t.ID },
 		listed:  accessScopeListed(listed, scopedErr != nil),
 		nameOf:  func(t flarecloudflare.ServiceToken) string { return t.Name },
-		orphan: accessNamedOrphan(clusterID, refs,
+		orphan: accessNamedOrphan(clusterID, refs, siblingRefs,
 			func(t flarecloudflare.ServiceToken) string { return t.ID },
 			func(t flarecloudflare.ServiceToken) string { return t.Name }),
 	}), scopedErr
@@ -596,18 +715,30 @@ func sweepIdentityProviders(ctx context.Context, as *AccountSweeper) ([]DriftIte
 	if err != nil {
 		return nil, err
 	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var list v1alpha1.IdentityProviderList
 	if err := as.client.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list IdentityProviders: %w", err)
 	}
 	var refs []localRef
+	var siblingRefs []localRef
 	for i := range list.Items {
 		idp := &list.Items[i]
-		if idp.Spec.AccountRef.Name != as.accountName || deleting(idp) || observeOnly(idp.Spec.ManagementPolicy) {
+		if deleting(idp) || observeOnly(idp.Spec.ManagementPolicy) {
+			continue
+		}
+		key := types.NamespacedName{Namespace: idp.Namespace, Name: idp.Name}
+		if idp.Spec.AccountRef.Name != as.accountName {
+			if siblings[idp.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{key: key, specName: idp.Spec.Name})
+			}
 			continue
 		}
 		refs = append(refs, localRef{
-			kind: "IdentityProvider", key: types.NamespacedName{Namespace: idp.Namespace, Name: idp.Name},
+			kind: "IdentityProvider", key: key,
 			uid: idp.UID, remoteID: idp.Status.IDPID,
 			expectedName: accessRemoteNameValue(clusterID, idp.Namespace, idp.Spec.Name),
 			specName:     idp.Spec.Name,
@@ -619,7 +750,7 @@ func sweepIdentityProviders(ctx context.Context, as *AccountSweeper) ([]DriftIte
 		idOf:    func(p flarecloudflare.IdentityProvider) string { return p.ID },
 		listed:  accountScopeListed,
 		nameOf:  func(p flarecloudflare.IdentityProvider) string { return p.Name },
-		orphan: accessNamedOrphan(clusterID, refs,
+		orphan: accessNamedOrphan(clusterID, refs, siblingRefs,
 			func(p flarecloudflare.IdentityProvider) string { return p.ID },
 			func(p flarecloudflare.IdentityProvider) string { return p.Name }),
 	}), nil
@@ -638,18 +769,30 @@ func sweepAccessCustomPages(ctx context.Context, as *AccountSweeper) ([]DriftIte
 	if err != nil {
 		return nil, err
 	}
+	siblings, err := as.siblingAccountNames(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var list v1alpha1.AccessCustomPageList
 	if err := as.client.List(ctx, &list); err != nil {
 		return nil, fmt.Errorf("list AccessCustomPages: %w", err)
 	}
 	var refs []localRef
+	var siblingRefs []localRef
 	for i := range list.Items {
 		page := &list.Items[i]
-		if page.Spec.AccountRef.Name != as.accountName || deleting(page) || observeOnly(page.Spec.ManagementPolicy) {
+		if deleting(page) || observeOnly(page.Spec.ManagementPolicy) {
+			continue
+		}
+		key := types.NamespacedName{Namespace: page.Namespace, Name: page.Name}
+		if page.Spec.AccountRef.Name != as.accountName {
+			if siblings[page.Spec.AccountRef.Name] {
+				siblingRefs = append(siblingRefs, localRef{key: key, specName: page.Spec.Name})
+			}
 			continue
 		}
 		refs = append(refs, localRef{
-			kind: "AccessCustomPage", key: types.NamespacedName{Namespace: page.Namespace, Name: page.Name},
+			kind: "AccessCustomPage", key: key,
 			uid: page.UID, remoteID: page.Status.CustomPageID,
 			expectedName: accessRemoteNameValue(clusterID, page.Namespace, page.Spec.Name),
 			specName:     page.Spec.Name,
@@ -661,7 +804,7 @@ func sweepAccessCustomPages(ctx context.Context, as *AccountSweeper) ([]DriftIte
 		idOf:    func(p flarecloudflare.AccessCustomPageSummary) string { return p.ID },
 		listed:  accountScopeListed,
 		nameOf:  func(p flarecloudflare.AccessCustomPageSummary) string { return p.Name },
-		orphan: accessNamedOrphan(clusterID, refs,
+		orphan: accessNamedOrphan(clusterID, refs, siblingRefs,
 			func(p flarecloudflare.AccessCustomPageSummary) string { return p.ID },
 			func(p flarecloudflare.AccessCustomPageSummary) string { return p.Name }),
 	}), nil

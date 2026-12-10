@@ -248,7 +248,7 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "dataplane",
 				Namespace: namespaceName,
-				Labels:    map[string]string{dataplane.StandardGatewayLabelKey: gatewayName},
+				Labels:    map[string]string{"app.kubernetes.io/name": "flareway-gateway", dataplane.StandardGatewayLabelKey: gatewayName},
 			},
 			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "pause", Image: "example.invalid/pause"}}},
 		}

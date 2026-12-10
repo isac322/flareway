@@ -205,6 +205,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 				return ctrl.Result{}, err
 			}
+			if err := r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", "Owning GatewayClass was not found"); err != nil {
+				return ctrl.Result{}, err
+			}
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -212,6 +215,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if gatewayClass.Spec.ControllerName != gatewayapi.ControllerName {
 		r.clearSnapshot(req.NamespacedName)
 		if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", "GatewayClass is not managed by Flareway"); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, nil
@@ -274,7 +280,8 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					}
 				}
 			}
-			if !hasLiveDeployment || secBlocked {
+			retracted := !hasLiveDeployment || secBlocked
+			if retracted {
 				r.clearSnapshot(req.NamespacedName)
 				if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 					return ctrl.Result{}, err
@@ -282,6 +289,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 			if err := r.rejectGatewayAdmission(ctx, &gateway, string(gatewayv1.GatewayReasonInvalidParameters), err.Error(), "GatewayClass parametersRef cannot be resolved"); err != nil {
 				return ctrl.Result{}, err
+			}
+			if retracted {
+				if err := r.demoteRetractedGatewayTunnel(ctx, &gateway, string(gatewayv1.GatewayReasonInvalidParameters), "GatewayClass parametersRef cannot be resolved"); err != nil {
+					return ctrl.Result{}, err
+				}
 			}
 			return ctrl.Result{}, nil
 		}
@@ -442,6 +454,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		if err := r.patchBackendTLSPolicyStatuses(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName); err != nil {
 			return ctrl.Result{}, err
+		}
+		if retractDataplane {
+			if err := r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", programmedMessage); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		if block != nil && !block.terminal && !topLevelInvalid {
 			return ctrl.Result{RequeueAfter: programmedRequeue}, nil
@@ -1761,6 +1778,48 @@ func (r *GatewayReconciler) retractGatewayDataplane(ctx context.Context, gateway
 	return nil
 }
 
+// demoteRetractedGatewayTunnel demotes ConfigApplied=False on the
+// Gateway-mode CloudflareTunnel owned by gw when the live Gateway retracts its
+// dataplane upon admission rejection. Missing, Direct-mode, unowned, or
+// unverified tunnels return nil cleanly; transient read or status-write errors
+// are returned so controller-runtime requeues until ConfigApplied reflects the
+// retracted dataplane.
+func (r *GatewayReconciler) demoteRetractedGatewayTunnel(ctx context.Context, gw *gatewayv1.Gateway, reason, message string) error {
+	if r == nil || gw == nil || gw.UID == "" || !gw.DeletionTimestamp.IsZero() || (r.APIReader == nil && r.Client == nil) {
+		return nil
+	}
+	tunnelName, _, supported := referencedTunnelName(gw)
+	if !supported {
+		return nil
+	}
+	if tunnelName == "" {
+		tunnelName = gw.Name
+	}
+	var tunnel v1alpha1.CloudflareTunnel
+	if err := r.directReader().Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: tunnelName}, &tunnel); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("read CloudflareTunnel %s/%s to demote after dataplane retraction: %w", gw.Namespace, tunnelName, err)
+	}
+	if tunnelConfigurationMode(&tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway ||
+		!tunnelGatewayStatusIdentityMatches(&tunnel, gw) ||
+		tunnel.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly ||
+		tunnel.Status.DeletedAt != nil ||
+		!tunnel.Status.OwnershipVerified ||
+		tunnel.Status.TunnelID == "" ||
+		tunnel.Status.ConnectorTokenSecretRef == nil {
+		return nil
+	}
+	if err := r.demoteTunnelConfigApplied(ctx, &ir.Gateway{Key: client.ObjectKeyFromObject(gw), UID: gw.UID}, &tunnel, r.gatewayNow(), reason, message); err != nil {
+		if apierrors.IsNotFound(err) || errors.Is(err, errGatewayTunnelOwnershipLost) || errors.Is(err, errTunnelIdentityOrModeChanged) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 // retractCloudflareListenerService deletes the conformance listener Service
 // of a Cloudflare-mode Gateway. Cloudflare mode binds Envoy listeners to
 // loopback, so the Service could only publish unreachable ports; v0.3.0 and
@@ -3002,15 +3061,8 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index Gateway listener Secrets: %w", err)
 	}
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &gatewayv1.Gateway{}, gatewayClassNameIndex, func(object client.Object) []string {
-		return []string{string(object.(*gatewayv1.Gateway).Spec.GatewayClassName)}
-	}); err != nil {
-		return fmt.Errorf("index Gateway GatewayClass: %w", err)
-	}
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &gatewayv1.GatewayClass{}, gatewayClassConfigIndex, func(object client.Object) []string {
-		return gatewayClassConfigKeys(object.(*gatewayv1.GatewayClass))
-	}); err != nil {
-		return fmt.Errorf("index GatewayClass parametersRef: %w", err)
+	if err := ensureGatewayClassIndexes(context.Background(), mgr); err != nil {
+		return err
 	}
 
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &gatewayv1.BackendTLSPolicy{}, backendTLSPolicyTargetServiceIndex, func(object client.Object) []string {
@@ -3048,7 +3100,7 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&gatewayv1.BackendTLSPolicy{}, handler.EnqueueRequestsFromMapFunc(r.mapBackendTLSPolicyToGateways)).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.mapBackendTLSConfigMapToGateways)).
 		Watches(&discoveryv1.EndpointSlice{}, handler.EnqueueRequestsFromMapFunc(r.mapEndpointSliceToGateways)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToGateways)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToGateways), builder.WithPredicates(namespaceLabelsChangedPredicate)).
 		Watches(&corev1.Secret{}, r.secretEventHandler()).
 		Watches(&gatewayv1.GatewayClass{}, handler.EnqueueRequestsFromMapFunc(r.mapGatewayClassToGateways)).
 		Watches(&v1alpha1.GatewayClassConfig{}, handler.EnqueueRequestsFromMapFunc(r.mapGatewayClassConfigToGateways)).
@@ -3116,23 +3168,11 @@ func (r *GatewayReconciler) mapNamespaceToGateways(ctx context.Context, _ client
 	selected := make([]gatewayv1.Gateway, 0)
 	for index := range gateways.Items {
 		gateway := &gateways.Items[index]
-		if _, managed := managedClasses[gateway.Spec.GatewayClassName]; managed && gatewayUsesNamespaceSelector(gateway) {
+		if _, managed := managedClasses[gateway.Spec.GatewayClassName]; managed {
 			selected = append(selected, *gateway)
 		}
 	}
 	return requestsFromGateways(selected)
-}
-
-func gatewayUsesNamespaceSelector(gateway *gatewayv1.Gateway) bool {
-	for _, listener := range gateway.Spec.Listeners {
-		if listener.AllowedRoutes != nil &&
-			listener.AllowedRoutes.Namespaces != nil &&
-			listener.AllowedRoutes.Namespaces.From != nil &&
-			*listener.AllowedRoutes.Namespaces.From == gatewayv1.NamespacesFromSelector {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *GatewayReconciler) mapServiceToGateways(ctx context.Context, object client.Object) []reconcile.Request {
@@ -3938,24 +3978,40 @@ func (r *GatewayReconciler) mapGatewayClassConfigToGateways(ctx context.Context,
 	return deduplicateRequests(requests)
 }
 
+var (
+	gatewayClassIndexesMu       sync.Mutex
+	gatewayClassIndexesManagers = make(map[ctrl.Manager]bool)
+)
+
+// ensureGatewayClassIndexes registers the shared Gateway -> GatewayClass and
+// GatewayClass -> GatewayClassConfig field indexes once per manager so either
+// GatewayReconciler or AccessApplicationReconciler can run independently.
+func ensureGatewayClassIndexes(ctx context.Context, mgr ctrl.Manager) error {
+	if mgr == nil {
+		return nil
+	}
+	gatewayClassIndexesMu.Lock()
+	defer gatewayClassIndexesMu.Unlock()
+	if gatewayClassIndexesManagers[mgr] {
+		return nil
+	}
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &gatewayv1.Gateway{}, gatewayClassNameIndex, func(object client.Object) []string {
+		return []string{string(object.(*gatewayv1.Gateway).Spec.GatewayClassName)}
+	}); err != nil {
+		return fmt.Errorf("index Gateway GatewayClass: %w", err)
+	}
+	if err := mgr.GetFieldIndexer().IndexField(ctx, &gatewayv1.GatewayClass{}, gatewayClassConfigIndex, func(object client.Object) []string {
+		return gatewayClassConfigKeys(object.(*gatewayv1.GatewayClass))
+	}); err != nil {
+		return fmt.Errorf("index GatewayClass parametersRef: %w", err)
+	}
+	gatewayClassIndexesManagers[mgr] = true
+	return nil
+}
+
 func (r *GatewayReconciler) mapDeviceSettingsToGateways(ctx context.Context, object client.Object) []reconcile.Request {
 	settings, ok := object.(*v1alpha1.DeviceSettings)
-	if !ok {
-		return nil
-	}
-	if settings.Name != "default" || !settings.DeletionTimestamp.IsZero() ||
-		effectivePrivateManagementPolicy(settings.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyManaged ||
-		settings.Status.ObservedGeneration != settings.Generation ||
-		!conditionTrueForGeneration(settings.Status.Conditions, v1alpha1.DeviceSettingsConditionAccepted, settings.Generation) {
-		return nil
-	}
-	var account v1alpha1.CloudflareAccount
-	if err := r.Get(ctx, types.NamespacedName{Name: settings.Spec.AccountRef.Name}, &account); err != nil {
-		return nil
-	}
-	var namespace corev1.Namespace
-	if err := r.Get(ctx, types.NamespacedName{Name: settings.Namespace}, &namespace); err != nil ||
-		!authz.Evaluate(&account, &namespace, authz.Request{PlatformObject: true}).Allowed {
+	if !ok || settings.Name != "default" || settings.Spec.AccountRef.Name == "" {
 		return nil
 	}
 	var configs v1alpha1.GatewayClassConfigList
@@ -3971,7 +4027,9 @@ func (r *GatewayReconciler) mapDeviceSettingsToGateways(ctx context.Context, obj
 		}
 		requests = append(requests, r.mapGatewayClassConfigToGateways(ctx, config)...)
 	}
-	requests = append(requests, r.mapAccountToGateways(ctx, &account)...)
+	requests = append(requests, r.mapAccountToGateways(ctx, &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: settings.Spec.AccountRef.Name},
+	})...)
 	return deduplicateRequests(requests)
 }
 

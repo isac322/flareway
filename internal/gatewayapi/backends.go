@@ -272,7 +272,8 @@ func endpointPort(slice *discoveryv1.EndpointSlice, servicePort *corev1.ServiceP
 			return *port.Port
 		}
 	}
-	if len(slice.Ports) == 1 && slice.Ports[0].Port != nil {
+	if len(slice.Ports) == 1 && slice.Ports[0].Port != nil &&
+		(servicePort.Name == "" || slice.Ports[0].Name == nil || *slice.Ports[0].Name == "") {
 		return *slice.Ports[0].Port
 	}
 	return 0

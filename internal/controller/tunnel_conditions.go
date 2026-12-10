@@ -163,19 +163,24 @@ func patchTunnelConditions(ctx context.Context, c client.Client, reader client.R
 	return fmt.Errorf("apply CloudflareTunnel %s conditions: conflict after %d attempts: %w", key, tunnelConditionMaxAttempts, lastErr)
 }
 
+// errTunnelIdentityOrModeChanged marks Tier-1 identity check rejections where the
+// Tunnel was recreated (UID changed) or switched configuration mode, rather than
+// transient API conflicts or same-mode generation increments.
+var errTunnelIdentityOrModeChanged = errors.New("tunnel UID or configuration mode changed")
+
 // tunnelConditionIdentityCheck enforces the shared Tier-1 precondition: the
 // live object must still be the same tunnel (UID), the same spec revision
 // (generation), and the same configuration mode the caller observed. Writer
 // ownership gates are caller-specific and belong in tunnelConditionUpdate.Validate.
 func tunnelConditionIdentityCheck(observed, live *v1alpha1.CloudflareTunnel) error {
 	if live.UID != observed.UID {
-		return fmt.Errorf("CloudflareTunnel %s/%s UID changed from %s to %s; aborting conditions write", observed.Namespace, observed.Name, observed.UID, live.UID)
+		return fmt.Errorf("%w: CloudflareTunnel %s/%s UID changed from %s to %s; aborting conditions write", errTunnelIdentityOrModeChanged, observed.Namespace, observed.Name, observed.UID, live.UID)
 	}
 	if live.Generation != observed.Generation {
 		return fmt.Errorf("CloudflareTunnel %s/%s generation changed from %d to %d; aborting conditions write", observed.Namespace, observed.Name, observed.Generation, live.Generation)
 	}
 	if mode := tunnelConfigurationMode(live); mode != tunnelConfigurationMode(observed) {
-		return fmt.Errorf("CloudflareTunnel %s/%s configuration mode changed to %s; aborting conditions write", observed.Namespace, observed.Name, mode)
+		return fmt.Errorf("%w: CloudflareTunnel %s/%s configuration mode changed to %s; aborting conditions write", errTunnelIdentityOrModeChanged, observed.Namespace, observed.Name, mode)
 	}
 	return nil
 }
