@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -94,6 +95,7 @@ type Server struct {
 	beforeListen        func(context.Context) error
 	cache               *orderedDeltaCache
 	tracker             *AckTracker
+	peerCerts           *peerCertTracker
 	events              chan event.GenericEvent
 	ready               atomic.Bool
 	keepaliveTime       time.Duration
@@ -159,6 +161,7 @@ func New(opts Options) (*Server, error) {
 		beforeListen:        opts.BeforeListen,
 		cache:               cache,
 		tracker:             tracker,
+		peerCerts:           newPeerCertTracker(),
 		events:              make(chan event.GenericEvent, 256),
 		keepaliveTime:       keepaliveTime,
 		keepaliveTimeout:    keepaliveTimeout,
@@ -236,8 +239,8 @@ func (s *Server) Start(ctx context.Context) error {
 		}),
 	)
 	grpcServer := grpc.NewServer(
-		grpc.Creds(credentials.NewTLS(s.tlsConfig.Clone())),
-		grpc.StreamInterceptor(sanAuthorizationInterceptor()),
+		grpc.Creds(newTrackingTLSCreds(credentials.NewTLS(s.tlsConfig.Clone()), s.peerCerts)),
+		grpc.StreamInterceptor(sanAuthorizationInterceptor(s.peerCerts)),
 		grpc.MaxConcurrentStreams(1_000_000),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: s.keepaliveTime, Timeout: s.keepaliveTimeout}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: s.keepaliveMinTime, PermitWithoutStream: true}),
@@ -316,6 +319,26 @@ func (s *Server) IsACKed(node, version string) bool {
 // the requested snapshot fingerprints.
 func (s *Server) IsACKedForNodes(node, version string, nodeIDs []string) bool {
 	return s.tracker.IsACKedForNodes(node, version, nodeIDs)
+}
+
+// CheckClientCAAdoption reports whether every open mTLS connection and every
+// expected active Envoy node.id stream presents a client certificate signed by
+// activeCA. When the server is not yet ready/listening, it returns false.
+func (s *Server) CheckClientCAAdoption(activeCA *x509.Certificate, requiredNodeIDs map[string][]string) (adopted bool, laggingConns int, missingNodes []string) {
+	if s == nil || s.peerCerts == nil || !s.ready.Load() {
+		return false, 0, nil
+	}
+	return s.peerCerts.checkClientCAAdoption(activeCA, requiredNodeIDs)
+}
+
+// RecycleLaggingConnections closes open mTLS connections whose verified client
+// certificate is not signed by activeCA so Envoy pods reopen streams using
+// their projected Secret credentials.
+func (s *Server) RecycleLaggingConnections(activeCA *x509.Certificate) int {
+	if s == nil || s.peerCerts == nil || !s.ready.Load() {
+		return 0
+	}
+	return s.peerCerts.recycleLaggingConnections(activeCA)
 }
 
 // ACKDetails explains why the requested snapshot has not converged.

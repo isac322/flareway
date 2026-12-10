@@ -330,6 +330,7 @@ func main() {
 		tlsProvider = pki.NewServerTLSProvider(
 			bootstrapClient,
 			operatorNamespace,
+			pki.WithLeaderGatedWrites(),
 			pki.WithOnStateChange(func() {
 				select {
 				case certTrigger <- struct{}{}:
@@ -352,13 +353,14 @@ func main() {
 		xdsServer, err = xdsserver.New(xdsserver.Options{
 			Address:      xdsAddr,
 			TLSConfig:    tlsProvider.TLSConfig(),
-			BeforeListen: tlsProvider.Refresh,
+			BeforeListen: tlsProvider.PromoteLeader,
 			Logger:       ctrl.Log.WithName("xds"),
 		})
 		if err != nil {
 			setupLog.Error(err, "Failed to construct xDS server")
 			os.Exit(1)
 		}
+		tlsProvider.SetClientAdoptionCheck(controller.NewAuthorizedClientAdoptionChecker(bootstrapClient, xdsServer, time.Minute))
 		if err := mgr.Add(xdsServer); err != nil {
 			setupLog.Error(err, "Failed to register xDS server")
 			os.Exit(1)
@@ -371,6 +373,7 @@ func main() {
 			certTrigger,
 			ctrl.Log.WithName("xds-cert-watcher"),
 		)
+		certWatcher.APIReader = bootstrapClient
 		if err := mgr.Add(certWatcher); err != nil {
 			setupLog.Error(err, "Failed to register xDS client certificate watcher")
 			os.Exit(1)

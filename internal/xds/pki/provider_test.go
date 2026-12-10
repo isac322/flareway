@@ -19,8 +19,14 @@ package pki
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -417,5 +424,245 @@ func TestServerTLSProviderRapidDoubleCARolloverRetainsIntermediateCA(t *testing.
 	}
 	if !sawCA1 || !sawCA2 {
 		t.Fatalf("ExtraTrustedCAs missing intermediate or root CA: sawCA1=%v sawCA2=%v", sawCA1, sawCA2)
+	}
+}
+
+func TestServerTLSProviderStandbyDoesNotOverwriteLeaderStateAndReloads(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	kube := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	var mu sync.Mutex
+	now := time.Now().UTC()
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(d)
+	}
+	ctx := context.Background()
+
+	leader := NewServerTLSProvider(kube, SystemNamespace, WithNow(clock), WithLeaderGatedWrites())
+	standby := NewServerTLSProvider(kube, SystemNamespace, WithNow(clock), WithLeaderGatedWrites())
+
+	// Pre-election standby Refresh may mint an in-memory leaf for /readyz,
+	// but MUST NOT create or mutate flareway-xds-ca-state.
+	if err := standby.Refresh(ctx); err != nil {
+		t.Fatalf("standby.Refresh() pre-leader error = %v", err)
+	}
+	stateKey := types.NamespacedName{Namespace: SystemNamespace, Name: CARolloverStateSecretName}
+	var preState corev1.Secret
+	if err := kube.Get(ctx, stateKey, &preState); err == nil {
+		t.Fatalf("standby unexpectedly wrote %s before leader promotion", CARolloverStateSecretName)
+	}
+
+	// Leader promotes and persists generation=1 in flareway-xds-ca-state.
+	if err := leader.PromoteLeader(ctx); err != nil {
+		t.Fatalf("leader.PromoteLeader() error = %v", err)
+	}
+	var stateAfterLeader corev1.Secret
+	if err := kube.Get(ctx, stateKey, &stateAfterLeader); err != nil {
+		t.Fatalf("get persisted state after leader promote: %v", err)
+	}
+	if gotGen := string(stateAfterLeader.Data[stateKeyGeneration]); gotGen != "1" {
+		t.Fatalf("initial persisted generation = %q, want 1", gotGen)
+	}
+
+	// Swap CA1 -> CA2 while an authorized client Secret exists.
+	gwKey := types.NamespacedName{Namespace: "apps", Name: "web"}
+	owner := metav1.OwnerReference{
+		APIVersion: "gateway.networking.k8s.io/v1", Kind: "Gateway",
+		Name: gwKey.Name, UID: "gw-uid", Controller: func() *bool { b := true; return &b }(),
+	}
+	if _, err := EnsureClientCertInNamespaceAt(ctx, kube, gwKey, owner, SystemNamespace, clock()); err != nil {
+		t.Fatal(err)
+	}
+	caKey := types.NamespacedName{Namespace: SystemNamespace, Name: CASecretName}
+	var caSec corev1.Secret
+	if err := kube.Get(ctx, caKey, &caSec); err != nil {
+		t.Fatal(err)
+	}
+	nextCA, err := newCASecretInNamespace(SystemNamespace, clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caSec.Data = nextCA.Data
+	if err := kube.Update(ctx, &caSec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Standby wakes BEFORE leader and sees CA2, yet MUST NOT overwrite leader state with overlap.
+	if err := standby.Refresh(ctx); err != nil {
+		t.Fatalf("standby.Refresh() mid-swap error = %v", err)
+	}
+	var stateAfterStandby corev1.Secret
+	if err := kube.Get(ctx, stateKey, &stateAfterStandby); err != nil {
+		t.Fatal(err)
+	}
+	if stateAfterStandby.ResourceVersion != stateAfterLeader.ResourceVersion ||
+		string(stateAfterStandby.Data[stateKeyPhase]) != rolloverPhaseSteady {
+		t.Fatalf("standby mutated persisted rollover state: rv %s -> %s, phase=%s",
+			stateAfterLeader.ResourceVersion, stateAfterStandby.ResourceVersion, stateAfterStandby.Data[stateKeyPhase])
+	}
+
+	// Leader enters overlap, client adopts CA2, leader reaches cutover then steady.
+	if err := leader.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EnsureClientCertInNamespaceWithTrustAt(ctx, kube, gwKey, owner, SystemNamespace, clock(), leader.ExtraTrustedCAs(clock())); err != nil {
+		t.Fatal(err)
+	}
+	if err := leader.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	advance(defaultCARolloverGrace)
+	if err := leader.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	advance(defaultCARolloverGrace)
+	if err := leader.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var leaderSteadySecret corev1.Secret
+	if err := kube.Get(ctx, stateKey, &leaderSteadySecret); err != nil {
+		t.Fatal(err)
+	}
+	if gotPhase := string(leaderSteadySecret.Data[stateKeyPhase]); gotPhase != rolloverPhaseSteady {
+		t.Fatalf("leader final phase = %q, want steady", gotPhase)
+	}
+
+	// Standby refreshes and adopts leader's latest CA2 steady state WITHOUT mutating Secret RV/generation.
+	if err := standby.Refresh(ctx); err != nil {
+		t.Fatalf("standby.Refresh() post-steady error = %v", err)
+	}
+	var stateAfterMirror corev1.Secret
+	if err := kube.Get(ctx, stateKey, &stateAfterMirror); err != nil {
+		t.Fatal(err)
+	}
+	if stateAfterMirror.ResourceVersion != leaderSteadySecret.ResourceVersion ||
+		string(stateAfterMirror.Data[stateKeyGeneration]) != string(leaderSteadySecret.Data[stateKeyGeneration]) {
+		t.Fatalf("standby mirror modified Secret: rv %s != %s", stateAfterMirror.ResourceVersion, leaderSteadySecret.ResourceVersion)
+	}
+	if extras := standby.ExtraTrustedCAs(clock()); len(extras) != 0 {
+		t.Fatalf("standby still holding old ExtraTrustedCAs after leader steady retirement: %d", len(extras))
+	}
+
+	// Even if standby promotes to leader later with a stale state, optimistic locking + phase monotonicity
+	// prevents regressing persisted rollover state.
+	persistedCutover, staleRV, loadErr := leader.loadPersistedStateLocked(ctx, clock())
+	if loadErr != nil || persistedCutover == nil {
+		t.Fatalf("loadPersistedStateLocked() = (%v, %q, %v)", persistedCutover, staleRV, loadErr)
+	}
+	regressing := cloneState(persistedCutover)
+	regressing.phase = rolloverPhaseOverlap
+	regressing.generation = persistedCutover.generation + 1
+	if err := leader.persistStateLocked(ctx, regressing, staleRV, persistedCutover); err == nil {
+		t.Fatal("persistStateLocked allowed phase regression from steady to overlap")
+	}
+	staleWrite := cloneState(persistedCutover)
+	staleWrite.generation = persistedCutover.generation + 1
+	if err := leader.persistStateLocked(ctx, staleWrite, "stale-rv-0", persistedCutover); err == nil {
+		t.Fatal("persistStateLocked succeeded with stale ResourceVersion")
+	}
+}
+
+func TestAllClientSecretsAdoptedCAIgnoresSpoofedSecrets(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	ctx := context.Background()
+
+	caSec1, err := newCASecretInNamespace(SystemNamespace, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert1, _, err := parseCA(caSec1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caSec2, err := newCASecretInNamespace(SystemNamespace, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert2, _, err := parseCA(caSec2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Self-signed cert not issued by either operator CA.
+	rogueKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogueTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(99),
+		Subject:      pkix.Name{CommonName: "rogue"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		URIs:         []*url.URL{SPIFFEURI(types.NamespacedName{Namespace: "tenant-rogue", Name: "gw"})},
+	}
+	rogueDER, err := x509.CreateCertificate(rand.Reader, rogueTmpl, rogueTmpl, &rogueKey.PublicKey, rogueKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roguePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rogueDER})
+
+	ownerRef := func(name string) metav1.OwnerReference {
+		controller := true
+		return metav1.OwnerReference{
+			APIVersion: gatewayAPIVersion,
+			Kind:       "Gateway",
+			Name:       name,
+			UID:        types.UID(name + "-uid"),
+			Controller: &controller,
+		}
+	}
+
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		caSec2,
+		// 1. Unowned Secret carrying the gateway label in another namespace.
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "tenant-rogue",
+				Name:      "forged-unowned",
+				Labels:    map[string]string{GatewayClientSecretLabelKey: "true"},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{corev1.TLSCertKey: roguePEM},
+		},
+		// 2. Gateway-owned Secret whose cert is NOT signed by activeCA or caCert1.
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       "tenant-rogue",
+				Name:            ClientSecretName("gw"),
+				Labels:          map[string]string{GatewayClientSecretLabelKey: "true"},
+				OwnerReferences: []metav1.OwnerReference{ownerRef("gw")},
+			},
+			Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{corev1.TLSCertKey: roguePEM},
+		},
+	).Build()
+
+	legitKey := types.NamespacedName{Namespace: "apps", Name: "edge"}
+	if _, err := EnsureClientCertInNamespaceWithTrustAt(ctx, kube, legitKey, ownerRef("edge"), SystemNamespace, now, []*x509.Certificate{caCert1}); err != nil {
+		t.Fatal(err)
+	}
+	var check client.Reader = kube
+	adopted, err := AllClientSecretsAdoptedCA(ctx, check, caCert2, []*x509.Certificate{caCert1}, now)
+	if err != nil {
+		t.Fatalf("AllClientSecretsAdoptedCA() error = %v", err)
+	}
+	if !adopted {
+		t.Fatal("spoofed tenant Secrets stalled AllClientSecretsAdoptedCA despite verified Gateway Secrets adopting activeCA")
 	}
 }

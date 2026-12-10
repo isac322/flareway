@@ -52,12 +52,17 @@ func AuthorizeCertificate(cert *x509.Certificate, nodeCluster string) error {
 	return fmt.Errorf("client certificate is not authorized for node.cluster %q", nodeCluster)
 }
 
-func sanAuthorizationInterceptor() grpc.StreamServerInterceptor {
+func sanAuthorizationInterceptor(peers *peerCertTracker) grpc.StreamServerInterceptor {
 	return func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		wrapped, err := newAuthorizedStream(stream)
+		wrapped, err := newAuthorizedStream(stream, peers)
 		if err != nil {
 			return status.Error(codes.PermissionDenied, err.Error())
 		}
+		defer func() {
+			if key := wrapped.streamKey.Load(); key != 0 && wrapped.peers != nil {
+				wrapped.peers.unregisterStream(key)
+			}
+		}()
 		err = handler(srv, wrapped)
 		if err == nil {
 			if stored := wrapped.authErr.Load(); stored != nil {
@@ -71,6 +76,8 @@ func sanAuthorizationInterceptor() grpc.StreamServerInterceptor {
 type authorizedStream struct {
 	grpc.ServerStream
 	certificate *x509.Certificate
+	peers       *peerCertTracker
+	streamKey   atomic.Uint64
 	cluster     string
 	nodeID      string
 	authorized  bool
@@ -82,7 +89,7 @@ func (s *authorizedStream) failAuth(err error) error {
 	return err
 }
 
-func newAuthorizedStream(stream grpc.ServerStream) (*authorizedStream, error) {
+func newAuthorizedStream(stream grpc.ServerStream, peers *peerCertTracker) (*authorizedStream, error) {
 	peerInfo, ok := peer.FromContext(stream.Context())
 	if !ok || peerInfo.AuthInfo == nil {
 		return nil, errors.New("mTLS peer information is missing")
@@ -97,6 +104,7 @@ func newAuthorizedStream(stream grpc.ServerStream) (*authorizedStream, error) {
 	return &authorizedStream{
 		ServerStream: stream,
 		certificate:  tlsInfo.State.VerifiedChains[0][0],
+		peers:        peers,
 	}, nil
 }
 
@@ -116,6 +124,9 @@ func (s *authorizedStream) RecvMsg(message any) error {
 		s.cluster = cluster
 		s.nodeID = req.GetNode().GetId()
 		s.authorized = true
+		if s.peers != nil {
+			s.streamKey.Store(s.peers.registerStream(s.cluster, s.nodeID, s.certificate))
+		}
 		return nil
 	}
 	if req.GetNode() != nil && req.GetNode().GetCluster() != "" && req.GetNode().GetCluster() != s.cluster {
@@ -124,6 +135,9 @@ func (s *authorizedStream) RecvMsg(message any) error {
 	if nodeID := req.GetNode().GetId(); nodeID != "" {
 		if s.nodeID == "" {
 			s.nodeID = nodeID
+			if key := s.streamKey.Load(); key != 0 && s.peers != nil {
+				s.peers.updateStreamNode(key, nodeID)
+			}
 		} else if nodeID != s.nodeID {
 			return s.failAuth(status.Errorf(codes.PermissionDenied, "node.id changed from %q to %q", s.nodeID, nodeID))
 		}

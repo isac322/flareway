@@ -224,8 +224,8 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 		now = now.Add(d)
 	}
 
-	provider := pki.NewServerTLSProvider(kube, pki.SystemNamespace, pki.WithNow(clock), pki.WithCARolloverGrace(5*time.Minute))
-	if err := provider.Refresh(context.Background()); err != nil {
+	provider := pki.NewServerTLSProvider(kube, pki.SystemNamespace, pki.WithNow(clock), pki.WithCARolloverGrace(5*time.Minute), pki.WithLeaderGatedWrites())
+	if err := provider.PromoteLeader(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	gwKey := types.NamespacedName{Namespace: "apps", Name: "edge"}
@@ -246,6 +246,22 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wireLiveAdoptionCheck := func(p *pki.ServerTLSProvider, s *Server) {
+		p.SetClientAdoptionCheck(func(cctx context.Context, activeCA *x509.Certificate, extras []*x509.Certificate, now time.Time) (bool, error) {
+			ok, err := pki.AllClientSecretsAdoptedCA(cctx, kube, activeCA, extras, now)
+			if err != nil || !ok {
+				return false, err
+			}
+			adopted, laggingConns, _ := s.CheckClientCAAdoption(activeCA, map[string][]string{gwKey.String(): {"apps/edge/pod-1"}})
+			if laggingConns > 0 {
+				s.RecycleLaggingConnections(activeCA)
+				return false, nil
+			}
+			return adopted, nil
+		})
+	}
+	wireLiveAdoptionCheck(provider, srv)
+
 	snap, err := cachev3.NewSnapshot("v1", map[resourcev3.Type][]cachetypes.Resource{
 		resourcev3.ListenerType: {&listenerv3.Listener{Name: "l1"}},
 	})
@@ -263,7 +279,7 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	tryADS := func(targetAddr string, pair tls.Certificate, rootCAs *x509.CertPool) error {
+	openADSStream := func(targetAddr string, pair tls.Certificate, rootCAs *x509.CertPool) (discoveryv3.AggregatedDiscoveryService_DeltaAggregatedResourcesClient, func(), error) {
 		creds := credentials.NewTLS(&tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			ServerName:   "flareway-xds.flareway-system.svc.cluster.local",
@@ -273,24 +289,49 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 		})
 		conn, dialErr := grpc.NewClient(targetAddr, grpc.WithTransportCredentials(creds))
 		if dialErr != nil {
-			return dialErr
+			return nil, nil, dialErr
 		}
-		defer func() { _ = conn.Close() }()
-		reqCtx, reqCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer reqCancel()
-		stream, serr := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).DeltaAggregatedResources(reqCtx)
+		streamCtx, streamCancel := context.WithCancel(context.Background())
+		stream, serr := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).DeltaAggregatedResources(streamCtx)
 		if serr != nil {
-			return serr
+			streamCancel()
+			_ = conn.Close()
+			return nil, nil, serr
 		}
 		if err := stream.Send(&discoveryv3.DeltaDiscoveryRequest{
 			Node:    &corev3.Node{Cluster: gwKey.String(), Id: "apps/edge/pod-1"},
 			TypeUrl: resourcev3.ListenerType,
 		}); err != nil {
+			streamCancel()
+			_ = conn.Close()
+			return nil, nil, err
+		}
+		if _, rerr := stream.Recv(); rerr != nil {
+			streamCancel()
+			_ = conn.Close()
+			return nil, nil, rerr
+		}
+		return stream, func() {
+			streamCancel()
+			_ = conn.Close()
+		}, nil
+	}
+
+	tryADS := func(targetAddr string, pair tls.Certificate, rootCAs *x509.CertPool) error {
+		_, cleanup, err := openADSStream(targetAddr, pair, rootCAs)
+		if err != nil {
 			return err
 		}
-		_, rerr := stream.Recv()
-		return rerr
+		cleanup()
+		return nil
 	}
+
+	// Keep a live Envoy stream connected with the old CA1 certificate/pool.
+	oldStream, closeOldStream, err := openADSStream(addr, oldClientPair, oldPool)
+	if err != nil {
+		t.Fatalf("open initial old-CA ADS stream: %v", err)
+	}
+	defer closeOldStream()
 
 	// Replace CA Secret with a fresh self-signed CA.
 	oldCASecret := &corev1.Secret{}
@@ -306,8 +347,7 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 	if err := provider.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// While client Secret has NOT yet adopted the new CA, advancing 10m still stays in Phase 1,
-	// so old-only Envoy continues connecting without failure.
+	// While client Secret has NOT yet adopted the new CA, advancing 10m stays in Phase 1.
 	advance(10 * time.Minute)
 	if err := provider.Refresh(ctx); err != nil {
 		t.Fatal(err)
@@ -316,7 +356,8 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 		t.Fatalf("Phase 1 unsynced old-only client failed mTLS: %v", err)
 	}
 
-	// Client Secret now adopts new CA with dual-CA bundle; allSecretsSyncedAt latches now.
+	// Client Secret now adopts new CA with dual-CA bundle, BUT Envoy Pod stream is STILL
+	// connected with old CA1 cert (simulating delayed kubelet projected-volume sync!).
 	newSecret, err := pki.EnsureClientCertInNamespaceWithTrustAt(ctx, kube, gwKey, owner, pki.SystemNamespace, clock(), provider.ExtraTrustedCAs(clock()))
 	if err != nil {
 		t.Fatal(err)
@@ -324,26 +365,57 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 	newClientPair, _ := tls.X509KeyPair(newSecret.Data["tls.crt"], newSecret.Data["tls.key"])
 	dualPool := x509.NewCertPool()
 	dualPool.AppendCertsFromPEM(newSecret.Data["ca.crt"])
+
+	// Refresh detects lagging CA1 stream, recycles ONLY oldStream, and BLOCKS cutover
+	// even when grace (10m > 5m) elapses while the lagging Envoy hasn't reconnected on CA2!
 	if err := provider.Refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := tryADS(addr, newClientPair, dualPool); err != nil {
-		t.Fatalf("Phase 1 synced new client failed mTLS: %v", err)
+	_, recvErr := oldStream.Recv()
+	if recvErr == nil {
+		t.Fatal("expected lagging old-CA stream to be recycled by Refresh")
+	}
+	closeOldStream()
+
+	// Simulate slow kubelet: Envoy reconnects with oldClientPair + oldPool FIRST, then advances +10m!
+	// Live adoption gate MUST STILL keep Phase 1 so old-only Envoy keeps working.
+	_, closeSlowStream, err := openADSStream(addr, oldClientPair, oldPool)
+	if err != nil {
+		t.Fatalf("Phase 1 slow-kubelet old-only reconnect failed: %v", err)
+	}
+	advance(10 * time.Minute)
+	if err := provider.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	closeSlowStream()
+	if err := tryADS(addr, oldClientPair, oldPool); err != nil {
+		t.Fatalf("Phase 1 cut over prematurely while Envoy still presented old CA1 cert: %v", err)
 	}
 
-	// Simulate controller restart DURING Phase 1 overlap:
+	// Now Envoy projected volume has synced: connect live stream with CA2 client cert + dualPool.
+	_, closeNewStream, err := openADSStream(addr, newClientPair, dualPool)
+	if err != nil {
+		t.Fatalf("Phase 1 synced new client failed mTLS: %v", err)
+	}
+	if err := provider.Refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	closeNewStream()
+
+	// Simulate controller restart DURING Phase 1 overlap (with allSecretsSyncedAt latched):
 	// brand-new provider + Server must recover prevCA and old-CA leaf from flareway-xds-ca-state,
 	// so BOTH an old-only-pool Envoy and a dual-pool Envoy succeed on the restarted server!
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("Server.Start() = %v", err)
 	}
-	restartedProvider := pki.NewServerTLSProvider(kube, pki.SystemNamespace, pki.WithNow(clock), pki.WithCARolloverGrace(5*time.Minute))
+	restartedProvider := pki.NewServerTLSProvider(kube, pki.SystemNamespace, pki.WithNow(clock), pki.WithCARolloverGrace(5*time.Minute), pki.WithLeaderGatedWrites())
 	addr2 := reserveLoopbackAddr(t)
-	srv2, err := New(Options{Address: addr2, TLSConfig: restartedProvider.TLSConfig(), BeforeListen: restartedProvider.Refresh})
+	srv2, err := New(Options{Address: addr2, TLSConfig: restartedProvider.TLSConfig(), BeforeListen: restartedProvider.PromoteLeader})
 	if err != nil {
 		t.Fatal(err)
 	}
+	wireLiveAdoptionCheck(restartedProvider, srv2)
 	if err := srv2.SetSnapshot(context.Background(), gwKey.String(), snap); err != nil {
 		t.Fatal(err)
 	}
@@ -361,13 +433,20 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 		t.Fatalf("restarted server rejected dual-CA new client during Phase 1 overlap: %v", err)
 	}
 
-	// Phase 2: after 5m projected-volume grace since client Secret sync, cut over server leaf to new CA.
-	advance(5 * time.Minute)
+	// Keep active CA2 stream open so CheckClientCAAdoption confirms live pod on CA2,
+	// latch allSecretsSyncedAt on the restarted server, then advance 5m rollover
+	// grace to cut over server leaf to CA2.
+	_, closeLive2, err := openADSStream(addr2, newClientPair, dualPool)
+	if err != nil {
+		t.Fatalf("open live CA2 stream on srv2: %v", err)
+	}
+	defer closeLive2()
 	if err := restartedProvider.Refresh(ctx2); err != nil {
 		t.Fatal(err)
 	}
-	if err := tryADS(addr2, newClientPair, dualPool); err != nil {
-		t.Fatalf("Phase 2 new client failed mTLS: %v", err)
+	advance(5 * time.Minute)
+	if err := restartedProvider.Refresh(ctx2); err != nil {
+		t.Fatal(err)
 	}
 	// An old-only CA bundle MUST now fail to verify the new-CA server leaf (proves cutover happened),
 	// whereas a client trusting dualPool with an old client cert is still accepted by ClientCAs!
@@ -383,6 +462,7 @@ func TestServerCoordinatedDualCARolloverReconnects(t *testing.T) {
 	if err := restartedProvider.Refresh(ctx2); err != nil {
 		t.Fatal(err)
 	}
+	closeLive2()
 	if err := tryADS(addr2, newClientPair, dualPool); err != nil {
 		t.Fatalf("Phase 3 new client failed mTLS: %v", err)
 	}

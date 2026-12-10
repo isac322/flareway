@@ -49,8 +49,10 @@ import (
 const (
 	SystemNamespace             = "flareway-system"
 	CASecretName                = "flareway-xds-ca"
+	// CARolloverStateSecretName persists dual-CA rollover state in operatorNamespace.
 	CARolloverStateSecretName   = "flareway-xds-ca-state"
 	GatewayClientSecretLabelKey = "flareway.bhyoo.com/gateway"
+	gatewayAPIVersion           = "gateway.networking.k8s.io/v1"
 
 	clientCertificateLifetime = 90 * 24 * time.Hour
 	caCertificateLifetime     = 10 * 365 * 24 * time.Hour
@@ -574,10 +576,45 @@ func ClientSecretNeedsUpdate(
 	return !clientSecretMatchesWithTrust(secret, leaf, caCert, gwKey, now, extraTrustedCAs) || NeedsRotation(leaf, now)
 }
 
-// AllClientSecretsAdoptedCA reports whether every non-deleting Gateway xDS
+// ClientSecretIssuedByAnyCA reports whether secret is a SecretTypeTLS carrying
+// a Gateway-matching SPIFFE clientAuth leaf cryptographically signed by any CA
+// in knownCAs. Expiration is ignored so previously issued secrets remain
+// recognizable during rotation or expiry recovery.
+func ClientSecretIssuedByAnyCA(secret *corev1.Secret, gwKey types.NamespacedName, knownCAs []*x509.Certificate) bool {
+	if secret == nil || secret.Type != corev1.SecretTypeTLS {
+		return false
+	}
+	cert, err := parseLeaf(secret.Data[corev1.TLSCertKey])
+	if err != nil {
+		return false
+	}
+	if len(cert.URIs) != 1 || cert.URIs[0].String() != SPIFFEURI(gwKey).String() {
+		return false
+	}
+	hasClientAuth := false
+	for _, usage := range cert.ExtKeyUsage {
+		if usage == x509.ExtKeyUsageClientAuth {
+			hasClientAuth = true
+			break
+		}
+	}
+	if !hasClientAuth {
+		return false
+	}
+	for _, ca := range knownCAs {
+		if ca != nil && cert.CheckSignatureFrom(ca) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// AllClientSecretsAdoptedCA reports whether every verified active Gateway xDS
 // client certificate Secret in the cluster currently holds a valid leaf signed
 // by activeCA and a ca.crt trust bundle containing activeCA plus every
-// non-expired certificate in extraTrustedCAs.
+// non-expired certificate in extraTrustedCAs. Unowned or non-CA-signed Secrets
+// carrying GatewayClientSecretLabelKey are ignored so arbitrary tenant Secrets
+// cannot stall global CA rollover.
 func AllClientSecretsAdoptedCA(
 	ctx context.Context,
 	c client.Reader,
@@ -592,19 +629,36 @@ func AllClientSecretsAdoptedCA(
 	if err := c.List(ctx, &secrets, client.HasLabels{GatewayClientSecretLabelKey}); err != nil {
 		return false, fmt.Errorf("list xDS client Secrets: %w", err)
 	}
+	knownCAs := make([]*x509.Certificate, 0, 1+len(extraTrustedCAs))
+	knownCAs = append(knownCAs, activeCA)
+	knownCAs = append(knownCAs, extraTrustedCAs...)
 	for i := range secrets.Items {
 		sec := &secrets.Items[i]
 		if !sec.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if !clientSecretAdoptedCA(sec, activeCA, extraTrustedCAs, now) {
+		owner := metav1.GetControllerOf(sec)
+		if owner == nil || owner.Kind != "Gateway" || owner.APIVersion != gatewayAPIVersion || owner.Name == "" {
+			continue
+		}
+		if sec.Name != ClientSecretName(owner.Name) {
+			continue
+		}
+		gwKey := types.NamespacedName{Namespace: sec.Namespace, Name: owner.Name}
+		if !ClientSecretIssuedByAnyCA(sec, gwKey, knownCAs) {
+			continue
+		}
+		if !ClientSecretAdoptedCA(sec, activeCA, extraTrustedCAs, now) {
 			return false, nil
 		}
 	}
 	return true, nil
 }
 
-func clientSecretAdoptedCA(secret *corev1.Secret, activeCA *x509.Certificate, extraTrustedCAs []*x509.Certificate, now time.Time) bool {
+// ClientSecretAdoptedCA reports whether secret contains a valid, non-expired
+// key pair signed by activeCA and a ca.crt bundle containing activeCA plus
+// every non-expired certificate in extraTrustedCAs.
+func ClientSecretAdoptedCA(secret *corev1.Secret, activeCA *x509.Certificate, extraTrustedCAs []*x509.Certificate, now time.Time) bool {
 	if secret == nil || secret.Type != corev1.SecretTypeTLS {
 		return false
 	}

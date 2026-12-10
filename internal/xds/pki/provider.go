@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,7 @@ const (
 	rolloverPhaseCutover = "cutover"
 
 	stateKeyPhase              = "phase"
+	stateKeyGeneration         = "generation"
 	stateKeyActiveCACert       = "active-ca.crt"
 	stateKeyPreviousCACerts    = "previous-ca.crt"
 	stateKeyServerCert         = "server-tls.crt"
@@ -55,6 +57,10 @@ const (
 	stateKeyAllSecretsSyncedAt = "all-secrets-synced-at"
 	stateKeyPhase2StartedAt    = "phase2-started-at"
 )
+
+// ClientAdoptionChecker reports whether active workloads have adopted activeCA
+// (both client Secrets and live xDS connections when available).
+type ClientAdoptionChecker func(ctx context.Context, activeCA *x509.Certificate, extraTrustedCAs []*x509.Certificate, now time.Time) (bool, error)
 
 // ServerTLSProviderOption configures a ServerTLSProvider.
 type ServerTLSProviderOption func(*ServerTLSProvider)
@@ -78,7 +84,7 @@ func WithRenewInterval(interval time.Duration) ServerTLSProviderOption {
 }
 
 // WithRetryInterval overrides the backoff delay after a failed Refresh or
-// while waiting for client Secrets to adopt a new CA.
+// while waiting for clients to adopt a new CA.
 func WithRetryInterval(interval time.Duration) ServerTLSProviderOption {
 	return func(p *ServerTLSProvider) {
 		if interval > 0 {
@@ -87,10 +93,10 @@ func WithRetryInterval(interval time.Duration) ServerTLSProviderOption {
 	}
 }
 
-// WithCARolloverGrace configures the quiet wait after all Gateway client
-// Secrets adopt the new CA before switching the server leaf certificate, and the
-// subsequent retention window before retiring previous CAs. Zero or negative
-// switches immediately.
+// WithCARolloverGrace configures the quiet wait after all clients adopt the
+// new CA before switching the server leaf certificate, and the subsequent
+// retention window before retiring previous CAs. Zero or negative switches
+// immediately.
 func WithCARolloverGrace(grace time.Duration) ServerTLSProviderOption {
 	return func(p *ServerTLSProvider) {
 		if grace <= 0 {
@@ -106,6 +112,25 @@ func WithCARolloverGrace(grace time.Duration) ServerTLSProviderOption {
 func WithOnStateChange(fn func()) ServerTLSProviderOption {
 	return func(p *ServerTLSProvider) {
 		p.onStateChange = fn
+	}
+}
+
+// WithClientAdoptionCheck overrides the adoption check used before Phase 1 ->
+// Phase 2 cutover and Phase 3 retirement (e.g. combining verified Secret
+// inspection with live xDS connection peer certificates).
+func WithClientAdoptionCheck(fn ClientAdoptionChecker) ServerTLSProviderOption {
+	return func(p *ServerTLSProvider) {
+		p.clientAdoptionCheck = fn
+	}
+}
+
+// WithLeaderGatedWrites prevents non-leader replicas from writing
+// flareway-xds-ca-state; only after PromoteLeader is called does the provider
+// advance or persist CA rollover state. Standby replicas mirror persisted state
+// read-only from flareway-xds-ca-state.
+func WithLeaderGatedWrites() ServerTLSProviderOption {
+	return func(p *ServerTLSProvider) {
+		p.leaderGated = true
 	}
 }
 
@@ -127,6 +152,8 @@ type serverTLSState struct {
 	caCert             *x509.Certificate
 	prevCAs            []*x509.Certificate
 	phase              string
+	generation         uint64
+	resourceVersion    string
 	allSecretsSyncedAt time.Time
 	phase2StartedAt    time.Time
 }
@@ -136,15 +163,18 @@ type serverTLSState struct {
 // persisting coordinated dual-CA rollover state in operatorNamespace so
 // rollovers survive controller restarts and gate cutover on client adoption.
 type ServerTLSProvider struct {
-	client            client.Client
-	operatorNamespace string
-	now               func() time.Time
-	renewInterval     time.Duration
-	retryInterval     time.Duration
-	caRolloverGrace   time.Duration
-	onStateChange     func()
-	logger            logr.Logger
+	client              client.Client
+	operatorNamespace   string
+	now                 func() time.Time
+	renewInterval       time.Duration
+	retryInterval       time.Duration
+	caRolloverGrace     time.Duration
+	onStateChange       func()
+	clientAdoptionCheck ClientAdoptionChecker
+	leaderGated         bool
+	logger              logr.Logger
 
+	isLeader  atomic.Bool
 	notifyCh  chan struct{}
 	refreshMu sync.Mutex
 	state     atomic.Pointer[serverTLSState]
@@ -178,9 +208,30 @@ func NewServerTLSProvider(c client.Client, operatorNamespace string, opts ...Ser
 }
 
 // NeedLeaderElection runs the certificate refresher on every replica so standby
-// replicas also track CA updates and never sit on stale credentials.
+// replicas mirror persisted CA rollover state without writing it.
 func (*ServerTLSProvider) NeedLeaderElection() bool {
 	return false
+}
+
+// SetClientAdoptionCheck updates the adoption check hook safely under the
+// refresh mutex (for example once the xDS server instance is constructed).
+func (p *ServerTLSProvider) SetClientAdoptionCheck(fn ClientAdoptionChecker) {
+	if p == nil {
+		return
+	}
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	p.clientAdoptionCheck = fn
+}
+
+// PromoteLeader marks this replica as leader-elected writer for
+// flareway-xds-ca-state and refreshes immediately.
+func (p *ServerTLSProvider) PromoteLeader(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	p.isLeader.Store(true)
+	return p.Refresh(ctx)
 }
 
 // Notify wakes Start promptly so an out-of-band CA Secret or client Secret
@@ -228,9 +279,44 @@ func filterValidExtraCAs(certs []*x509.Certificate, exclude *x509.Certificate, n
 	return out
 }
 
+func phaseRank(phase string) int {
+	switch phase {
+	case rolloverPhaseOverlap:
+		return 1
+	case rolloverPhaseCutover:
+		return 2
+	case rolloverPhaseSteady:
+		return 3
+	default:
+		return 0
+	}
+}
+
+func maxGeneration(states ...*serverTLSState) uint64 {
+	var best uint64
+	for _, st := range states {
+		if st != nil && st.generation > best {
+			best = st.generation
+		}
+	}
+	return best
+}
+
+func (p *ServerTLSProvider) checkClientAdoptionLocked(
+	ctx context.Context,
+	activeCA *x509.Certificate,
+	extraTrustedCAs []*x509.Certificate,
+	now time.Time,
+) (bool, error) {
+	if p.clientAdoptionCheck != nil {
+		return p.clientAdoptionCheck(ctx, activeCA, extraTrustedCAs, now)
+	}
+	return AllClientSecretsAdoptedCA(ctx, p.client, activeCA, extraTrustedCAs, now)
+}
+
 // Refresh loads the current xDS CA Secret, restores persisted rollover progress
 // after restarts, and advances the two-phase dual-CA rollover once all Gateway
-// client Secrets adopt the new CA.
+// client Secrets and active Envoy streams adopt the new CA.
 func (p *ServerTLSProvider) Refresh(ctx context.Context) error {
 	changed, err := p.refreshLocked(ctx)
 	if err != nil {
@@ -262,29 +348,61 @@ func (p *ServerTLSProvider) refreshLocked(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("xDS CA certificate expired at %s", caCert.NotAfter.Format(time.RFC3339))
 	}
 
+	persisted, existingRV, err := p.loadPersistedStateLocked(ctx, now)
+	if err != nil {
+		return false, err
+	}
 	cur := p.state.Load()
-	restoredFromSecret := false
-	if cur == nil {
-		if loaded := p.loadPersistedStateLocked(ctx, now); loaded != nil {
-			cur = loaded
-			p.state.Store(cur)
-			restoredFromSecret = true
+
+	// Non-leader standby / pre-election mode: mirror persisted state read-only
+	// without ever writing flareway-xds-ca-state.
+	if p.leaderGated && !p.isLeader.Load() {
+		if persisted != nil {
+			changed := stateDiffers(cur, persisted)
+			if changed {
+				p.state.Store(persisted)
+			}
+			return changed, nil
 		}
+		if cur != nil && bytes.Equal(cur.caRaw, caCert.Raw) && !NeedsRotation(cur.leaf, now) {
+			return false, nil
+		}
+		cfg, leaf, caRaw, certPEM, keyPEM, mintErr := mintServerTLSMaterial(caSecret, p.operatorNamespace, now)
+		if mintErr != nil {
+			return false, mintErr
+		}
+		p.state.Store(&serverTLSState{
+			tlsConfig: cfg,
+			leaf:      leaf,
+			leafPEM:   certPEM,
+			keyPEM:    keyPEM,
+			caRaw:     caRaw,
+			caCert:    caCert,
+			phase:     rolloverPhaseSteady,
+		})
+		return true, nil
 	}
 
-	// CA replacement detected (or standby catching up to leader's persisted state).
-	if cur != nil && !bytes.Equal(cur.caRaw, caCert.Raw) {
-		if persisted := p.loadPersistedStateLocked(ctx, now); persisted != nil && bytes.Equal(persisted.caRaw, caCert.Raw) {
+	restoredFromSecret := false
+	if persisted != nil {
+		shouldAdoptPersisted := cur == nil ||
+			(!bytes.Equal(cur.caRaw, caCert.Raw) && bytes.Equal(persisted.caRaw, caCert.Raw)) ||
+			(bytes.Equal(cur.caRaw, persisted.caRaw) &&
+				(persisted.generation > cur.generation ||
+					(persisted.generation == cur.generation && persisted.resourceVersion != cur.resourceVersion)))
+		if shouldAdoptPersisted {
 			cur = persisted
 			p.state.Store(cur)
 			restoredFromSecret = true
 		}
 	}
+
+	// CA replacement detected (not yet persisted by any leader).
 	if cur != nil && !bytes.Equal(cur.caRaw, caCert.Raw) {
 		retainedCAs := filterValidExtraCAs(append([]*x509.Certificate{cur.caCert}, cur.prevCAs...), caCert, now)
 		if len(retainedCAs) > 0 && cur.leaf != nil && len(cur.tlsConfig.Certificates) > 0 &&
 			cur.leaf.NotAfter.After(now) && leafSignedByAny(cur.leaf, retainedCAs) && p.caRolloverGrace > 0 {
-			adopted, adoptErr := AllClientSecretsAdoptedCA(ctx, p.client, caCert, retainedCAs, now)
+			adopted, adoptErr := p.checkClientAdoptionLocked(ctx, caCert, retainedCAs, now)
 			if adoptErr != nil {
 				return false, adoptErr
 			}
@@ -302,13 +420,14 @@ func (p *ServerTLSProvider) refreshLocked(ctx context.Context) (bool, error) {
 				caCert:             caCert,
 				prevCAs:            retainedCAs,
 				phase:              rolloverPhaseOverlap,
+				generation:         maxGeneration(cur, persisted) + 1,
 				allSecretsSyncedAt: syncedAt,
 			}
-			if err := p.persistStateLocked(ctx, next); err != nil {
+			if err := p.persistStateLocked(ctx, next, existingRV, persisted); err != nil {
 				return false, err
 			}
 			p.state.Store(next)
-			p.logger.Info("started xDS dual-CA rollover overlap phase", "clientsAdopted", adopted, "retainedCAs", len(retainedCAs))
+			p.logger.Info("started xDS dual-CA rollover overlap phase", "clientsAdopted", adopted, "retainedCAs", len(retainedCAs), "generation", next.generation)
 			return true, nil
 		}
 	}
@@ -320,34 +439,36 @@ func (p *ServerTLSProvider) refreshLocked(ctx context.Context) (bool, error) {
 		case rolloverPhaseOverlap:
 			// Safety valve: if existing server leaf is about to expire, cut over before expiry.
 			leafSafetyCutover := !cur.leaf.NotAfter.Add(-certificateClockSkew).After(now)
-			adopted, adoptErr := AllClientSecretsAdoptedCA(ctx, p.client, caCert, validPrevs, now)
+			adopted, adoptErr := p.checkClientAdoptionLocked(ctx, caCert, validPrevs, now)
 			if adoptErr != nil {
 				return false, adoptErr
 			}
 			if !adopted && !leafSafetyCutover {
-				if !cur.allSecretsSyncedAt.IsZero() || restoredFromSecret {
+				if !cur.allSecretsSyncedAt.IsZero() {
 					next := cloneState(cur)
 					next.prevCAs = validPrevs
 					next.allSecretsSyncedAt = time.Time{}
-					if err := p.persistStateLocked(ctx, next); err != nil {
+					next.generation = maxGeneration(cur, persisted) + 1
+					if err := p.persistStateLocked(ctx, next, existingRV, persisted); err != nil {
 						return false, err
 					}
 					p.state.Store(next)
 					return true, nil
 				}
-				return false, nil
+				return restoredFromSecret, nil
 			}
 			if adopted && !leafSafetyCutover {
 				if cur.allSecretsSyncedAt.IsZero() {
 					next := cloneState(cur)
 					next.prevCAs = validPrevs
 					next.allSecretsSyncedAt = now
-					if err := p.persistStateLocked(ctx, next); err != nil {
+					next.generation = maxGeneration(cur, persisted) + 1
+					if err := p.persistStateLocked(ctx, next, existingRV, persisted); err != nil {
 						return false, err
 					}
 					p.state.Store(next)
-					p.logger.Info("all Gateway xDS Secrets adopted new CA; waiting projected-volume grace before leaf cutover",
-						"cutoverAt", now.Add(p.caRolloverGrace).UTC().Format(time.RFC3339))
+					p.logger.Info("all verified Envoy clients and Secrets adopted new CA; waiting rollover grace before leaf cutover",
+						"cutoverAt", now.Add(p.caRolloverGrace).UTC().Format(time.RFC3339), "generation", next.generation)
 					return true, nil
 				}
 				if now.Before(cur.allSecretsSyncedAt.Add(p.caRolloverGrace)) {
@@ -366,13 +487,14 @@ func (p *ServerTLSProvider) refreshLocked(ctx context.Context) (bool, error) {
 				next.prevCAs = nil
 				next.phase = rolloverPhaseSteady
 				next.phase2StartedAt = time.Time{}
-				if err := p.persistStateLocked(ctx, next); err != nil {
+				next.generation = maxGeneration(cur, persisted) + 1
+				if err := p.persistStateLocked(ctx, next, existingRV, persisted); err != nil {
 					return false, err
 				}
 				p.state.Store(next)
 				return true, nil
 			}
-			adopted, adoptErr := AllClientSecretsAdoptedCA(ctx, p.client, caCert, validPrevs, now)
+			adopted, adoptErr := p.checkClientAdoptionLocked(ctx, caCert, validPrevs, now)
 			if adoptErr != nil {
 				return false, adoptErr
 			}
@@ -392,22 +514,32 @@ func (p *ServerTLSProvider) refreshLocked(ctx context.Context) (bool, error) {
 			}
 			cfg := buildServerTLSConfig(caCert, nil, cur.tlsConfig.Certificates[0])
 			next := &serverTLSState{
-				tlsConfig: cfg,
-				leaf:      cur.leaf,
-				leafPEM:   append([]byte(nil), cur.leafPEM...),
-				keyPEM:    append([]byte(nil), cur.keyPEM...),
-				caRaw:     append([]byte(nil), caCert.Raw...),
-				caCert:    caCert,
-				phase:     rolloverPhaseSteady,
+				tlsConfig:  cfg,
+				leaf:       cur.leaf,
+				leafPEM:    append([]byte(nil), cur.leafPEM...),
+				keyPEM:     append([]byte(nil), cur.keyPEM...),
+				caRaw:      append([]byte(nil), caCert.Raw...),
+				caCert:     caCert,
+				phase:      rolloverPhaseSteady,
+				generation: maxGeneration(cur, persisted) + 1,
 			}
-			if err := p.persistStateLocked(ctx, next); err != nil {
+			if err := p.persistStateLocked(ctx, next, existingRV, persisted); err != nil {
 				return false, err
 			}
 			p.state.Store(next)
-			p.logger.Info("retired previous xDS CA(s) from server trust store")
+			p.logger.Info("retired previous xDS CA(s) from server trust store", "generation", next.generation)
 			return true, nil
 		default:
 			if !NeedsRotation(cur.leaf, now) {
+				if persisted == nil {
+					next := cloneState(cur)
+					next.generation = maxGeneration(cur) + 1
+					if err := p.persistStateLocked(ctx, next, existingRV, nil); err != nil {
+						return false, err
+					}
+					p.state.Store(next)
+					return true, nil
+				}
 				if restoredFromSecret {
 					return true, nil
 				}
@@ -421,13 +553,14 @@ func (p *ServerTLSProvider) refreshLocked(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	next := &serverTLSState{
-		tlsConfig: cfg,
-		leaf:      leaf,
-		leafPEM:   certPEM,
-		keyPEM:    keyPEM,
-		caRaw:     caRaw,
-		caCert:    caCert,
-		phase:     rolloverPhaseSteady,
+		tlsConfig:  cfg,
+		leaf:       leaf,
+		leafPEM:    certPEM,
+		keyPEM:     keyPEM,
+		caRaw:      caRaw,
+		caCert:     caCert,
+		phase:      rolloverPhaseSteady,
+		generation: maxGeneration(cur, persisted) + 1,
 	}
 	if cur != nil && bytes.Equal(cur.caRaw, caCert.Raw) {
 		validPrevs := filterValidExtraCAs(cur.prevCAs, caCert, now)
@@ -448,12 +581,34 @@ func (p *ServerTLSProvider) refreshLocked(ctx context.Context) (bool, error) {
 			}
 		}
 	}
-	if err := p.persistStateLocked(ctx, next); err != nil {
+	if err := p.persistStateLocked(ctx, next, existingRV, persisted); err != nil {
 		return false, err
 	}
 	p.state.Store(next)
-	p.logger.Info("refreshed xDS server TLS certificate", "serial", leaf.SerialNumber.String(), "notAfter", leaf.NotAfter.UTC().Format(time.RFC3339), "phase", next.phase)
+	p.logger.Info("refreshed xDS server TLS certificate", "serial", leaf.SerialNumber.String(), "notAfter", leaf.NotAfter.UTC().Format(time.RFC3339), "phase", next.phase, "generation", next.generation)
 	return true, nil
+}
+
+func stateDiffers(a, b *serverTLSState) bool {
+	if a == nil || b == nil {
+		return a != b
+	}
+	if !bytes.Equal(a.caRaw, b.caRaw) ||
+		!bytes.Equal(a.leafPEM, b.leafPEM) ||
+		a.phase != b.phase ||
+		a.generation != b.generation ||
+		a.resourceVersion != b.resourceVersion ||
+		!a.allSecretsSyncedAt.Equal(b.allSecretsSyncedAt) ||
+		!a.phase2StartedAt.Equal(b.phase2StartedAt) ||
+		len(a.prevCAs) != len(b.prevCAs) {
+		return true
+	}
+	for i := range a.prevCAs {
+		if a.prevCAs[i] == nil || b.prevCAs[i] == nil || !bytes.Equal(a.prevCAs[i].Raw, b.prevCAs[i].Raw) {
+			return true
+		}
+	}
+	return false
 }
 
 func leafSignedByAny(leaf *x509.Certificate, candidates []*x509.Certificate) bool {
@@ -478,30 +633,36 @@ func cloneState(src *serverTLSState) *serverTLSState {
 		caCert:             src.caCert,
 		prevCAs:            slices.Clone(src.prevCAs),
 		phase:              src.phase,
+		generation:         src.generation,
+		resourceVersion:    src.resourceVersion,
 		allSecretsSyncedAt: src.allSecretsSyncedAt,
 		phase2StartedAt:    src.phase2StartedAt,
 	}
 }
 
-func (p *ServerTLSProvider) loadPersistedStateLocked(ctx context.Context, now time.Time) *serverTLSState {
+func (p *ServerTLSProvider) loadPersistedStateLocked(ctx context.Context, now time.Time) (*serverTLSState, string, error) {
 	key := types.NamespacedName{Namespace: p.operatorNamespace, Name: CARolloverStateSecretName}
 	secret := &corev1.Secret{}
 	if err := p.client.Get(ctx, key, secret); err != nil {
-		return nil
+		if apierrors.IsNotFound(err) {
+			return nil, "", nil
+		}
+		return nil, "", fmt.Errorf("get xDS CA rollover state Secret %s: %w", key, err)
 	}
+	existingRV := secret.ResourceVersion
 	activeCA, err := parseLeaf(secret.Data[stateKeyActiveCACert])
 	if err != nil || !activeCA.NotAfter.After(now) {
-		return nil
+		return nil, existingRV, nil
 	}
 	certPEM := secret.Data[stateKeyServerCert]
 	keyPEM := secret.Data[stateKeyServerKey]
 	leaf, err := parseLeaf(certPEM)
 	if err != nil || !leaf.NotAfter.After(now) {
-		return nil
+		return nil, existingRV, nil
 	}
 	pair, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return nil
+		return nil, existingRV, nil
 	}
 	prevCAs := parseCertBundle(secret.Data[stateKeyPreviousCACerts], activeCA, now)
 	phase := string(secret.Data[stateKeyPhase])
@@ -510,17 +671,23 @@ func (p *ServerTLSProvider) loadPersistedStateLocked(ctx context.Context, now ti
 	}
 	if phase == rolloverPhaseOverlap {
 		if len(prevCAs) == 0 || !leafSignedByAny(leaf, prevCAs) {
-			return nil
+			return nil, existingRV, nil
 		}
 	} else {
 		if leaf.CheckSignatureFrom(activeCA) != nil {
-			return nil
+			return nil, existingRV, nil
 		}
 		if len(prevCAs) == 0 {
 			phase = rolloverPhaseSteady
 		}
 	}
 
+	var generation uint64
+	if raw := string(secret.Data[stateKeyGeneration]); raw != "" {
+		if parsed, parseErr := strconv.ParseUint(raw, 10, 64); parseErr == nil {
+			generation = parsed
+		}
+	}
 	var syncedAt, phase2At time.Time
 	if raw := string(secret.Data[stateKeyAllSecretsSyncedAt]); raw != "" {
 		if parsed, parseErr := time.Parse(time.RFC3339Nano, raw); parseErr == nil {
@@ -542,9 +709,11 @@ func (p *ServerTLSProvider) loadPersistedStateLocked(ctx context.Context, now ti
 		caCert:             activeCA,
 		prevCAs:            prevCAs,
 		phase:              phase,
+		generation:         generation,
+		resourceVersion:    existingRV,
 		allSecretsSyncedAt: syncedAt,
 		phase2StartedAt:    phase2At,
-	}
+	}, existingRV, nil
 }
 
 func parseCertBundle(pemData []byte, activeCA *x509.Certificate, now time.Time) []*x509.Certificate {
@@ -568,19 +737,33 @@ func parseCertBundle(pemData []byte, activeCA *x509.Certificate, now time.Time) 
 	return filterValidExtraCAs(parsed, activeCA, now)
 }
 
-func (p *ServerTLSProvider) persistStateLocked(ctx context.Context, st *serverTLSState) error {
-	if st == nil || st.caCert == nil || len(st.leafPEM) == 0 || len(st.keyPEM) == 0 {
+func (p *ServerTLSProvider) persistStateLocked(
+	ctx context.Context,
+	next *serverTLSState,
+	expectedRV string,
+	persisted *serverTLSState,
+) error {
+	if next == nil || next.caCert == nil || len(next.leafPEM) == 0 || len(next.keyPEM) == 0 {
 		return nil
 	}
-	data := map[string][]byte{
-		stateKeyPhase:        []byte(st.phase),
-		stateKeyActiveCACert: caSecretCertificatePEM(st.caCert),
-		stateKeyServerCert:   append([]byte(nil), st.leafPEM...),
-		stateKeyServerKey:    append([]byte(nil), st.keyPEM...),
+	if persisted != nil {
+		if next.generation <= persisted.generation {
+			return fmt.Errorf("refusing non-monotonic xDS CA rollover generation %d <= persisted %d", next.generation, persisted.generation)
+		}
+		if bytes.Equal(persisted.caRaw, next.caRaw) && phaseRank(next.phase) < phaseRank(persisted.phase) {
+			return fmt.Errorf("refusing to regress persisted xDS CA rollover phase from %q to %q", persisted.phase, next.phase)
+		}
 	}
-	if len(st.prevCAs) > 0 {
+	data := map[string][]byte{
+		stateKeyPhase:        []byte(next.phase),
+		stateKeyGeneration:   []byte(strconv.FormatUint(next.generation, 10)),
+		stateKeyActiveCACert: caSecretCertificatePEM(next.caCert),
+		stateKeyServerCert:   append([]byte(nil), next.leafPEM...),
+		stateKeyServerKey:    append([]byte(nil), next.keyPEM...),
+	}
+	if len(next.prevCAs) > 0 {
 		var prevBundle bytes.Buffer
-		for _, prevCA := range st.prevCAs {
+		for _, prevCA := range next.prevCAs {
 			if prevCA != nil {
 				prevBundle.Write(caSecretCertificatePEM(prevCA))
 			}
@@ -589,47 +772,33 @@ func (p *ServerTLSProvider) persistStateLocked(ctx context.Context, st *serverTL
 			data[stateKeyPreviousCACerts] = prevBundle.Bytes()
 		}
 	}
-	if !st.allSecretsSyncedAt.IsZero() {
-		data[stateKeyAllSecretsSyncedAt] = []byte(st.allSecretsSyncedAt.UTC().Format(time.RFC3339Nano))
+	if !next.allSecretsSyncedAt.IsZero() {
+		data[stateKeyAllSecretsSyncedAt] = []byte(next.allSecretsSyncedAt.UTC().Format(time.RFC3339Nano))
 	}
-	if !st.phase2StartedAt.IsZero() {
-		data[stateKeyPhase2StartedAt] = []byte(st.phase2StartedAt.UTC().Format(time.RFC3339Nano))
+	if !next.phase2StartedAt.IsZero() {
+		data[stateKeyPhase2StartedAt] = []byte(next.phase2StartedAt.UTC().Format(time.RFC3339Nano))
 	}
 	key := types.NamespacedName{Namespace: p.operatorNamespace, Name: CARolloverStateSecretName}
-	current := &corev1.Secret{}
-	err := p.client.Get(ctx, key, current)
-	if err == nil {
-		current.Type = corev1.SecretTypeOpaque
-		current.Data = data
-		if updateErr := p.client.Update(ctx, current); updateErr != nil {
-			return fmt.Errorf("update xDS CA rollover state Secret %s: %w", key, updateErr)
-		}
-		return nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("get xDS CA rollover state Secret %s: %w", key, err)
-	}
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: p.operatorNamespace,
-			Name:      CARolloverStateSecretName,
+			Namespace:       p.operatorNamespace,
+			Name:            CARolloverStateSecretName,
+			ResourceVersion: expectedRV,
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
 	}
-	if createErr := p.client.Create(ctx, secret); createErr != nil {
-		if !apierrors.IsAlreadyExists(createErr) {
-			return fmt.Errorf("create xDS CA rollover state Secret %s: %w", key, createErr)
+	if expectedRV != "" {
+		if err := p.client.Update(ctx, secret); err != nil {
+			return fmt.Errorf("update xDS CA rollover state Secret %s (rv=%s): %w", key, expectedRV, err)
 		}
-		if getErr := p.client.Get(ctx, key, current); getErr != nil {
-			return fmt.Errorf("get concurrently created xDS CA rollover state Secret %s: %w", key, getErr)
-		}
-		current.Type = corev1.SecretTypeOpaque
-		current.Data = data
-		if updateErr := p.client.Update(ctx, current); updateErr != nil {
-			return fmt.Errorf("update concurrently created xDS CA rollover state Secret %s: %w", key, updateErr)
-		}
+		next.resourceVersion = secret.ResourceVersion
+		return nil
 	}
+	if err := p.client.Create(ctx, secret); err != nil {
+		return fmt.Errorf("create xDS CA rollover state Secret %s: %w", key, err)
+	}
+	next.resourceVersion = secret.ResourceVersion
 	return nil
 }
 
