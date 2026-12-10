@@ -177,41 +177,6 @@ func TestWave4BValidatingAdmissionPolicies(t *testing.T) {
 
 	hostname := gatewayv1.Hostname("app.example.com")
 
-	// Before any Flareway-owned GatewayClass carries the opt-in label, a foreign or
-	// unlabeled GatewayClass (even named "flareway") must stay completely untouched.
-	foreignGC := &gatewayv1.GatewayClass{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   "foreign-gc",
-			Labels: map[string]string{"flareway.bhyoo.com/admission-policy": "enabled"},
-		},
-		Spec: gatewayv1.GatewayClassSpec{ControllerName: "example.invalid/other"},
-	}
-	if err := kube.Create(ctx, foreignGC); err != nil {
-		t.Fatalf("create foreign GatewayClass: %v", err)
-	}
-	foreignGW := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{Namespace: nsNoDisable.Name, Name: "foreign-labeled-gw"},
-		Spec: gatewayv1.GatewaySpec{
-			GatewayClassName: "foreign-gc",
-			Addresses:        []gatewayv1.GatewaySpecAddress{{Value: "192.0.2.12"}},
-			Listeners:        []gatewayv1.Listener{{Name: "tcp", Port: 18000, Protocol: gatewayv1.TCPProtocolType}},
-		},
-	}
-	if err := kube.Create(ctx, foreignGW); err != nil {
-		t.Fatalf("expected foreign-controller GatewayClass (even labeled) to bypass Flareway VAP, got: %v", err)
-	}
-	unlabeledFlarewayGW := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{Namespace: nsNoDisable.Name, Name: "preexisting-unlabeled-flareway"},
-		Spec: gatewayv1.GatewaySpec{
-			GatewayClassName: "flareway",
-			Listeners:        []gatewayv1.Listener{{Name: "tcp", Port: 18000, Protocol: gatewayv1.TCPProtocolType}},
-		},
-	}
-	if err := kube.Create(ctx, unlabeledFlarewayGW); err != nil {
-		t.Fatalf("expected unlabeled GatewayClass/flareway to bypass standalone VAP until opted in, got: %v", err)
-	}
-	_ = kube.Delete(ctx, unlabeledFlarewayGW)
-
 	// Opt in Flareway's own GatewayClass explicitly via label + Flareway controllerName.
 	flarewayGC := &gatewayv1.GatewayClass{
 		ObjectMeta: metav1.ObjectMeta{
@@ -248,6 +213,48 @@ func TestWave4BValidatingAdmissionPolicies(t *testing.T) {
 	}
 
 	t.Run("gateway-guardrails", func(t *testing.T) {
+		// While gateway-guardrails is actively enforcing on labeled "flareway",
+		// a foreign-controller GatewayClass (even if labeled) and an unlabeled
+		// Flareway GatewayClass must both stay completely untouched.
+		foreignGC := &gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "foreign-gc",
+				Labels: map[string]string{"flareway.bhyoo.com/admission-policy": "enabled"},
+			},
+			Spec: gatewayv1.GatewayClassSpec{ControllerName: "example.invalid/other"},
+		}
+		if err := kube.Create(ctx, foreignGC); err != nil {
+			t.Fatalf("create foreign GatewayClass: %v", err)
+		}
+		foreignGW := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Namespace: nsNoDisable.Name, Name: "foreign-labeled-gw"},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: "foreign-gc",
+				Addresses:        []gatewayv1.GatewaySpecAddress{{Value: "192.0.2.12"}},
+				Listeners:        []gatewayv1.Listener{{Name: "tcp", Port: 18000, Protocol: gatewayv1.TCPProtocolType}},
+			},
+		}
+		if err := kube.Create(ctx, foreignGW); err != nil {
+			t.Fatalf("expected foreign-controller GatewayClass (even labeled) to bypass active VAP, got: %v", err)
+		}
+		unlabeledGC := &gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "flareway-unlabeled"},
+			Spec:       gatewayv1.GatewayClassSpec{ControllerName: "flareway.bhyoo.com/gateway-controller"},
+		}
+		if err := kube.Create(ctx, unlabeledGC); err != nil {
+			t.Fatalf("create unlabeled Flareway GatewayClass: %v", err)
+		}
+		unlabeledGW := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Namespace: nsNoDisable.Name, Name: "unlabeled-flareway-gw"},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: "flareway-unlabeled",
+				Listeners:        []gatewayv1.Listener{{Name: "tcp", Port: 18000, Protocol: gatewayv1.TCPProtocolType}},
+			},
+		}
+		if err := kube.Create(ctx, unlabeledGW); err != nil {
+			t.Fatalf("expected unlabeled GatewayClass to bypass active standalone VAP, got: %v", err)
+		}
+
 		validGW := &gatewayv1.Gateway{
 			ObjectMeta: metav1.ObjectMeta{Namespace: nsNoDisable.Name, Name: "valid-gw", Finalizers: []string{"test.flareway.invalid/keep"}},
 			Spec: gatewayv1.GatewaySpec{
