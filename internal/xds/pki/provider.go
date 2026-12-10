@@ -442,6 +442,10 @@ func (p *ServerTLSProvider) refreshLocked(ctx context.Context) (bool, error) {
 			if adoptErr != nil {
 				return false, adoptErr
 			}
+			if !adopted && leafSafetyCutover {
+				p.logger.Info("forcing xDS server leaf cutover before previous server leaf expiry with unadopted clients remaining",
+					"leafNotAfter", cur.leaf.NotAfter.UTC().Format(time.RFC3339), "generation", cur.generation)
+			}
 			if !adopted && !leafSafetyCutover {
 				if !cur.allSecretsSyncedAt.IsZero() {
 					next := cloneState(cur)

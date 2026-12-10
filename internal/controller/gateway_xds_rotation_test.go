@@ -460,15 +460,55 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 		t.Fatal("watcher illegally minted operator-CA cert into non-operator-issued tenant Secret")
 	}
 
-	// Verify NewAuthorizedClientAdoptionChecker enforces running Envoy Pod stream adoption
-	// and throttles lagging connection recycling while ignoring unrelated spoofed Secrets.
+	// Verify NewAuthorizedClientAdoptionChecker enforces verified
+	// Gateway -> Deployment -> ReplicaSet -> Pod ownership, includes restarting or
+	// scheduled Pods while excluding pure unscheduled Pending Pods, ignores
+	// label-spoofing Pods, and throttles lagging connection recycling.
+	depGVK := schema.GroupVersion{Group: appsv1.SchemeGroupVersion.Group, Version: appsv1.SchemeGroupVersion.Version}.WithKind("Deployment")
+	rsGVK := schema.GroupVersion{Group: appsv1.SchemeGroupVersion.Group, Version: appsv1.SchemeGroupVersion.Version}.WithKind("ReplicaSet")
+	createOwnedChain := func(gw *gatewayv1.Gateway) metav1.OwnerReference {
+		gwKey := client.ObjectKeyFromObject(gw)
+		lbls := map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gw.Name)}
+		dep := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       gw.Namespace,
+				Name:            dataplane.ResourceName(&ir.Gateway{Key: gwKey}),
+				UID:             types.UID(gw.Name + "-dep-uid"),
+				OwnerReferences: []metav1.OwnerReference{gwOwner(gw)},
+			},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: lbls},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: lbls},
+				},
+			},
+		}
+		rs := &appsv1.ReplicaSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:       gw.Namespace,
+				Name:            dep.Name + "-rs",
+				UID:             types.UID(gw.Name + "-rs-uid"),
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(dep, depGVK)},
+			},
+		}
+		for _, obj := range []client.Object{dep, rs} {
+			if err := backing.Create(ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return *metav1.NewControllerRef(rs, rsGVK)
+	}
+	allowedRSOwner := createOwnedChain(allowedGW)
+
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: allowedGW.Namespace,
-			Name:      "allowed-envoy-0",
-			UID:       "pod-uid-1",
-			Labels:    map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(allowedGW.Name)},
+			Namespace:       allowedGW.Namespace,
+			Name:            "allowed-envoy-0",
+			UID:             "pod-uid-1",
+			Labels:          map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(allowedGW.Name)},
+			OwnerReferences: []metav1.OwnerReference{allowedRSOwner},
 		},
+		Spec: corev1.PodSpec{NodeName: "worker-1"},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,
 			ContainerStatuses: []corev1.ContainerStatus{{
@@ -477,8 +517,53 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 			}},
 		},
 	}
-	if err := backing.Create(ctx, pod); err != nil {
-		t.Fatal(err)
+	restartingOwnedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       allowedGW.Namespace,
+			Name:            "allowed-envoy-restarting",
+			UID:             "pod-uid-restarting",
+			Labels:          map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(allowedGW.Name)},
+			OwnerReferences: []metav1.OwnerReference{allowedRSOwner},
+		},
+		Spec: corev1.PodSpec{NodeName: "worker-2"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "envoy",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			}},
+		},
+	}
+	unscheduledOwnedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       allowedGW.Namespace,
+			Name:            "allowed-envoy-unscheduled",
+			UID:             "pod-uid-unscheduled",
+			Labels:          map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(allowedGW.Name)},
+			OwnerReferences: []metav1.OwnerReference{allowedRSOwner},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	spoofedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: allowedGW.Namespace,
+			Name:      "tenant-spoofed-envoy",
+			UID:       "pod-uid-spoofed",
+			Labels:    map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(allowedGW.Name)},
+		},
+		Spec: corev1.PodSpec{NodeName: "worker-3"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "envoy",
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			}},
+		},
+	}
+	for _, p := range []client.Object{pod, restartingOwnedPod, unscheduledOwnedPod, spoofedPod} {
+		if err := backing.Create(ctx, p); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	fakeObs := &fakeXDSAdoptionObserver{laggingConns: 1}
@@ -498,10 +583,23 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 	if err != nil || adopted || fakeObs.recycleCalls != 1 {
 		t.Fatalf("expected throttled lagging check: adopted=%v err=%v recycleCalls=%d", adopted, err, fakeObs.recycleCalls)
 	}
-	// Check that requiredNodeIDs includes ONLY apps/allowed Pod and NOT denied/foreign/self-signed.
+	// Check that requiredNodeIDs includes owned running + restarting Pods, and excludes spoofed/unscheduled Pods.
 	wantNodeID := dataplane.EnvoyNodeID(pod.Namespace, allowedGW.Name, string(pod.UID))
-	if gotNodes := fakeObs.lastRequired[client.ObjectKeyFromObject(allowedGW).String()]; len(gotNodes) != 1 || gotNodes[0] != wantNodeID {
-		t.Fatalf("lastRequired nodes = %#v, want [%q]", fakeObs.lastRequired, wantNodeID)
+	wantRestartingID := dataplane.EnvoyNodeID(restartingOwnedPod.Namespace, allowedGW.Name, string(restartingOwnedPod.UID))
+	gotAllowed := fakeObs.lastRequired[client.ObjectKeyFromObject(allowedGW).String()]
+	if len(gotAllowed) != 2 {
+		t.Fatalf("lastRequired nodes = %#v, want [%q, %q] (excluding spoofed & unscheduled)", gotAllowed, wantNodeID, wantRestartingID)
+	}
+	hasNode := func(slice []string, target string) bool {
+		for _, v := range slice {
+			if v == target {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasNode(gotAllowed, wantNodeID) || !hasNode(gotAllowed, wantRestartingID) {
+		t.Fatalf("lastRequired missing expected owned nodes: got %#v, want %q and %q", gotAllowed, wantNodeID, wantRestartingID)
 	}
 
 	// Once lagging connections clear and liveAdopted=true, checker passes.
@@ -539,13 +637,21 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 			GatewayUID:              "cf-allowed-uid",
 		},
 	}
+	for _, obj := range []client.Object{cfAllowedNS, cfTunnel, cfAllowedGW} {
+		if err := backing.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfRSOwner := createOwnedChain(cfAllowedGW)
 	cfSidecarPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: cfAllowedGW.Namespace,
-			Name:      "cf-allowed-envoy-0",
-			UID:       "cf-pod-uid-1",
-			Labels:    map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(cfAllowedGW.Name)},
+			Namespace:       cfAllowedGW.Namespace,
+			Name:            "cf-allowed-envoy-0",
+			UID:             "cf-pod-uid-1",
+			Labels:          map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(cfAllowedGW.Name)},
+			OwnerReferences: []metav1.OwnerReference{cfRSOwner},
 		},
+		Spec: corev1.PodSpec{NodeName: "worker-cf"},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			InitContainerStatuses: []corev1.ContainerStatus{{
@@ -558,10 +664,8 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 			}},
 		},
 	}
-	for _, obj := range []client.Object{cfAllowedNS, cfTunnel, cfAllowedGW, cfSidecarPod} {
-		if err := backing.Create(ctx, obj); err != nil {
-			t.Fatal(err)
-		}
+	if err := backing.Create(ctx, cfSidecarPod); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := pki.EnsureClientCertInNamespaceAt(
 		ctx, backing, client.ObjectKeyFromObject(cfAllowedGW), gwOwner(cfAllowedGW), dataplane.DefaultOperatorNamespace, now,

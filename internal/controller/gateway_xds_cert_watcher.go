@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,6 +40,7 @@ import (
 	"github.com/isac322/flareway/internal/authz"
 	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/gatewayapi"
+	"github.com/isac322/flareway/internal/ir"
 	"github.com/isac322/flareway/internal/xds/pki"
 )
 
@@ -420,28 +422,23 @@ func (r *GatewayReconciler) isAuthorizedForPreservedDeployment(ctx context.Conte
 	return authz.Evaluate(account, &ns, authz.Request{}).Allowed, nil
 }
 
-func envoyContainerRunning(pod *corev1.Pod) bool {
+// isScheduledOrStartedDataplanePod reports whether a non-terminating owned
+// dataplane Pod has been scheduled or started containers (including Pods whose
+// envoy container is currently waiting/restarting and may still retain a
+// previous projected bundle), excluding purely unscheduled Pending Pods that
+// have not mounted Secret volumes yet.
+func isScheduledOrStartedDataplanePod(pod *corev1.Pod) bool {
 	if pod == nil || !pod.DeletionTimestamp.IsZero() {
 		return false
 	}
 	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return false
 	}
-	for i := range pod.Status.InitContainerStatuses {
-		cs := &pod.Status.InitContainerStatuses[i]
-		if cs.Name == "envoy" {
-			return cs.State.Running != nil
-		}
-	}
-	for i := range pod.Status.ContainerStatuses {
-		cs := &pod.Status.ContainerStatuses[i]
-		if cs.Name == "envoy" {
-			return cs.State.Running != nil
-		}
-	}
-	return len(pod.Status.InitContainerStatuses) == 0 &&
-		len(pod.Status.ContainerStatuses) == 0 &&
-		pod.Status.Phase == corev1.PodRunning
+	return pod.Spec.NodeName != "" ||
+		pod.Status.PodIP != "" ||
+		pod.Status.Phase == corev1.PodRunning ||
+		len(pod.Status.InitContainerStatuses) > 0 ||
+		len(pod.Status.ContainerStatuses) > 0
 }
 
 // NewAuthorizedClientAdoptionChecker returns a ClientAdoptionChecker that
@@ -504,19 +501,57 @@ func NewAuthorizedClientAdoptionChecker(
 			if !pki.ClientSecretAdoptedCA(&secret, activeCA, extraTrustedCAs, now) {
 				return false, nil
 			}
+			depName := dataplane.ResourceName(&ir.Gateway{Key: gwKey})
+			var dep appsv1.Deployment
+			if err := reader.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: depName}, &dep); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return false, fmt.Errorf("get dataplane Deployment for %s: %w", gwKey, err)
+			}
+			if !dep.DeletionTimestamp.IsZero() || !sameControllerIdentity(metav1.GetControllerOf(&dep), owner) {
+				continue
+			}
+			depOwner := metav1.NewControllerRef(&dep, appsv1.SchemeGroupVersion.WithKind("Deployment"))
+			var rsList appsv1.ReplicaSetList
+			if err := reader.List(ctx, &rsList, client.InNamespace(gw.Namespace)); err != nil {
+				return false, fmt.Errorf("list ReplicaSets for %s: %w", gwKey, err)
+			}
+			ownedRSNames := make(map[types.UID]string)
+			for rIdx := range rsList.Items {
+				rs := &rsList.Items[rIdx]
+				if rs.DeletionTimestamp.IsZero() && sameControllerIdentity(metav1.GetControllerOf(rs), depOwner) {
+					ownedRSNames[rs.UID] = rs.Name
+				}
+			}
+			if len(ownedRSNames) == 0 {
+				continue
+			}
+			matchLabels := client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gw.Name)}
+			if dep.Spec.Selector != nil && len(dep.Spec.Selector.MatchLabels) > 0 {
+				matchLabels = client.MatchingLabels(dep.Spec.Selector.MatchLabels)
+			}
 			var pods corev1.PodList
 			if err := reader.List(
 				ctx,
 				&pods,
 				client.InNamespace(gw.Namespace),
-				client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gw.Name)},
+				matchLabels,
 			); err != nil {
 				return false, fmt.Errorf("list dataplane Pods for %s: %w", gwKey, err)
 			}
 			var nodeIDs []string
 			for pIdx := range pods.Items {
 				pod := &pods.Items[pIdx]
-				if !envoyContainerRunning(pod) {
+				podOwner := metav1.GetControllerOf(pod)
+				if podOwner == nil || podOwner.APIVersion != appsv1.SchemeGroupVersion.String() || podOwner.Kind != "ReplicaSet" {
+					continue
+				}
+				rsName, ok := ownedRSNames[podOwner.UID]
+				if !ok || rsName != podOwner.Name {
+					continue
+				}
+				if !isScheduledOrStartedDataplanePod(pod) {
 					continue
 				}
 				nodeIDs = append(nodeIDs, dataplane.EnvoyNodeID(pod.Namespace, gw.Name, string(pod.UID)))

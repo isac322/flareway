@@ -44,6 +44,8 @@ func TestM3ResourcesHaveLifecycleRBAC(t *testing.T) {
 	}
 	assertRuleVerbs(t, role, "", "secrets",
 		"create", "delete", "get", "list", "patch", "update", "watch")
+	assertRuleVerbs(t, role, "apps", "replicasets",
+		"get", "list", "watch")
 }
 
 func TestM4PrivateNetworkResourcesHaveLifecycleRBAC(t *testing.T) {
