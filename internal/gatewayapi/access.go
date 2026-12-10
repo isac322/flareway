@@ -498,7 +498,7 @@ func CompileDeclaredAccessDestinations(in Inputs, application *v1alpha1.AccessAp
 
 func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses, now metav1.Time, holds *accessRevocationHolds, publicPorts *publicEnvoyPorts) (map[types.NamespacedName]struct{}, map[string]map[types.NamespacedName]struct{}) {
 	statuses.AccessApplications = make(map[types.NamespacedName]AccessApplicationCompilation)
-	if gateway == nil || gateway.ConformanceMode || len(in.AccessApplications) == 0 {
+	if gateway == nil || gateway.ConformanceMode || (len(in.AccessApplications) == 0 && in.CloudflareAccount == nil) {
 		markPublicDomainsForHeaderStripping(gateway)
 		return nil, nil
 	}
@@ -778,38 +778,46 @@ func partitionAccessVirtualHost(
 		exposure = v1alpha1.ExposurePrivate
 	}
 
+	recordDroppedRoute := func(route ir.Route, message string) {
+		key := types.NamespacedName{Namespace: route.Source.Namespace, Name: route.Source.Name}
+		dropped[key] = append(dropped[key], routeRuleLabel(route)+" "+message)
+		remaining[key]--
+		if droppedOnListener != nil {
+			if droppedOnListener[base.ListenerName] == nil {
+				droppedOnListener[base.ListenerName] = make(map[types.NamespacedName]struct{})
+			}
+			droppedOnListener[base.ListenerName][key] = struct{}{}
+		}
+		if remainingByListener != nil && remainingByListener[base.ListenerName] != nil {
+			remainingByListener[base.ListenerName][key]--
+		}
+	}
+
 	if len(claimed) == 0 && len(wholeHost) == 0 && len(rejectedRoutes) == 0 && !rejectedWholeHost && len(rejectedRegions) == 0 {
 		base.StripAccessHeaders = base.Guard == ir.GuardUnprotected
 		if base.Guard == ir.GuardUnprotected && in.CloudflareAccount != nil && !gateway.ConformanceMode {
-			allowedRoutes, crossDenied := filterCrossNamespaceUnprotectedRoutes(in, gateway.Key.Namespace, host.Hostname, exposure, host.Routes)
-			if crossDenied {
-				if len(allowedRoutes) > 0 {
-					publicDomain := base
-					publicDomain.Name = base.Name + "-public"
-					if isPrivate {
-						publicDomain.EnvoyPort = listener.Port
-					} else if isWildcardListener {
-						publicDomain.Name += "-" + accessHostSuffix("public", host.Hostname)
-						publicDomain.EnvoyPort = publicPorts.takeDomain(base.ListenerName, publicDomain.Name)
-					}
-					sanitized := slices.Clone(allowedRoutes)
-					for i := range sanitized {
-						sanitized[i] = sanitizeUnprotectedRoute(sanitized[i])
-					}
-					publicDomain.StripAccessHeaders = true
-					publicDomain.IngressPaths = accessRegionsToMatches(routeRegionsBestEffort(allowedRoutes))
-					publicDomain.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-public", Hostname: host.Hostname, Routes: sanitized}}
-					gateway.Domains = append(gateway.Domains, publicDomain)
+			filteredRoutes, allowedCount, drops := partitionCrossNamespaceUnprotectedRoutes(in, gateway.Key.Namespace, host.Hostname, exposure, host.Routes)
+			if len(drops) > 0 {
+				for _, drop := range drops {
+					recordDroppedRoute(drop.route, drop.message)
+				}
+				if allowedCount > 0 {
+					// Keep a single GuardUnprotected ProtectionDomain so non-wildcard
+					// Public and Private HTTPS listeners never emit colliding chains;
+					// denied cross-namespace routes become in-place direct 403 responses.
+					base.StripAccessHeaders = true
+					host.Routes = filteredRoutes
+					base.VirtualHosts = []ir.VirtualHost{host}
+					gateway.Domains = append(gateway.Domains, base)
+					return
 				}
 				blocked := base
-				if len(allowedRoutes) > 0 {
-					blocked.Name = base.Name + "-blocked"
-					if isPrivate {
-						blocked.EnvoyPort = listener.Port
-					} else if isWildcardListener {
-						blocked.Name += "-" + accessHostSuffix("blocked", host.Hostname)
-						blocked.EnvoyPort = publicPorts.takeDomain(base.ListenerName, blocked.Name)
-					}
+				if isPrivate {
+					blocked.Name = base.Name + "-blocked-" + accessHostSuffix("blocked", host.Hostname)
+					blocked.EnvoyPort = listener.Port
+				} else if isWildcardListener {
+					blocked.Name = base.Name + "-blocked-" + accessHostSuffix("blocked", host.Hostname)
+					blocked.EnvoyPort = publicPorts.takeDomain(base.ListenerName, blocked.Name)
 				}
 				blocked.Protected = false
 				blocked.Access = nil
@@ -914,18 +922,7 @@ func partitionAccessVirtualHost(
 			}
 		}
 		if message != "" {
-			key := types.NamespacedName{Namespace: route.Source.Namespace, Name: route.Source.Name}
-			dropped[key] = append(dropped[key], routeRuleLabel(route)+" "+message)
-			remaining[key]--
-			if droppedOnListener != nil {
-				if droppedOnListener[base.ListenerName] == nil {
-					droppedOnListener[base.ListenerName] = make(map[types.NamespacedName]struct{})
-				}
-				droppedOnListener[base.ListenerName][key] = struct{}{}
-			}
-			if remainingByListener != nil && remainingByListener[base.ListenerName] != nil {
-				remainingByListener[base.ListenerName][key]--
-			}
+			recordDroppedRoute(route, message)
 			continue
 		}
 		keptPublic = append(keptPublic, sanitizeUnprotectedRoute(route))
@@ -1973,21 +1970,28 @@ func authorizePlatformDestination(in Inputs, namespace string) *AccessApplicatio
 	return nil
 }
 
-func filterCrossNamespaceUnprotectedRoutes(
+type unprotectedRouteDrop struct {
+	route   ir.Route
+	message string
+}
+
+func partitionCrossNamespaceUnprotectedRoutes(
 	in Inputs,
 	gatewayNamespace string,
 	host string,
 	exposure v1alpha1.Exposure,
 	routes []ir.Route,
-) ([]ir.Route, bool) {
+) ([]ir.Route, int, []unprotectedRouteDrop) {
 	if len(routes) == 0 {
-		return nil, false
+		return nil, 0, nil
 	}
-	var allowed []ir.Route
-	denied := false
+	partitioned := make([]ir.Route, 0, len(routes))
+	allowedCount := 0
+	var drops []unprotectedRouteDrop
 	for _, route := range routes {
 		if route.Source.Namespace == "" || route.Source.Namespace == gatewayNamespace {
-			allowed = append(allowed, route)
+			partitioned = append(partitioned, sanitizeUnprotectedRoute(route))
+			allowedCount++
 			continue
 		}
 		decision := authz.Evaluate(in.CloudflareAccount, namespaceByName(in.Namespaces, route.Source.Namespace), authz.Request{
@@ -1996,20 +2000,23 @@ func filterCrossNamespaceUnprotectedRoutes(
 			Unprotected: true,
 		})
 		if decision.Allowed {
-			allowed = append(allowed, route)
-		} else {
-			denied = true
+			partitioned = append(partitioned, sanitizeUnprotectedRoute(route))
+			allowedCount++
+			continue
 		}
+		drops = append(drops, unprotectedRouteDrop{
+			route:   route,
+			message: fmt.Sprintf("public carve-out for %s requires unprotected grant: %s", host, decision.Message),
+		})
+		partitioned = append(partitioned, ir.Route{
+			Name:         route.Name,
+			Source:       route.Source,
+			Match:        route.Match,
+			Headers:      route.Headers,
+			Query:        route.Query,
+			Method:       route.Method,
+			AccessDenied: true,
+		})
 	}
-	return allowed, denied
-}
-
-func routeRegionsBestEffort(routes []ir.Route) []accessRegion {
-	regions := make([]accessRegion, 0, len(routes))
-	for _, route := range routes {
-		if region, err := accessRegionForRoute(route); err == nil {
-			regions = appendUniqueAccessRegion(regions, region)
-		}
-	}
-	return regions
+	return partitioned, allowedCount, drops
 }

@@ -94,7 +94,7 @@ Flareway uses an explicit **security blacklist (B1–B10)** for fail-closed revo
 
 - **Security blacklist (fail closed: HTTP `403`, AUD Secret removal, token revocation, or remote deletion)**:
   1. **B1**: Explicit deletion (`DeletionTimestamp != nil`) or remote tunnel `status.deletedAt != nil`.
-  2. **B2**: Security-boundary `CloudflareAccount.spec.grants[]` deprivation (`AccessApplication` namespace, hostnames, zones, exposures, `AccessPolicyRefs`, `PlatformObjects`, private-route grants, backend grants) or removing `flareway.bhyoo.com/allow-origin-jwt-disable: "true"` from an active `originJWT.mode: Disabled` application. (Revoking only cosmetic `AccessCustomPage`/`SCIMConfig` does not tear down active enforcement.)
+  2. **B2**: Security-boundary `CloudflareAccount.spec.grants[]` deprivation (`AccessApplication` namespace, hostnames, zones, exposures, `AccessPolicyRefs`, `AccessCustomPageRefs`, `PlatformObjects`, private-route grants, backend grants), SCIM `ServiceToken` `ReferenceGrant` or dependency `AccountRef` denials, or removing `flareway.bhyoo.com/allow-origin-jwt-disable: "true"` from an active `originJWT.mode: Disabled` application. (Non-grant cosmetic failures—such as missing, deleting, remote `404`, or duplicate-type `AccessCustomPage`/`SCIMConfig` dependencies—do not tear down active enforcement.)
   3. **B3**: Referenced `CloudflareAccount` explicitly `NotFound`.
   4. **B4**: Cross-account `AccountID` mismatch across Account, Tunnel, AUD Secret, verified attempt annotation, ProxyEndpoint checkpoint, or IdP.
   5. **B5**: Ownership tampering or hijack (`flareway-managed`/owner tag removed remotely, foreign owner markers, tampered ProxyEndpoint checkpoint, malformed `access-revocation` annotation, AUD Secret wrong owner).

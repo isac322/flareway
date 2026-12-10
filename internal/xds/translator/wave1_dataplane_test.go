@@ -221,4 +221,125 @@ func TestWave1DataPlaneRoutesXFFBlockedValidateAll(t *testing.T) {
 			t.Fatalf("Build with out-of-range port = %v, want invalid xDS error from ValidateAll", err)
 		}
 	})
+
+	t.Run("mixed GuardUnprotected single domain with AccessDenied route compiles via Build without collisions", func(t *testing.T) {
+		gw := &ir.Gateway{
+			Key: types.NamespacedName{Namespace: "gw-ns", Name: "gw"},
+			Listeners: []ir.Listener{{
+				Name: "http", Hostname: "shared.example.test", Port: 80, EnvoyPort: 18080, Protocol: "HTTP", Exposure: ir.ExposurePublic,
+			}},
+			Domains: []ir.ProtectionDomain{{
+				Name:               "http",
+				ListenerName:       "http",
+				EnvoyPort:          18080,
+				Guard:              ir.GuardUnprotected,
+				StripAccessHeaders: true,
+				VirtualHosts: []ir.VirtualHost{{
+					Name:     "vh",
+					Hostname: "shared.example.test",
+					Routes: []ir.Route{
+						{
+							Name:         "cross-denied",
+							Match:        ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/admin"},
+							AccessDenied: true,
+						},
+						{
+							Name:     "same-allowed",
+							Match:    ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"},
+							Backends: []ir.BackendRef{{ClusterName: "svc", Weight: 1}},
+						},
+					},
+				}},
+			}},
+			Clusters: []ir.Cluster{{Name: "svc", Port: 80, Endpoints: []ir.Endpoint{{Address: "10.0.0.1", Port: 80}}}},
+		}
+		snap, err := Build(gw, nil)
+		if err != nil {
+			t.Fatalf("Build() error = %v", err)
+		}
+		routes := snap.GetResources(resourcev3.RouteType)["http"].(*routev3.RouteConfiguration)
+		if len(routes.VirtualHosts) != 1 || len(routes.VirtualHosts[0].Routes) < 2 {
+			t.Fatalf("VirtualHosts = %+v", routes.VirtualHosts)
+		}
+		if got := routes.VirtualHosts[0].Routes[0].GetDirectResponse().GetStatus(); got != 403 {
+			t.Fatalf("denied cross-ns route status = %d, want 403", got)
+		}
+		if routes.VirtualHosts[0].Routes[1].GetRoute() == nil {
+			t.Fatalf("allowed same-ns route action = %+v, want route", routes.VirtualHosts[0].Routes[1].Action)
+		}
+	})
+
+	t.Run("corsPreflightRoutes keeps JWT-enforcing original OPTIONS route alongside CORS preflight twin", func(t *testing.T) {
+		options := "OPTIONS"
+		gw := &ir.Gateway{
+			Key: types.NamespacedName{Namespace: "default", Name: "gw"},
+			Listeners: []ir.Listener{{
+				Name: "http", Hostname: "api.example.test", Port: 80, EnvoyPort: 18080, Protocol: "HTTP", Exposure: ir.ExposurePublic,
+			}},
+			Domains: []ir.ProtectionDomain{{
+				Name:         "api",
+				ListenerName: "http",
+				EnvoyPort:    18080,
+				Protected:    true,
+				Guard:        ir.GuardForwarding,
+				Access: &ir.AccessGuard{
+					AUDs:                  []string{"aud-1"},
+					AuthDomain:            "team.cloudflareaccess.com",
+					OptionsPreflightBypass: true,
+				},
+				VirtualHosts: []ir.VirtualHost{{
+					Name:     "vh",
+					Hostname: "api.example.test",
+					Routes: []ir.Route{{
+						Name:     "explicit-options",
+						Match:    ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/v1"},
+						Method:   &options,
+						Backends: []ir.BackendRef{{ClusterName: "svc", Weight: 1}},
+					}},
+				}},
+			}},
+			Clusters: []ir.Cluster{{Name: "svc", Port: 80, Endpoints: []ir.Endpoint{{Address: "10.0.0.1", Port: 80}}}},
+		}
+		snap, err := Build(gw, nil)
+		if err != nil {
+			t.Fatalf("Build() error = %v", err)
+		}
+		rc := snap.GetResources(resourcev3.RouteType)["api"].(*routev3.RouteConfiguration)
+		if len(rc.VirtualHosts) != 1 || len(rc.VirtualHosts[0].Routes) != 4 {
+			t.Fatalf("routes = %d, want 4 (preflight twin + original JWT OPTIONS + 404 fallback preflight/original)", len(rc.VirtualHosts[0].Routes))
+		}
+		preflight := rc.VirtualHosts[0].Routes[0]
+		original := rc.VirtualHosts[0].Routes[1]
+		if !strings.HasSuffix(preflight.Name, "-options-preflight") || strings.HasSuffix(original.Name, "-options-preflight") {
+			t.Fatalf("unexpected route ordering: preflight=%q original=%q", preflight.Name, original.Name)
+		}
+		hasMatchHeader := func(r *routev3.Route, name string) bool {
+			for _, h := range r.GetMatch().GetHeaders() {
+				if h.Name == name {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasMatchHeader(preflight, "origin") || !hasMatchHeader(preflight, "access-control-request-method") {
+			t.Fatalf("preflight twin missing CORS headers: %+v", preflight.GetMatch().GetHeaders())
+		}
+		if hasMatchHeader(original, "origin") || hasMatchHeader(original, "access-control-request-method") {
+			t.Fatalf("original explicit OPTIONS route should not add CORS header requirements: %+v", original.GetMatch().GetHeaders())
+		}
+		// Shared-chain mode (setPerRouteDisable=true) must disable JWT only on preflight, never on original OPTIONS.
+		shared, err := corsPreflightRoutes([]*routev3.Route{original}, true)
+		if err != nil {
+			t.Fatalf("corsPreflightRoutes() error = %v", err)
+		}
+		if len(shared) != 2 {
+			t.Fatalf("shared routes = %d, want 2", len(shared))
+		}
+		if !jwtPerRoute(t, shared[0].TypedPerFilterConfig).GetDisabled() {
+			t.Fatalf("shared preflight route must disable JWT")
+		}
+		if _, ok := shared[1].TypedPerFilterConfig[jwtFilterName]; ok {
+			t.Fatalf("shared original explicit OPTIONS route must remain JWT-protected")
+		}
+	})
 }

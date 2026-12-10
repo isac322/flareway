@@ -504,6 +504,29 @@ func confirmResolvedID(subject, want, got string) error {
 	return nil
 }
 
+func recordAuditDependencyError(audit *faults.Audit, application *v1alpha1.AccessApplication, err error) {
+	if err == nil {
+		return
+	}
+	if f, ok := faults.Classify(err); ok && f.Class != faults.ClassNone {
+		audit.RecordError(err, f.Class, f.Reason)
+		return
+	}
+	if isAccessDependencyPendingError(err) {
+		audit.RecordFault(faults.WrapMessage(faults.ClassPending, "Pending", err.Error(), err))
+		return
+	}
+	if isAccessDependencyDeleted(err) {
+		class := faults.ClassInvalid
+		if application != nil && isCurrentGenerationBound(application) {
+			class = faults.ClassBoundDepDeleted
+		}
+		audit.RecordFault(faults.WrapMessage(class, "TargetNotFound", err.Error(), err))
+		return
+	}
+	audit.RecordError(err, faults.ClassInvalid, accessValidationReason(err))
+}
+
 func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, application *v1alpha1.AccessApplication, account *v1alpha1.CloudflareAccount, remote AccessApplicationCloudflareClient, checks *remoteReferenceChecks) ([]string, error) {
 	ids := make([]string, 0, len(application.Spec.Policies))
 	var namespace corev1.Namespace
@@ -512,26 +535,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 	}
 	var policyAudit faults.Audit
 	recordPolicyErr := func(err error) {
-		if err == nil {
-			return
-		}
-		if f, ok := faults.Classify(err); ok && f.Class != faults.ClassNone {
-			policyAudit.RecordError(err, f.Class, f.Reason)
-			return
-		}
-		if isAccessDependencyPendingError(err) {
-			policyAudit.RecordFault(faults.WrapMessage(faults.ClassPending, "Pending", err.Error(), err))
-			return
-		}
-		if isAccessDependencyDeleted(err) {
-			class := faults.ClassInvalid
-			if isCurrentGenerationBound(application) {
-				class = faults.ClassBoundDepDeleted
-			}
-			policyAudit.RecordFault(faults.WrapMessage(class, "TargetNotFound", err.Error(), err))
-			return
-		}
-		policyAudit.RecordError(err, faults.ClassInvalid, accessValidationReason(err))
+		recordAuditDependencyError(&policyAudit, application, err)
 	}
 	for _, reference := range application.Spec.Policies {
 		if reference.ExternalRef != nil {
@@ -606,7 +610,12 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 			continue
 		}
 		if policy.Status.PolicyID == "" {
-			recordPolicyErr(unacceptedDependencyError(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name), policy.Status.Conditions, "Pending"))
+			unaccepted := unacceptedDependencyError(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name), policy.Status.Conditions, "Pending")
+			if unaccepted.reason == authz.ReasonRefNotPermitted {
+				recordPolicyErr(faults.WrapMessage(faults.ClassGrantDenied, unaccepted.reason, unaccepted.message, unaccepted))
+			} else {
+				recordPolicyErr(unaccepted)
+			}
 			continue
 		}
 		statusErr := r.verifyAccessDependencyStatus(
@@ -782,17 +791,13 @@ func (r *AccessApplicationReconciler) resolveApplicationSCIMConfig(
 	if config == nil {
 		return nil, nil
 	}
-	var pendingErr error
+	var audit faults.Audit
 	idpID, err := r.resolveIdentityProviderReference(ctx, application.Namespace, config.IDPRef, account, remote, checks, false)
-	if hardErr := capturePendingError(&pendingErr, err); hardErr != nil {
-		return nil, hardErr
-	}
+	recordAuditDependencyError(&audit, nil, err)
 	authentication, err := r.resolveSCIMAuthentication(ctx, application, account, config.Authentication, remote != nil)
-	if hardErr := capturePendingError(&pendingErr, err); hardErr != nil {
-		return nil, hardErr
-	}
-	if pendingErr != nil {
-		return nil, pendingErr
+	recordAuditDependencyError(&audit, nil, err)
+	if dominant, ok := audit.Dominant(); ok {
+		return nil, dominant
 	}
 	mappings := make([]flarecloudflare.AccessSCIMMapping, 0, len(config.Mappings))
 	for _, mapping := range config.Mappings {
@@ -832,16 +837,14 @@ func (r *AccessApplicationReconciler) resolveSCIMAuthentication(
 	}
 	if len(authentication.Multiple) > 0 {
 		result := make([]flarecloudflare.AccessSCIMAuthenticationInput, 0, len(authentication.Multiple))
-		var pendingErr error
+		var audit faults.Audit
 		for _, method := range authentication.Multiple {
 			resolved, err := r.resolveSCIMAuthenticationMethod(ctx, application, account, method, accountReady)
-			if hardErr := capturePendingError(&pendingErr, err); hardErr != nil {
-				return nil, hardErr
-			}
+			recordAuditDependencyError(&audit, nil, err)
 			result = append(result, resolved)
 		}
-		if pendingErr != nil {
-			return nil, pendingErr
+		if dominant, ok := audit.Dominant(); ok {
+			return nil, dominant
 		}
 		return result, nil
 	}

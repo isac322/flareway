@@ -280,3 +280,412 @@ func TestAccessPlatformDestinationsAndEmptyWildcardSkip(t *testing.T) {
 		}
 	}
 }
+
+func TestCrossNamespaceUnprotectedMixedHostDoesNotCollide(t *testing.T) {
+	allNamespaces := gatewayv1.NamespacesFromAll
+	gwNS := gatewayv1.Namespace("gw-ns")
+	p80 := gatewayv1.PortNumber(80)
+	p443 := gatewayv1.PortNumber(443)
+	epPort := int32(8080)
+	ready := true
+	prefix := gatewayv1.PathMatchPathPrefix
+
+	t.Run("public non-wildcard listener emits single GuardUnprotected domain with in-place 403 and updates dropped status", func(t *testing.T) {
+		exactHost := gatewayv1.Hostname("shared.example.test")
+		in := Inputs{
+			Gateway: &gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "gw-ns", Generation: 1},
+				Spec: gatewayv1.GatewaySpec{
+					GatewayClassName: "flareway",
+					Listeners: []gatewayv1.Listener{{
+						Name:          "http",
+						Hostname:      &exactHost,
+						Port:          80,
+						Protocol:      gatewayv1.HTTPProtocolType,
+						AllowedRoutes: &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &allNamespaces}},
+					}},
+				},
+			},
+			GatewayClass:       &gatewayv1.GatewayClass{ObjectMeta: metav1.ObjectMeta{Name: "flareway"}, Spec: gatewayv1.GatewayClassSpec{ControllerName: ControllerName}},
+			GatewayClassConfig: &v1alpha1.GatewayClassConfig{ObjectMeta: metav1.ObjectMeta{Name: "cfg"}, Spec: v1alpha1.GatewayClassConfigSpec{AccountRef: &corev1.LocalObjectReference{Name: "acct"}}},
+			CloudflareAccount: &v1alpha1.CloudflareAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "acct"},
+				Spec: v1alpha1.CloudflareAccountSpec{
+					AccountID: "acct-1",
+					Grants: []v1alpha1.CloudflareAccountGrant{
+						{
+							NamespaceSelector:    metav1.LabelSelector{MatchLabels: map[string]string{"ns": "gw-ns"}},
+							Hostnames:            []string{"shared.example.test"},
+							Zones:                []string{"example.test"},
+							Exposures:            []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+							UnprotectedHostnames: []string{"shared.example.test"},
+						},
+						{
+							NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"ns": "route-ns"}},
+							Hostnames:         []string{"shared.example.test"},
+							Zones:             []string{"example.test"},
+							Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+							// No UnprotectedHostnames grant: cross-ns unprotected route must fail closed.
+						},
+					},
+				},
+				Status: v1alpha1.CloudflareAccountStatus{
+					Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+						AccountID: "acct-1",
+						Zones:     []v1alpha1.CloudflareVerifiedZone{{ID: "z1", Name: "example.test"}},
+					},
+				},
+			},
+			CloudflareTunnel: &v1alpha1.CloudflareTunnel{
+				ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "gw-ns"},
+				Spec:       v1alpha1.CloudflareTunnelSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}},
+				Status:     v1alpha1.CloudflareTunnelStatus{TunnelID: "tid"},
+			},
+			Namespaces: []corev1.Namespace{
+				{ObjectMeta: metav1.ObjectMeta{Name: "gw-ns", Labels: map[string]string{"ns": "gw-ns"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "route-ns", Labels: map[string]string{"ns": "route-ns"}}},
+			},
+			HTTPRoutes: []gatewayv1.HTTPRoute{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "same", Namespace: "gw-ns", Generation: 1},
+					Spec: gatewayv1.HTTPRouteSpec{
+						CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw"}}},
+						Hostnames:       []gatewayv1.Hostname{exactHost},
+						Rules: []gatewayv1.HTTPRouteRule{{
+							Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &prefix, Value: new("/public")}}},
+							BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "svc-gw", Port: &p80}}}},
+						}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "cross", Namespace: "route-ns", Generation: 1},
+					Spec: gatewayv1.HTTPRouteSpec{
+						CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw", Namespace: &gwNS}}},
+						Hostnames:       []gatewayv1.Hostname{exactHost},
+						Rules: []gatewayv1.HTTPRouteRule{{
+							Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &prefix, Value: new("/admin")}}},
+							BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "svc-route", Port: &p80}}}},
+						}},
+					},
+				},
+			},
+			Services: []corev1.Service{
+				{ObjectMeta: metav1.ObjectMeta{Name: "svc-gw", Namespace: "gw-ns"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10", Ports: []corev1.ServicePort{{Port: 80}}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "svc-route", Namespace: "route-ns"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.11", Ports: []corev1.ServicePort{{Port: 80}}}},
+			},
+			EndpointSlices: []discoveryv1.EndpointSlice{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "svc-gw-1", Namespace: "gw-ns", Labels: map[string]string{discoveryv1.LabelServiceName: "svc-gw"}},
+					AddressType: discoveryv1.AddressTypeIPv4,
+					Ports:       []discoveryv1.EndpointPort{{Port: &epPort}},
+					Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.244.0.10"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+				},
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "svc-route-1", Namespace: "route-ns", Labels: map[string]string{discoveryv1.LabelServiceName: "svc-route"}},
+					AddressType: discoveryv1.AddressTypeIPv4,
+					Ports:       []discoveryv1.EndpointPort{{Port: &epPort}},
+					Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.244.0.11"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+				},
+			},
+		}
+
+		gw, statuses := Translate(in)
+		if len(gw.Domains) != 1 {
+			t.Fatalf("Domains = %d (%+v), want 1 non-colliding domain", len(gw.Domains), gw.Domains)
+		}
+		if gw.Domains[0].Guard != ir.GuardUnprotected {
+			t.Fatalf("Guard = %q, want GuardUnprotected", gw.Domains[0].Guard)
+		}
+		routes := gw.Domains[0].VirtualHosts[0].Routes
+		if len(routes) != 2 {
+			t.Fatalf("Routes = %d, want 2 (/public + in-place 403 /admin)", len(routes))
+		}
+		var sawAllowed, sawDenied bool
+		for _, r := range routes {
+			switch r.Match.Value {
+			case "/public":
+				sawAllowed = !r.AccessDenied && len(r.Backends) == 1
+			case "/admin":
+				sawDenied = r.AccessDenied && len(r.Backends) == 0
+			}
+		}
+		if !sawAllowed || !sawDenied {
+			t.Fatalf("routes mismatch: sawAllowed=%t, sawDenied=%t, routes=%+v", sawAllowed, sawDenied, routes)
+		}
+		if statuses.Gateway.Listeners[0].AttachedRoutes != 1 {
+			t.Fatalf("AttachedRoutes = %d, want 1", statuses.Gateway.Listeners[0].AttachedRoutes)
+		}
+		crossKey := types.NamespacedName{Namespace: "route-ns", Name: "cross"}
+		if cond := meta.FindStatusCondition(statuses.HTTPRoutes[crossKey].Parents[0].Conditions, string(gatewayv1.RouteConditionAccepted)); cond == nil || cond.Status != metav1.ConditionFalse {
+			t.Fatalf("dropped cross-ns HTTPRoute Accepted = %+v, want False", cond)
+		}
+	})
+
+	t.Run("private HTTPS listener emits single GuardUnprotected domain without port/TLS collision", func(t *testing.T) {
+		exactHost := gatewayv1.Hostname("priv.example.test")
+		in := Inputs{
+			Gateway: &gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "gw-ns", Generation: 1},
+				Spec: gatewayv1.GatewaySpec{
+					GatewayClassName: "flareway",
+					Listeners: []gatewayv1.Listener{{
+						Name:          "https",
+						Hostname:      &exactHost,
+						Port:          443,
+						Protocol:      gatewayv1.HTTPSProtocolType,
+						TLS:           &gatewayv1.ListenerTLSConfig{CertificateRefs: []gatewayv1.SecretObjectReference{{Name: "tls-cert"}}},
+						AllowedRoutes: &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &allNamespaces}},
+					}},
+				},
+			},
+			GatewayClass:       &gatewayv1.GatewayClass{ObjectMeta: metav1.ObjectMeta{Name: "flareway"}, Spec: gatewayv1.GatewayClassSpec{ControllerName: ControllerName}},
+			GatewayClassConfig: &v1alpha1.GatewayClassConfig{ObjectMeta: metav1.ObjectMeta{Name: "cfg"}, Spec: v1alpha1.GatewayClassConfigSpec{AccountRef: &corev1.LocalObjectReference{Name: "acct"}}},
+			CloudflareAccount: &v1alpha1.CloudflareAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "acct"},
+				Spec: v1alpha1.CloudflareAccountSpec{
+					AccountID: "acct-1",
+					Grants: []v1alpha1.CloudflareAccountGrant{
+						{
+							NamespaceSelector:    metav1.LabelSelector{MatchLabels: map[string]string{"ns": "gw-ns"}},
+							Hostnames:            []string{"priv.example.test"},
+							Zones:                []string{"example.test"},
+							Exposures:            []v1alpha1.Exposure{v1alpha1.ExposurePrivate},
+							UnprotectedHostnames: []string{"priv.example.test"},
+						},
+						{
+							NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"ns": "route-ns"}},
+							Hostnames:         []string{"priv.example.test"},
+							Zones:             []string{"example.test"},
+							Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePrivate},
+						},
+					},
+				},
+				Status: v1alpha1.CloudflareAccountStatus{
+					Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+						AccountID: "acct-1",
+						Zones:     []v1alpha1.CloudflareVerifiedZone{{ID: "z1", Name: "example.test"}},
+					},
+				},
+			},
+			CloudflareTunnel: &v1alpha1.CloudflareTunnel{
+				ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "gw-ns"},
+				Spec: v1alpha1.CloudflareTunnelSpec{
+					AccountRef: corev1.LocalObjectReference{Name: "acct"},
+					Listeners:  []v1alpha1.CloudflareTunnelListener{{Name: "https", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "vnet"}}},
+				},
+				Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tid"},
+			},
+			VirtualNetworks: []v1alpha1.VirtualNetwork{{
+				ObjectMeta: metav1.ObjectMeta{Name: "vnet", Namespace: "gw-ns"},
+				Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}},
+				Status: v1alpha1.VirtualNetworkStatus{
+					VirtualNetworkID: "vnet-1",
+					Conditions:       []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionTrue}},
+				},
+			}},
+			Secrets: []corev1.Secret{{
+				ObjectMeta: metav1.ObjectMeta{Name: "tls-cert", Namespace: "gw-ns"},
+				Type:       corev1.SecretTypeTLS,
+				Data:       validTLSSecretData(t),
+			}},
+			Namespaces: []corev1.Namespace{
+				{ObjectMeta: metav1.ObjectMeta{Name: "gw-ns", Labels: map[string]string{"ns": "gw-ns"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "route-ns", Labels: map[string]string{"ns": "route-ns"}}},
+			},
+			HTTPRoutes: []gatewayv1.HTTPRoute{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "same", Namespace: "gw-ns", Generation: 1},
+					Spec: gatewayv1.HTTPRouteSpec{
+						CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw", SectionName: new(gatewayv1.SectionName("https"))}}},
+						Hostnames:       []gatewayv1.Hostname{exactHost},
+						Rules: []gatewayv1.HTTPRouteRule{{
+							Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &prefix, Value: new("/")}}},
+							BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "svc-gw", Port: &p443}}}},
+						}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "cross", Namespace: "route-ns", Generation: 1},
+					Spec: gatewayv1.HTTPRouteSpec{
+						CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw", Namespace: &gwNS, SectionName: new(gatewayv1.SectionName("https"))}}},
+						Hostnames:       []gatewayv1.Hostname{exactHost},
+						Rules: []gatewayv1.HTTPRouteRule{{
+							Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &prefix, Value: new("/admin")}}},
+							BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "svc-route", Port: &p443}}}},
+						}},
+					},
+				},
+			},
+			Services: []corev1.Service{
+				{ObjectMeta: metav1.ObjectMeta{Name: "svc-gw", Namespace: "gw-ns"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10", Ports: []corev1.ServicePort{{Port: 443}}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "svc-route", Namespace: "route-ns"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.11", Ports: []corev1.ServicePort{{Port: 443}}}},
+			},
+			EndpointSlices: []discoveryv1.EndpointSlice{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "svc-gw-1", Namespace: "gw-ns", Labels: map[string]string{discoveryv1.LabelServiceName: "svc-gw"}},
+					AddressType: discoveryv1.AddressTypeIPv4,
+					Ports:       []discoveryv1.EndpointPort{{Port: &epPort}},
+					Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.244.0.10"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+				},
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "svc-route-1", Namespace: "route-ns", Labels: map[string]string{discoveryv1.LabelServiceName: "svc-route"}},
+					AddressType: discoveryv1.AddressTypeIPv4,
+					Ports:       []discoveryv1.EndpointPort{{Port: &epPort}},
+					Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.244.0.11"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+				},
+			},
+		}
+
+		gw, statuses := Translate(in)
+		if len(gw.Domains) != 1 {
+			t.Fatalf("Private HTTPS Domains = %d (%+v), want 1 non-colliding domain", len(gw.Domains), gw.Domains)
+		}
+		if gw.Domains[0].Guard != ir.GuardUnprotected {
+			t.Fatalf("Guard = %q, want GuardUnprotected", gw.Domains[0].Guard)
+		}
+		var sawRoot, sawAdminDenied bool
+		for _, r := range gw.Domains[0].VirtualHosts[0].Routes {
+			if r.Match.Value == "/" && !r.AccessDenied && len(r.Backends) == 1 {
+				sawRoot = true
+			}
+			if r.Match.Value == "/admin" && r.AccessDenied && len(r.Backends) == 0 {
+				sawAdminDenied = true
+			}
+		}
+		if !sawRoot || !sawAdminDenied {
+			t.Fatalf("private HTTPS routes = %+v, want allowed / and denied /admin", gw.Domains[0].VirtualHosts[0].Routes)
+		}
+		crossKey := types.NamespacedName{Namespace: "route-ns", Name: "cross"}
+		if cond := meta.FindStatusCondition(statuses.HTTPRoutes[crossKey].Parents[0].Conditions, string(gatewayv1.RouteConditionAccepted)); cond == nil || cond.Status != metav1.ConditionFalse {
+			t.Fatalf("dropped cross-ns Private HTTPS HTTPRoute Accepted = %+v, want False", cond)
+		}
+	})
+
+	t.Run("wildcard listener disambiguates blocked cross-ns host from sibling unprotected host", func(t *testing.T) {
+		wildHost := gatewayv1.Hostname("*.example.test")
+		in := Inputs{
+			Gateway: &gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "gw-ns", Generation: 1},
+				Spec: gatewayv1.GatewaySpec{
+					GatewayClassName: "flareway",
+					Listeners: []gatewayv1.Listener{{
+						Name:          "http",
+						Hostname:      &wildHost,
+						Port:          80,
+						Protocol:      gatewayv1.HTTPProtocolType,
+						AllowedRoutes: &gatewayv1.AllowedRoutes{Namespaces: &gatewayv1.RouteNamespaces{From: &allNamespaces}},
+					}},
+				},
+			},
+			GatewayClass:       &gatewayv1.GatewayClass{ObjectMeta: metav1.ObjectMeta{Name: "flareway"}, Spec: gatewayv1.GatewayClassSpec{ControllerName: ControllerName}},
+			GatewayClassConfig: &v1alpha1.GatewayClassConfig{ObjectMeta: metav1.ObjectMeta{Name: "cfg"}, Spec: v1alpha1.GatewayClassConfigSpec{AccountRef: &corev1.LocalObjectReference{Name: "acct"}}},
+			CloudflareAccount: &v1alpha1.CloudflareAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "acct"},
+				Spec: v1alpha1.CloudflareAccountSpec{
+					AccountID: "acct-1",
+					Grants: []v1alpha1.CloudflareAccountGrant{
+						{
+							NamespaceSelector:    metav1.LabelSelector{MatchLabels: map[string]string{"ns": "gw-ns"}},
+							Hostnames:            []string{"*.example.test"},
+							Zones:                []string{"example.test"},
+							Exposures:            []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+							UnprotectedHostnames: []string{"*.example.test"},
+						},
+						{
+							NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"ns": "route-ns"}},
+							Hostnames:         []string{"*.example.test"},
+							Zones:             []string{"example.test"},
+							Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+						},
+					},
+				},
+				Status: v1alpha1.CloudflareAccountStatus{
+					Verified: v1alpha1.CloudflareAccountVerifiedStatus{
+						AccountID: "acct-1",
+						Zones:     []v1alpha1.CloudflareVerifiedZone{{ID: "z1", Name: "example.test"}},
+					},
+				},
+			},
+			CloudflareTunnel: &v1alpha1.CloudflareTunnel{
+				ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "gw-ns"},
+				Spec:       v1alpha1.CloudflareTunnelSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}},
+				Status:     v1alpha1.CloudflareTunnelStatus{TunnelID: "tid"},
+			},
+			Namespaces: []corev1.Namespace{
+				{ObjectMeta: metav1.ObjectMeta{Name: "gw-ns", Labels: map[string]string{"ns": "gw-ns"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "route-ns", Labels: map[string]string{"ns": "route-ns"}}},
+			},
+			HTTPRoutes: []gatewayv1.HTTPRoute{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "same", Namespace: "gw-ns", Generation: 1},
+					Spec: gatewayv1.HTTPRouteSpec{
+						CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw"}}},
+						Hostnames:       []gatewayv1.Hostname{"open.example.test"},
+						Rules:           []gatewayv1.HTTPRouteRule{{BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "svc-gw", Port: &p80}}}}}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: "cross-only", Namespace: "route-ns", Generation: 1},
+					Spec: gatewayv1.HTTPRouteSpec{
+						CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gw", Namespace: &gwNS}}},
+						Hostnames:       []gatewayv1.Hostname{"blocked.example.test"},
+						Rules:           []gatewayv1.HTTPRouteRule{{BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "svc-route", Port: &p80}}}}}},
+					},
+				},
+			},
+			Services: []corev1.Service{
+				{ObjectMeta: metav1.ObjectMeta{Name: "svc-gw", Namespace: "gw-ns"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10", Ports: []corev1.ServicePort{{Port: 80}}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "svc-route", Namespace: "route-ns"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.11", Ports: []corev1.ServicePort{{Port: 80}}}},
+			},
+			EndpointSlices: []discoveryv1.EndpointSlice{
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "svc-gw-1", Namespace: "gw-ns", Labels: map[string]string{discoveryv1.LabelServiceName: "svc-gw"}},
+					AddressType: discoveryv1.AddressTypeIPv4,
+					Ports:       []discoveryv1.EndpointPort{{Port: &epPort}},
+					Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.244.0.10"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+				},
+				{
+					ObjectMeta:  metav1.ObjectMeta{Name: "svc-route-1", Namespace: "route-ns", Labels: map[string]string{discoveryv1.LabelServiceName: "svc-route"}},
+					AddressType: discoveryv1.AddressTypeIPv4,
+					Ports:       []discoveryv1.EndpointPort{{Port: &epPort}},
+					Endpoints:   []discoveryv1.Endpoint{{Addresses: []string{"10.244.0.11"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+				},
+			},
+		}
+
+		gw, _ := Translate(in)
+		portByName := map[string]int32{}
+		nameByPort := map[int32]string{}
+		var openDomain, blockedDomain *ir.ProtectionDomain
+		for i := range gw.Domains {
+			d := &gw.Domains[i]
+			if prevPort, ok := portByName[d.Name]; ok && prevPort != d.EnvoyPort {
+				t.Fatalf("ProtectionDomain name %q used on conflicting ports %d and %d: %+v", d.Name, prevPort, d.EnvoyPort, gw.Domains)
+			}
+			portByName[d.Name] = d.EnvoyPort
+			if d.EnvoyPort != 0 {
+				if prevName, ok := nameByPort[d.EnvoyPort]; ok && prevName != d.Name {
+					t.Fatalf("EnvoyPort %d shared by conflicting domain names %q and %q: %+v", d.EnvoyPort, prevName, d.Name, gw.Domains)
+				}
+				nameByPort[d.EnvoyPort] = d.Name
+			}
+			for _, vh := range d.VirtualHosts {
+				switch vh.Hostname {
+				case "open.example.test":
+					openDomain = d
+				case "blocked.example.test":
+					blockedDomain = d
+				}
+			}
+		}
+		if openDomain == nil || openDomain.Guard != ir.GuardUnprotected {
+			t.Fatalf("open.example.test domain = %+v, want GuardUnprotected", openDomain)
+		}
+		if blockedDomain == nil || blockedDomain.Guard != ir.GuardBlocked {
+			t.Fatalf("blocked.example.test domain = %+v, want GuardBlocked", blockedDomain)
+		}
+		if blockedDomain.Name == openDomain.Name || blockedDomain.EnvoyPort == openDomain.EnvoyPort {
+			t.Fatalf("blocked cross-ns domain (%s:%d) collides with open domain (%s:%d)", blockedDomain.Name, blockedDomain.EnvoyPort, openDomain.Name, openDomain.EnvoyPort)
+		}
+	})
+}

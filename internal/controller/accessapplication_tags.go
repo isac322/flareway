@@ -32,6 +32,7 @@ import (
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/faults"
 	"github.com/isac322/flareway/internal/ownership"
 )
 
@@ -164,14 +165,15 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 		missing string
 	}
 	references := make([]pageReference, 0, len(application.Spec.Application.CustomPageRefs))
-	var pendingErr error
+	var pageAudit faults.Audit
 	for index, reference := range application.Spec.Application.CustomPageRefs {
 		if reference.ExternalID != "" {
 			references = append(references, pageReference{id: reference.ExternalID, missing: fmt.Sprintf("external Access custom page %q", reference.ExternalID)})
 			continue
 		}
 		if reference.ObjectRef == nil {
-			return nil, accessValidationError{reason: "Invalid", message: fmt.Sprintf("customPageRefs[%d] is empty", index)}
+			recordAuditDependencyError(&pageAudit, nil, accessValidationError{reason: "Invalid", message: fmt.Sprintf("customPageRefs[%d] is empty", index)})
+			continue
 		}
 		targetNamespace := reference.ObjectRef.Namespace
 		if targetNamespace == "" {
@@ -181,18 +183,28 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 		key := types.NamespacedName{Namespace: targetNamespace, Name: reference.ObjectRef.Name}
 		if err := r.Get(ctx, key, &object); err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s was not found", key)}
+				recordAuditDependencyError(&pageAudit, nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s was not found", key)})
+				continue
 			}
-			return nil, fmt.Errorf("get AccessCustomPage %s: %w", key, err)
+			recordAuditDependencyError(&pageAudit, nil, fmt.Errorf("get AccessCustomPage %s: %w", key, err))
+			continue
 		}
 		if !object.DeletionTimestamp.IsZero() {
-			return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is deleting", key)}
+			recordAuditDependencyError(&pageAudit, nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is deleting", key)})
+			continue
 		}
 		if object.Spec.AccountRef.Name != account.Name {
-			return nil, accessValidationError{reason: "RefNotPermitted", message: fmt.Sprintf("the AccessCustomPage %s uses CloudflareAccount %q, want %q", key, object.Spec.AccountRef.Name, account.Name)}
+			recordAuditDependencyError(&pageAudit, nil, faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("the AccessCustomPage %s uses CloudflareAccount %q, want %q", key, object.Spec.AccountRef.Name, account.Name)))
+			continue
 		}
 		if object.Status.CustomPageID == "" {
-			return nil, unacceptedDependencyError(fmt.Sprintf("the AccessCustomPage %s is not accepted", key), object.Status.Conditions, "TargetNotFound")
+			unaccepted := unacceptedDependencyError(fmt.Sprintf("the AccessCustomPage %s is not accepted", key), object.Status.Conditions, "TargetNotFound")
+			if unaccepted.reason == authz.ReasonRefNotPermitted {
+				recordAuditDependencyError(&pageAudit, nil, faults.WrapMessage(faults.ClassGrantDenied, unaccepted.reason, unaccepted.message, unaccepted))
+			} else {
+				recordAuditDependencyError(&pageAudit, nil, unaccepted)
+			}
+			continue
 		}
 		statusErr := r.verifyAccessDependencyStatus(
 			ctx, object.Namespace, account, authz.Request{PlatformObject: true},
@@ -201,13 +213,11 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 			accessDependencyPendingError{message: fmt.Sprintf("the AccessCustomPage %s is recovering after account verification", key)},
 			remote != nil,
 		)
-		if hardErr := capturePendingError(&pendingErr, statusErr); hardErr != nil {
-			return nil, hardErr
-		}
+		recordAuditDependencyError(&pageAudit, nil, statusErr)
 		references = append(references, pageReference{id: object.Status.CustomPageID, missing: fmt.Sprintf("the AccessCustomPage %s remote page", key)})
 	}
-	if pendingErr != nil {
-		return nil, pendingErr
+	if dominant, ok := pageAudit.Dominant(); ok {
+		return nil, dominant
 	}
 	if len(references) == 0 {
 		return []string{}, nil
@@ -252,7 +262,7 @@ func authorizeCustomPageReferences(ctx context.Context, kube client.Client, name
 	}
 	decision := authz.Evaluate(account, &namespace, request)
 	if !decision.Allowed {
-		return accessValidationError{reason: decision.Reason, message: decision.Message}
+		return faults.WrapMessage(faults.ClassGrantDenied, decision.Reason, decision.Message, accessValidationError{reason: decision.Reason, message: decision.Message})
 	}
 	return nil
 }

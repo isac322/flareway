@@ -31,7 +31,9 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/faults"
 )
 
 func TestWave1AuthzRegressions(t *testing.T) {
@@ -379,6 +381,164 @@ func TestWave1AuthzRegressions(t *testing.T) {
 		}
 		if cond := meta.FindStatusCondition(g2.Status.Conditions, "Accepted"); cond == nil || cond.Reason != "Conflict" {
 			t.Fatalf("AccessGroup collision Accepted = %+v (err=%v), want Conflict", cond, grpErr)
+		}
+	})
+
+	t.Run("review fixes: UnsupportedValue B2, bypass policyRef.externalRef PlatformObjects, SCIM ReferenceGrant watch, RefNotPermitted->ClassGrantDenied, peer & collision checks", func(t *testing.T) {
+		epoch := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+
+		// Blocking #2: UnsupportedValue("not granted") for zone/exposure deprivation maps to ClassGrantDenied unless scopeUnverified.
+		dummyAcct := &v1alpha1.CloudflareAccount{ObjectMeta: metav1.ObjectMeta{Name: "acct"}}
+		if f := classifyAccessCompilationFault(&v1alpha1.AccessApplication{}, accessApplicationContext{
+			account:     dummyAcct,
+			compilation: rejectedCompilation(authz.ReasonUnsupportedValue, `spec.zone "other.example" is not granted in CloudflareAccount`),
+		}); f.Class != faults.ClassGrantDenied {
+			t.Fatalf("zone grant denial fault = %s, want ClassGrantDenied", f.Class)
+		}
+		if f := classifyAccessCompilationFault(&v1alpha1.AccessApplication{}, accessApplicationContext{
+			account:         dummyAcct,
+			scopeUnverified: true,
+			compilation:     rejectedCompilation(authz.ReasonUnsupportedValue, `spec.zone "typo.example" is not granted`),
+		}); f.Class != faults.ClassInvalid {
+			t.Fatalf("scopeUnverified fault = %s, want ClassInvalid", f.Class)
+		}
+
+		// Blocking #3: bypass.children[].policyRef.externalRef requires PlatformObjects=Allowed.
+		appWithBypassExternal := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "tenant"},
+			Spec: v1alpha1.AccessApplicationSpec{
+				AccountRef: corev1.LocalObjectReference{Name: "acct"},
+				Bypass: v1alpha1.AccessBypassSpec{
+					Children: []v1alpha1.AccessBypassChildSpec{{
+						PolicyRef: &v1alpha1.AccessApplicationPolicyReference{ExternalRef: &v1alpha1.AccessApplicationPolicyExternalReference{PolicyID: "ext-pol-1"}},
+					}},
+				},
+			},
+		}
+		if !applicationRequiresPlatformObjectGrant(appWithBypassExternal) {
+			t.Fatal("applicationRequiresPlatformObjectGrant = false for bypass.children[].policyRef.externalRef, want true")
+		}
+		deniedAcct := &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "acct"},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID: "acct-1",
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"ns": "tenant"}},
+					PlatformObjects:   v1alpha1.GrantPermissionDenied,
+				}},
+			},
+		}
+		tenantNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"ns": "tenant"}}}
+		otherNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "other", Labels: map[string]string{"ns": "other"}}}
+		reconciler := &AccessApplicationReconciler{
+			Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tenantNS, otherNS, deniedAcct).Build(),
+			Scheme: scheme,
+		}
+		if _, err := reconciler.resolveBypassPolicyReference(ctx, appWithBypassExternal, deniedAcct, true, nil, *appWithBypassExternal.Spec.Bypass.Children[0].PolicyRef); !faults.ClassOf(err).IsSecurity() || accessValidationReason(err) != authz.ReasonRefNotPermitted {
+			t.Fatalf("resolveBypassPolicyReference without PlatformObjects grant = %v, want ClassGrantDenied/RefNotPermitted", err)
+		}
+
+		// Blocking #4: ReferenceGrant watch mapper enqueues SCIM cross-ns ServiceToken applications.
+		scimCrossApp := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "scim-cross", Namespace: "tenant"},
+			Spec: v1alpha1.AccessApplicationSpec{
+				Application: v1alpha1.AccessApplicationSettings{
+					SCIMConfig: &v1alpha1.AccessApplicationSCIMConfig{
+						Authentication: &v1alpha1.AccessSCIMAuthentication{
+							Multiple: []v1alpha1.AccessSCIMAuthenticationMethod{{
+								AccessServiceToken: &v1alpha1.AccessSCIMAccessServiceTokenAuthentication{
+									ServiceTokenRef: v1alpha1.NamespacedLocalObjectReference{Namespace: "other", Name: "tok"},
+								},
+							}},
+						},
+					},
+				},
+			},
+		}
+		scimSameNSApp := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "scim-same", Namespace: "other"},
+			Spec: v1alpha1.AccessApplicationSpec{
+				Application: v1alpha1.AccessApplicationSettings{
+					SCIMConfig: &v1alpha1.AccessApplicationSCIMConfig{
+						Authentication: &v1alpha1.AccessSCIMAuthentication{
+							AccessServiceToken: &v1alpha1.AccessSCIMAccessServiceTokenAuthentication{
+								ServiceTokenRef: v1alpha1.NamespacedLocalObjectReference{Name: "tok"},
+							},
+						},
+					},
+				},
+			},
+		}
+		mapClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(scimCrossApp, scimSameNSApp).Build()
+		reqs := (&AccessApplicationReconciler{Client: mapClient, Scheme: scheme}).mapReferenceGrantToApplications(ctx, &gatewayv1.ReferenceGrant{
+			ObjectMeta: metav1.ObjectMeta{Name: "rg", Namespace: "other"},
+		})
+		if len(reqs) != 1 || reqs[0].NamespacedName != (types.NamespacedName{Namespace: "tenant", Name: "scim-cross"}) {
+			t.Fatalf("mapReferenceGrantToApplications = %+v, want [tenant/scim-cross]", reqs)
+		}
+
+		// Blocking #5: PolicyID=="" RefNotPermitted & AccessCustomPage RefNotPermitted propagate ClassGrantDenied even after TargetNotFound.
+		if err := authorizeCustomPageReferences(ctx, reconciler.Client, "tenant", deniedAcct, authz.Request{PlatformObject: true}); !faults.ClassOf(err).IsSecurity() || accessValidationReason(err) != authz.ReasonRefNotPermitted {
+			t.Fatalf("authorizeCustomPageReferences err = %v, want ClassGrantDenied/RefNotPermitted", err)
+		}
+		pageWrongAcct := &v1alpha1.AccessCustomPage{
+			ObjectMeta: metav1.ObjectMeta{Name: "wrong-acct", Namespace: "tenant"},
+			Spec:       v1alpha1.AccessCustomPageSpec{AccountRef: corev1.LocalObjectReference{Name: "other-acct"}},
+		}
+		appPages := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-pages", Namespace: "tenant"},
+			Spec: v1alpha1.AccessApplicationSpec{
+				AccountRef: corev1.LocalObjectReference{Name: "acct"},
+				Application: v1alpha1.AccessApplicationSettings{
+					CustomPageRefs: []v1alpha1.AccessCustomPageReference{
+						{ObjectRef: &v1alpha1.NamespacedLocalObjectReference{Name: "missing-first"}},
+						{ObjectRef: &v1alpha1.NamespacedLocalObjectReference{Name: "wrong-acct"}},
+					},
+				},
+			},
+		}
+		pageReconciler := &AccessApplicationReconciler{
+			Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tenantNS, deniedAcct, pageWrongAcct).Build(),
+			Scheme: scheme,
+		}
+		if _, err := pageReconciler.resolveCustomPages(ctx, appPages, deniedAcct, nil, &remoteReferenceChecks{}); !faults.ClassOf(err).IsSecurity() || accessValidationReason(err) != authz.ReasonRefNotPermitted {
+			t.Fatalf("resolveCustomPages with TargetNotFound before RefNotPermitted = %v, want ClassGrantDenied", err)
+		}
+		unacceptedPolicy := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "pol-denied", Namespace: "tenant", Generation: 1},
+			Spec:       v1alpha1.AccessPolicySpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, Decision: v1alpha1.AccessPolicyDecisionAllow, Name: "pol"},
+			Status:     v1alpha1.AccessPolicyStatus{Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, Reason: authz.ReasonRefNotPermitted, Message: "denied", ObservedGeneration: 1, LastTransitionTime: epoch}}},
+		}
+		polApp := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-pol", Namespace: "tenant", Generation: 1},
+			Spec: v1alpha1.AccessApplicationSpec{
+				AccountRef: corev1.LocalObjectReference{Name: "acct"},
+				Policies:   []v1alpha1.AccessApplicationPolicyReference{{PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "pol-denied"}}},
+			},
+		}
+		polReconciler := &AccessApplicationReconciler{
+			Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tenantNS, deniedAcct, unacceptedPolicy).Build(),
+			Scheme: scheme,
+		}
+		if _, err := polReconciler.resolvePolicies(ctx, polApp, deniedAcct, nil, &remoteReferenceChecks{}); !faults.ClassOf(err).IsSecurity() {
+			t.Fatalf("resolvePolicies unaccepted RefNotPermitted err = %v, want security ClassGrantDenied", err)
+		}
+
+		// Non-blocking #2 & #3: privateRouteUnauthorizedPeer UnsupportedValue("not granted") & converged/zone collision checks.
+		if !privateRouteUnauthorizedPeer([]metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: authz.ReasonUnsupportedValue, Message: "exposure is not granted"}}) {
+			t.Fatal("privateRouteUnauthorizedPeer = false for UnsupportedValue not granted")
+		}
+		if privateRouteUnauthorizedPeer([]metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: authz.ReasonUnsupportedValue, Message: "invalid CIDR"}}) {
+			t.Fatal("privateRouteUnauthorizedPeer = true for non-grant UnsupportedValue")
+		}
+		older := accessNamedCandidate{key: types.NamespacedName{Namespace: "tenant", Name: "a"}, uid: "u1", account: "acct", zone: "Example.Test.", remoteID: "r1", remoteName: "same", created: epoch}
+		newer := accessNamedCandidate{key: types.NamespacedName{Namespace: "tenant", Name: "b"}, uid: "u2", account: "acct", zone: "example.test", remoteID: "r2", remoteName: "same", created: metav1.NewTime(epoch.Add(time.Minute))}
+		if _, collided := hasSameNamespaceAccessNameCollision(newer, []accessNamedCandidate{older, newer}); !collided {
+			t.Fatal("hasSameNamespaceAccessNameCollision missed converged collision with zone case/dot normalization")
+		}
+		unprovisionedOlder := accessNamedCandidate{key: types.NamespacedName{Namespace: "tenant", Name: "c"}, uid: "u3", account: "acct", zone: "example.test", remoteID: "", remoteName: "same", created: metav1.NewTime(epoch.Add(-time.Minute))}
+		if _, collided := hasSameNamespaceAccessNameCollision(newer, []accessNamedCandidate{unprovisionedOlder, newer}); collided {
+			t.Fatal("unprovisioned candidate wrongly displaced converged owner")
 		}
 	})
 }

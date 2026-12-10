@@ -852,6 +852,11 @@ func classifyAccessCompilationFault(application *v1alpha1.AccessApplication, res
 		if !resolved.scopeUnverified {
 			return faults.New(faults.ClassGrantDenied, resolved.compilation.Reason, resolved.compilation.Message)
 		}
+	case authz.ReasonUnsupportedValue:
+		// B2: zone or exposure grant deprivation (spec.grants[].zones / exposures).
+		if !resolved.scopeUnverified && strings.Contains(strings.ToLower(resolved.compilation.Message), "not granted") {
+			return faults.New(faults.ClassGrantDenied, resolved.compilation.Reason, resolved.compilation.Message)
+		}
 	case "Conflict", "Conflicted":
 		// B9: losing hostname collision precedence to an older AccessApplication.
 		return faults.New(faults.ClassCollision, resolved.compilation.Reason, resolved.compilation.Message)
@@ -1666,7 +1671,7 @@ func applicationRequiresPlatformObjectGrant(application *v1alpha1.AccessApplicat
 		return true
 	}
 	for _, child := range application.Spec.Bypass.Children {
-		if child.ExternalRef != nil {
+		if child.ExternalRef != nil || (child.PolicyRef != nil && child.PolicyRef.ExternalRef != nil) {
 			return true
 		}
 	}
@@ -5506,6 +5511,7 @@ func (r *AccessApplicationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.mapIdentityProviderToApplications)).
 		Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.mapCustomPageToApplications)).
 		Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.mapServiceTokenToApplications)).
+		Watches(&gatewayv1.ReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(r.mapReferenceGrantToApplications)).
 		Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.mapDevicePostureRuleToApplications)).
 		Watches(&v1alpha1.DevicePostureIntegration{}, handler.EnqueueRequestsFromMapFunc(r.mapDevicePostureIntegrationToApplications)).
 		Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.mapZeroTrustListToApplications)).
@@ -5873,6 +5879,47 @@ func (r *AccessApplicationReconciler) mapCustomPageToApplications(ctx context.Co
 
 func (r *AccessApplicationReconciler) mapServiceTokenToApplications(ctx context.Context, object client.Object) []reconcile.Request {
 	return r.mapDependencyToApplications(ctx, "ServiceToken", client.ObjectKeyFromObject(object))
+}
+
+func (r *AccessApplicationReconciler) mapReferenceGrantToApplications(ctx context.Context, object client.Object) []reconcile.Request {
+	grant, ok := object.(*gatewayv1.ReferenceGrant)
+	if !ok {
+		return nil
+	}
+	var applications v1alpha1.AccessApplicationList
+	if err := r.List(ctx, &applications); err != nil {
+		return nil
+	}
+	result := make([]v1alpha1.AccessApplication, 0)
+	for index := range applications.Items {
+		application := &applications.Items[index]
+		if config := application.Spec.Application.SCIMConfig; config != nil && config.Authentication != nil &&
+			scimAuthenticationReferencesServiceTokenNamespace(config.Authentication, application.Namespace, grant.Namespace) {
+			result = append(result, *application)
+		}
+	}
+	return accessApplicationRequests(result)
+}
+
+func scimAuthenticationReferencesServiceTokenNamespace(authentication *v1alpha1.AccessSCIMAuthentication, defaultNamespace, targetNamespace string) bool {
+	references := make([]*v1alpha1.AccessSCIMAccessServiceTokenAuthentication, 0, len(authentication.Multiple)+1)
+	references = append(references, authentication.AccessServiceToken)
+	for index := range authentication.Multiple {
+		references = append(references, authentication.Multiple[index].AccessServiceToken)
+	}
+	for _, reference := range references {
+		if reference == nil {
+			continue
+		}
+		referenceNamespace := reference.ServiceTokenRef.Namespace
+		if referenceNamespace == "" {
+			referenceNamespace = defaultNamespace
+		}
+		if referenceNamespace == targetNamespace && referenceNamespace != defaultNamespace {
+			return true
+		}
+	}
+	return false
 }
 
 func scimAuthenticationReferencesServiceToken(authentication *v1alpha1.AccessSCIMAuthentication, defaultNamespace, namespace, name string) bool {

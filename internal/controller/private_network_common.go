@@ -260,8 +260,9 @@ func effectivePrivateManagementPolicy(policy v1alpha1.ManagementPolicy) v1alpha1
 
 func privateRouteUnauthorizedPeer(conditions []metav1.Condition) bool {
 	for i := range conditions {
-		if conditions[i].Type == v1alpha1.PrivateNetworkConditionAccepted {
-			return conditions[i].Status == metav1.ConditionFalse && conditions[i].Reason == authz.ReasonRefNotPermitted
+		if conditions[i].Type == v1alpha1.PrivateNetworkConditionAccepted && conditions[i].Status == metav1.ConditionFalse {
+			return conditions[i].Reason == authz.ReasonRefNotPermitted ||
+				(conditions[i].Reason == authz.ReasonUnsupportedValue && strings.Contains(strings.ToLower(conditions[i].Message), "not granted"))
 		}
 	}
 	return false

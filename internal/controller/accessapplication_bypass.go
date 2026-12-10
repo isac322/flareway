@@ -594,17 +594,18 @@ func (r *AccessApplicationReconciler) validateLocalBypassPolicyReferences(
 	account *v1alpha1.CloudflareAccount,
 	accountReady bool,
 ) error {
-	var pendingErr error
+	var audit faults.Audit
 	for _, child := range application.Spec.Bypass.Children {
 		if child.PolicyRef == nil {
 			continue
 		}
 		_, err := r.resolveBypassPolicyReference(ctx, application, account, accountReady, nil, *child.PolicyRef)
-		if hardErr := capturePendingError(&pendingErr, err); hardErr != nil {
-			return hardErr
-		}
+		recordAuditDependencyError(&audit, application, err)
 	}
-	return pendingErr
+	if dominant, ok := audit.Dominant(); ok {
+		return dominant
+	}
+	return nil
 }
 
 func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
@@ -616,6 +617,11 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	reference v1alpha1.AccessApplicationPolicyReference,
 ) (string, error) {
 	if reference.ExternalRef != nil {
+		if account != nil {
+			if err := authorizeAccessExternalReference(ctx, r.Client, application.Namespace, account); err != nil {
+				return "", err
+			}
+		}
 		if remote == nil {
 			return reference.ExternalRef.PolicyID, nil
 		}

@@ -781,7 +781,7 @@ func corsPreflightRoutes(inRoutes []*routev3.Route, setPerRouteDisable bool) ([]
 				if err != nil {
 					return nil, err
 				}
-				routes = append(routes, preflight)
+				routes = append(routes, preflight, route)
 			} else {
 				routes = append(routes, route)
 			}

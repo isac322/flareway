@@ -663,18 +663,25 @@ type accessNamedCandidate struct {
 	created    metav1.Time
 }
 
+func sameAccessZone(left, right string) bool {
+	if left == "" || right == "" {
+		return left == right
+	}
+	return flarecloudflare.DNSHostnamesEqual(left, right)
+}
+
 func hasSameNamespaceAccessNameCollision(current accessNamedCandidate, candidates []accessNamedCandidate) (accessNamedCandidate, bool) {
 	for _, other := range candidates {
 		if other.uid == current.uid || other.deleting {
 			continue
 		}
-		if other.account != current.account || other.zone != current.zone || other.remoteName != current.remoteName {
+		if other.account != current.account || !sameAccessZone(other.zone, current.zone) || other.remoteName != current.remoteName {
 			continue
 		}
 		if other.remoteID != "" && current.remoteID == "" {
 			return other, true
 		}
-		if other.remoteID == "" && current.remoteID == "" &&
+		if (other.remoteID != "") == (current.remoteID != "") &&
 			privateObjectPrecedes(other.created, other.key, current.created, current.key) {
 			return other, true
 		}
