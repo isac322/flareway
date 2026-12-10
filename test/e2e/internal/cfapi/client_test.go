@@ -197,42 +197,61 @@ func TestClientReadsRestoresAndDeletesDeviceProfiles(t *testing.T) {
 }
 
 func TestDefaultDeviceProfileSnapshotRestoresEveryMutableFieldAndList(t *testing.T) {
-	server := cfstub.New(t)
-	original := cfstub.DevicePolicy{
-		"name": "Default", "switch_locked": true, "captive_portal": float64(30),
-		"allow_mode_switch": false, "allow_updates": true, "allowed_to_leave": false,
-		"auto_connect": float64(60), "disable_auto_fallback": true, "exclude_office_ips": true,
-		"service_mode_v2": map[string]any{"mode": "warp", "port": float64(0)},
-		"support_url":     "https://support.example", "lan_allow_minutes": float64(15),
-		"lan_allow_subnet_size": float64(24), "register_interface_ip_with_dns": true,
-		"sccm_vpn_boundary_support": true, "tunnel_protocol": "masque",
-		"virtual_networks":    map[string]any{"default": "vnet-a", "allowed": []any{"vnet-a", "vnet-b"}},
-		"dns_search_suffixes": []any{map[string]any{"suffix": "corp.example", "description": "corp"}},
-		"include":             []any{map[string]any{"address": "10.0.0.0/8", "description": "private"}},
-		"exclude":             []any{map[string]any{"host": "public.example", "description": "public"}},
-		"fallback_domains":    []any{map[string]any{"suffix": "legacy.example", "dns_server": []any{"10.0.0.53"}}},
-	}
-	server.State.SetDefaultDevicePolicy("account-1", original)
-	client := New("test-token", "account-1", server.URL)
-	ctx := context.Background()
-	snapshot, err := client.SnapshotDefaultDeviceProfile(ctx)
-	if err != nil {
-		t.Fatalf("SnapshotDefaultDeviceProfile returned error: %v", err)
-	}
+	for _, tc := range []struct {
+		name    string
+		include []any
+		exclude []any
+	}{
+		{
+			name:    "include mode",
+			include: []any{map[string]any{"address": "10.0.0.0/8", "description": "private"}},
+			exclude: []any{},
+		},
+		{
+			name:    "exclude mode",
+			include: []any{},
+			exclude: []any{map[string]any{"host": "public.example", "description": "public"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := cfstub.New(t)
+			original := cfstub.DevicePolicy{
+				"name": "Default", "switch_locked": true, "captive_portal": float64(30),
+				"allow_mode_switch": false, "allow_updates": true, "allowed_to_leave": false,
+				"auto_connect": float64(60), "disable_auto_fallback": true, "exclude_office_ips": true,
+				"service_mode_v2": map[string]any{"mode": "warp", "port": float64(0)},
+				"support_url":     "https://support.example", "lan_allow_minutes": float64(15),
+				"lan_allow_subnet_size": float64(24), "register_interface_ip_with_dns": true,
+				"sccm_vpn_boundary_support": true, "tunnel_protocol": "masque",
+				"virtual_networks":    map[string]any{"default": "vnet-a", "allowed": []any{"vnet-a", "vnet-b"}},
+				"dns_search_suffixes": []any{map[string]any{"suffix": "corp.example", "description": "corp"}},
+				"include":             tc.include,
+				"exclude":             tc.exclude,
+				"fallback_domains":    []any{map[string]any{"suffix": "legacy.example", "dns_server": []any{"10.0.0.53"}}},
+			}
+			server.State.SetDefaultDevicePolicy("account-1", original)
+			client := New("test-token", "account-1", server.URL)
+			ctx := context.Background()
+			snapshot, err := client.SnapshotDefaultDeviceProfile(ctx)
+			if err != nil {
+				t.Fatalf("SnapshotDefaultDeviceProfile returned error: %v", err)
+			}
 
-	server.State.SetDefaultDevicePolicy("account-1", cfstub.DevicePolicy{
-		"name": "Default", "switch_locked": false, "tunnel_protocol": "wireguard",
-		"dns_search_suffixes": []any{}, "include": []any{}, "exclude": []any{},
-		"fallback_domains": []any{},
-	})
-	if err := client.RestoreDefaultDeviceProfile(ctx, snapshot); err != nil {
-		t.Fatalf("RestoreDefaultDeviceProfile returned error: %v", err)
-	}
-	restored, err := client.SnapshotDefaultDeviceProfile(ctx)
-	if err != nil {
-		t.Fatalf("snapshot restored profile: %v", err)
-	}
-	if !reflect.DeepEqual(restored, snapshot) {
-		t.Fatalf("restored profile = %#v, want %#v", restored, snapshot)
+			server.State.SetDefaultDevicePolicy("account-1", cfstub.DevicePolicy{
+				"name": "Default", "switch_locked": false, "tunnel_protocol": "wireguard",
+				"dns_search_suffixes": []any{}, "include": []any{}, "exclude": []any{},
+				"fallback_domains": []any{},
+			})
+			if err := client.RestoreDefaultDeviceProfile(ctx, snapshot); err != nil {
+				t.Fatalf("RestoreDefaultDeviceProfile returned error: %v", err)
+			}
+			restored, err := client.SnapshotDefaultDeviceProfile(ctx)
+			if err != nil {
+				t.Fatalf("snapshot restored profile: %v", err)
+			}
+			if !reflect.DeepEqual(restored, snapshot) {
+				t.Fatalf("restored profile = %#v, want %#v", restored, snapshot)
+			}
+		})
 	}
 }

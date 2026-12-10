@@ -189,7 +189,7 @@ func TestAccessListPaginationRejectsNonAdvancingPages(t *testing.T) {
 		response.Header().Set("Content-Type", "application/json")
 		envelope := map[string]any{
 			"success": true, "errors": []any{}, "messages": []any{},
-			"result_info": map[string]int{"page": 1, "per_page": paginationPageSize, "count": paginationPageSize, "total_count": paginationPageSize, "total_pages": 1},
+			"result_info": map[string]int{"page": 1, "per_page": paginationPageSize, "count": paginationPageSize, "total_count": paginationPageSize * 2, "total_pages": 2},
 		}
 		switch request.URL.Path {
 		case "/accounts/account/access/tags":

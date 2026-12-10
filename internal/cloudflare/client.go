@@ -26,8 +26,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"sync"
+	"time"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/option"
@@ -48,6 +52,16 @@ const (
 	GatewayListRequestBurst = 20
 	// DefaultMaxRetries is part of the Flareway API.
 	DefaultMaxRetries = 3
+	// DefaultHTTPTimeout bounds end-to-end Cloudflare HTTP calls (including body reads).
+	DefaultHTTPTimeout = 60 * time.Second
+	// DefaultTLSHandshakeTimeout bounds TLS handshakes against Cloudflare APIs.
+	DefaultTLSHandshakeTimeout = 10 * time.Second
+	// DefaultResponseHeaderTimeout bounds waiting for response headers.
+	DefaultResponseHeaderTimeout = 30 * time.Second
+	// DefaultIdleConnTimeout bounds idle keep-alive connections in the Cloudflare pool.
+	DefaultIdleConnTimeout = 90 * time.Second
+	// DefaultMaxRetryAfter caps server-supplied Retry-After / Retry-After-Ms backoff.
+	DefaultMaxRetryAfter = 30 * time.Second
 )
 
 // API is the complete Cloudflare surface used by reconcilers.
@@ -201,6 +215,7 @@ func New(token, accountID string, logger logr.Logger, opts ...ClientOption) *Cli
 	}
 
 	requestOptions := []option.RequestOption{
+		option.WithHTTPClient(newDefaultHTTPClient()),
 		option.WithAPIToken(token),
 		option.WithMaxRetries(DefaultMaxRetries),
 		option.WithMiddleware(rateLimitMiddleware(options.limiter), loggingMiddleware(logger)),
@@ -215,6 +230,139 @@ func New(token, accountID string, logger logr.Logger, opts ...ClientOption) *Cli
 		listLimiter: options.listLimiter,
 		locks:       options.locks,
 	}
+}
+
+// TransientTransportError wraps mid-stream HTTP/2 resets or body-read EOF/network errors.
+type TransientTransportError struct {
+	Err error
+}
+
+func (e *TransientTransportError) Error() string {
+	if e == nil || e.Err == nil {
+		return "transient Cloudflare transport error"
+	}
+	return fmt.Sprintf("transient Cloudflare transport error: %v", e.Err)
+}
+
+func (e *TransientTransportError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func newDefaultHTTPClient() *http.Client {
+	transport := cloneDefaultTransport()
+	return &http.Client{
+		Timeout:   DefaultHTTPTimeout,
+		Transport: &hardenedTransport{base: transport, now: time.Now},
+	}
+}
+
+func cloneDefaultTransport() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		cloned := base.Clone()
+		cloned.DialContext = (&net.Dialer{Timeout: DefaultResponseHeaderTimeout, KeepAlive: 30 * time.Second}).DialContext
+		cloned.TLSHandshakeTimeout = DefaultTLSHandshakeTimeout
+		cloned.ResponseHeaderTimeout = DefaultResponseHeaderTimeout
+		cloned.IdleConnTimeout = DefaultIdleConnTimeout
+		return cloned
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: DefaultResponseHeaderTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   DefaultTLSHandshakeTimeout,
+		ResponseHeaderTimeout: DefaultResponseHeaderTimeout,
+		IdleConnTimeout:       DefaultIdleConnTimeout,
+	}
+}
+
+type hardenedTransport struct {
+	base http.RoundTripper
+	now  func() time.Time
+}
+
+func (t *hardenedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, nil
+	}
+	t.capRetryAfter(resp)
+	if resp.Body != nil {
+		resp.Body = &transientReadCloser{rc: resp.Body}
+	}
+	return resp, nil
+}
+
+func (t *hardenedTransport) capRetryAfter(resp *http.Response) {
+	capHeader := func(key string) {
+		raw := resp.Header.Get(key)
+		if raw == "" {
+			return
+		}
+		if resp.Header == nil {
+			return
+		}
+		switch key {
+		case "Retry-After-Ms":
+			if ms, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				maxMs := DefaultMaxRetryAfter.Milliseconds()
+				if ms > maxMs {
+					resp.Header = resp.Header.Clone()
+					resp.Header.Set(key, strconv.FormatInt(maxMs, 10))
+				}
+			}
+		case "Retry-After":
+			if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				maxSecs := int64(DefaultMaxRetryAfter.Seconds())
+				if secs > maxSecs {
+					resp.Header = resp.Header.Clone()
+					resp.Header.Set(key, strconv.FormatInt(maxSecs, 10))
+				}
+				return
+			}
+			nowFn := t.now
+			if nowFn == nil {
+				nowFn = time.Now
+			}
+			if when, err := time.Parse(time.RFC1123, raw); err == nil {
+				now := nowFn().UTC()
+				if when.Sub(now) > DefaultMaxRetryAfter {
+					resp.Header = resp.Header.Clone()
+					resp.Header.Set(key, now.Add(DefaultMaxRetryAfter).Format(http.TimeFormat))
+				}
+			}
+		}
+	}
+	capHeader("Retry-After-Ms")
+	capHeader("Retry-After")
+}
+
+type transientReadCloser struct {
+	rc io.ReadCloser
+}
+
+func (r *transientReadCloser) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		var already *TransientTransportError
+		if !errors.As(err, &already) {
+			return n, &TransientTransportError{Err: err}
+		}
+	}
+	return n, err
+}
+
+func (r *transientReadCloser) Close() error {
+	return r.rc.Close()
 }
 
 // ErrRateLimitWait marks a failure of the client-side rate limiter's Wait

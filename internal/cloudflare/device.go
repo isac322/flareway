@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
 
@@ -213,7 +214,7 @@ func (client *Client) CreateCustomDeviceProfile(ctx context.Context, input Devic
 		Precedence: cloudflaresdk.F(float64(*input.Precedence)),
 	}
 	setCustomDeviceProfileNewParams(&params, input)
-	remote, err := client.sdk.ZeroTrust.Devices.Policies.Custom.New(ctx, params)
+	remote, err := client.sdk.ZeroTrust.Devices.Policies.Custom.New(ctx, params, option.WithMaxRetries(0))
 	if err != nil {
 		return DeviceProfile{}, fmt.Errorf("create Cloudflare custom device profile: %w", err)
 	}
@@ -222,14 +223,15 @@ func (client *Client) CreateCustomDeviceProfile(ctx context.Context, input Devic
 
 // ListCustomDeviceProfiles is part of the Cloudflare adapter API.
 func (client *Client) ListCustomDeviceProfiles(ctx context.Context) ([]DeviceProfile, error) {
-	pager := client.sdk.ZeroTrust.Devices.Policies.Custom.ListAutoPaging(ctx, zero_trust.DevicePolicyCustomListParams{AccountID: cloudflaresdk.F(client.accountID)})
-	profiles := make([]DeviceProfile, 0)
-	for pager.Next() {
-		remote := pager.Current()
-		profiles = append(profiles, customDeviceProfileFromSDK(&remote))
-	}
-	if err := pager.Err(); err != nil {
+	page, err := client.sdk.ZeroTrust.Devices.Policies.Custom.List(ctx, zero_trust.DevicePolicyCustomListParams{AccountID: cloudflaresdk.F(client.accountID)})
+	if err != nil {
 		return nil, fmt.Errorf("list Cloudflare custom device profiles: %w", err)
+	}
+	profiles := make([]DeviceProfile, 0)
+	if page != nil {
+		for i := range page.Result {
+			profiles = append(profiles, customDeviceProfileFromSDK(&page.Result[i]))
+		}
 	}
 	return profiles, nil
 }
@@ -502,12 +504,6 @@ func setDefaultDeviceProfileParams(params *zero_trust.DevicePolicyDefaultEditPar
 	}
 	if input.ExcludeOfficeIPs != nil {
 		params.ExcludeOfficeIPs = cloudflaresdk.F(*input.ExcludeOfficeIPs)
-	}
-	if input.LANAllowMinutes != nil {
-		params.LANAllowMinutes = cloudflaresdk.F(float64(*input.LANAllowMinutes))
-	}
-	if input.LANAllowSubnetSize != nil {
-		params.LANAllowSubnetSize = cloudflaresdk.F(float64(*input.LANAllowSubnetSize))
 	}
 	if input.RegisterInterfaceIPWithDNS != nil {
 		params.RegisterInterfaceIPWithDNS = cloudflaresdk.F(*input.RegisterInterfaceIPWithDNS)

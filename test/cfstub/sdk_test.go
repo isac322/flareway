@@ -191,16 +191,11 @@ func TestListDNSRecordsByCommentThroughCloudflareSDKAdapter(t *testing.T) {
 		t.Fatalf("ListDNSRecordsByComment = %#v", records)
 	}
 
-	// The whole zone resolves in one filtered page. cloudflare-go's
-	// V4PagePaginationArray.GetNextPage stops only on an empty result
-	// (packages/pagination/pagination.go:215-218); it ignores total_pages, so a
-	// non-empty page is always followed by one terminator request. Every
-	// ListAutoPaging caller in this repository pays that, against the real API
-	// too. What matters here is that the cost is a constant 2 rather than one
-	// request per hostname, and that both requests carry the server-side filter.
+	// The whole zone resolves in one filtered page and cfstub returns total_pages=1,
+	// so paginateV4Pages completes in a single request without fetching a trailing empty page.
 	journal := server.Journal()
-	if len(journal) != 2 {
-		t.Fatalf("journal = %#v", journal)
+	if len(journal) != 1 {
+		t.Fatalf("journal = %#v, want 1 call", journal)
 	}
 	for index, call := range journal {
 		if call.Method != http.MethodGet ||
@@ -210,9 +205,6 @@ func TestListDNSRecordsByCommentThroughCloudflareSDKAdapter(t *testing.T) {
 			t.Fatalf("journal[%d] = %#v", index, call)
 		}
 	}
-	if !strings.Contains(journal[1].Path, "page=2") {
-		t.Fatalf("second call is not the terminator page: %#v", journal[1])
-	}
 
 	// An empty filter must fail before any remote call is made.
 	for _, filter := range []string{"", "   "} {
@@ -220,8 +212,8 @@ func TestListDNSRecordsByCommentThroughCloudflareSDKAdapter(t *testing.T) {
 			t.Fatalf("ListDNSRecordsByComment(%q) succeeded", filter)
 		}
 	}
-	if got := len(server.Journal()); got != 2 {
-		t.Fatalf("journal calls after empty filters = %d, want 2", got)
+	if got := len(server.Journal()); got != 1 {
+		t.Fatalf("journal calls after empty filters = %d, want 1", got)
 	}
 }
 

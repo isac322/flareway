@@ -21,6 +21,8 @@ import (
 	"errors"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
 
@@ -62,7 +64,7 @@ func (client *Client) CreateAccessInfrastructureTarget(ctx context.Context, inpu
 		Hostname:  cloudflaresdk.F(input.Hostname),
 		IP:        cloudflaresdk.F(newInfrastructureTargetIP(input)),
 	}
-	response, err := client.sdk.ZeroTrust.Access.Infrastructure.Targets.New(ctx, params)
+	response, err := client.sdk.ZeroTrust.Access.Infrastructure.Targets.New(ctx, params, option.WithMaxRetries(0))
 	if err != nil {
 		return AccessInfrastructureTarget{}, err
 	}
@@ -105,18 +107,26 @@ func (client *Client) GetAccessInfrastructureTarget(ctx context.Context, id stri
 
 // ListAccessInfrastructureTargets returns every account-scoped infrastructure target.
 func (client *Client) ListAccessInfrastructureTargets(ctx context.Context) ([]AccessInfrastructureTarget, error) {
-	pager := client.sdk.ZeroTrust.Access.Infrastructure.Targets.ListAutoPaging(ctx, zero_trust.AccessInfrastructureTargetListParams{
-		AccountID: cloudflaresdk.F(client.accountID),
-		PerPage:   cloudflaresdk.F(int64(accessListPerPage)),
-	})
-	result := make([]AccessInfrastructureTarget, 0)
-	for pager.Next() {
-		result = append(result, infrastructureTargetFromList(pager.Current()))
-	}
-	if err := pager.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return paginateV4Pages[zero_trust.AccessInfrastructureTargetListResponse, AccessInfrastructureTarget](
+		ctx,
+		"list Access infrastructure targets",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.AccessInfrastructureTargetListResponse], error) {
+			return client.sdk.ZeroTrust.Access.Infrastructure.Targets.List(ctx, zero_trust.AccessInfrastructureTargetListParams{
+				AccountID: cloudflaresdk.F(client.accountID),
+				Page:      cloudflaresdk.F(page),
+				PerPage:   cloudflaresdk.F(int64(accessListPerPage)),
+			})
+		},
+		func(item zero_trust.AccessInfrastructureTargetListResponse) string { return item.ID },
+		func(item zero_trust.AccessInfrastructureTargetListResponse) (AccessInfrastructureTarget, bool, error) {
+			target, err := validateInfrastructureTargetResponse(infrastructureTargetFromList(item))
+			if err != nil {
+				return AccessInfrastructureTarget{}, false, err
+			}
+			return target, true, nil
+		},
+	)
 }
 
 // DeleteAccessInfrastructureTarget deletes one account-scoped infrastructure target.

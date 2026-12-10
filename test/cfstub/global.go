@@ -335,6 +335,12 @@ func (s *Server) updateDefaultDevicePolicyList(kind string) http.HandlerFunc {
 		s.State.mu.Lock()
 		policy := s.ensureDefaultDevicePolicyLocked(accountID)
 		policy[kind] = cloneJSONSlice(input)
+		switch kind {
+		case "include":
+			policy["exclude"] = []any{}
+		case "exclude":
+			policy["include"] = []any{}
+		}
 		s.State.mu.Unlock()
 		writePage(w, input, resultInfo{Page: 1, PerPage: len(input), Count: len(input), TotalCount: len(input), TotalPages: 1})
 	}
@@ -366,6 +372,12 @@ func (s *Server) updateCustomDevicePolicyList(kind string) http.HandlerFunc {
 		policy, ok := s.State.customDevicePolicies[accountID][policyID]
 		if ok {
 			policy[kind] = cloneJSONSlice(input)
+			switch kind {
+			case "include":
+				policy["exclude"] = []any{}
+			case "exclude":
+				policy["include"] = []any{}
+			}
 		}
 		s.State.mu.Unlock()
 		if !ok {

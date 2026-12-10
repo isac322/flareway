@@ -27,6 +27,7 @@ import (
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -161,30 +162,28 @@ func (client *Client) GetIdentityProvider(ctx context.Context, id string) (Ident
 
 // ListIdentityProviders is part of the Flareway API.
 func (client *Client) ListIdentityProviders(ctx context.Context) ([]IdentityProvider, error) {
-	const perPage int64 = 1000
-	result := make([]IdentityProvider, 0)
-	for page := int64(1); page <= 1000; page++ {
-		response, err := client.sdk.ZeroTrust.IdentityProviders.List(ctx, zero_trust.IdentityProviderListParams{
-			AccountID: cloudflaresdk.F(client.accountID),
-			Page:      cloudflaresdk.F(page),
-			PerPage:   cloudflaresdk.F(perPage),
-		})
-		if err != nil {
-			return nil, fmt.Errorf("list Access identity providers: %w", err)
-		}
-		for index := range response.Result {
-			value := response.Result[index]
-			provider, decodeErr := identityProviderFromListSDK(&value)
+	return paginateV4Pages[zero_trust.IdentityProviderListResponse, IdentityProvider](
+		ctx,
+		"list Access identity providers",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.IdentityProviderListResponse], error) {
+			return client.sdk.ZeroTrust.IdentityProviders.List(ctx, zero_trust.IdentityProviderListParams{
+				AccountID: cloudflaresdk.F(client.accountID),
+				Page:      cloudflaresdk.F(page),
+				PerPage:   cloudflaresdk.F(int64(accessListPerPage)),
+			})
+		},
+		func(item zero_trust.IdentityProviderListResponse) string {
+			return item.ID + "\x00" + item.Name
+		},
+		func(item zero_trust.IdentityProviderListResponse) (IdentityProvider, bool, error) {
+			provider, decodeErr := identityProviderFromListSDK(&item)
 			if decodeErr != nil {
-				return nil, fmt.Errorf("decode listed Access identity provider %q: %w", value.ID, decodeErr)
+				return IdentityProvider{}, false, decodeErr
 			}
-			result = append(result, provider)
-		}
-		if len(response.Result) < int(perPage) {
-			return result, nil
-		}
-	}
-	return nil, errors.New("access identity provider pagination exceeded 1000 pages")
+			return provider, true, nil
+		},
+	)
 }
 
 // DeleteIdentityProvider is part of the Flareway API.

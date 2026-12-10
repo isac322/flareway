@@ -25,6 +25,7 @@ import (
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -257,6 +258,7 @@ type AccessSCIMConfigInput struct {
 // AccessSCIMConfig is the non-secret observable SCIM configuration.
 type AccessSCIMConfig struct {
 	IdentityProviderUID string                     `json:"idp_uid,omitempty"`
+	RemoteURI           string                     `json:"remote_uri,omitempty"`
 	Authentication      []AccessSCIMAuthentication `json:"authentication,omitempty"`
 	DeactivateOnDelete  *bool                      `json:"deactivate_on_delete,omitempty"`
 	Enabled             *bool                      `json:"enabled,omitempty"`
@@ -745,20 +747,24 @@ func (client *Client) GetAccessApplication(ctx context.Context, scope AccessScop
 func (client *Client) ListAccessApplications(ctx context.Context, scope AccessScope) ([]AccessApplication, error) {
 	params := zero_trust.AccessApplicationListParams{PerPage: cloudflaresdk.F(int64(accessListPerPage))}
 	applyAccessScope(client.accountID, scope, func(value string) { params.AccountID = cloudflaresdk.F(value) }, func(value string) { params.ZoneID = cloudflaresdk.F(value) })
-	pager := client.sdk.ZeroTrust.Access.Applications.ListAutoPaging(ctx, params)
-	applications := make([]AccessApplication, 0)
-	for pager.Next() {
-		current := pager.Current()
-		application, err := decodeAccessApplication(current.JSON.RawJSON())
-		if err != nil {
-			return nil, fmt.Errorf("decode listed Access application: %w", err)
-		}
-		applications = append(applications, application)
-	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list Access applications: %w", err)
-	}
-	return applications, nil
+	return paginateV4Pages[zero_trust.AccessApplicationListResponse, AccessApplication](
+		ctx,
+		"list Access applications",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.AccessApplicationListResponse], error) {
+			pageParams := params
+			pageParams.Page = cloudflaresdk.F(page)
+			return client.sdk.ZeroTrust.Access.Applications.List(ctx, pageParams)
+		},
+		func(item zero_trust.AccessApplicationListResponse) string { return item.ID + "\x00" + item.Name },
+		func(item zero_trust.AccessApplicationListResponse) (AccessApplication, bool, error) {
+			application, err := decodeAccessApplication(item.JSON.RawJSON())
+			if err != nil {
+				return AccessApplication{}, false, err
+			}
+			return application, true, nil
+		},
+	)
 }
 
 // DeleteAccessApplication is part of the Flareway API.

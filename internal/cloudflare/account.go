@@ -29,6 +29,7 @@ import (
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/accounts"
 	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 	"github.com/cloudflare/cloudflare-go/v7/zones"
 )
@@ -176,25 +177,27 @@ func (err tokenVerificationError) Unwrap() error { return err.cause }
 
 // ListZones returns every zone belonging to the configured account.
 func (client *Client) ListZones(ctx context.Context) ([]Zone, error) {
-	pager := client.sdk.Zones.ListAutoPaging(ctx, zones.ZoneListParams{
-		Account: cloudflaresdk.F(zones.ZoneListParamsAccount{ID: cloudflaresdk.F(client.accountID)}),
-		PerPage: cloudflaresdk.F(float64(zoneListPerPage)),
-	})
-
-	result := make([]Zone, 0)
-	for pager.Next() {
-		zone := pager.Current()
-		result = append(result, Zone{
-			ID:          zone.ID,
-			Name:        zone.Name,
-			AccountID:   zone.Account.ID,
-			AccountName: zone.Account.Name,
-		})
-	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list Cloudflare zones: %w", err)
-	}
-	return result, nil
+	return paginateV4Pages[zones.Zone, Zone](
+		ctx,
+		"list Cloudflare zones",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zones.Zone], error) {
+			return client.sdk.Zones.List(ctx, zones.ZoneListParams{
+				Account: cloudflaresdk.F(zones.ZoneListParamsAccount{ID: cloudflaresdk.F(client.accountID)}),
+				Page:    cloudflaresdk.F(float64(page)),
+				PerPage: cloudflaresdk.F(float64(zoneListPerPage)),
+			})
+		},
+		func(zone zones.Zone) string { return zone.ID + "\x00" + zone.Name },
+		func(zone zones.Zone) (Zone, bool, error) {
+			return Zone{
+				ID:          zone.ID,
+				Name:        zone.Name,
+				AccountID:   zone.Account.ID,
+				AccountName: zone.Account.Name,
+			}, true, nil
+		},
+	)
 }
 
 // GetOrganization returns the Zero Trust organization for the configured account.

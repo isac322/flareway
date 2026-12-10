@@ -992,13 +992,10 @@ func remoteApplicationInput(
 			privateOnly = false
 		}
 	}
-	// Cloudflare rejects a top-level domain that is not one of the public
-	// destinations, so private-only applications must omit it entirely.
+	// Cloudflare rejects a synthetic top-level domain that is not one of the
+	// public destinations; omit domain whenever no public or private-host domain exists.
 	if domain == "" && !privateOnly {
 		domain = privateDomain
-	}
-	if domain == "" && !privateOnly {
-		domain = ownerTag + ".private.flareway.invalid"
 	}
 	policies := make([]flarecloudflare.AccessApplicationPolicyAttachment, len(policyIDs))
 	for index, id := range policyIDs {

@@ -202,6 +202,9 @@ func (r *ZeroTrustOrganizationReconciler) Reconcile(ctx context.Context, request
 	}
 
 	if organizationWouldApply != nil {
+		if input.CustomPages == nil && organizationWouldApply.CustomPages != nil {
+			input.CustomPages = &flarecloudflare.OrganizationCustomPagesInput{}
+		}
 		observed, err = api.UpdateAccessOrganization(ctx, scope, input)
 		if err != nil {
 			return r.finishRemoteError(ctx, object, err)
@@ -549,7 +552,7 @@ func mergeOrganizationDiff(settings *v1alpha1.ZeroTrustOrganizationValues, doh *
 
 func organizationCustomPagesDiff(input *flarecloudflare.OrganizationCustomPagesInput, remote flarecloudflare.OrganizationCustomPages) *v1alpha1.ZeroTrustOrganizationCustomPageValues {
 	if input == nil {
-		return nil
+		input = &flarecloudflare.OrganizationCustomPagesInput{}
 	}
 	result := &v1alpha1.ZeroTrustOrganizationCustomPageValues{}
 	if desiredString(input.Forbidden) != remote.Forbidden {

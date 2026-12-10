@@ -20,7 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -379,15 +379,48 @@ func accessGroupMatchesInput(remote flarecloudflare.AccessGroup, input flareclou
 	return accessGroupInputConflict(remote, input) == ""
 }
 
+func accessGroupRuleKey(rule flarecloudflare.ResolvedAccessRule) string {
+	values := slices.Clone(rule.Values)
+	slices.Sort(values)
+	return strings.Join([]string{
+		rule.Kind,
+		rule.Value,
+		rule.Value2,
+		rule.Value3,
+		rule.ID,
+		rule.IdentityProviderID,
+		rule.AccountID,
+		strings.Join(values, "\x1f"),
+	}, "\x00")
+}
+
+func accessGroupRulesEqual(left, right []flarecloudflare.ResolvedAccessRule) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	if len(left) == 0 {
+		return true
+	}
+	leftKeys := make([]string, len(left))
+	rightKeys := make([]string, len(right))
+	for i := range left {
+		leftKeys[i] = accessGroupRuleKey(left[i])
+		rightKeys[i] = accessGroupRuleKey(right[i])
+	}
+	slices.Sort(leftKeys)
+	slices.Sort(rightKeys)
+	return slices.Equal(leftKeys, rightKeys)
+}
+
 func accessGroupInputConflict(remote flarecloudflare.AccessGroup, input flarecloudflare.AccessGroupInput) string {
 	switch {
 	case remote.Name != input.Name:
 		return fmt.Sprintf("remote Access group name %q does not match desired %q", remote.Name, input.Name)
-	case !reflect.DeepEqual(remote.Include, input.Include):
+	case !accessGroupRulesEqual(remote.Include, input.Include):
 		return "remote Access group include rules do not match desired rules"
-	case !reflect.DeepEqual(remote.Require, input.Require):
+	case !accessGroupRulesEqual(remote.Require, input.Require):
 		return "remote Access group require rules do not match desired rules"
-	case !reflect.DeepEqual(remote.Exclude, input.Exclude):
+	case !accessGroupRulesEqual(remote.Exclude, input.Exclude):
 		return "remote Access group exclude rules do not match desired rules"
 	case remote.IsDefault != nil && *remote.IsDefault != input.IsDefault:
 		return fmt.Sprintf("remote Access group isDefault=%t does not match desired isDefault=%t", *remote.IsDefault, input.IsDefault)

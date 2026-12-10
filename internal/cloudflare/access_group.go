@@ -23,6 +23,8 @@ import (
 	"fmt"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
 
@@ -70,7 +72,7 @@ func (client *Client) CreateAccessGroup(ctx context.Context, scope AccessScope, 
 	if err != nil {
 		return AccessGroup{}, err
 	}
-	result, err := client.sdk.ZeroTrust.Access.Groups.New(ctx, params)
+	result, err := client.sdk.ZeroTrust.Access.Groups.New(ctx, params, option.WithMaxRetries(0))
 	if err != nil {
 		return AccessGroup{}, fmt.Errorf("create Access group: %w", err)
 	}
@@ -133,20 +135,25 @@ func (client *Client) ListAccessGroups(ctx context.Context, options AccessGroupL
 	if options.Search != "" {
 		params.Search = cloudflaresdk.F(options.Search)
 	}
-	pager := client.sdk.ZeroTrust.Access.Groups.ListAutoPaging(ctx, params)
-	var out []AccessGroup
-	for pager.Next() {
-		result := pager.Current()
-		group, err := accessGroupFromSDK(result.ID, result.Name, result.Include, result.Require, result.Exclude, result.IsDefault, result.JSON.RawJSON())
-		if err != nil {
-			return nil, fmt.Errorf("decode listed Access group %q: %w", result.ID, err)
-		}
-		out = append(out, group)
-	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list Access groups: %w", err)
-	}
-	return out, nil
+	return paginateV4Pages[zero_trust.AccessGroupListResponse, AccessGroup](
+		ctx,
+		"list Access groups",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.AccessGroupListResponse], error) {
+			pageParams := params
+			pageParams.Page = cloudflaresdk.F(page)
+			pageParams.PerPage = cloudflaresdk.F(int64(accessListPerPage))
+			return client.sdk.ZeroTrust.Access.Groups.List(ctx, pageParams)
+		},
+		func(result zero_trust.AccessGroupListResponse) string { return result.ID + "\x00" + result.Name },
+		func(result zero_trust.AccessGroupListResponse) (AccessGroup, bool, error) {
+			group, err := accessGroupFromSDK(result.ID, result.Name, result.Include, result.Require, result.Exclude, result.IsDefault, result.JSON.RawJSON())
+			if err != nil {
+				return AccessGroup{}, false, err
+			}
+			return group, true, nil
+		},
+	)
 }
 
 // DeleteAccessGroup is part of the Flareway API.

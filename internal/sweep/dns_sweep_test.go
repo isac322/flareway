@@ -19,14 +19,17 @@ package sweep
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -717,6 +720,34 @@ func TestDNSSweepMidPaginationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if resp.Request == nil || resp.Request.Method != http.MethodGet ||
+			resp.Request.URL.Path != "/zones/zone-a/dns_records" ||
+			resp.Request.URL.Query().Get("page") == "2" {
+			return nil
+		}
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return readErr
+		}
+		var payload map[string]any
+		if unmarshalErr := json.Unmarshal(raw, &payload); unmarshalErr != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			return nil
+		}
+		if info, ok := payload["result_info"].(map[string]any); ok {
+			info["total_pages"] = 2
+		}
+		rewritten, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(rewritten))
+		resp.ContentLength = int64(len(rewritten))
+		resp.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
+		return nil
+	}
 	var proxyMu sync.Mutex
 	var proxyCalls []string
 	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

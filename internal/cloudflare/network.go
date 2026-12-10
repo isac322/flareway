@@ -22,6 +22,8 @@ import (
 	"time"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
 
@@ -160,17 +162,12 @@ type HostnameRoute struct {
 
 // CreateVirtualNetwork is part of the Cloudflare adapter API.
 func (client *Client) CreateVirtualNetwork(ctx context.Context, input VirtualNetworkInput) (VirtualNetwork, error) {
-	params := zero_trust.NetworkVirtualNetworkNewParams{
-		AccountID: cloudflaresdk.F(client.accountID),
-		Name:      cloudflaresdk.F(input.Name),
-	}
-	if input.Comment != "" {
-		params.Comment = cloudflaresdk.F(input.Comment)
-	}
-	if input.IsDefault {
-		params.IsDefaultNetwork = cloudflaresdk.F(true)
-	}
-	remote, err := client.sdk.ZeroTrust.Networks.VirtualNetworks.New(ctx, params)
+	remote, err := client.sdk.ZeroTrust.Networks.VirtualNetworks.New(ctx, zero_trust.NetworkVirtualNetworkNewParams{
+		AccountID:        cloudflaresdk.F(client.accountID),
+		Name:             cloudflaresdk.F(input.Name),
+		Comment:          cloudflaresdk.F(input.Comment),
+		IsDefaultNetwork: cloudflaresdk.F(input.IsDefault),
+	}, option.WithMaxRetries(0))
 	if err != nil {
 		return VirtualNetwork{}, fmt.Errorf("create Cloudflare virtual network: %w", err)
 	}
@@ -211,17 +208,18 @@ func (client *Client) GetVirtualNetwork(ctx context.Context, id string) (Virtual
 
 // ListVirtualNetworks is part of the Cloudflare adapter API.
 func (client *Client) ListVirtualNetworks(ctx context.Context) ([]VirtualNetwork, error) {
-	pager := client.sdk.ZeroTrust.Networks.VirtualNetworks.ListAutoPaging(ctx, zero_trust.NetworkVirtualNetworkListParams{
+	page, err := client.sdk.ZeroTrust.Networks.VirtualNetworks.List(ctx, zero_trust.NetworkVirtualNetworkListParams{
 		AccountID: cloudflaresdk.F(client.accountID),
 		IsDeleted: cloudflaresdk.F(false),
 	})
-	result := make([]VirtualNetwork, 0)
-	for pager.Next() {
-		remote := pager.Current()
-		result = append(result, virtualNetworkFromSDK(&remote))
-	}
-	if err := pager.Err(); err != nil {
+	if err != nil {
 		return nil, fmt.Errorf("list Cloudflare virtual networks: %w", err)
+	}
+	result := make([]VirtualNetwork, 0)
+	if page != nil {
+		for i := range page.Result {
+			result = append(result, virtualNetworkFromSDK(&page.Result[i]))
+		}
 	}
 	return result, nil
 }
@@ -248,7 +246,7 @@ func (client *Client) CreateNetworkRoute(ctx context.Context, input NetworkRoute
 	if input.Comment != "" {
 		params.Comment = cloudflaresdk.F(input.Comment)
 	}
-	remote, err := client.sdk.ZeroTrust.Networks.Routes.New(ctx, params)
+	remote, err := client.sdk.ZeroTrust.Networks.Routes.New(ctx, params, option.WithMaxRetries(0))
 	if err != nil {
 		return NetworkRoute{}, fmt.Errorf("create Cloudflare network route: %w", err)
 	}
@@ -260,16 +258,13 @@ func (client *Client) CreateNetworkRoute(ctx context.Context, input NetworkRoute
 
 // UpdateNetworkRoute is part of the Cloudflare adapter API.
 func (client *Client) UpdateNetworkRoute(ctx context.Context, id string, input NetworkRouteInput) (NetworkRoute, error) {
-	params := zero_trust.NetworkRouteEditParams{
-		AccountID: cloudflaresdk.F(client.accountID),
-		Network:   cloudflaresdk.F(input.Network),
-		TunnelID:  cloudflaresdk.F(input.TunnelID),
-		Comment:   cloudflaresdk.F(input.Comment),
-	}
-	if input.VirtualNetworkID != "" {
-		params.VirtualNetworkID = cloudflaresdk.F(input.VirtualNetworkID)
-	}
-	remote, err := client.sdk.ZeroTrust.Networks.Routes.Edit(ctx, id, params)
+	remote, err := client.sdk.ZeroTrust.Networks.Routes.Edit(ctx, id, zero_trust.NetworkRouteEditParams{
+		AccountID:        cloudflaresdk.F(client.accountID),
+		Network:          cloudflaresdk.F(input.Network),
+		TunnelID:         cloudflaresdk.F(input.TunnelID),
+		VirtualNetworkID: cloudflaresdk.F(input.VirtualNetworkID),
+		Comment:          cloudflaresdk.F(input.Comment),
+	})
 	if err != nil {
 		return NetworkRoute{}, fmt.Errorf("update Cloudflare network route: %w", err)
 	}
@@ -316,16 +311,21 @@ func (client *Client) ListNetworkRoutes(ctx context.Context) ([]NetworkRoute, er
 }
 
 func (client *Client) listNetworkRoutes(ctx context.Context, params zero_trust.NetworkRouteListParams) ([]NetworkRoute, error) {
-	pager := client.sdk.ZeroTrust.Networks.Routes.ListAutoPaging(ctx, params)
-	result := make([]NetworkRoute, 0)
-	for pager.Next() {
-		remote := pager.Current()
-		result = append(result, networkRouteFromTeamnetSDK(&remote))
-	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list Cloudflare network routes: %w", err)
-	}
-	return result, nil
+	return paginateV4Pages[zero_trust.Teamnet, NetworkRoute](
+		ctx,
+		"list Cloudflare network routes",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.Teamnet], error) {
+			pageParams := params
+			pageParams.Page = cloudflaresdk.F(float64(page))
+			pageParams.PerPage = cloudflaresdk.F(float64(accessListPerPage))
+			return client.sdk.ZeroTrust.Networks.Routes.List(ctx, pageParams)
+		},
+		func(remote zero_trust.Teamnet) string { return remote.ID + "\x00" + remote.Network },
+		func(remote zero_trust.Teamnet) (NetworkRoute, bool, error) {
+			return networkRouteFromTeamnetSDK(&remote), true, nil
+		},
+	)
 }
 
 // LookupNetworkRoute returns the route containing the requested IP address.
@@ -366,7 +366,7 @@ func (client *Client) CreateHostnameRoute(ctx context.Context, input HostnameRou
 	if input.Comment != "" {
 		params.Comment = cloudflaresdk.F(input.Comment)
 	}
-	remote, err := client.sdk.ZeroTrust.Networks.HostnameRoutes.New(ctx, params)
+	remote, err := client.sdk.ZeroTrust.Networks.HostnameRoutes.New(ctx, params, option.WithMaxRetries(0))
 	if err != nil {
 		return HostnameRoute{}, fmt.Errorf("create Cloudflare hostname route: %w", err)
 	}
@@ -407,19 +407,23 @@ func (client *Client) GetHostnameRoute(ctx context.Context, id string) (Hostname
 
 // ListHostnameRoutes is part of the Cloudflare adapter API.
 func (client *Client) ListHostnameRoutes(ctx context.Context) ([]HostnameRoute, error) {
-	pager := client.sdk.ZeroTrust.Networks.HostnameRoutes.ListAutoPaging(ctx, zero_trust.NetworkHostnameRouteListParams{
-		AccountID: cloudflaresdk.F(client.accountID),
-		IsDeleted: cloudflaresdk.F(false),
-	})
-	result := make([]HostnameRoute, 0)
-	for pager.Next() {
-		remote := pager.Current()
-		result = append(result, hostnameRouteFromSDK(&remote))
-	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list Cloudflare hostname routes: %w", err)
-	}
-	return result, nil
+	return paginateV4Pages[zero_trust.HostnameRoute, HostnameRoute](
+		ctx,
+		"list Cloudflare hostname routes",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.HostnameRoute], error) {
+			return client.sdk.ZeroTrust.Networks.HostnameRoutes.List(ctx, zero_trust.NetworkHostnameRouteListParams{
+				AccountID: cloudflaresdk.F(client.accountID),
+				IsDeleted: cloudflaresdk.F(false),
+				Page:      cloudflaresdk.F(float64(page)),
+				PerPage:   cloudflaresdk.F(float64(accessListPerPage)),
+			})
+		},
+		func(remote zero_trust.HostnameRoute) string { return remote.ID + "\x00" + remote.Hostname },
+		func(remote zero_trust.HostnameRoute) (HostnameRoute, bool, error) {
+			return hostnameRouteFromSDK(&remote), true, nil
+		},
+	)
 }
 
 // DeleteHostnameRoute is part of the Cloudflare adapter API.

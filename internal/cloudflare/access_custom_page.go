@@ -21,16 +21,14 @@ import (
 	"fmt"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 )
 
-// One million results is far above realistic account totals while bounding malformed pagination.
-const (
-	accessCustomPageListPerPage  = int64(1000)
-	accessCustomPageListMaxPages = int64(1000)
-)
+const accessCustomPageListPerPage = int64(1000)
 
 // AccessCustomPageAPI is the account-level Cloudflare Access custom-page surface.
 type AccessCustomPageAPI interface {
@@ -80,7 +78,7 @@ func (client *Client) CreateAccessCustomPage(ctx context.Context, input AccessCu
 	result, err := client.sdk.ZeroTrust.Access.CustomPages.New(ctx, zero_trust.AccessCustomPageNewParams{
 		AccountID:  cloudflaresdk.F(client.accountID),
 		CustomPage: body,
-	})
+	}, option.WithMaxRetries(0))
 	if err != nil {
 		return AccessCustomPage{}, fmt.Errorf("create Access custom page: %w", err)
 	}
@@ -139,57 +137,28 @@ func (client *Client) GetAccessCustomPage(ctx context.Context, id string) (Acces
 
 // ListAccessCustomPages is part of the Flareway API.
 func (client *Client) ListAccessCustomPages(ctx context.Context) ([]AccessCustomPageSummary, error) {
-	type paginationIdentity struct {
-		id, name, pageType string
-	}
-	identityFor := func(page *zero_trust.CustomPageWithoutHTML) paginationIdentity {
-		return paginationIdentity{id: page.UID, name: page.Name, pageType: string(page.Type)}
-	}
-	result := make([]AccessCustomPageSummary, 0)
-	var previousPage []paginationIdentity
-	complete := false
-	for pageNumber := int64(1); pageNumber <= accessCustomPageListMaxPages; pageNumber++ {
-		page, err := client.sdk.ZeroTrust.Access.CustomPages.List(ctx, zero_trust.AccessCustomPageListParams{
-			AccountID: cloudflaresdk.F(client.accountID),
-			Page:      cloudflaresdk.F(pageNumber),
-			PerPage:   cloudflaresdk.F(accessCustomPageListPerPage),
-		})
-		if err != nil {
-			return nil, fmt.Errorf("list Access custom pages: %w", err)
-		}
-		if len(page.Result) == 0 {
-			complete = true
-			break
-		}
-		nonAdvancing := len(previousPage) == len(page.Result)
-		for index := range page.Result {
-			if nonAdvancing && previousPage[index] != identityFor(&page.Result[index]) {
-				nonAdvancing = false
-			}
-		}
-		if pageNumber > 1 && nonAdvancing {
-			return nil, fmt.Errorf("list Access custom pages: pagination did not advance at page %d", pageNumber)
-		}
-		for index := range page.Result {
-			summary, err := accessCustomPageSummaryFromSDK(&page.Result[index])
+	return paginateV4Pages[zero_trust.CustomPageWithoutHTML, AccessCustomPageSummary](
+		ctx,
+		"list Access custom pages",
+		1,
+		func(ctx context.Context, pageNumber int64) (*pagination.V4PagePaginationArray[zero_trust.CustomPageWithoutHTML], error) {
+			return client.sdk.ZeroTrust.Access.CustomPages.List(ctx, zero_trust.AccessCustomPageListParams{
+				AccountID: cloudflaresdk.F(client.accountID),
+				Page:      cloudflaresdk.F(pageNumber),
+				PerPage:   cloudflaresdk.F(accessCustomPageListPerPage),
+			})
+		},
+		func(item zero_trust.CustomPageWithoutHTML) string {
+			return item.UID + "\x00" + item.Name + "\x00" + string(item.Type)
+		},
+		func(item zero_trust.CustomPageWithoutHTML) (AccessCustomPageSummary, bool, error) {
+			summary, err := accessCustomPageSummaryFromSDK(&item)
 			if err != nil {
-				return nil, err
+				return AccessCustomPageSummary{}, false, err
 			}
-			result = append(result, summary)
-		}
-		if int64(len(page.Result)) < accessCustomPageListPerPage {
-			complete = true
-			break
-		}
-		previousPage = previousPage[:0]
-		for index := range page.Result {
-			previousPage = append(previousPage, identityFor(&page.Result[index]))
-		}
-	}
-	if !complete {
-		return nil, fmt.Errorf("list Access custom pages: exceeded pagination limit of %d pages", accessCustomPageListMaxPages)
-	}
-	return result, nil
+			return summary, true, nil
+		},
+	)
 }
 
 // DeleteAccessCustomPage is part of the Flareway API.

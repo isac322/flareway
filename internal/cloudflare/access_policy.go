@@ -20,8 +20,11 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
+	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
 
@@ -114,7 +117,7 @@ func (client *Client) CreateAccessPolicy(ctx context.Context, input AccessPolicy
 	if err != nil {
 		return AccessPolicy{}, err
 	}
-	result, err := client.sdk.ZeroTrust.Access.Policies.New(ctx, params)
+	result, err := client.sdk.ZeroTrust.Access.Policies.New(ctx, params, option.WithMaxRetries(0))
 	if err != nil {
 		return AccessPolicy{}, fmt.Errorf("create Access policy: %w", err)
 	}
@@ -157,19 +160,26 @@ func (client *Client) GetAccessPolicy(ctx context.Context, id string) (AccessPol
 
 // ListAccessPolicies lists account-level reusable policies.
 func (client *Client) ListAccessPolicies(ctx context.Context) ([]AccessPolicy, error) {
-	pager := client.sdk.ZeroTrust.Access.Policies.ListAutoPaging(ctx, zero_trust.AccessPolicyListParams{AccountID: cloudflaresdk.F(client.accountID), PerPage: cloudflaresdk.F(int64(accessListPerPage))})
-	var out []AccessPolicy
-	for pager.Next() {
-		policy, err := accessPolicyFromListResponse(pager.Current())
-		if err != nil {
-			return nil, fmt.Errorf("parse listed Access policy: %w", err)
-		}
-		out = append(out, policy)
-	}
-	if err := pager.Err(); err != nil {
-		return nil, fmt.Errorf("list Access policies: %w", err)
-	}
-	return out, nil
+	return paginateV4Pages[zero_trust.AccessPolicyListResponse, AccessPolicy](
+		ctx,
+		"list Access policies",
+		1,
+		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.AccessPolicyListResponse], error) {
+			return client.sdk.ZeroTrust.Access.Policies.List(ctx, zero_trust.AccessPolicyListParams{
+				AccountID: cloudflaresdk.F(client.accountID),
+				Page:      cloudflaresdk.F(page),
+				PerPage:   cloudflaresdk.F(int64(accessListPerPage)),
+			})
+		},
+		func(item zero_trust.AccessPolicyListResponse) string { return item.ID + "\x00" + item.Name },
+		func(item zero_trust.AccessPolicyListResponse) (AccessPolicy, bool, error) {
+			policy, err := accessPolicyFromListResponse(item)
+			if err != nil {
+				return AccessPolicy{}, false, err
+			}
+			return policy, true, nil
+		},
+	)
 }
 
 // DeleteAccessPolicy deletes an account-level reusable policy.
@@ -297,35 +307,35 @@ func AccessRulesFromSDK(values []zero_trust.AccessRule) ([]ResolvedAccessRule, e
 	return out, nil
 }
 
-// AccessPolicyMatchesInput reports whether every explicitly managed field matches.
+// AccessPolicyMatchesInput reports whether every managed field matches, including cleared optionals.
 func AccessPolicyMatchesInput(remote AccessPolicy, input AccessPolicyInput) bool {
 	if remote.Name != input.Name || remote.Decision != input.Decision ||
-		!equalAccessRules(remote.Include, input.Include) {
+		!equalAccessRules(remote.Include, input.Include) ||
+		!equalAccessRules(remote.Require, input.Require) ||
+		!equalAccessRules(remote.Exclude, input.Exclude) {
 		return false
 	}
-	if input.Require != nil && !equalAccessRules(remote.Require, input.Require) {
+	if input.SessionDuration != "" {
+		if remote.SessionDuration != input.SessionDuration {
+			return false
+		}
+	} else if remote.SessionDuration != "" && remote.SessionDuration != "24h" {
 		return false
 	}
-	if input.Exclude != nil && !equalAccessRules(remote.Exclude, input.Exclude) {
+	desiredPurposeRequired := input.PurposeJustificationRequired != nil && *input.PurposeJustificationRequired
+	if remote.PurposeJustificationRequired != desiredPurposeRequired {
 		return false
 	}
-	if input.SessionDuration != "" && remote.SessionDuration != input.SessionDuration {
+	if remote.PurposeJustificationPrompt != input.PurposeJustificationPrompt {
 		return false
 	}
-	if input.PurposeJustificationRequired != nil &&
-		remote.PurposeJustificationRequired != *input.PurposeJustificationRequired {
+	desiredApprovalRequired := input.ApprovalRequired != nil && *input.ApprovalRequired
+	if remote.ApprovalRequired != desiredApprovalRequired ||
+		!equalApprovalGroups(remote.ApprovalGroups, input.ApprovalGroups) {
 		return false
 	}
-	if input.PurposeJustificationPrompt != "" &&
-		remote.PurposeJustificationPrompt != input.PurposeJustificationPrompt {
-		return false
-	}
-	if input.ApprovalRequired != nil &&
-		(remote.ApprovalRequired != *input.ApprovalRequired ||
-			!equalApprovalGroups(remote.ApprovalGroups, input.ApprovalGroups)) {
-		return false
-	}
-	if input.IsolationRequired != nil && remote.IsolationRequired != *input.IsolationRequired {
+	desiredIsolationRequired := input.IsolationRequired != nil && *input.IsolationRequired
+	if remote.IsolationRequired != desiredIsolationRequired {
 		return false
 	}
 	if input.ConnectionRules != nil && !equalConnectionRules(remote.ConnectionRules, *input.ConnectionRules) {
@@ -414,36 +424,27 @@ func accessPolicyUpdateParams(accountID string, input AccessPolicyInput) (zero_t
 		Decision:  cloudflaresdk.F(decision),
 		Include:   cloudflaresdk.F(include),
 	}
-	if input.Require != nil {
-		require, convertErr := AccessRulesForSDK(input.Require)
-		if convertErr != nil {
-			return zero_trust.AccessPolicyUpdateParams{}, convertErr
-		}
-		params.Require = cloudflaresdk.F(require)
+	require, convertErr := AccessRulesForSDK(input.Require)
+	if convertErr != nil {
+		return zero_trust.AccessPolicyUpdateParams{}, convertErr
 	}
-	if input.Exclude != nil {
-		exclude, convertErr := AccessRulesForSDK(input.Exclude)
-		if convertErr != nil {
-			return zero_trust.AccessPolicyUpdateParams{}, convertErr
-		}
-		params.Exclude = cloudflaresdk.F(exclude)
+	exclude, convertErr := AccessRulesForSDK(input.Exclude)
+	if convertErr != nil {
+		return zero_trust.AccessPolicyUpdateParams{}, convertErr
 	}
+	params.Require = cloudflaresdk.F(require)
+	params.Exclude = cloudflaresdk.F(exclude)
 	if input.SessionDuration != "" {
 		params.SessionDuration = cloudflaresdk.F(input.SessionDuration)
 	}
-	if input.PurposeJustificationRequired != nil {
-		params.PurposeJustificationRequired = cloudflaresdk.F(*input.PurposeJustificationRequired)
-	}
-	if input.PurposeJustificationPrompt != "" {
-		params.PurposeJustificationPrompt = cloudflaresdk.F(input.PurposeJustificationPrompt)
-	}
-	if input.ApprovalRequired != nil {
-		params.ApprovalRequired = cloudflaresdk.F(*input.ApprovalRequired)
-		params.ApprovalGroups = cloudflaresdk.F(approvalGroups(input.ApprovalGroups))
-	}
-	if input.IsolationRequired != nil {
-		params.IsolationRequired = cloudflaresdk.F(*input.IsolationRequired)
-	}
+	purposeRequired := input.PurposeJustificationRequired != nil && *input.PurposeJustificationRequired
+	params.PurposeJustificationRequired = cloudflaresdk.F(purposeRequired)
+	params.PurposeJustificationPrompt = cloudflaresdk.F(input.PurposeJustificationPrompt)
+	approvalRequired := input.ApprovalRequired != nil && *input.ApprovalRequired
+	params.ApprovalRequired = cloudflaresdk.F(approvalRequired)
+	params.ApprovalGroups = cloudflaresdk.F(approvalGroups(input.ApprovalGroups))
+	isolationRequired := input.IsolationRequired != nil && *input.IsolationRequired
+	params.IsolationRequired = cloudflaresdk.F(isolationRequired)
 	if input.ConnectionRules != nil {
 		connectionRules, convertErr := accessPolicyUpdateConnectionRules(*input.ConnectionRules)
 		if convertErr != nil {
@@ -931,37 +932,61 @@ func listMFAAuthenticatorsFromSDK(values []zero_trust.AccessPolicyListResponseMf
 	return out
 }
 
+func accessRuleCanonicalKey(rule ResolvedAccessRule) string {
+	values := slices.Clone(rule.Values)
+	slices.Sort(values)
+	return strings.Join([]string{
+		rule.Kind,
+		rule.Value,
+		rule.Value2,
+		rule.Value3,
+		rule.ID,
+		rule.IdentityProviderID,
+		rule.AccountID,
+		strings.Join(values, "\x1f"),
+	}, "\x00")
+}
+
 func equalAccessRules(left, right []ResolvedAccessRule) bool {
 	if len(left) != len(right) {
 		return false
 	}
-	for i := range left {
-		if left[i].Kind != right[i].Kind ||
-			left[i].Value != right[i].Value ||
-			left[i].Value2 != right[i].Value2 ||
-			left[i].Value3 != right[i].Value3 ||
-			left[i].ID != right[i].ID ||
-			left[i].IdentityProviderID != right[i].IdentityProviderID ||
-			left[i].AccountID != right[i].AccountID ||
-			!equalStringSet(left[i].Values, right[i].Values) {
-			return false
-		}
+	if len(left) == 0 {
+		return true
 	}
-	return true
+	leftKeys := make([]string, len(left))
+	rightKeys := make([]string, len(right))
+	for i := range left {
+		leftKeys[i] = accessRuleCanonicalKey(left[i])
+		rightKeys[i] = accessRuleCanonicalKey(right[i])
+	}
+	slices.Sort(leftKeys)
+	slices.Sort(rightKeys)
+	return slices.Equal(leftKeys, rightKeys)
+}
+
+func approvalGroupCanonicalKey(group AccessApprovalGroup) string {
+	addrs := slices.Clone(group.EmailAddresses)
+	slices.Sort(addrs)
+	return fmt.Sprintf("%d\x00%s\x00%s", group.ApprovalsNeeded, group.EmailListID, strings.Join(addrs, "\x1f"))
 }
 
 func equalApprovalGroups(left, right []AccessApprovalGroup) bool {
 	if len(left) != len(right) {
 		return false
 	}
-	for i := range left {
-		if left[i].ApprovalsNeeded != right[i].ApprovalsNeeded ||
-			left[i].EmailListID != right[i].EmailListID ||
-			!equalStringSet(left[i].EmailAddresses, right[i].EmailAddresses) {
-			return false
-		}
+	if len(left) == 0 {
+		return true
 	}
-	return true
+	leftKeys := make([]string, len(left))
+	rightKeys := make([]string, len(right))
+	for i := range left {
+		leftKeys[i] = approvalGroupCanonicalKey(left[i])
+		rightKeys[i] = approvalGroupCanonicalKey(right[i])
+	}
+	slices.Sort(leftKeys)
+	slices.Sort(rightKeys)
+	return slices.Equal(leftKeys, rightKeys)
 }
 
 func equalConnectionRules(left, right AccessPolicyConnectionRules) bool {
