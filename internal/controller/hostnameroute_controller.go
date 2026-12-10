@@ -435,7 +435,9 @@ func (r *HostnameRouteReconciler) checkOverlap(ctx context.Context, object *v1al
 			}
 			continue
 		}
-		if !other.DeletionTimestamp.IsZero() || object.Status.RouteID != "" {
+		if !other.DeletionTimestamp.IsZero() || object.Status.RouteID != "" ||
+			effectivePrivateManagementPolicy(other.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly ||
+			privateRouteUnauthorizedPeer(other.Status.Conditions) {
 			continue
 		}
 		otherHostname, err := normalizedPrivateHostname(other.Spec.Hostname)

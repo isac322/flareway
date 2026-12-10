@@ -17,7 +17,7 @@ The grant that selects the tunnel's namespace must allow four things:
 - `platformObjects: Allowed`, because Flareway treats a Direct tunnel as a platform object.
 - `Public` in `exposures`. Every named Direct ingress rule is a public edge hostname, even when its origin speaks TCP, SSH, or RDP.
 - every ingress hostname in `hostnames`, and its zone in `zones`. The zone must also be one the account verified.
-- every hostname whose rule does not require Access at the origin in `unprotectedHostnames`. A rule requires it when its effective `originRequest.access` sets `required: true`; a rule-level `originRequest` replaces the top-level one for this check.
+- every hostname whose rule does not require Access at the origin in `unprotectedHostnames`. A rule requires it when its effective `originRequest.access` sets `required: true`; top-level `originRequest.access` applies to HTTP, HTTPS, Unix, and Unix TLS rules unless the rule sets its own `originRequest.access`.
 
 The `flareway-platform` grant in [`flareway_v1alpha1_cloudflareaccount.yaml`](../../config/samples/flareway_v1alpha1_cloudflareaccount.yaml) covers the example with these fields:
 

@@ -486,6 +486,7 @@ func TestDirectTunnelAuthorizationRequiresOneGrant(t *testing.T) {
 }
 func TestDirectTunnelBindingsRequireUnprotectedForAnyDuplicateForward(t *testing.T) {
 	required := true
+	notRequired := false
 	connectTimeout := int64(5)
 	tunnel := &v1alpha1.CloudflareTunnel{
 		Spec: v1alpha1.CloudflareTunnelSpec{Configuration: v1alpha1.CloudflareTunnelConfiguration{
@@ -510,7 +511,20 @@ func TestDirectTunnelBindingsRequireUnprotectedForAnyDuplicateForward(t *testing
 		}},
 	}
 
+	// I3A-9: HTTP rule without explicit rule-level Access inherits global.OriginRequest.Access.
 	_, bindings, err := directTunnelBindings(tunnel, []v1alpha1.CloudflareVerifiedZone{{ID: "zone", Name: "example.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bindings) != 1 || bindings[0].Hostname != "api.example.com" || bindings[0].Unprotected {
+		t.Fatalf("duplicate Direct bindings inheriting global Access = %#v", bindings)
+	}
+
+	// Explicit Required=false (or non-HTTP rule) remains unprotected and marks duplicate forward Unprotected=true.
+	tunnel.Spec.Configuration.Direct.Ingress[1].OriginRequest.Access = &v1alpha1.CloudflareTunnelOriginAccess{
+		AUDTags: []string{"aud"}, TeamName: "team", Required: &notRequired,
+	}
+	_, bindings, err = directTunnelBindings(tunnel, []v1alpha1.CloudflareVerifiedZone{{ID: "zone", Name: "example.com"}})
 	if err != nil {
 		t.Fatal(err)
 	}

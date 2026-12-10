@@ -127,6 +127,7 @@ func newProxyFullWorld(t *testing.T, specZone string, mutate func(*v1alpha1.Acce
 				Hostnames:         []string{"*"},
 				Zones:             []string{"*"},
 				Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
 			}},
 		},
 		Status: v1alpha1.CloudflareAccountStatus{
@@ -3036,7 +3037,10 @@ func TestAccessApplicationActiveRecoveryReconcilesCompletedBypassOrphansOnly(t *
 
 	t.Run("pendingOrphanPreservesBindingWhenSigningKeyUnavailableOrMarkersAmbiguous", func(t *testing.T) {
 		w, childName := newBypassZoneRecoveryWorld(t, "child-signed-pending")
-		signingKey, signedOwnerTag := w.reconciler.accessSigningIdentity(ctx, w.application)
+		signingKey, signedOwnerTag, err := w.reconciler.accessSigningIdentity(ctx, w.application)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if len(signingKey) == 0 || signedOwnerTag == "" {
 			t.Fatal("expected signing key and signed owner tag available")
 		}

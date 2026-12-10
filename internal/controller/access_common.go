@@ -31,10 +31,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/faults"
+	"github.com/isac322/flareway/internal/gatewayapi"
 	statusutil "github.com/isac322/flareway/internal/gatewayapi/status"
 )
 
@@ -523,6 +526,162 @@ func resolveAccessRule(ctx context.Context, kube client.Client, namespace string
 	}
 }
 
+func authorizeAccessExternalReference(ctx context.Context, kube client.Reader, namespaceName string, account *v1alpha1.CloudflareAccount) error {
+	if account == nil || kube == nil {
+		return nil
+	}
+	var namespace corev1.Namespace
+	if err := kube.Get(ctx, types.NamespacedName{Name: namespaceName}, &namespace); err != nil {
+		return fmt.Errorf("get Namespace %q: %w", namespaceName, err)
+	}
+	decision := authz.Evaluate(account, &namespace, authz.Request{PlatformObject: true})
+	if !decision.Allowed {
+		return faults.WrapMessage(faults.ClassGrantDenied, decision.Reason, decision.Message, privateInvalid(decision.Reason, "%s", decision.Message))
+	}
+	return nil
+}
+
+func authorizeCrossNamespaceServiceTokenCredentialRef(ctx context.Context, kube client.Reader, fromKind, fromNamespace, targetNamespace, targetName string) error {
+	if targetNamespace == fromNamespace {
+		return nil
+	}
+	var grants gatewayv1.ReferenceGrantList
+	if err := kube.List(ctx, &grants, client.InNamespace(targetNamespace)); err != nil {
+		return fmt.Errorf("list ReferenceGrants in namespace %q: %w", targetNamespace, err)
+	}
+	permitted := gatewayapi.IsCrossNamespaceReferencePermitted(
+		gatewayapi.ReferenceSource{
+			Group:     gatewayv1.Group(v1alpha1.Group),
+			Kind:      gatewayv1.Kind(fromKind),
+			Namespace: gatewayv1.Namespace(fromNamespace),
+		},
+		gatewayapi.ReferenceTarget{
+			Group:     gatewayv1.Group(v1alpha1.Group),
+			Kind:      "ServiceToken",
+			Namespace: gatewayv1.Namespace(targetNamespace),
+			Name:      gatewayv1.ObjectName(targetName),
+		},
+		grants.Items,
+	)
+	if !permitted {
+		msg := fmt.Sprintf("cross-namespace ServiceToken %s/%s SCIM credential reference from %s in %q is not permitted by a ReferenceGrant", targetNamespace, targetName, fromKind, fromNamespace)
+		return faults.WrapMessage(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, msg, privateInvalid(authz.ReasonRefNotPermitted, "%s", msg))
+	}
+	return nil
+}
+
+func resolveSCIMServiceTokenCredentials(
+	ctx context.Context,
+	kube client.Client,
+	fromKind string,
+	fromNamespace string,
+	account *v1alpha1.CloudflareAccount,
+	ref v1alpha1.NamespacedLocalObjectReference,
+	checkStatus func(ctx context.Context, token *v1alpha1.ServiceToken) error,
+) (flarecloudflare.AccessSCIMAuthenticationInput, error) {
+	targetNamespace := ref.Namespace
+	if targetNamespace == "" {
+		targetNamespace = fromNamespace
+	}
+	if err := authorizeAccessReference(ctx, kube, fromNamespace, targetNamespace, account, "ServiceToken"); err != nil {
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, err
+	}
+	if err := authorizeCrossNamespaceServiceTokenCredentialRef(ctx, kube, fromKind, fromNamespace, targetNamespace, ref.Name); err != nil {
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, err
+	}
+	var token v1alpha1.ServiceToken
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.Name}, &token); err != nil {
+		if apierrors.IsNotFound(err) {
+			return flarecloudflare.AccessSCIMAuthenticationInput{}, accessValidationError{
+				reason: "TargetNotFound", message: fmt.Sprintf("the ServiceToken %s/%s was not found", targetNamespace, ref.Name),
+			}
+		}
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, fmt.Errorf("get ServiceToken %s/%s: %w", targetNamespace, ref.Name, err)
+	}
+	if !token.DeletionTimestamp.IsZero() {
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, accessValidationError{
+			reason: "TargetNotFound", message: fmt.Sprintf("the ServiceToken %s/%s is deleting", targetNamespace, token.Name),
+		}
+	}
+	if token.Spec.AccountRef.Name != account.Name {
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, faults.WrapMessage(
+			faults.ClassGrantDenied, authz.ReasonRefNotPermitted,
+			fmt.Sprintf("the ServiceToken %s/%s uses CloudflareAccount %q, want %q", targetNamespace, token.Name, token.Spec.AccountRef.Name, account.Name),
+			accessValidationError{reason: authz.ReasonRefNotPermitted, message: fmt.Sprintf("the ServiceToken %s/%s uses CloudflareAccount %q, want %q", targetNamespace, token.Name, token.Spec.AccountRef.Name, account.Name)},
+		)
+	}
+	if token.Status.TokenID == "" || token.Status.ClientID == "" {
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, accessValidationError{
+			reason: "TargetNotFound", message: fmt.Sprintf("the ServiceToken %s/%s is not accepted for CloudflareAccount %q", targetNamespace, token.Name, account.Name),
+		}
+	}
+	var pendingErr error
+	if checkStatus != nil {
+		if err := checkStatus(ctx, &token); err != nil {
+			if isAccessDependencyPendingError(err) {
+				pendingErr = err
+			} else {
+				return flarecloudflare.AccessSCIMAuthenticationInput{}, err
+			}
+		}
+	} else if err := validateAccessReference(fromNamespace, targetNamespace, "ServiceToken", account.Name, token.DeletionTimestamp, token.Status.Conditions, token.Spec.AccountRef.Name); err != nil {
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, err
+	}
+	var secret corev1.Secret
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: token.Spec.SecretRef.Name}, &secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return flarecloudflare.AccessSCIMAuthenticationInput{}, accessValidationError{
+				reason: "TargetNotFound", message: fmt.Sprintf("the ServiceToken Secret %s/%s was not found", targetNamespace, token.Spec.SecretRef.Name),
+			}
+		}
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, fmt.Errorf("get ServiceToken Secret %s/%s: %w", targetNamespace, token.Spec.SecretRef.Name, err)
+	}
+	clientID := string(secret.Data[v1alpha1.ServiceTokenClientIDKey])
+	clientSecret := string(secret.Data[v1alpha1.ServiceTokenClientSecretKey])
+	if clientID == "" || clientSecret == "" || clientID != token.Status.ClientID {
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, accessValidationError{
+			reason: "TargetNotFound", message: fmt.Sprintf("the ServiceToken Secret %s/%s does not contain the current credentials", targetNamespace, token.Spec.SecretRef.Name),
+		}
+	}
+	if pendingErr != nil {
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, pendingErr
+	}
+	return flarecloudflare.AccessSCIMAuthenticationInput{
+		Scheme:   flarecloudflare.AccessSCIMAuthenticationSchemeAccessServiceToken,
+		ClientID: clientID, ClientSecret: clientSecret,
+	}, nil
+}
+
+type accessNamedCandidate struct {
+	key        types.NamespacedName
+	uid        types.UID
+	deleting   bool
+	account    string
+	zone       string
+	remoteID   string
+	remoteName string
+	created    metav1.Time
+}
+
+func hasSameNamespaceAccessNameCollision(current accessNamedCandidate, candidates []accessNamedCandidate) (accessNamedCandidate, bool) {
+	for _, other := range candidates {
+		if other.uid == current.uid || other.deleting {
+			continue
+		}
+		if other.account != current.account || other.zone != current.zone || other.remoteName != current.remoteName {
+			continue
+		}
+		if other.remoteID != "" && current.remoteID == "" {
+			return other, true
+		}
+		if other.remoteID == "" && current.remoteID == "" &&
+			privateObjectPrecedes(other.created, other.key, current.created, current.key) {
+			return other, true
+		}
+	}
+	return accessNamedCandidate{}, false
+}
+
 func authorizeAccessReference(ctx context.Context, kube client.Client, sourceNamespace, targetNamespace string, account *v1alpha1.CloudflareAccount, kind string) error {
 	if targetNamespace == sourceNamespace {
 		return nil
@@ -535,12 +694,15 @@ func authorizeAccessReference(ctx context.Context, kube client.Client, sourceNam
 	switch kind {
 	case "AccessCustomPage":
 		request.AccessCustomPageRef = true
+	case "DevicePostureIntegration":
+		request.PlatformObject = true
+		request.DevicePostureIntegrationRef = true
 	default:
 		request.AccessPolicyRef = true
 	}
 	decision := authz.Evaluate(account, namespace, request)
 	if !decision.Allowed {
-		return accessSecurityFailureError{reason: decision.Reason, err: privateInvalid(decision.Reason, "%s", decision.Message)}
+		return faults.WrapMessage(faults.ClassGrantDenied, decision.Reason, decision.Message, privateInvalid(decision.Reason, "%s", decision.Message))
 	}
 	return nil
 }
@@ -566,16 +728,21 @@ func unacceptedDependencyError(base string, conditions []metav1.Condition, fallb
 
 func validateAccessReference(_, _, kind, accountName string, deletionTimestamp *metav1.Time, conditions []metav1.Condition, referencedAccount string) error {
 	if deletionTimestamp != nil && !deletionTimestamp.IsZero() {
-		return fmt.Errorf("referenced %s is deleting", kind)
+		return faults.New(faults.ClassInvalid, "TargetNotFound", fmt.Sprintf("referenced %s is deleting", kind))
 	}
 	if referencedAccount != accountName {
-		return fmt.Errorf("referenced %s uses CloudflareAccount %q, want %q", kind, referencedAccount, accountName)
+		return faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("referenced %s uses CloudflareAccount %q, want %q", kind, referencedAccount, accountName))
 	}
 	if !metaConditionTrue(conditions, "Accepted") {
 		if conditionPending(conditions, "Accepted") {
 			return accessReferencePendingError{message: fmt.Sprintf("referenced %s is pending", kind)}
 		}
-		return errors.New(unacceptedDependencyError(fmt.Sprintf("referenced %s is not Accepted", kind), conditions, authz.ReasonRefNotPermitted).message)
+		unaccepted := unacceptedDependencyError(fmt.Sprintf("referenced %s is not Accepted", kind), conditions, "Pending")
+		class := faults.ClassPending
+		if unaccepted.reason == authz.ReasonRefNotPermitted {
+			class = faults.ClassGrantDenied
+		}
+		return faults.WrapMessage(class, unaccepted.reason, unaccepted.message, unaccepted)
 	}
 	return nil
 }
@@ -585,14 +752,26 @@ func accessReferenceErrorReason(err error) string {
 	if errors.As(err, &pendingErr) {
 		return "Pending"
 	}
-	if flarecloudflare.IsTransient(err) {
+	if faults.IsTransient(err) {
 		return "CloudflareError"
 	}
-	return "RefNotPermitted"
+	if f, ok := faults.Classify(err); ok && f.Reason != "" {
+		return f.Reason
+	}
+	if privateIsValidationError(err) {
+		return privateErrorReason(err)
+	}
+	if apierrors.IsNotFound(err) {
+		return "TargetNotFound"
+	}
+	return "Invalid"
 }
 
 func resolveGroupID(ctx context.Context, kube client.Client, namespace string, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, ref v1alpha1.AccessObjectReference) (string, error) {
 	if ref.ExternalID != "" {
+		if err := authorizeAccessExternalReference(ctx, kube, namespace, account); err != nil {
+			return "", err
+		}
 		if _, err := api.GetAccessGroup(ctx, flarecloudflare.AccessScope{}, ref.ExternalID); err != nil {
 			return "", fmt.Errorf("validate external AccessGroup: %w", err)
 		}
@@ -610,13 +789,16 @@ func resolveGroupID(ctx context.Context, kube client.Client, namespace string, a
 		return "", err
 	}
 	if object.Status.GroupID == "" {
-		return "", errors.New("referenced AccessGroup is not ready")
+		return "", accessReferencePendingError{message: "referenced AccessGroup is not ready"}
 	}
 	return object.Status.GroupID, nil
 }
 
 func resolveIDPID(ctx context.Context, kube client.Client, namespace string, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, ref v1alpha1.AccessObjectReference) (string, error) {
 	if ref.ExternalID != "" {
+		if err := authorizeAccessExternalReference(ctx, kube, namespace, account); err != nil {
+			return "", err
+		}
 		if _, err := api.GetIdentityProvider(ctx, ref.ExternalID); err != nil {
 			return "", fmt.Errorf("validate external IdentityProvider: %w", err)
 		}
@@ -634,13 +816,16 @@ func resolveIDPID(ctx context.Context, kube client.Client, namespace string, acc
 		return "", err
 	}
 	if object.Status.IDPID == "" {
-		return "", errors.New("referenced IdentityProvider is not ready")
+		return "", accessReferencePendingError{message: "referenced IdentityProvider is not ready"}
 	}
 	return object.Status.IDPID, nil
 }
 
 func resolveServiceTokenID(ctx context.Context, kube client.Client, namespace string, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, ref v1alpha1.AccessObjectReference) (string, error) {
 	if ref.ExternalID != "" {
+		if err := authorizeAccessExternalReference(ctx, kube, namespace, account); err != nil {
+			return "", err
+		}
 		if _, err := api.GetServiceToken(ctx, flarecloudflare.AccessScope{}, ref.ExternalID); err != nil {
 			return "", fmt.Errorf("validate external ServiceToken: %w", err)
 		}
@@ -658,13 +843,16 @@ func resolveServiceTokenID(ctx context.Context, kube client.Client, namespace st
 		return "", err
 	}
 	if object.Status.TokenID == "" {
-		return "", errors.New("referenced ServiceToken is not ready")
+		return "", accessReferencePendingError{message: "referenced ServiceToken is not ready"}
 	}
 	return object.Status.TokenID, nil
 }
 
 func resolvePostureID(ctx context.Context, kube client.Client, namespace string, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, ref v1alpha1.AccessObjectReference) (string, error) {
 	if ref.ExternalID != "" {
+		if err := authorizeAccessExternalReference(ctx, kube, namespace, account); err != nil {
+			return "", err
+		}
 		if _, err := api.GetDevicePostureRule(ctx, ref.ExternalID); err != nil {
 			return "", fmt.Errorf("validate external DevicePostureRule: %w", err)
 		}
@@ -682,17 +870,20 @@ func resolvePostureID(ctx context.Context, kube client.Client, namespace string,
 		return "", err
 	}
 	if object.Status.RuleID == "" {
-		return "", errors.New("referenced DevicePostureRule is not ready")
+		return "", accessReferencePendingError{message: "referenced DevicePostureRule is not ready"}
 	}
 	return object.Status.RuleID, nil
 }
 
 func resolveListID(ctx context.Context, kube client.Client, namespace string, account *v1alpha1.CloudflareAccount, rule v1alpha1.AccessListRule) (string, error) {
 	if rule.ListID != "" {
+		if err := authorizeAccessExternalReference(ctx, kube, namespace, account); err != nil {
+			return "", err
+		}
 		return rule.ListID, nil
 	}
 	if rule.ListRef == nil {
-		return "", errors.New("listId or listRef is required")
+		return "", faults.New(faults.ClassInvalid, "Invalid", "listId or listRef is required")
 	}
 	ref := *rule.ListRef
 	targetNamespace := referenceNamespace(namespace, ref)
@@ -705,14 +896,14 @@ func resolveListID(ctx context.Context, kube client.Client, namespace string, ac
 		return "", err
 	}
 	if timestamp := object.GetDeletionTimestamp(); timestamp != nil && !timestamp.IsZero() {
-		return "", errors.New("referenced ZeroTrustList is deleting")
+		return "", faults.New(faults.ClassInvalid, "TargetNotFound", "referenced ZeroTrustList is deleting")
 	}
 	referencedAccount, _, err := unstructured.NestedString(object.Object, "spec", "accountRef", "name")
 	if err != nil {
 		return "", err
 	}
 	if referencedAccount != account.Name {
-		return "", fmt.Errorf("referenced ZeroTrustList uses CloudflareAccount %q, want %q", referencedAccount, account.Name)
+		return "", faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("referenced ZeroTrustList uses CloudflareAccount %q, want %q", referencedAccount, account.Name))
 	}
 	conditions, _, err := unstructured.NestedSlice(object.Object, "status", "conditions")
 	if err != nil {
@@ -736,14 +927,14 @@ func resolveListID(ctx context.Context, kube client.Client, namespace string, ac
 		if pending {
 			return "", accessReferencePendingError{message: "referenced ZeroTrustList is pending"}
 		}
-		return "", errors.New("referenced ZeroTrustList is not Accepted")
+		return "", faults.New(faults.ClassPending, "Pending", "referenced ZeroTrustList is not Accepted")
 	}
 	id, found, err := unstructured.NestedString(object.Object, "status", "listId")
 	if err != nil {
 		return "", err
 	}
 	if !found || id == "" {
-		return "", errors.New("referenced ZeroTrustList is not ready")
+		return "", accessReferencePendingError{message: "referenced ZeroTrustList is not ready"}
 	}
 	return id, nil
 }

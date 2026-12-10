@@ -35,13 +35,19 @@ func TestAdoptedBypassExpectationIsNotReplayed(t *testing.T) {
 	application.Spec.Bypass.Children[0].Adoption.Expect.Domain = legacyDomain
 
 	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	kube := fakeclient.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&v1alpha1.AccessApplication{}).
-		WithObjects(application.DeepCopy()).
+		WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+			application.DeepCopy(),
+		).
 		Build()
 	reconciler := &AccessApplicationReconciler{Client: kube, Scheme: scheme}
 	bypasses := []gatewayapi.AccessBypass{{Hostname: hostname, Path: path}}

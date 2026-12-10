@@ -269,6 +269,66 @@ func TestAccessApplicationNonSecurityEditsAndOutagesPreserveLKG(t *testing.T) {
 			t.Fatal("deleting AccessPolicy on edited generation wrongly revoked LKG")
 		}
 	})
+
+	t.Run("2-phase audit: B2 grant denial overrides #272 policyRef typo in earlier policy entry", func(t *testing.T) {
+		ctx := context.Background()
+		world := newBlacklistWorld(t, func(_ *v1alpha1.AccessApplication, acct *v1alpha1.CloudflareAccount) {
+			acct.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionAllowed
+		})
+		otherNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shared-pols"}}
+		if err := world.kube.Create(ctx, otherNS); err != nil {
+			t.Fatal(err)
+		}
+		crossPol := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "cross-pol", Namespace: "shared-pols", UID: "cross-uid", Generation: 1},
+			Spec: v1alpha1.AccessPolicySpec{
+				AccountRef: corev1.LocalObjectReference{Name: "account"},
+				Name:       "cross-pol",
+				Decision:   v1alpha1.AccessPolicyDecisionAllow,
+				Include:    []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+			},
+			Status: v1alpha1.AccessPolicyStatus{
+				PolicyID:           "pol-cross-1",
+				AppliedGeneration:  1,
+				AppliedAccountID:   "0123456789abcdef0123456789abcdef",
+				ObservedGeneration: 1,
+				Conditions:         []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+			},
+		}
+		if err := world.kube.Create(ctx, crossPol); err != nil {
+			t.Fatal(err)
+		}
+
+		app := world.converge(t)
+		// Revoke cross-ns AccessPolicyRefs grant AND introduce a #272 typo BEFORE it.
+		var acct v1alpha1.CloudflareAccount
+		if err := world.kube.Get(ctx, types.NamespacedName{Name: "account"}, &acct); err != nil {
+			t.Fatal(err)
+		}
+		before := acct.DeepCopy()
+		acct.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionDenied
+		if err := world.kube.Patch(ctx, &acct, client.MergeFrom(before)); err != nil {
+			t.Fatal(err)
+		}
+		world.updateSpec(t, func(spec *v1alpha1.AccessApplicationSpec) {
+			spec.Policies = []v1alpha1.AccessApplicationPolicyReference{
+				{PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "typo-missing-first"}},
+				{PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "cross-pol", Namespace: "shared-pols"}},
+			}
+		})
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatalf("reconcile on 2-phase typo + B2 grant denial: %v", err)
+		}
+		updated := world.stored(t)
+		acc := meta.FindStatusCondition(updated.Status.Conditions, accessApplicationConditionAccepted)
+		if acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != "RefNotPermitted" {
+			t.Fatalf("Accepted = %#v, want False(RefNotPermitted) from B2 dominating #272 typo", acc)
+		}
+		if hasActiveAUDSecret(t, world.reconciler, &updated) {
+			t.Fatal("2-phase audit failed: #272 typo in policies[0] masked B2 grant denial in policies[1] and preserved AUD Secret")
+		}
+		_ = app
+	})
 }
 
 // TestAccessBindingV2SecurityBlacklistVsNonWeakening covers B9 security-weakening
@@ -362,23 +422,67 @@ func TestGatewayLiveDeploymentPreservesLKGOnInvalidConfig(t *testing.T) {
 		},
 	}
 	replicas := int32(2)
+	isController := true
 	liveDeployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      dataplane.ResourceName(&ir.Gateway{Key: client.ObjectKeyFromObject(gateway)}),
 			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: gatewayv1.GroupVersion.String(),
+				Kind:       "Gateway",
+				Name:       gateway.Name,
+				UID:        gateway.UID,
+				Controller: &isController,
+			}},
 		},
 		Spec: appsv1.DeploymentSpec{Replicas: &replicas},
 	}
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gateway, gwClass, liveDeployment).Build()
-	r := &GatewayReconciler{Client: kube}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(gateway).WithObjects(gateway, gwClass, liveDeployment).Build()
+	r := &GatewayReconciler{Client: kube, Scheme: scheme, Snapshots: newFakeSnapshotPublisher(), Invalidator: freshness.NewLatch()}
 
 	hasLive, err := r.gatewayHasLiveDeployment(context.Background(), gateway)
 	if err != nil || !hasLive {
 		t.Fatalf("gatewayHasLiveDeployment = (%t, %v), want (true, nil)", hasLive, err)
 	}
-	scaledZero := int32(0)
-	liveDeployment.Spec.Replicas = &scaledZero
+	// I4A-7: a Deployment controlled by a different Gateway UID must not keep LKG.
+	liveDeployment.OwnerReferences[0].UID = "other-gw-uid"
 	_ = kube.Update(context.Background(), liveDeployment)
+	hasLiveForeign, err := r.gatewayHasLiveDeployment(context.Background(), gateway)
+	if err != nil || hasLiveForeign {
+		t.Fatalf("gatewayHasLiveDeployment for foreign UID = (%t, %v), want (false, nil)", hasLiveForeign, err)
+	}
+
+	// H4-1: invalid GatewayClass parametersRef + missing CloudflareAccount must still retract owned dataplane.
+	liveDeployment.OwnerReferences[0].UID = gateway.UID
+	_ = kube.Update(context.Background(), liveDeployment)
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "prod-gw",
+			Namespace: "default",
+			UID:       "tun-uid",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: gatewayv1.GroupVersion.String(),
+				Kind:       "Gateway",
+				Name:       gateway.Name,
+				UID:        gateway.UID,
+				Controller: &isController,
+			}},
+		},
+		Spec: v1alpha1.CloudflareTunnelSpec{AccountRef: corev1.LocalObjectReference{Name: "missing-acct"}},
+	}
+	_ = kube.Create(context.Background(), tunnel)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gateway)}); err != nil {
+		t.Fatalf("Reconcile with invalid parametersRef + missing account: %v", err)
+	}
+	var afterH4 appsv1.Deployment
+	if err := kube.Get(context.Background(), client.ObjectKeyFromObject(liveDeployment), &afterH4); err != nil {
+		t.Fatal(err)
+	}
+	if afterH4.Spec.Replicas == nil || *afterH4.Spec.Replicas != 0 {
+		t.Fatalf("H4-1 failed: replicas = %v, want 0 when CloudflareAccount is missing despite invalid parametersRef", afterH4.Spec.Replicas)
+	}
+
+	// Verify scaled-zero check on owned deployment.
 	hasLiveAfterScale0, err := r.gatewayHasLiveDeployment(context.Background(), gateway)
 	if err != nil || hasLiveAfterScale0 {
 		t.Fatalf("gatewayHasLiveDeployment when replicas=0 = (%t, %v), want (false, nil)", hasLiveAfterScale0, err)
@@ -783,8 +887,8 @@ func TestSecurityBlacklistB1ThroughB8AndB10FailClosed(t *testing.T) {
 			account:     &v1alpha1.CloudflareAccount{Spec: v1alpha1.CloudflareAccountSpec{AccountID: "0123456789abcdef0123456789abcdef"}},
 			compilation: gatewayapi.AccessApplicationCompilation{Accepted: false, Reason: "Conflicted", Message: "collision loser"},
 		}
-		if !isResolveCompilationSecurityFailure(&app, conflictedCtx) {
-			t.Fatal("B9 Conflicted reason must fail closed in isResolveCompilationSecurityFailure")
+		if fault := classifyAccessCompilationFault(&app, conflictedCtx); fault == nil || !fault.Class.IsSecurity() {
+			t.Fatalf("B9 Conflicted reason must fail closed in classifyAccessCompilationFault, got %+v", fault)
 		}
 
 		// 3. B4 Verified.AccountID != Spec.AccountID refuses LKG even without AUD Secret checks.

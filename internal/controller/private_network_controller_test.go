@@ -187,17 +187,17 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		vnet := fixture.createVirtualNetwork("prod")
 		fixture.waitVirtualNetworkReady(vnet)
 
-		// The peer never programs: the account's route selector rejects its
-		// labels, so it stays an earlier unprogrammed contender.
+		// The peer stays an authorized earlier unprogrammed contender because its
+		// referenced tunnel does not exist yet (not RefNotPermitted / ObserveOnly).
 		peer := fixture.networkRoute("peer", "10.96.0.0/12", vnet.Name)
-		peer.Labels = nil
+		peer.Spec.TunnelRef.Name = "missing"
 		gomega.Expect(testClient.Create(testContext, peer)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(peer), peer)).To(gomega.Succeed())
 			condition := statusutil.FindCondition(peer.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
-			g.Expect(condition.Reason).To(gomega.Equal("RefNotPermitted"))
+			g.Expect(condition.Reason).NotTo(gomega.Equal("RefNotPermitted"))
 		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		rejected := fixture.networkRoute("rejected", "10.96.0.0/16", vnet.Name)
@@ -232,21 +232,64 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 
+	ginkgo.It("does not let a RefNotPermitted peer block an authorized NetworkRoute or HostnameRoute", func() {
+		fixture := newPrivateNetworkFixture("unauthorized-peer")
+		fixture.create()
+		vnet := fixture.createVirtualNetwork("prod")
+		fixture.waitVirtualNetworkReady(vnet)
+
+		unpermNet := fixture.networkRoute("unperm-net", "10.96.0.0/12", vnet.Name)
+		unpermNet.Labels = nil
+		gomega.Expect(testClient.Create(testContext, unpermNet)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(unpermNet), unpermNet)).To(gomega.Succeed())
+			cond := statusutil.FindCondition(unpermNet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
+			g.Expect(cond).NotTo(gomega.BeNil())
+			g.Expect(cond.Reason).To(gomega.Equal("RefNotPermitted"))
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		allowedNet := fixture.networkRoute("allowed-net", "10.96.0.0/16", vnet.Name)
+		gomega.Expect(testClient.Create(testContext, allowedNet)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(allowedNet), allowedNet)).To(gomega.Succeed())
+			g.Expect(allowedNet.Status.RouteID).NotTo(gomega.BeEmpty())
+			g.Expect(statusutil.ConditionTrue(allowedNet.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		unpermHost := fixture.hostnameRoute("unperm-host", "app.private.internal")
+		unpermHost.Labels = nil
+		gomega.Expect(testClient.Create(testContext, unpermHost)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(unpermHost), unpermHost)).To(gomega.Succeed())
+			cond := statusutil.FindCondition(unpermHost.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
+			g.Expect(cond).NotTo(gomega.BeNil())
+			g.Expect(cond.Reason).To(gomega.Equal("RefNotPermitted"))
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		allowedHost := fixture.hostnameRoute("allowed-host", "app.private.internal")
+		gomega.Expect(testClient.Create(testContext, allowedHost)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(allowedHost), allowedHost)).To(gomega.Succeed())
+			g.Expect(allowedHost.Status.RouteID).NotTo(gomega.BeEmpty())
+			g.Expect(statusutil.ConditionTrue(allowedHost.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+	})
+
 	ginkgo.It("re-evaluates a rejected HostnameRoute when a peer's status-only claim changes", func() {
 		fixture := newPrivateNetworkFixture("peer-status")
 		fixture.create()
 
-		// The peer never programs: the account's route selector rejects its
-		// labels, so it stays an earlier unprogrammed contender.
+		// The peer stays an authorized earlier unprogrammed contender because its
+		// referenced tunnel does not exist yet (not RefNotPermitted / ObserveOnly).
 		peer := fixture.hostnameRoute("peer", "app.private.internal")
-		peer.Labels = nil
+		peer.Spec.TunnelRef.Name = "missing"
 		gomega.Expect(testClient.Create(testContext, peer)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(peer), peer)).To(gomega.Succeed())
 			condition := statusutil.FindCondition(peer.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
 			g.Expect(condition).NotTo(gomega.BeNil())
 			g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse))
-			g.Expect(condition.Reason).To(gomega.Equal("RefNotPermitted"))
+			g.Expect(condition.Reason).NotTo(gomega.Equal("RefNotPermitted"))
 		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		rejected := fixture.hostnameRoute("rejected", "app.private.internal")
@@ -274,6 +317,49 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(rejected), rejected)).To(gomega.Succeed())
 			g.Expect(rejected.Status.RouteID).NotTo(gomega.BeEmpty())
 			g.Expect(statusutil.ConditionTrue(rejected.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("does not let a RefNotPermitted peer block an authorized NetworkRoute or HostnameRoute", func() {
+		fixture := newPrivateNetworkFixture("unauthorized-peer")
+		fixture.create()
+		vnet := fixture.createVirtualNetwork("prod")
+		fixture.waitVirtualNetworkReady(vnet)
+
+		unpermNet := fixture.networkRoute("unperm-net", "10.96.0.0/12", vnet.Name)
+		unpermNet.Labels = nil
+		gomega.Expect(testClient.Create(testContext, unpermNet)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(unpermNet), unpermNet)).To(gomega.Succeed())
+			cond := statusutil.FindCondition(unpermNet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
+			g.Expect(cond).NotTo(gomega.BeNil())
+			g.Expect(cond.Reason).To(gomega.Equal("RefNotPermitted"))
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		allowedNet := fixture.networkRoute("allowed-net", "10.96.0.0/16", vnet.Name)
+		gomega.Expect(testClient.Create(testContext, allowedNet)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(allowedNet), allowedNet)).To(gomega.Succeed())
+			g.Expect(allowedNet.Status.RouteID).NotTo(gomega.BeEmpty())
+			g.Expect(statusutil.ConditionTrue(allowedNet.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		unpermHost := fixture.hostnameRoute("unperm-host", "app.private.internal")
+		unpermHost.Labels = nil
+		gomega.Expect(testClient.Create(testContext, unpermHost)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(unpermHost), unpermHost)).To(gomega.Succeed())
+			cond := statusutil.FindCondition(unpermHost.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
+			g.Expect(cond).NotTo(gomega.BeNil())
+			g.Expect(cond.Reason).To(gomega.Equal("RefNotPermitted"))
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		allowedHost := fixture.hostnameRoute("allowed-host", "app.private.internal")
+		gomega.Expect(testClient.Create(testContext, allowedHost)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(allowedHost), allowedHost)).To(gomega.Succeed())
+			g.Expect(allowedHost.Status.RouteID).NotTo(gomega.BeEmpty())
+			g.Expect(statusutil.ConditionTrue(allowedHost.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
 		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 	})
 

@@ -83,6 +83,7 @@ func newGatewayAccessWorld(t *testing.T) (*accessFreshnessWorld, types.Namespace
 				NamespaceSelector: metav1.LabelSelector{}, Hostnames: []string{"*.example.test"}, Zones: []string{"example.test"},
 				Exposures:        []v1alpha1.Exposure{v1alpha1.ExposurePublic},
 				AccessPolicyRefs: v1alpha1.GrantPermissionAllowed,
+				PlatformObjects:  v1alpha1.GrantPermissionAllowed,
 			}},
 		},
 		Status: v1alpha1.CloudflareAccountStatus{

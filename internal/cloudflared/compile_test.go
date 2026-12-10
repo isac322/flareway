@@ -1004,3 +1004,53 @@ func TestCompileCloudflareAccessOfficialSpecs(t *testing.T) {
 		t.Fatalf("pathRank ordering = %#v, want Exact /a before longer PathPrefix", rankRules)
 	}
 }
+
+func TestCompileDirectMaterializesGlobalOriginAccessOnlyForHTTP(t *testing.T) {
+	required := true
+	notRequired := false
+	connectTimeout := int64(5)
+	cfg, err := compileDirectConfig(ir.TunnelConfiguration{
+		OriginRequest: &ir.OriginRequest{
+			Access: &ir.OriginAccess{Required: &required, TeamName: "team", AUDTags: []string{"aud-1"}},
+		},
+		Ingress: []ir.TunnelIngress{
+			{
+				Hostname: "a.example.com",
+				Service:  ir.TunnelIngressService{HTTP: &ir.TunnelAddressService{Address: "http.internal:80"}},
+			},
+			{
+				Hostname:      "b.example.com",
+				Service:       ir.TunnelIngressService{HTTPS: &ir.TunnelAddressService{Address: "https.internal:443"}},
+				OriginRequest: &ir.OriginRequest{ConnectTimeout: &connectTimeout},
+			},
+			{
+				Hostname: "tcp.example.com",
+				Service:  ir.TunnelIngressService{TCP: &ir.TunnelAddressService{Address: "tcp.internal:22"}},
+			},
+			{
+				Hostname:      "optout.example.com",
+				Service:       ir.TunnelIngressService{HTTP: &ir.TunnelAddressService{Address: "optout.internal:80"}},
+				OriginRequest: &ir.OriginRequest{Access: &ir.OriginAccess{Required: &notRequired, TeamName: "team", AUDTags: []string{"aud-1"}}},
+			},
+			{Service: ir.TunnelIngressService{HTTPStatus: &ir.TunnelHTTPStatusService{Code: 404}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("compileDirectConfig() error = %v", err)
+	}
+	if cfg.Ingress[0].OriginRequest == nil || cfg.Ingress[0].OriginRequest.Access == nil || !*cfg.Ingress[0].OriginRequest.Access.Required {
+		t.Fatalf("HTTP rule without rule OriginRequest did not inherit global Access: %#v", cfg.Ingress[0])
+	}
+	if cfg.Ingress[1].OriginRequest == nil || cfg.Ingress[1].OriginRequest.Access == nil || !*cfg.Ingress[1].OriginRequest.Access.Required {
+		t.Fatalf("HTTPS rule with ConnectTimeout did not inherit global Access: %#v", cfg.Ingress[1])
+	}
+	if cfg.Ingress[2].OriginRequest != nil && cfg.Ingress[2].OriginRequest.Access != nil {
+		t.Fatalf("TCP rule wrongly inherited Access: %#v", cfg.Ingress[2])
+	}
+	if cfg.Ingress[3].OriginRequest == nil || cfg.Ingress[3].OriginRequest.Access == nil || *cfg.Ingress[3].OriginRequest.Access.Required {
+		t.Fatalf("explicit opt-out HTTP rule did not keep Required=false: %#v", cfg.Ingress[3])
+	}
+	if cfg.Ingress[4].OriginRequest != nil && cfg.Ingress[4].OriginRequest.Access != nil {
+		t.Fatalf("http_status catch-all wrongly inherited Access: %#v", cfg.Ingress[4])
+	}
+}

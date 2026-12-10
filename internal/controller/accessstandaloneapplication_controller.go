@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
@@ -645,6 +646,9 @@ func (r *AccessStandaloneApplicationReconciler) resolveStandaloneCustomPages(ctx
 			}
 			return nil, err
 		}
+		if err := validateAccessReference(namespace, targetNamespace, "AccessCustomPage", account.Name, page.DeletionTimestamp, page.Status.Conditions, page.Spec.AccountRef.Name); err != nil {
+			return nil, err
+		}
 		if page.Status.CustomPageID == "" {
 			return nil, accessValidationError{reason: "Pending", message: fmt.Sprintf("the AccessCustomPage %s/%s is not ready", targetNamespace, page.Name)}
 		}
@@ -821,7 +825,7 @@ func standaloneSCIMMethods(value *v1alpha1.AccessSCIMAuthentication) []v1alpha1.
 	return []v1alpha1.AccessSCIMAuthenticationMethod{{HTTPBasic: value.HTTPBasic, OAuthBearerToken: value.OAuthBearerToken, OAuth2: value.OAuth2, AccessServiceToken: value.AccessServiceToken}}
 }
 
-func (r *AccessStandaloneApplicationReconciler) resolveSCIMMethod(ctx context.Context, namespace string, account *v1alpha1.CloudflareAccount, api flarecloudflare.AccessAPI, method v1alpha1.AccessSCIMAuthenticationMethod) (flarecloudflare.AccessSCIMAuthenticationInput, error) {
+func (r *AccessStandaloneApplicationReconciler) resolveSCIMMethod(ctx context.Context, namespace string, account *v1alpha1.CloudflareAccount, _ flarecloudflare.AccessAPI, method v1alpha1.AccessSCIMAuthenticationMethod) (flarecloudflare.AccessSCIMAuthenticationInput, error) {
 	result := flarecloudflare.AccessSCIMAuthenticationInput{}
 	switch {
 	case method.HTTPBasic != nil:
@@ -840,10 +844,7 @@ func (r *AccessStandaloneApplicationReconciler) resolveSCIMMethod(ctx context.Co
 		result.ClientSecret = value
 		return result, err
 	case method.AccessServiceToken != nil:
-		result.Scheme = flarecloudflare.AccessSCIMAuthenticationSchemeAccessServiceToken
-		id, err := resolveServiceTokenID(ctx, r.Client, namespace, account, api, v1alpha1.AccessObjectReference{Name: method.AccessServiceToken.ServiceTokenRef.Name, Namespace: method.AccessServiceToken.ServiceTokenRef.Namespace})
-		result.Token = id
-		return result, err
+		return resolveSCIMServiceTokenCredentials(ctx, r.Client, "AccessStandaloneApplication", namespace, account, method.AccessServiceToken.ServiceTokenRef, nil)
 	default:
 		return result, errors.New("the SCIM authentication method is empty")
 	}
@@ -1296,7 +1297,7 @@ func (r *AccessStandaloneApplicationReconciler) SetupWithManager(manager ctrl.Ma
 	}); err != nil {
 		return fmt.Errorf("index AccessStandaloneApplication policy refs: %w", err)
 	}
-	appBuilder := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessStandaloneApplication{}).Owns(&corev1.Secret{}).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForAccount)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForPolicy)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications))
+	appBuilder := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessStandaloneApplication{}).Owns(&corev1.Secret{}).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForAccount)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForPolicy)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&gatewayv1.ReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications))
 	if r.SweepEvents != nil {
 		appBuilder = appBuilder.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}

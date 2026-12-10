@@ -79,7 +79,8 @@ type routeProjection struct {
 	Action           string   `json:"action"`
 	RuntimeNumerator uint32   `json:"runtimeNumerator,omitempty"`
 	Clusters         []string `json:"clusters,omitempty"`
-	PathRewrite      string   `json:"pathRewrite,omitempty"`
+	RegexPattern     string   `json:"regexPattern,omitempty"`
+	RegexReplacement string   `json:"regexReplacement,omitempty"`
 	HostRewrite      string   `json:"hostRewrite,omitempty"`
 	Timeout          string   `json:"timeout,omitempty"`
 	CORS             bool     `json:"cors,omitempty"`
@@ -642,14 +643,25 @@ func TestBuildAccessIsolationJWTAndPublicHeaderStripping(t *testing.T) {
 		t.Fatalf("Cloudflare cookie JWT provider = %#v", cookieProvider)
 	}
 	requiresAny := jwt.Rules[1].GetRequires().GetRequiresAny().GetRequirements()
-	if len(jwt.Rules) != 2 || len(jwt.Rules[0].Match.Headers) != 1 ||
-		jwt.Rules[0].Match.Headers[0].Name != ":method" ||
-		jwt.Rules[0].Match.Headers[0].GetStringMatch().GetExact() != "OPTIONS" ||
+	preflightHeaders := jwt.Rules[0].GetMatch().GetHeaders()
+	if len(jwt.Rules) != 2 || len(preflightHeaders) != 3 ||
+		preflightHeaders[0].Name != ":method" || preflightHeaders[0].GetStringMatch().GetExact() != "OPTIONS" ||
+		preflightHeaders[1].Name != "origin" || !preflightHeaders[1].GetPresentMatch() ||
+		preflightHeaders[2].Name != "access-control-request-method" || !preflightHeaders[2].GetPresentMatch() ||
 		jwt.Rules[0].GetRequires() != nil ||
 		len(requiresAny) != 2 ||
 		requiresAny[0].GetProviderName() != "cloudflare-access" ||
 		requiresAny[1].GetProviderName() != "cloudflare-access-cookie" {
 		t.Fatalf("JWT preflight/enforcement rules = %#v", jwt.Rules)
+	}
+	protectedRoutes := snapshot.GetResources(resourcev3.RouteType)["protected"].(*routev3.RouteConfiguration).VirtualHosts[0].Routes
+	if len(protectedRoutes) < 2 || !strings.HasSuffix(protectedRoutes[0].Name, "-options-preflight") {
+		t.Fatalf("single-group protected routes missing CORS preflight twin: %#v", protectedRoutes)
+	}
+	for _, h := range accessIdentityHeaders {
+		if !slices.Contains(protectedRoutes[0].RequestHeadersToRemove, h) {
+			t.Fatalf("single-group CORS preflight twin did not strip %q: %v", h, protectedRoutes[0].RequestHeadersToRemove)
+		}
 	}
 	if len(snapshot.GetResources(resourcev3.RouteType)) != 2 {
 		t.Fatalf("public/protected route tables were merged: %#v", snapshot.GetResources(resourcev3.RouteType))
@@ -1126,10 +1138,24 @@ func TestBuildSharedPrivateChainEnforcesEachHostGuard(t *testing.T) {
 	for index := 0; index < len(cRoutes); index += 2 {
 		preflight, original := cRoutes[index], cRoutes[index+1]
 		headers := preflight.Match.Headers
-		if len(headers) == 0 || headers[len(headers)-1].Name != ":method" ||
-			headers[len(headers)-1].GetStringMatch().GetExact() != "OPTIONS" ||
+		hasHeader := func(name string, check func(*routev3.HeaderMatcher) bool) bool {
+			for _, h := range headers {
+				if h.Name == name && check(h) {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasHeader(":method", func(h *routev3.HeaderMatcher) bool { return h.GetStringMatch().GetExact() == "OPTIONS" }) ||
+			!hasHeader("origin", func(h *routev3.HeaderMatcher) bool { return h.GetPresentMatch() }) ||
+			!hasHeader("access-control-request-method", func(h *routev3.HeaderMatcher) bool { return h.GetPresentMatch() }) ||
 			!jwtPerRoute(t, preflight.TypedPerFilterConfig).GetDisabled() {
-			t.Fatalf("c.example.com route %d = %#v, want an OPTIONS preflight bypass", index, preflight)
+			t.Fatalf("c.example.com route %d = %#v, want an OPTIONS+Origin+ACRM preflight bypass", index, preflight)
+		}
+		for _, idHeader := range accessIdentityHeaders {
+			if !slices.Contains(preflight.RequestHeadersToRemove, idHeader) {
+				t.Fatalf("shared-chain CORS preflight route missing RequestHeadersToRemove %q: %v", idHeader, preflight.RequestHeadersToRemove)
+			}
 		}
 		if _, ok := original.TypedPerFilterConfig[jwtFilterName]; ok {
 			t.Fatalf("c.example.com route %q overrides the host's JWT requirement", original.Name)
@@ -1314,7 +1340,10 @@ func routeDetails(route *routev3.Route) routeProjection {
 		for _, cluster := range route.GetRoute().GetWeightedClusters().Clusters {
 			out.Clusters = append(out.Clusters, fmt.Sprintf("%s:%d", cluster.Name, cluster.Weight.GetValue()))
 		}
-		out.PathRewrite = route.GetRoute().PathRewrite
+		if rr := route.GetRoute().GetRegexRewrite(); rr != nil {
+			out.RegexPattern = rr.GetPattern().GetRegex()
+			out.RegexReplacement = rr.GetSubstitution()
+		}
 		out.HostRewrite = route.GetRoute().GetHostRewriteLiteral()
 		if route.GetRoute().Timeout != nil {
 			out.Timeout = route.GetRoute().Timeout.AsDuration().String()

@@ -142,9 +142,9 @@ func buildUpstreamTLS(in *ir.BackendTLS) (*corev3.TransportSocket, error) {
 			ValidationContextType: &tlsv3.CommonTlsContext_ValidationContext{ValidationContext: validation},
 		},
 	}
-	typed, err := anypb.New(context)
+	typed, err := marshalValidatedAny(context, "upstream TLS context")
 	if err != nil {
-		return nil, fmt.Errorf("marshal upstream TLS context: %w", err)
+		return nil, err
 	}
 	return &corev3.TransportSocket{
 		Name:       "envoy.transport_sockets.tls",
@@ -164,12 +164,12 @@ func buildJWKCluster(host, name string) (*clusterv3.Cluster, error) {
 			Matcher: exactStringMatcher(host),
 		}},
 	}
-	tlsContext, err := anypb.New(&tlsv3.UpstreamTlsContext{
+	tlsContext, err := marshalValidatedAny(&tlsv3.UpstreamTlsContext{
 		Sni: host,
 		CommonTlsContext: &tlsv3.CommonTlsContext{
 			ValidationContextType: &tlsv3.CommonTlsContext_ValidationContext{ValidationContext: validation},
 		},
-	})
+	}, "JWK upstream TLS context")
 	if err != nil {
 		return nil, err
 	}
@@ -204,10 +204,10 @@ func jwkUpstreamProtocolOptions() (*anypb.Any, error) {
 			HttpProtocolOptions: &corev3.Http1ProtocolOptions{},
 		},
 	}
-	return anypb.New(&upstreamhttpv3.HttpProtocolOptions{
+	return marshalValidatedAny(&upstreamhttpv3.HttpProtocolOptions{
 		CommonHttpProtocolOptions: &corev3.HttpProtocolOptions{IdleTimeout: durationpb.New(60 * time.Second)},
 		UpstreamProtocolOptions:   &upstreamhttpv3.HttpProtocolOptions_ExplicitHttpConfig_{ExplicitHttpConfig: explicit},
-	})
+	}, "JWK HTTP protocol options")
 }
 
 func upstreamProtocolOptions(appProtocol string) (*anypb.Any, error) {
@@ -221,9 +221,9 @@ func upstreamProtocolOptions(appProtocol string) (*anypb.Any, error) {
 			HttpProtocolOptions: &corev3.Http1ProtocolOptions{},
 		}
 	}
-	return anypb.New(&upstreamhttpv3.HttpProtocolOptions{
+	return marshalValidatedAny(&upstreamhttpv3.HttpProtocolOptions{
 		UpstreamProtocolOptions: &upstreamhttpv3.HttpProtocolOptions_ExplicitHttpConfig_{ExplicitHttpConfig: explicit},
-	})
+	}, "upstream HTTP protocol options")
 }
 
 func adsConfigSource() *corev3.ConfigSource {

@@ -1103,7 +1103,10 @@ var _ = ginkgo.Describe("Gateway dependency loss", func() {
 				expectDataplanePreserved(kube, f)
 			}),
 		ginkgo.Entry("rejects a Gateway whose GatewayClassConfig is missing and preserves a live non-conformance dataplane LKG",
-			func(f *dependencyFixture) { f.config = nil },
+			func(f *dependencyFixture) {
+				grantTenant(f)
+				f.config = nil
+			},
 			func(kube client.Client, f *dependencyFixture, snapshots *fakeSnapshotPublisher, result ctrl.Result, err error) {
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Expect(result).To(gomega.Equal(ctrl.Result{}))
@@ -1119,6 +1122,7 @@ var _ = ginkgo.Describe("Gateway dependency loss", func() {
 			}),
 		ginkgo.Entry("rejects a Gateway whose GatewayClass parametersRef is unsupported and preserves a live non-conformance dataplane LKG",
 			func(f *dependencyFixture) {
+				grantTenant(f)
 				f.class.Spec.ParametersRef = &gatewayv1.ParametersReference{
 					Group: "example.net", Kind: "OtherConfig", Name: "other",
 				}

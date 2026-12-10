@@ -922,7 +922,8 @@ func TestAccessApplicationApplicationWideTargetAbsenceThroughReconcile(t *testin
 				Grants: []v1alpha1.CloudflareAccountGrant{{
 					NamespaceSelector: metav1.LabelSelector{},
 					Hostnames:         []string{"*"}, Zones: []string{"*"}, Exposures: []v1alpha1.Exposure{v1alpha1.ExposurePublic},
-					Backends: &v1alpha1.CloudflareBackendGrant{Namespaces: v1alpha1.BackendNamespaceSame, Kinds: []v1alpha1.BackendKind{v1alpha1.BackendKindService}},
+					PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+					Backends:          &v1alpha1.CloudflareBackendGrant{Namespaces: v1alpha1.BackendNamespaceSame, Kinds: []v1alpha1.BackendKind{v1alpha1.BackendKindService}},
 				}},
 			},
 			Status: v1alpha1.CloudflareAccountStatus{

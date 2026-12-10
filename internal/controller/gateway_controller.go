@@ -220,7 +220,54 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if depErr != nil {
 				return ctrl.Result{}, depErr
 			}
-			if !hasLiveDeployment {
+			// H4-1: Evaluate security-critical B1/B2/B3/B6/B8 prerequisites even
+			// when GatewayClass parametersRef is invalid so broken config cannot
+			// preserve LKG across account/tunnel loss or grant denial.
+			secBlocked := false
+			tunnelName, explicit, supported := referencedTunnelName(&gateway)
+			if supported {
+				if tunnelName == "" {
+					tunnelName = gateway.Name
+				}
+				tKey := types.NamespacedName{Namespace: gateway.Namespace, Name: tunnelName}
+				var existingTunnel v1alpha1.CloudflareTunnel
+				if tErr := r.Get(ctx, tKey, &existingTunnel); tErr != nil {
+					if !apierrors.IsNotFound(tErr) {
+						return ctrl.Result{}, tErr
+					}
+					if explicit {
+						forgetGate(r.Invalidator, "CloudflareTunnelConfig", tKey)
+						forgetGate(r.Invalidator, "CloudflareTunnel", tKey)
+						secBlocked = true
+					}
+				} else {
+					if _, account, _, block, ctxErr := r.resolveCloudflareContextWithOptions(ctx, &gateway, cfgOrDefault(nil), false); ctxErr != nil {
+						var missingTunnel *missingExplicitTunnelError
+						var missingAccount *missingCloudflareAccountError
+						switch {
+						case errors.As(ctxErr, &missingTunnel):
+							forgetGate(r.Invalidator, "CloudflareTunnelConfig", missingTunnel.key)
+							forgetGate(r.Invalidator, "CloudflareTunnel", missingTunnel.key)
+							secBlocked = true
+						case errors.As(ctxErr, &missingAccount):
+							secBlocked = true
+						default:
+							return ctrl.Result{}, ctxErr
+						}
+					} else if block != nil && block.retractDataplane {
+						secBlocked = true
+					} else if account != nil {
+						var ns corev1.Namespace
+						if nsErr := r.Get(ctx, types.NamespacedName{Name: gateway.Namespace}, &ns); nsErr != nil {
+							return ctrl.Result{}, nsErr
+						}
+						if decision := authz.Evaluate(account, &ns, authz.Request{}); !decision.Allowed {
+							secBlocked = true
+						}
+					}
+				}
+			}
+			if !hasLiveDeployment || secBlocked {
 				r.clearSnapshot(req.NamespacedName)
 				if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 					return ctrl.Result{}, err
@@ -980,6 +1027,13 @@ func (r *GatewayReconciler) loadGatewayClassConfig(ctx context.Context, gatewayC
 	return &cfg, nil
 }
 
+func cfgOrDefault(cfg *v1alpha1.GatewayClassConfig) *v1alpha1.GatewayClassConfig {
+	if cfg != nil {
+		return cfg
+	}
+	return defaultGatewayClassConfig()
+}
+
 func defaultGatewayClassConfig() *v1alpha1.GatewayClassConfig {
 	replicas := int32(2)
 	concurrency := int32(1)
@@ -1595,6 +1649,10 @@ func (r *GatewayReconciler) gatewayHasLiveDeployment(ctx context.Context, gatewa
 		return false, err
 	}
 	if !deployment.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+	expected := metav1.NewControllerRef(gateway, schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway"))
+	if !sameControllerIdentity(metav1.GetControllerOf(&deployment), expected) {
 		return false, nil
 	}
 	if deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 0 {

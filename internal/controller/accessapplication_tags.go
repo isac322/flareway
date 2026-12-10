@@ -28,7 +28,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
@@ -353,8 +352,7 @@ func (r *AccessApplicationReconciler) accessClusterID(ctx context.Context) (stri
 }
 
 // accessOwnershipKey resolves the cluster HMAC key for remote ownership
-// markers. Failures degrade to a nil key (legacy plaintext markers) rather
-// than failing the reconcile; the caller surfaces the error in status.
+// markers.
 func (r *AccessApplicationReconciler) accessOwnershipKey(ctx context.Context) ([]byte, error) {
 	if r.Client == nil {
 		return nil, nil
@@ -364,23 +362,25 @@ func (r *AccessApplicationReconciler) accessOwnershipKey(ctx context.Context) ([
 }
 
 // accessSigningIdentity resolves the HMAC key and the signed owner tag for one
-// AccessApplication. Any failure degrades to empty values: writes then carry
-// only the legacy plaintext marker, matching pre-D8 behavior.
-func (r *AccessApplicationReconciler) accessSigningIdentity(ctx context.Context, application *v1alpha1.AccessApplication) ([]byte, string) {
+// AccessApplication, propagating ownership key or cluster ID resolution errors
+// so transient K8s failures cannot silently degrade signed checks into legacy
+// false ownership conflicts.
+func (r *AccessApplicationReconciler) accessSigningIdentity(ctx context.Context, application *v1alpha1.AccessApplication) ([]byte, string, error) {
+	if r.Client == nil {
+		return nil, "", nil
+	}
 	key, err := r.accessOwnershipKey(ctx)
 	if err != nil {
-		log.FromContext(ctx).Info("ownership key unavailable; using legacy ownership markers", "error", err.Error())
-		return nil, ""
+		return nil, "", fmt.Errorf("ownership key unavailable: %w", err)
 	}
 	if len(key) == 0 {
-		return nil, ""
+		return nil, "", nil
 	}
 	clusterID, err := r.accessClusterID(ctx)
 	if err != nil {
-		log.FromContext(ctx).Info("cluster ID unavailable; using legacy ownership markers", "error", err.Error())
-		return nil, ""
+		return nil, "", fmt.Errorf("cluster ID unavailable: %w", err)
 	}
-	return key, flarecloudflare.SignAccessOwnerTag(key, clusterID, application.Namespace, application.Name, application.UID)
+	return key, flarecloudflare.SignAccessOwnerTag(key, clusterID, application.Namespace, application.Name, application.UID), nil
 }
 
 // accessOwnerTags resolves the markers for one AccessApplication: the signing
@@ -388,13 +388,16 @@ func (r *AccessApplicationReconciler) accessSigningIdentity(ctx context.Context,
 // HMAC tag when the cluster key is available), and the single owner tag this
 // reconcile writes (D13). All ownership judgments share the accepted set so
 // write, read, and status paths cannot diverge.
-func (r *AccessApplicationReconciler) accessOwnerTags(ctx context.Context, application *v1alpha1.AccessApplication, ownerTag string) (key []byte, ownerTags []string, writeTag string) {
-	key, signedTag := r.accessSigningIdentity(ctx, application)
+func (r *AccessApplicationReconciler) accessOwnerTags(ctx context.Context, application *v1alpha1.AccessApplication, ownerTag string) (key []byte, ownerTags []string, writeTag string, err error) {
+	key, signedTag, err := r.accessSigningIdentity(ctx, application)
+	if err != nil {
+		return nil, nil, "", err
+	}
 	ownerTags = []string{ownerTag}
 	writeTag = ownerTag
 	if signedTag != "" && signedTag != ownerTag {
 		ownerTags = append(ownerTags, signedTag)
 		writeTag = signedTag
 	}
-	return key, ownerTags, writeTag
+	return key, ownerTags, writeTag, nil
 }

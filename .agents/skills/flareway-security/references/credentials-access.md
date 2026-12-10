@@ -173,7 +173,17 @@ Procedure:
    `Invalid`, and `TargetNotFound` fail closed, whereas transient unready-account
    waits (`Pending`, `AccountUnavailable`, and `CloudflareTunnel` `InvalidAccountRef`
    when the account is temporarily unready) can still retain previously applied
-   routes during outage. `GatewayReconciler` preserves `DriftDetected`, forces Envoy
+   routes during outage. Policy/rule/dependency validation uses the 2-phase
+   B1–B10 security lattice (`internal/faults.Audit`) so security violations in
+   any entry always dominate earlier non-security errors, while Direct
+   `originRequest.access` inherits onto HTTP rules, CORS preflight bypass
+   requires `:method=OPTIONS` + `Origin` + `Access-Control-Request-Method` and
+   strips `accessIdentityHeaders`, cross-namespace `HTTPRoute`s require the
+   route namespace's `CloudflareAccount` grant in non-conformance mode
+   (`NotAllowedByListeners`, never inheriting `GuardUnprotected`), SCIM
+   cross-namespace `ServiceToken` refs require `ReferenceGrant`, and
+   `platformObjects: Allowed` governs `externalRef` and Worker/MCP
+   destinations. `GatewayReconciler` preserves `DriftDetected`, forces Envoy
    `403` `Blocked` locally on teardown tunnels during outage (0 CF calls,
    updating `status.hostnames` on Pod ACK), otherwise preserves the last Envoy
    snapshot and demotes `ConfigApplied=False` (`AccountUnavailable`) with zero

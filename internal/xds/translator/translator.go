@@ -68,6 +68,7 @@ type routeGroup struct {
 	name               string // first protection domain in the group; names it in bind collision errors
 	routeName          string
 	exposure           string
+	conformance        bool
 	address            string
 	port               int32
 	tlsSecret          string
@@ -152,6 +153,22 @@ func Build(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) (*cachev3.Snapshot,
 	sort.Slice(clusters, func(i, j int) bool { return clusters[i].Name < clusters[j].Name })
 	sort.Slice(assignments, func(i, j int) bool { return assignments[i].ClusterName < assignments[j].ClusterName })
 	sort.Slice(secrets, func(i, j int) bool { return secrets[i].Name < secrets[j].Name })
+
+	if err := validateEnvoySlice(listeners, "listener"); err != nil {
+		return nil, err
+	}
+	if err := validateEnvoySlice(routes, "route configuration"); err != nil {
+		return nil, err
+	}
+	if err := validateEnvoySlice(clusters, "cluster"); err != nil {
+		return nil, err
+	}
+	if err := validateEnvoySlice(assignments, "cluster load assignment"); err != nil {
+		return nil, err
+	}
+	if err := validateEnvoySlice(secrets, "TLS secret"); err != nil {
+		return nil, err
+	}
 
 	version, err := desiredVersion(gw, streamIdleTimeout)
 	if err != nil {
@@ -329,6 +346,7 @@ func groupDomains(gw *ir.Gateway, listeners map[string]ir.Listener) ([]routeGrou
 				name:               domain.Name,
 				routeName:          resourceName(domain.Name, "routes"),
 				exposure:           listener.Exposure,
+				conformance:        gw.ConformanceMode,
 				address:            address,
 				port:               port,
 				tlsSecret:          tlsSecret,
@@ -435,17 +453,22 @@ func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*li
 			HttpFilters:                  filters,
 			CommonHttpProtocolOptions:    &corev3.HttpProtocolOptions{IdleTimeout: durationpb.New(120 * time.Second)},
 			StreamIdleTimeout:            durationpb.New(streamIdleTimeout),
+			UseRemoteAddress:             wrapperspb.Bool(true),
 			NormalizePath:                wrapperspb.Bool(true),
 			MergeSlashes:                 true,
 			PathWithEscapedSlashesAction: hcmv3.HttpConnectionManager_UNESCAPE_AND_REDIRECT,
 			UpgradeConfigs:               []*hcmv3.HttpConnectionManager_UpgradeConfig{{UpgradeType: "websocket"}},
 		}
+		if !group.conformance && group.exposure != ir.ExposurePrivate {
+			hcm.XffNumTrustedHops = 1
+			hcm.SkipXffAppend = true
+		}
 		if enforcesJWT {
 			hcm.LocalReplyConfig = jwtFailureLocalReplyConfig()
 		}
-		typedHCM, err := anypb.New(hcm)
+		typedHCM, err := marshalValidatedAny(hcm, "HTTP connection manager")
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("marshal HTTP connection manager: %w", err)
+			return nil, nil, nil, err
 		}
 		chain := &listenerv3.FilterChain{
 			Name: resourceName(group.routeName, "filter-chain"),
@@ -458,15 +481,15 @@ func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*li
 			if len(group.serverNames) > 0 {
 				chain.FilterChainMatch = &listenerv3.FilterChainMatch{ServerNames: group.serverNames}
 			}
-			tlsContext, err := anypb.New(&tlsv3.DownstreamTlsContext{CommonTlsContext: &tlsv3.CommonTlsContext{
+			tlsContext, err := marshalValidatedAny(&tlsv3.DownstreamTlsContext{CommonTlsContext: &tlsv3.CommonTlsContext{
 				TlsCertificateSdsSecretConfigs: []*tlsv3.SdsSecretConfig{{
 					Name:      group.tlsSecret,
 					SdsConfig: adsConfigSource(),
 				}},
 				AlpnProtocols: []string{"h2", "http/1.1"},
-			}})
+			}}, "downstream TLS context")
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("marshal downstream TLS context: %w", err)
+				return nil, nil, nil, err
 			}
 			chain.TransportSocket = &corev3.TransportSocket{
 				Name:       "envoy.transport_sockets.tls",
@@ -591,6 +614,13 @@ func buildChainRouteConfig(members, groups []routeGroup, guards *chainGuards) (*
 			if err != nil {
 				return nil, err
 			}
+			if guards == nil && member.guard != ir.GuardBlocked && member.access != nil && member.access.OptionsPreflightBypass {
+				preflighted, err := corsPreflightRoutes(translated.Routes, false)
+				if err != nil {
+					return nil, err
+				}
+				translated.Routes = preflighted
+			}
 			if err := guards.enforce(translated, member); err != nil {
 				return nil, err
 			}
@@ -608,6 +638,9 @@ func buildChainRouteConfig(members, groups []routeGroup, guards *chainGuards) (*
 	shadowed := make(map[string]struct{})
 	for _, member := range members {
 		for _, hostname := range protectedExactClaims(member, groups) {
+			if _, blocked := blockedDomains[hostname]; blocked {
+				continue
+			}
 			if _, done := shadowed[hostname]; done || claimed(hostname) {
 				continue
 			}
@@ -731,14 +764,22 @@ func (guards *chainGuards) enforce(virtualHost *routev3.VirtualHost, member rout
 	if requirement == "" || !member.access.OptionsPreflightBypass {
 		return nil
 	}
-	routes := make([]*routev3.Route, 0, 2*len(virtualHost.Routes))
-	for _, route := range virtualHost.Routes {
+	routes, err := corsPreflightRoutes(virtualHost.Routes, true)
+	if err != nil {
+		return err
+	}
+	virtualHost.Routes = routes
+	return nil
+}
+
+func corsPreflightRoutes(inRoutes []*routev3.Route, setPerRouteDisable bool) ([]*routev3.Route, error) {
+	routes := make([]*routev3.Route, 0, 2*len(inRoutes))
+	for _, route := range inRoutes {
 		if routeHasMethodMatcher(route.Match) {
 			if routeMatchesExactMethod(route.Match, "OPTIONS") {
-				preflight := proto.Clone(route).(*routev3.Route)
-				preflight.Name = route.Name + "-options-preflight"
-				if err := setJWTRequirement(&preflight.TypedPerFilterConfig, ""); err != nil {
-					return err
+				preflight, err := newCORSPreflightRoute(route, false, setPerRouteDisable)
+				if err != nil {
+					return nil, err
 				}
 				routes = append(routes, preflight)
 			} else {
@@ -746,19 +787,73 @@ func (guards *chainGuards) enforce(virtualHost *routev3.VirtualHost, member rout
 			}
 			continue
 		}
-		preflight := proto.Clone(route).(*routev3.Route)
-		preflight.Name = route.Name + "-options-preflight"
+		preflight, err := newCORSPreflightRoute(route, true, setPerRouteDisable)
+		if err != nil {
+			return nil, err
+		}
+		routes = append(routes, preflight, route)
+	}
+	return routes, nil
+}
+
+func newCORSPreflightRoute(route *routev3.Route, addMethodMatcher, setPerRouteDisable bool) (*routev3.Route, error) {
+	preflight := proto.Clone(route).(*routev3.Route)
+	preflight.Name = route.Name + "-options-preflight"
+	if preflight.Match == nil {
+		preflight.Match = &routev3.RouteMatch{}
+	}
+	if addMethodMatcher {
 		preflight.Match.Headers = append(preflight.Match.Headers, &routev3.HeaderMatcher{
 			Name:                 ":method",
 			HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{StringMatch: exactStringMatcher("OPTIONS")},
 		})
-		if err := setJWTRequirement(&preflight.TypedPerFilterConfig, ""); err != nil {
-			return err
-		}
-		routes = append(routes, preflight, route)
 	}
-	virtualHost.Routes = routes
-	return nil
+	for _, header := range []string{"origin", "access-control-request-method"} {
+		if !routeHasHeaderMatcher(preflight.Match, header) {
+			preflight.Match.Headers = append(preflight.Match.Headers, &routev3.HeaderMatcher{
+				Name:                 header,
+				HeaderMatchSpecifier: &routev3.HeaderMatcher_PresentMatch{PresentMatch: true},
+			})
+		}
+	}
+	for _, header := range accessIdentityHeaders {
+		preflight.RequestHeadersToRemove = appendUnique(preflight.RequestHeadersToRemove, header)
+	}
+	if setPerRouteDisable {
+		if err := setJWTRequirement(&preflight.TypedPerFilterConfig, ""); err != nil {
+			return nil, err
+		}
+	}
+	return preflight, nil
+}
+
+func routeHasHeaderMatcher(match *routev3.RouteMatch, name string) bool {
+	if match == nil {
+		return false
+	}
+	for _, header := range match.Headers {
+		if strings.EqualFold(header.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func corsPreflightJWTHeaders() []*routev3.HeaderMatcher {
+	return []*routev3.HeaderMatcher{
+		{
+			Name:                 ":method",
+			HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{StringMatch: exactStringMatcher("OPTIONS")},
+		},
+		{
+			Name:                 "origin",
+			HeaderMatchSpecifier: &routev3.HeaderMatcher_PresentMatch{PresentMatch: true},
+		},
+		{
+			Name:                 "access-control-request-method",
+			HeaderMatchSpecifier: &routev3.HeaderMatcher_PresentMatch{PresentMatch: true},
+		},
+	}
 }
 
 func routeHasMethodMatcher(match *routev3.RouteMatch) bool {
@@ -801,9 +896,9 @@ func setJWTRequirement(configs *map[string]*anypb.Any, requirement string) error
 	if requirement != "" {
 		config.RequirementSpecifier = &jwtauthnv3.PerRouteConfig_RequirementName{RequirementName: requirement}
 	}
-	typed, err := anypb.New(config)
+	typed, err := marshalValidatedAny(config, "JWT per-route config")
 	if err != nil {
-		return fmt.Errorf("marshal JWT per-route config: %w", err)
+		return err
 	}
 	if *configs == nil {
 		*configs = make(map[string]*anypb.Any, 1)
@@ -818,9 +913,9 @@ func ensureTLSInspector(listener *listenerv3.Listener) error {
 			return nil
 		}
 	}
-	typed, err := anypb.New(&tlsinspectorv3.TlsInspector{})
+	typed, err := marshalValidatedAny(&tlsinspectorv3.TlsInspector{}, "TLS inspector")
 	if err != nil {
-		return fmt.Errorf("marshal TLS inspector: %w", err)
+		return err
 	}
 	listener.ListenerFilters = append(listener.ListenerFilters, &listenerv3.ListenerFilter{
 		Name:       "envoy.filters.listener.tls_inspector",
@@ -847,10 +942,7 @@ func buildHTTPFilters(access *ir.AccessGuard) ([]*hcmv3.HttpFilter, string, stri
 	if access.OptionsPreflightBypass {
 		jwt.Rules = append(jwt.Rules, &jwtauthnv3.RequirementRule{Match: &routev3.RouteMatch{
 			PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"},
-			Headers: []*routev3.HeaderMatcher{{
-				Name:                 ":method",
-				HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{StringMatch: exactStringMatcher("OPTIONS")},
-			}},
+			Headers:       corsPreflightJWTHeaders(),
 		}})
 	}
 	jwt.Rules = append(jwt.Rules, &jwtauthnv3.RequirementRule{
@@ -934,6 +1026,9 @@ func accessJWTProviders(access *ir.AccessGuard) (*jwtauthnv3.JwtProvider, *jwtau
 func httpFiltersWithJWT(jwt *jwtauthnv3.JwtAuthentication) ([]*hcmv3.HttpFilter, error) {
 	filters := make([]*hcmv3.HttpFilter, 0, 3)
 	if jwt != nil {
+		if err := jwt.ValidateAll(); err != nil {
+			return nil, fmt.Errorf("invalid JWT filter config: %w", err)
+		}
 		// Providers and requirement_map are maps: marshal deterministically so
 		// identical input hashes to the same Listener resource version.
 		typedJWT := &anypb.Any{}
@@ -945,7 +1040,7 @@ func httpFiltersWithJWT(jwt *jwtauthnv3.JwtAuthentication) ([]*hcmv3.HttpFilter,
 			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: typedJWT},
 		})
 	}
-	typedCORS, err := anypb.New(&corsv3.Cors{})
+	typedCORS, err := marshalValidatedAny(&corsv3.Cors{}, "CORS filter")
 	if err != nil {
 		return nil, err
 	}
@@ -953,7 +1048,7 @@ func httpFiltersWithJWT(jwt *jwtauthnv3.JwtAuthentication) ([]*hcmv3.HttpFilter,
 		Name:       corsFilterName,
 		ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: typedCORS},
 	})
-	typedRouter, err := anypb.New(&routerv3.Router{})
+	typedRouter, err := marshalValidatedAny(&routerv3.Router{}, "router filter")
 	if err != nil {
 		return nil, err
 	}
@@ -1313,4 +1408,29 @@ func appendUnique(values []string, value string) []string {
 		}
 	}
 	return append(values, value)
+}
+
+type validatableProto interface {
+	proto.Message
+	ValidateAll() error
+}
+
+func marshalValidatedAny(msg validatableProto, label string) (*anypb.Any, error) {
+	if err := msg.ValidateAll(); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", label, err)
+	}
+	typed, err := anypb.New(msg)
+	if err != nil {
+		return nil, fmt.Errorf("marshal %s: %w", label, err)
+	}
+	return typed, nil
+}
+
+func validateEnvoySlice[T validatableProto](items []T, kind string) error {
+	for i, item := range items {
+		if err := item.ValidateAll(); err != nil {
+			return fmt.Errorf("invalid xDS %s[%d]: %w", kind, i, err)
+		}
+	}
+	return nil
 }

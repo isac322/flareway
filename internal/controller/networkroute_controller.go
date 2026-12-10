@@ -349,7 +349,9 @@ func (r *NetworkRouteReconciler) checkOverlap(ctx context.Context, object *v1alp
 			}
 			continue
 		}
-		if !other.DeletionTimestamp.IsZero() || object.Status.RouteID != "" {
+		if !other.DeletionTimestamp.IsZero() || object.Status.RouteID != "" ||
+			effectivePrivateManagementPolicy(other.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly ||
+			privateRouteUnauthorizedPeer(other.Status.Conditions) {
 			continue
 		}
 		if privateVirtualNetworkReferenceName(other.Spec.VirtualNetworkRef) != privateVirtualNetworkReferenceName(object.Spec.VirtualNetworkRef) {

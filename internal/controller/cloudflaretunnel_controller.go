@@ -1950,7 +1950,7 @@ func directTunnelBindings(tunnel *v1alpha1.CloudflareTunnel, zones []v1alpha1.Cl
 		if err != nil {
 			return nil, nil, fmt.Errorf("invalid Direct ingress hostname %q: %w", ingress.Hostname, err)
 		}
-		unprotected := !directIngressOriginAccessEffective(direct.OriginRequest, ingress.OriginRequest)
+		unprotected := !directIngressOriginAccessEffective(direct.OriginRequest, ingress.OriginRequest, ingress.Service)
 		if index, duplicate := bindingByHostname[hostname]; duplicate {
 			bindings[index].Unprotected = bindings[index].Unprotected || unprotected
 			continue
@@ -1969,14 +1969,22 @@ func directTunnelBindings(tunnel *v1alpha1.CloudflareTunnel, zones []v1alpha1.Cl
 	slices.SortFunc(bindings, func(a, b listenerBinding) int { return strings.Compare(a.Hostname, b.Hostname) })
 	return public, bindings, nil
 }
-func directIngressOriginAccessEffective(global, ingress *v1alpha1.CloudflareTunnelOriginRequest) bool {
+func directIngressOriginAccessEffective(global, ingress *v1alpha1.CloudflareTunnelOriginRequest, service v1alpha1.CloudflareTunnelIngressService) bool {
+	if !directServiceIsHTTP(service) {
+		return false
+	}
 	var access *v1alpha1.CloudflareTunnelOriginAccess
 	if ingress != nil {
 		access = ingress.Access
-	} else if global != nil {
+	}
+	if access == nil && global != nil {
 		access = global.Access
 	}
 	return access != nil && access.Required != nil && *access.Required
+}
+
+func directServiceIsHTTP(service v1alpha1.CloudflareTunnelIngressService) bool {
+	return service.HTTP != nil || service.HTTPS != nil || service.Unix != nil || service.UnixTLS != nil
 }
 
 func zoneForHostname(hostname string, zones []v1alpha1.CloudflareVerifiedZone) (v1alpha1.CloudflareVerifiedZone, bool) {

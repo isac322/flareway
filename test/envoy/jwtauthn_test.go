@@ -132,12 +132,27 @@ func TestEnvoyJWTAuthn(t *testing.T) {
 	if cookieStatus != http.StatusOK || cookieBody != "backend-ok" {
 		t.Fatalf("valid Access cookie = status %d body %q, want 200 backend-ok", cookieStatus, cookieBody)
 	}
-	optionsStatus, _, err := envoyMethodRequest(envoy.listenerURL, http.MethodOptions, "")
+	plainOptionsStatus, _, err := envoyMethodRequest(envoy.listenerURL, http.MethodOptions, "")
+	if err != nil {
+		t.Fatalf("request Envoy non-CORS OPTIONS: %v", err)
+	}
+	if plainOptionsStatus != http.StatusUnauthorized {
+		t.Fatalf("non-CORS OPTIONS status = %d, want 401", plainOptionsStatus)
+	}
+	req, err := http.NewRequest(http.MethodOptions, envoy.listenerURL+"/", nil)
+	if err != nil {
+		t.Fatalf("build CORS preflight request: %v", err)
+	}
+	req.Host = "jwt.example.com"
+	req.Header.Set("Origin", "https://app.example.com")
+	req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	req.Header.Set("Cf-Access-Authenticated-User-Email", "spoofed@evil.example")
+	optionsStatus, optionsBody, err := doEnvoyRequest(req)
 	if err != nil {
 		t.Fatalf("request Envoy OPTIONS preflight: %v", err)
 	}
-	if optionsStatus != http.StatusOK {
-		t.Fatalf("OPTIONS preflight status = %d, want 200", optionsStatus)
+	if optionsStatus != http.StatusOK || optionsBody != "backend-ok" {
+		t.Fatalf("OPTIONS preflight = (%d, %q), want (200, backend-ok)", optionsStatus, optionsBody)
 	}
 	missingStatus, _, err := envoyMethodRequest(envoy.listenerURL, http.MethodGet, "")
 	if err != nil {
@@ -179,6 +194,10 @@ func startJWTOrigin(t *testing.T, publicKey *rsa.PublicKey) (int, *atomic.Int32)
 		if request.URL.Path == "/jwks" {
 			response.Header().Set("Content-Type", "application/json")
 			_, _ = response.Write(jwks)
+			return
+		}
+		if request.Method == http.MethodOptions && request.Header.Get("Cf-Access-Authenticated-User-Email") != "" {
+			http.Error(response, "spoofed identity header leaked", http.StatusBadRequest)
 			return
 		}
 		hits.Add(1)

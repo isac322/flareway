@@ -1573,6 +1573,7 @@ func (f *accessFixture) create() {
 		NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"flareway.bhyoo.com/tenant": f.namespace}},
 		Hostnames:         []string{"*.example.test"}, Zones: []string{"example.test"}, Exposures: []v1alpha1.Exposure{v1alpha1.ExposurePublic},
 		AccessPolicyRefs: v1alpha1.GrantPermissionAllowed,
+		PlatformObjects:  v1alpha1.GrantPermissionAllowed,
 	}
 	if f.unprotected {
 		grant.UnprotectedHostnames = []string{f.hostname}

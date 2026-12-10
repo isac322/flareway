@@ -810,6 +810,7 @@ func matchingListeners(in Inputs, route *gatewayv1.HTTPRoute, parent gatewayv1.P
 	matchedParent := false
 	allowedNamespace := false
 	matchedHostname := false
+	deniedByAccountGrant := ""
 	for _, listener := range listeners {
 		if parent.SectionName != nil && *parent.SectionName != listener.spec.Name {
 			continue
@@ -822,10 +823,17 @@ func matchingListeners(in Inputs, route *gatewayv1.HTTPRoute, parent gatewayv1.P
 			continue
 		}
 		allowedNamespace = true
-		if len(ComputeHosts(route.Spec.Hostnames, listener.spec.Hostname, nil)) == 0 {
+		hosts := ComputeHosts(route.Spec.Hostnames, listener.spec.Hostname, nil)
+		if len(hosts) == 0 {
 			continue
 		}
 		matchedHostname = true
+		if msg := crossNamespaceRouteAccountDenial(in, route.Namespace, hosts, listener.exposure); msg != "" {
+			if deniedByAccountGrant == "" {
+				deniedByAccountGrant = msg
+			}
+			continue
+		}
 		if listener.accepted && !listener.conflicted {
 			candidates = append(candidates, listener)
 		}
@@ -842,11 +850,32 @@ func matchingListeners(in Inputs, route *gatewayv1.HTTPRoute, parent gatewayv1.P
 	case !matchedHostname:
 		outcome.acceptedReason = gatewayv1.RouteReasonNoMatchingListenerHostname
 		outcome.message = "Route hostnames do not intersect with the selected listeners"
+	case deniedByAccountGrant != "":
+		outcome.acceptedReason = gatewayv1.RouteReasonNotAllowedByListeners
+		outcome.message = deniedByAccountGrant
 	default:
 		outcome.acceptedReason = gatewayv1.RouteReasonNoMatchingParent
 		outcome.message = "all selected listeners are invalid"
 	}
 	return candidates, outcome
+}
+
+func crossNamespaceRouteAccountDenial(in Inputs, routeNamespace string, hosts []gatewayv1.Hostname, exposure v1alpha1.Exposure) string {
+	conformanceMode := in.GatewayClassConfig != nil && in.GatewayClassConfig.Spec.ConformanceMode
+	if conformanceMode || in.CloudflareAccount == nil || in.Gateway == nil || routeNamespace == in.Gateway.Namespace {
+		return ""
+	}
+	ns := namespaceByName(in.Namespaces, routeNamespace)
+	for _, host := range hosts {
+		decision := authz.Evaluate(in.CloudflareAccount, ns, authz.Request{
+			Hostname: string(host),
+			Exposure: exposure,
+		})
+		if !decision.Allowed {
+			return decision.Message
+		}
+	}
+	return ""
 }
 
 func parentTargetsGateway(parent gatewayv1.ParentReference, routeNamespace string, gateway *gatewayv1.Gateway) bool {

@@ -599,6 +599,7 @@ func newZoneChangeFullWorld(t *testing.T, initialZone string, withBypass bool, m
 				Zones:                []string{"*"},
 				Exposures:            []v1alpha1.Exposure{v1alpha1.ExposurePublic},
 				UnprotectedHostnames: []string{"app.example.test"},
+				PlatformObjects:      v1alpha1.GrantPermissionAllowed,
 			}},
 		},
 		Status: v1alpha1.CloudflareAccountStatus{
@@ -2950,7 +2951,10 @@ func TestAccessApplicationReviewHardening(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		signingKey, ownerTags, writeTag := w.reconciler.accessOwnerTags(ctx, &cur, ownerTag)
+		signingKey, ownerTags, writeTag, err := w.reconciler.accessOwnerTags(ctx, &cur, ownerTag)
+		if err != nil {
+			t.Fatal(err)
+		}
 		// Create a Bypass child whose ID ("000-bypass-first") sorts BEFORE oldParentID ("access-app-1") when listing zoneA,
 		// so a naive first-match scan would mistake the Bypass child for the parent.
 		childTag := accessBypassTag(writeTag, "tenant/app/bypass/a")

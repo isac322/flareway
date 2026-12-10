@@ -82,7 +82,7 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		return ctrl.Result{}, nil
 	}
 	recordedScope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
-	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{Zone: object.Spec.Zone, PlatformObject: true}, r.NewCloudflareClient)
 	if err != nil {
 		_ = r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, privateErrorReason(err), err.Error())
 		if _, waiting := cloudflareAccountNotReady(err); waiting {
@@ -132,6 +132,40 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		if err != nil {
 			forgetGate(r.Invalidator, "AccessGroup", request.NamespacedName)
 			return ctrl.Result{}, err
+		}
+		var peers v1alpha1.AccessGroupList
+		if err := r.List(ctx, &peers, client.InNamespace(object.Namespace)); err != nil {
+			return ctrl.Result{}, err
+		}
+		candidates := make([]accessNamedCandidate, 0, len(peers.Items))
+		for i := range peers.Items {
+			peer := &peers.Items[i]
+			peerName, nameErr := accessRemoteName(ctx, r.Client, peer.Namespace, peer.Spec.Name)
+			if nameErr != nil {
+				return ctrl.Result{}, nameErr
+			}
+			candidates = append(candidates, accessNamedCandidate{
+				key:        client.ObjectKeyFromObject(peer),
+				uid:        peer.UID,
+				deleting:   !peer.DeletionTimestamp.IsZero(),
+				account:    peer.Spec.AccountRef.Name,
+				zone:       peer.Spec.Zone,
+				remoteID:   peer.Status.GroupID,
+				remoteName: peerName,
+				created:    peer.CreationTimestamp,
+			})
+		}
+		if blocker, collided := hasSameNamespaceAccessNameCollision(accessNamedCandidate{
+			key:        client.ObjectKeyFromObject(object),
+			uid:        object.UID,
+			account:    object.Spec.AccountRef.Name,
+			zone:       object.Spec.Zone,
+			remoteID:   object.Status.GroupID,
+			remoteName: name,
+			created:    object.CreationTimestamp,
+		}, candidates); collided {
+			forgetGate(r.Invalidator, "AccessGroup", request.NamespacedName)
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "Conflict", fmt.Sprintf("remote Access group name %q conflicts with AccessGroup %s", name, blocker.key))
 		}
 	}
 	input := flarecloudflare.AccessGroupInput{

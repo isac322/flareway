@@ -122,12 +122,20 @@ func compileBackendFilters(filters []gatewayv1.HTTPRouteFilter) (ir.BackendFilte
 			if filter.RequestHeaderModifier == nil {
 				return result, unsupportedFilter("backend RequestHeaderModifier has no configuration")
 			}
-			result.RequestHeaders = compileHeaderModifier(*filter.RequestHeaderModifier)
+			mod, reason := compileHeaderModifier(*filter.RequestHeaderModifier)
+			if reason != nil {
+				return result, reason
+			}
+			result.RequestHeaders = mod
 		case gatewayv1.HTTPRouteFilterResponseHeaderModifier:
 			if filter.ResponseHeaderModifier == nil {
 				return result, unsupportedFilter("backend ResponseHeaderModifier has no configuration")
 			}
-			result.ResponseHeaders = compileHeaderModifier(*filter.ResponseHeaderModifier)
+			mod, reason := compileHeaderModifier(*filter.ResponseHeaderModifier)
+			if reason != nil {
+				return result, reason
+			}
+			result.ResponseHeaders = mod
 		case gatewayv1.HTTPRouteFilterURLRewrite:
 			if filter.URLRewrite == nil {
 				return result, unsupportedFilter("backend URLRewrite has no configuration")

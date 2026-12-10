@@ -104,7 +104,7 @@ func TestEnvoySharedPrivateChainEnforcesEachHostGuard(t *testing.T) {
 
 	tokenB := signJWT(t, key, jwtAudience, time.Now().Add(5*time.Minute))
 	tokenC := signJWT(t, key, "other-audience", time.Now().Add(5*time.Minute))
-	request := func(method, host, token string) (int, string) {
+	request := func(method, host, token string, headers ...map[string]string) (int, string) {
 		client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{ServerName: host, InsecureSkipVerify: true}, //nolint:gosec
 		}}
@@ -115,6 +115,11 @@ func TestEnvoySharedPrivateChainEnforcesEachHostGuard(t *testing.T) {
 		req.Host = host
 		if token != "" {
 			req.Header.Set("Cf-Access-Jwt-Assertion", token)
+		}
+		for _, hdr := range headers {
+			for k, v := range hdr {
+				req.Header.Set(k, v)
+			}
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -133,26 +138,32 @@ func TestEnvoySharedPrivateChainEnforcesEachHostGuard(t *testing.T) {
 		t.Fatalf("b.example.com never answered 200: %v\ncontainer logs:\n%s", err, containerLogs(envoy.name))
 	}
 	before := hits.Load()
+	corsHeaders := map[string]string{
+		"Origin":                        "https://app.example.com",
+		"Access-Control-Request-Method": "GET",
+	}
 	cases := []struct {
 		method, host, token string
+		headers             map[string]string
 		want                int
 	}{
-		{"GET", "b.example.com", tokenB, 200},
-		{"GET", "b.example.com", "", 401},
-		{"GET", "b.example.com", tokenC, 401},
-		{"OPTIONS", "b.example.com", "", 401},
-		{"GET", "api.example.com", tokenB, 403},
-		{"GET", "api.example.com", "", 403},
-		{"OPTIONS", "api.example.com", "", 403},
-		{"GET", "x.example.com", tokenB, 403},
-		{"GET", "c.example.com", tokenC, 200},
-		{"GET", "c.example.com", tokenB, 401},
-		{"GET", "c.example.com", "", 401},
-		{"OPTIONS", "c.example.com", "", 200},
+		{"GET", "b.example.com", tokenB, nil, 200},
+		{"GET", "b.example.com", "", nil, 401},
+		{"GET", "b.example.com", tokenC, nil, 401},
+		{"OPTIONS", "b.example.com", "", corsHeaders, 401},
+		{"GET", "api.example.com", tokenB, nil, 403},
+		{"GET", "api.example.com", "", nil, 403},
+		{"OPTIONS", "api.example.com", "", corsHeaders, 403},
+		{"GET", "x.example.com", tokenB, nil, 403},
+		{"GET", "c.example.com", tokenC, nil, 200},
+		{"GET", "c.example.com", tokenB, nil, 401},
+		{"GET", "c.example.com", "", nil, 401},
+		{"OPTIONS", "c.example.com", "", nil, 401},
+		{"OPTIONS", "c.example.com", "", corsHeaders, 200},
 	}
 	forwarded := int32(0)
 	for _, c := range cases {
-		status, body := request(c.method, c.host, c.token)
+		status, body := request(c.method, c.host, c.token, c.headers)
 		t.Logf("%s %s token=%t -> %d %q", c.method, c.host, c.token != "", status, body)
 		if status != c.want {
 			t.Errorf("%s %s token=%t = %d, want %d", c.method, c.host, c.token != "", status, c.want)

@@ -976,8 +976,8 @@ func TestSecondReviewFinding3AccessGroupAndDevicePosturePendingPreserved(t *test
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "grp"}, grp); err != nil {
 		t.Fatal(err)
 	}
-	if acc := conditionByType(grp.Status.Conditions, "Accepted"); acc == nil || acc.Reason != "RefNotPermitted" {
-		t.Fatalf("expected hard error in Require to override Pending with RefNotPermitted, got %+v", acc)
+	if acc := conditionByType(grp.Status.Conditions, "Accepted"); acc == nil || acc.Reason != "TargetNotFound" {
+		t.Fatalf("expected hard error in Require to override Pending with TargetNotFound, got %+v", acc)
 	}
 
 	dprR := &DevicePostureRuleReconciler{
@@ -1163,7 +1163,7 @@ func TestSecondReviewFinding4NestedAccessGroupAndStalePolicyFailClosed(t *testin
 	}
 	if err := h.appR.validateLocalAccessRule(ctx, "apps", &acct, v1alpha1.AccessRule{
 		DevicePosture: &v1alpha1.AccessDevicePostureRuleReference{RuleRef: v1alpha1.AccessObjectReference{Name: "dpr-unapplied"}},
-	}, false, nil); err == nil {
+	}, false, true, nil); err == nil {
 		t.Fatal("expected unapplied DevicePostureIntegration spec edit during outage to fail closed")
 	}
 }

@@ -205,8 +205,9 @@ func TestAccountRecoveryWakesFrozenControllersWithoutBackoff(t *testing.T) {
 				Grants: []v1alpha1.CloudflareAccountGrant{{
 					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "apps"}},
 					Hostnames:         []string{"*.example.com"}, Zones: []string{"example.com"},
-					Exposures: []v1alpha1.Exposure{v1alpha1.ExposurePublic},
-					Backends:  &v1alpha1.CloudflareBackendGrant{Namespaces: v1alpha1.BackendNamespaceSame, Kinds: []v1alpha1.BackendKind{v1alpha1.BackendKindService}},
+					Exposures:       []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+					PlatformObjects: v1alpha1.GrantPermissionAllowed,
+					Backends:        &v1alpha1.CloudflareBackendGrant{Namespaces: v1alpha1.BackendNamespaceSame, Kinds: []v1alpha1.BackendKind{v1alpha1.BackendKindService}},
 				}},
 			},
 		},

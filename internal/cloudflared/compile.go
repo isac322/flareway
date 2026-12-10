@@ -398,11 +398,19 @@ func compileDirectConfig(configuration ir.TunnelConfiguration) (configBody, erro
 			(rule.OriginRequest.ProxyType == nil || *rule.OriginRequest.ProxyType != ir.OriginProxyTypeSOCKS5) {
 			return configBody{}, fmt.Errorf("compile direct cloudflared configuration: %s.originRequest.ipRules requires Bastion or SOCKS5 proxy service", location)
 		}
+		origin := directOrigin(rule.OriginRequest)
+		if configuration.OriginRequest != nil && configuration.OriginRequest.Access != nil &&
+			isHTTPService(kind) && (origin == nil || origin.Access == nil) {
+			if origin == nil {
+				origin = &originRequest{}
+			}
+			origin.Access = directOriginAccess(configuration.OriginRequest.Access)
+		}
 		ingress[index] = ingressRule{
 			Hostname:      rule.Hostname,
 			Path:          rule.Path,
 			Service:       service,
-			OriginRequest: directOrigin(rule.OriginRequest),
+			OriginRequest: origin,
 		}
 	}
 	return configBody{
