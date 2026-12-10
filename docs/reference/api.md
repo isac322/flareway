@@ -489,7 +489,7 @@ The complete Direct `originRequest` surface is `access` (`audTags`, `teamName`, 
 - `ipv4Only` and `ipv6Only` are mutually exclusive.
 - Either IP-family setting requires `proxied: true`. Clearing `settings` or toggling between `ipv4Only` and `ipv6Only` sends explicit `false` values on update.
 - Flareway uses the DNS comment as the ownership ledger and does not overwrite a foreign record.
-- When a managed hostname moves from a parent zone to a delegated subzone, Flareway creates the new zone's CNAME before deleting the stale record from the prior zone.
+- When a managed hostname moves from a parent zone to a delegated subzone, Flareway creates the new zone's CNAME before deleting the stale record from the prior zone, and preserves the prior zone's record if the new zone hits a DNS conflict.
 
 ## WARP Connector and private routes
 

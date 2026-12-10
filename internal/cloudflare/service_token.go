@@ -123,7 +123,6 @@ func (client *Client) ListServiceTokens(ctx context.Context, scope AccessScope) 
 	applyAccessScope(client.accountID, scope, func(value string) { params.AccountID = cloudflaresdk.F(value) }, func(value string) { params.ZoneID = cloudflaresdk.F(value) })
 	return paginateV4Pages[zero_trust.ServiceToken, ServiceToken](
 		ctx,
-		client.logger,
 		"list Access service tokens",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.ServiceToken], error) {

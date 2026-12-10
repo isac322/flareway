@@ -370,7 +370,6 @@ func (client *Client) ReplaceGatewayListItems(ctx context.Context, listID, name 
 func (client *Client) listGatewayListItems(ctx context.Context, listID string) ([]GatewayListItem, error) {
 	return paginateV4Pages[zero_trust.GatewayItem, GatewayListItem](
 		ctx,
-		client.logger,
 		"list Cloudflare Gateway list items",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.GatewayItem], error) {

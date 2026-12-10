@@ -179,7 +179,6 @@ func (err tokenVerificationError) Unwrap() error { return err.cause }
 func (client *Client) ListZones(ctx context.Context) ([]Zone, error) {
 	return paginateV4Pages[zones.Zone, Zone](
 		ctx,
-		client.logger,
 		"list Cloudflare zones",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zones.Zone], error) {

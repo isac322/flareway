@@ -249,7 +249,6 @@ func (client *Client) ListWARPConnectors(ctx context.Context, filter WARPConnect
 	}
 	result, err := paginateV4Pages[zero_trust.TunnelWARPConnectorListResponse, WARPConnector](
 		ctx,
-		client.logger,
 		"list WARP Connectors",
 		startPage,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.TunnelWARPConnectorListResponse], error) {
@@ -394,9 +393,7 @@ func (client *Client) ListWARPConnectorClients(ctx context.Context, tunnelID str
 			item := page.Result[i]
 			converted, decodeErr := warpConnectorClientFromConnection(&item)
 			if decodeErr != nil {
-				client.logger.Info("Skipping unrecognized brownfield WARP Connector client during list decode",
-					"tunnelID", tunnelID, "clientID", item.ID, "errorType", fmt.Sprintf("%T", decodeErr))
-				continue
+				return nil, fmt.Errorf("list WARP Connector clients: %w", decodeErr)
 			}
 			result = append(result, converted)
 		}

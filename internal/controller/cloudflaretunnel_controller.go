@@ -1169,6 +1169,8 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 		desiredRecords[dnsRecordKey{ZoneID: hosts[index].ZoneID, Hostname: normalized}] = true
 	}
 	conflicts := make([]string, 0)
+	conflictedHostnames := make(map[string]bool)
+	provisionedHostnames := make(map[string]bool)
 	appendConflict := func(host publicHostname) {
 		previous, found := previousByRecord[dnsRecordKey{ZoneID: host.ZoneID, Hostname: host.Hostname}]
 		if !found {
@@ -1200,6 +1202,7 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 		}
 		if len(records) > 1 {
 			conflicts = append(conflicts, fmt.Sprintf("multiple DNS records already exist for %s", host.Hostname))
+			conflictedHostnames[host.Hostname] = true
 			appendConflict(host)
 			continue
 		}
@@ -1225,6 +1228,7 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 			}
 			if !owned {
 				conflicts = append(conflicts, fmt.Sprintf("DNS record %s is not owned by this Tunnel configuration (%s)", host.Hostname, reason))
+				conflictedHostnames[host.Hostname] = true
 				appendConflict(host)
 				continue
 			}
@@ -1235,16 +1239,23 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 				}
 			}
 		}
+		provisionedHostnames[host.Hostname] = true
 		result = append(result, dnsRecordStatus(host.ZoneID, record))
 	}
 	// Delete stale records (including prior-zone records when a subzone takes
 	// over) after provisioning desired records so zone transitions have no gap.
+	// If a desired hostname hit a conflict in a new zone before any valid
+	// replacement succeeded, keep the existing owned prior-zone record intact.
 	for _, previous := range tunnel.Status.DNSRecords {
 		normalized, err := flarecloudflare.NormalizeDNSHostname(previous.Hostname)
 		if err != nil {
 			return nil, "", fmt.Errorf("normalize stale DNS hostname %q: %w", previous.Hostname, err)
 		}
 		if desiredRecords[dnsRecordKey{ZoneID: previous.ZoneID, Hostname: normalized}] {
+			continue
+		}
+		if conflictedHostnames[normalized] && !provisionedHostnames[normalized] {
+			result = append(result, previous)
 			continue
 		}
 		deleted, conflict, err := deleteDNSRecordIfOwned(ctx, cf, ownershipMarkers, expectedTargets, previous)

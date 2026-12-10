@@ -22,7 +22,6 @@ import (
 	"fmt"
 
 	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
-	"github.com/go-logr/logr"
 )
 
 const maxPaginationPages int64 = 1000
@@ -70,10 +69,9 @@ func recordPageIdentities[T any](dst []string, items []T, identity func(T) strin
 // paginateV4Pages fetches every page of a Cloudflare V4 page-numbered endpoint
 // while preserving caller context cancellation, respecting result_info.total_pages
 // and server-capped per_page limits, guarding against non-advancing pages, and
-// optionally skipping unrecognized brownfield items.
+// failing closed if any item cannot be decoded.
 func paginateV4Pages[T, R any](
 	ctx context.Context,
-	logger logr.Logger,
 	opName string,
 	startPage int64,
 	fetch func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[T], error),
@@ -107,13 +105,7 @@ func paginateV4Pages[T, R any](
 			item := page.Result[i]
 			decoded, keep, decodeErr := decode(item)
 			if decodeErr != nil {
-				id := ""
-				if identity != nil {
-					id = identity(item)
-				}
-				logger.Info("Skipping unrecognized brownfield Cloudflare resource during list decode",
-					"operation", opName, "id", id, "errorType", fmt.Sprintf("%T", decodeErr))
-				continue
+				return nil, fmt.Errorf("%s: %w", opName, decodeErr)
 			}
 			if keep {
 				out = append(out, decoded)

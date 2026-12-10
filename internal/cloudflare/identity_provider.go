@@ -164,7 +164,6 @@ func (client *Client) GetIdentityProvider(ctx context.Context, id string) (Ident
 func (client *Client) ListIdentityProviders(ctx context.Context) ([]IdentityProvider, error) {
 	return paginateV4Pages[zero_trust.IdentityProviderListResponse, IdentityProvider](
 		ctx,
-		client.logger,
 		"list Access identity providers",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.IdentityProviderListResponse], error) {

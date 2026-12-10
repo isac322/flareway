@@ -137,7 +137,6 @@ func (client *Client) ListAccessGroups(ctx context.Context, options AccessGroupL
 	}
 	return paginateV4Pages[zero_trust.AccessGroupListResponse, AccessGroup](
 		ctx,
-		client.logger,
 		"list Access groups",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.AccessGroupListResponse], error) {

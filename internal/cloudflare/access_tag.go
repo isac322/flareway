@@ -23,6 +23,7 @@ import (
 	"slices"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
 	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
@@ -70,7 +71,6 @@ func (client *Client) GetAccessTag(ctx context.Context, name string) (AccessTag,
 func (client *Client) ListAccessTags(ctx context.Context) ([]AccessTag, error) {
 	result, err := paginateV4Pages[zero_trust.Tag, AccessTag](
 		ctx,
-		client.logger,
 		"list Access tags",
 		1,
 		func(ctx context.Context, pageNumber int64) (*pagination.V4PagePaginationArray[zero_trust.Tag], error) {
@@ -102,7 +102,7 @@ func (client *Client) CreateAccessTag(ctx context.Context, name string) (AccessT
 	result, err := client.sdk.ZeroTrust.Access.Tags.New(ctx, zero_trust.AccessTagNewParams{
 		AccountID: cloudflaresdk.F(client.accountID),
 		Name:      cloudflaresdk.F(name),
-	})
+	}, option.WithMaxRetries(0))
 	if err != nil {
 		return AccessTag{}, fmt.Errorf("create Access tag: %w", err)
 	}

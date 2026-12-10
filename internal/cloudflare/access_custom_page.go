@@ -139,7 +139,6 @@ func (client *Client) GetAccessCustomPage(ctx context.Context, id string) (Acces
 func (client *Client) ListAccessCustomPages(ctx context.Context) ([]AccessCustomPageSummary, error) {
 	return paginateV4Pages[zero_trust.CustomPageWithoutHTML, AccessCustomPageSummary](
 		ctx,
-		client.logger,
 		"list Access custom pages",
 		1,
 		func(ctx context.Context, pageNumber int64) (*pagination.V4PagePaginationArray[zero_trust.CustomPageWithoutHTML], error) {

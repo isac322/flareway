@@ -183,6 +183,51 @@ func TestWave2BDNSSettingsClearAndSubzoneTakeover(t *testing.T) {
 			t.Fatal("previous zone record was deleted even though CreateCNAME failed")
 		}
 	})
+
+	t.Run("I4A-6 subzone conflict preserves previous owned parent-zone record", func(t *testing.T) {
+		cf := newFakeTunnelCloudflareFactory()
+		tunnel := dnsParityTunnel(true, 1, false, false)
+		tunnel.Spec.DNS.Settings = nil
+		owner := flarecloudflare.DNSRecordComment(clusterID, tunnel.Namespace, gatewayName)
+		oldRecord := RemoteDNSRecord{
+			ID: "old-rec", Name: hostname, Type: "CNAME",
+			Content: tunnelCNAMETarget(tunnelID), Comment: owner, TTL: 1, Proxied: true,
+		}
+		cf.PutDNS(parentZone, oldRecord)
+		cf.PutDNS(subZone, RemoteDNSRecord{
+			ID: "foreign-rec", Name: hostname, Type: "CNAME",
+			Content: "other.example.com", Comment: "terraform",
+		})
+		tunnel.Status.DNSRecords = []v1alpha1.CloudflareTunnelDNSRecordStatus{
+			dnsRecordStatus(parentZone, oldRecord),
+		}
+
+		status, conflict, err := new(CloudflareTunnelReconciler).ensureDNS(
+			context.Background(), cf, tunnel, gatewayName, clusterID, tunnelID,
+			[]publicHostname{{Hostname: hostname, ZoneID: subZone}},
+		)
+		if err != nil {
+			t.Fatalf("ensureDNS returned unexpected error: %v", err)
+		}
+		if conflict == "" {
+			t.Fatal("expected DNS conflict string when subzone holds foreign record")
+		}
+		if !cf.HasDNSRecord(parentZone, "old-rec") {
+			t.Fatal("previous owned parent-zone record was deleted despite subzone conflict")
+		}
+		var sawSubConflict, sawParentPreserved bool
+		for _, rec := range status {
+			if rec.ZoneID == subZone && rec.State == dnsRecordStateConflict {
+				sawSubConflict = true
+			}
+			if rec.ZoneID == parentZone && rec.RecordID == "old-rec" {
+				sawParentPreserved = true
+			}
+		}
+		if !sawSubConflict || !sawParentPreserved {
+			t.Fatalf("expected both subzone conflict and preserved parent checkpoint, got %#v", status)
+		}
+	})
 }
 
 func TestWave2BAccessAndZeroTrustDriftConvergence(t *testing.T) {

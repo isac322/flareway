@@ -313,7 +313,6 @@ func (client *Client) ListNetworkRoutes(ctx context.Context) ([]NetworkRoute, er
 func (client *Client) listNetworkRoutes(ctx context.Context, params zero_trust.NetworkRouteListParams) ([]NetworkRoute, error) {
 	return paginateV4Pages[zero_trust.Teamnet, NetworkRoute](
 		ctx,
-		client.logger,
 		"list Cloudflare network routes",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.Teamnet], error) {
@@ -410,7 +409,6 @@ func (client *Client) GetHostnameRoute(ctx context.Context, id string) (Hostname
 func (client *Client) ListHostnameRoutes(ctx context.Context) ([]HostnameRoute, error) {
 	return paginateV4Pages[zero_trust.HostnameRoute, HostnameRoute](
 		ctx,
-		client.logger,
 		"list Cloudflare hostname routes",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.HostnameRoute], error) {

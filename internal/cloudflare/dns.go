@@ -81,7 +81,6 @@ func (client *Client) ListDNSRecords(ctx context.Context, zoneID, name string) (
 	}
 	return paginateV4Pages[dns.RecordResponse, DNSRecord](
 		ctx,
-		client.logger,
 		"list Cloudflare DNS records",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[dns.RecordResponse], error) {
@@ -112,7 +111,6 @@ func (client *Client) ListDNSRecordsByComment(ctx context.Context, zoneID, comme
 	}
 	return paginateV4Pages[dns.RecordResponse, DNSRecord](
 		ctx,
-		client.logger,
 		"list Cloudflare DNS records by comment",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[dns.RecordResponse], error) {

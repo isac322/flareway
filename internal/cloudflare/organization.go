@@ -23,6 +23,7 @@ import (
 	"slices"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/cloudflare/cloudflare-go/v7/option"
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
 )
 
@@ -225,7 +226,7 @@ func (client *Client) CreateAccessOrganization(ctx context.Context, scope Access
 	}
 	applyOrganizationNewScope(&params, client.accountID, scope)
 	applyOrganizationNewInput(&params, input.OrganizationInput)
-	remote, err := client.sdk.ZeroTrust.Organizations.New(ctx, params)
+	remote, err := client.sdk.ZeroTrust.Organizations.New(ctx, params, option.WithMaxRetries(0))
 	if err != nil {
 		return Organization{}, fmt.Errorf("create Cloudflare Zero Trust organization: %w", err)
 	}

@@ -133,7 +133,6 @@ type Client struct {
 	sdk         *cloudflaresdk.Client
 	accountID   string
 	tokenKind   tokenKind
-	logger      logr.Logger
 	limiter     *rate.Limiter
 	locks       *tunnelLockSet
 	listLimiter *rate.Limiter
@@ -227,7 +226,6 @@ func New(token, accountID string, logger logr.Logger, opts ...ClientOption) *Cli
 		sdk:         cloudflaresdk.NewClient(requestOptions...),
 		accountID:   accountID,
 		tokenKind:   tokenKindFor(token),
-		logger:      logger,
 		limiter:     options.limiter,
 		listLimiter: options.listLimiter,
 		locks:       options.locks,

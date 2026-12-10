@@ -162,7 +162,6 @@ func (client *Client) GetAccessPolicy(ctx context.Context, id string) (AccessPol
 func (client *Client) ListAccessPolicies(ctx context.Context) ([]AccessPolicy, error) {
 	return paginateV4Pages[zero_trust.AccessPolicyListResponse, AccessPolicy](
 		ctx,
-		client.logger,
 		"list Access policies",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.AccessPolicyListResponse], error) {

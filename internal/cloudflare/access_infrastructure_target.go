@@ -109,7 +109,6 @@ func (client *Client) GetAccessInfrastructureTarget(ctx context.Context, id stri
 func (client *Client) ListAccessInfrastructureTargets(ctx context.Context) ([]AccessInfrastructureTarget, error) {
 	return paginateV4Pages[zero_trust.AccessInfrastructureTargetListResponse, AccessInfrastructureTarget](
 		ctx,
-		client.logger,
 		"list Access infrastructure targets",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.AccessInfrastructureTargetListResponse], error) {

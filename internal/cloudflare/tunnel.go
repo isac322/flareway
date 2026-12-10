@@ -275,7 +275,6 @@ func (client *Client) ListTunnels(ctx context.Context, options TunnelListOptions
 	}
 	return paginateV4Pages[shared.CloudflareTunnel, Tunnel](
 		ctx,
-		client.logger,
 		"list Cloudflare tunnels",
 		startPage,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[shared.CloudflareTunnel], error) {
@@ -490,9 +489,7 @@ func (client *Client) ListTunnelConnections(ctx context.Context, tunnelID string
 	for i := range values {
 		connector, err := tunnelConnectorFromSDK(&values[i], bound)
 		if err != nil {
-			client.logger.Info("Skipping unrecognized brownfield tunnel connector during list decode",
-				"tunnelID", tunnelID, "connectorID", values[i].ID, "errorType", fmt.Sprintf("%T", err))
-			continue
+			return nil, false, fmt.Errorf("list Cloudflare tunnel connections: %w", err)
 		}
 		result = append(result, connector)
 	}

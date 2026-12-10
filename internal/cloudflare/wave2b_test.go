@@ -278,7 +278,6 @@ func TestWave2BPaginateV4Pages(t *testing.T) {
 		var pagesRequested []int64
 		items, err := paginateV4Pages[string, string](
 			context.Background(),
-			logr.Discard(),
 			"test paginate",
 			1,
 			func(_ context.Context, page int64) (*pagination.V4PagePaginationArray[string], error) {
@@ -319,7 +318,6 @@ func TestWave2BPaginateV4Pages(t *testing.T) {
 		var calls int
 		_, err := paginateV4Pages[string, string](
 			ctx,
-			logr.Discard(),
 			"test cancel",
 			1,
 			func(_ context.Context, _ int64) (*pagination.V4PagePaginationArray[string], error) {
@@ -347,7 +345,6 @@ func TestWave2BPaginateV4Pages(t *testing.T) {
 		var calls int
 		_, err := paginateV4Pages[string, string](
 			context.Background(),
-			logr.Discard(),
 			"test loop guard",
 			1,
 			func(_ context.Context, _ int64) (*pagination.V4PagePaginationArray[string], error) {
@@ -374,7 +371,6 @@ func TestWave2BPaginateV4Pages(t *testing.T) {
 		var calls int
 		items, err := paginateV4Pages[string, string](
 			context.Background(),
-			logr.Discard(),
 			"test omitted result_info",
 			1,
 			func(_ context.Context, _ int64) (*pagination.V4PagePaginationArray[string], error) {
@@ -443,7 +439,7 @@ func TestWave2BGatewayListItemsMultiPage(t *testing.T) {
 	}
 }
 
-func TestWave2BBrownfieldListPartialDecodeTolerance(t *testing.T) {
+func TestWave2BListDecodeErrorsFailClosed(t *testing.T) {
 	t.Parallel()
 
 	const accountID = "0123456789abcdef0123456789abcdef"
@@ -483,28 +479,14 @@ func TestWave2BBrownfieldListPartialDecodeTolerance(t *testing.T) {
 
 	client := New("test-token", accountID, logr.Discard(), WithBaseURL(srv.URL))
 
-	apps, err := client.ListAccessApplications(context.Background(), AccessScope{})
-	if err != nil {
-		t.Fatalf("ListAccessApplications error: %v", err)
+	if apps, err := client.ListAccessApplications(context.Background(), AccessScope{}); err == nil {
+		t.Fatalf("ListAccessApplications unexpectedly succeeded on undecodable item: %#v", apps)
 	}
-	if len(apps) != 1 || apps[0].ID != "good-app" {
-		t.Fatalf("apps = %#v, want 1 decoded app (good-app)", apps)
+	if conns, _, err := client.ListTunnelConnections(context.Background(), "11111111-1111-1111-1111-111111111111", 10); err == nil {
+		t.Fatalf("ListTunnelConnections unexpectedly succeeded on undecodable connector: %#v", conns)
 	}
-
-	conns, truncated, err := client.ListTunnelConnections(context.Background(), "11111111-1111-1111-1111-111111111111", 10)
-	if err != nil {
-		t.Fatalf("ListTunnelConnections error: %v", err)
-	}
-	if truncated || len(conns) != 1 || conns[0].ID != "conn-good" {
-		t.Fatalf("conns = %#v, truncated=%v, want [conn-good]", conns, truncated)
-	}
-
-	clients, err := client.ListWARPConnectorClients(context.Background(), "wc-1")
-	if err != nil {
-		t.Fatalf("ListWARPConnectorClients error: %v", err)
-	}
-	if len(clients) != 1 || clients[0].ID != "client-good" {
-		t.Fatalf("clients = %#v, want [client-good]", clients)
+	if clients, err := client.ListWARPConnectorClients(context.Background(), "wc-1"); err == nil {
+		t.Fatalf("ListWARPConnectorClients unexpectedly succeeded on undecodable client: %#v", clients)
 	}
 }
 

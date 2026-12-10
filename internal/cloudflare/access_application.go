@@ -749,7 +749,6 @@ func (client *Client) ListAccessApplications(ctx context.Context, scope AccessSc
 	applyAccessScope(client.accountID, scope, func(value string) { params.AccountID = cloudflaresdk.F(value) }, func(value string) { params.ZoneID = cloudflaresdk.F(value) })
 	return paginateV4Pages[zero_trust.AccessApplicationListResponse, AccessApplication](
 		ctx,
-		client.logger,
 		"list Access applications",
 		1,
 		func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[zero_trust.AccessApplicationListResponse], error) {
