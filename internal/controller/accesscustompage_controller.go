@@ -273,20 +273,21 @@ func (r *AccessCustomPageReconciler) reconcileDelete(ctx context.Context, object
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessCustomPageFinalizer) {
 		return ctrl.Result{}, nil
 	}
-	references, err := r.referencingApplications(ctx, object)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if len(references) > 0 {
-		message := "Access custom page is still referenced by " + strings.Join(references, ", ")
-		if patchErr := r.patchCleanupBlocked(ctx, object, message); patchErr != nil {
-			return ctrl.Result{}, patchErr
-		}
-		return ctrl.Result{RequeueAfter: accessCustomPageRequeue}, nil
-	}
-	if effectiveManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged &&
+	needsRemoteDelete := effectiveManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged &&
 		customPageDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete &&
-		object.Status.CustomPageID != "" && object.Status.OwnershipVerified {
+		object.Status.CustomPageID != "" && object.Status.OwnershipVerified
+	if needsRemoteDelete {
+		references, err := r.referencingApplications(ctx, object)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(references) > 0 {
+			message := "Access custom page is still referenced by " + strings.Join(references, ", ")
+			if patchErr := r.patchCleanupBlocked(ctx, object, message); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+			return ctrl.Result{RequeueAfter: accessCustomPageRequeue}, nil
+		}
 		api, account, clientErr := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if clientErr != nil {
 			return ctrl.Result{}, clientErr
@@ -308,29 +309,57 @@ func (r *AccessCustomPageReconciler) reconcileDelete(ctx context.Context, object
 }
 
 func (r *AccessCustomPageReconciler) referencingApplications(ctx context.Context, page *v1alpha1.AccessCustomPage) ([]string, error) {
-	var applications v1alpha1.AccessApplicationList
-	if err := r.List(ctx, &applications); err != nil {
-		return nil, fmt.Errorf("list AccessApplications referencing custom page: %w", err)
-	}
 	references := make([]string, 0)
-	for index := range applications.Items {
-		application := &applications.Items[index]
-		if customPageIsReferenced(application.Spec.Application, application.Namespace, page) {
-			references = append(references, application.Namespace+"/"+application.Name)
+	var applications v1alpha1.AccessApplicationList
+	if listed, err := listOptionalObjects(ctx, r.Client, &applications); err != nil {
+		return nil, fmt.Errorf("list AccessApplications referencing custom page: %w", err)
+	} else if listed {
+		for index := range applications.Items {
+			application := &applications.Items[index]
+			if customPageIsReferenced(application.Spec.Application, application.Namespace, page) {
+				references = append(references, application.Namespace+"/"+application.Name)
+			}
 		}
 	}
 	var standaloneApplications v1alpha1.AccessStandaloneApplicationList
-	if err := r.List(ctx, &standaloneApplications); err != nil {
+	if listed, err := listOptionalObjects(ctx, r.Client, &standaloneApplications); err != nil {
 		return nil, fmt.Errorf("list AccessStandaloneApplications referencing custom page: %w", err)
+	} else if listed {
+		for index := range standaloneApplications.Items {
+			application := &standaloneApplications.Items[index]
+			if customPageIsReferenced(application.Spec.Application, application.Namespace, page) {
+				references = append(references, application.Namespace+"/"+application.Name)
+			}
+		}
 	}
-	for index := range standaloneApplications.Items {
-		application := &standaloneApplications.Items[index]
-		if customPageIsReferenced(application.Spec.Application, application.Namespace, page) {
-			references = append(references, application.Namespace+"/"+application.Name)
+	var organizations v1alpha1.ZeroTrustOrganizationList
+	if listed, err := listOptionalObjects(ctx, r.Client, &organizations); err != nil {
+		return nil, fmt.Errorf("list ZeroTrustOrganizations referencing custom page: %w", err)
+	} else if listed {
+		for index := range organizations.Items {
+			org := &organizations.Items[index]
+			if organizationReferencesCustomPage(org, page) {
+				references = append(references, "ZeroTrustOrganization/"+org.Namespace+"/"+org.Name)
+			}
 		}
 	}
 	slices.Sort(references)
 	return slices.Compact(references), nil
+}
+
+func organizationReferencesCustomPage(org *v1alpha1.ZeroTrustOrganization, page *v1alpha1.AccessCustomPage) bool {
+	if org == nil || org.Spec.CustomPages == nil {
+		return false
+	}
+	for _, ref := range []*v1alpha1.AccessObjectReference{
+		org.Spec.CustomPages.Forbidden,
+		org.Spec.CustomPages.IdentityDenied,
+	} {
+		if ref != nil && accessObjectRefMatches(*ref, org.Namespace, page.Namespace, page.Name, page.Status.CustomPageID) {
+			return true
+		}
+	}
+	return false
 }
 
 func customPageIsReferenced(settings v1alpha1.AccessApplicationSettings, applicationNamespace string, page *v1alpha1.AccessCustomPage) bool {
@@ -494,6 +523,7 @@ func (r *AccessCustomPageReconciler) SetupWithManager(manager ctrl.Manager) erro
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.pagesForAccount)).
 		Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.pagesForApplication)).
 		Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.pagesForStandaloneApplication)).
+		Watches(&v1alpha1.ZeroTrustOrganization{}, handler.EnqueueRequestsFromMapFunc(r.pagesForOrganization)).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.pagesForNamespace))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
@@ -517,6 +547,52 @@ func (r *AccessCustomPageReconciler) pagesForApplication(_ context.Context, obje
 func (r *AccessCustomPageReconciler) pagesForStandaloneApplication(_ context.Context, object client.Object) []reconcile.Request {
 	application := object.(*v1alpha1.AccessStandaloneApplication)
 	return pagesForCustomPageRefs(application.Namespace, application.Spec.Application.CustomPageRefs)
+}
+
+func (r *AccessCustomPageReconciler) pagesForOrganization(ctx context.Context, object client.Object) []reconcile.Request {
+	org, ok := object.(*v1alpha1.ZeroTrustOrganization)
+	if !ok || org.Spec.CustomPages == nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	var externalIDs []string
+	for _, ref := range []*v1alpha1.AccessObjectReference{
+		org.Spec.CustomPages.Forbidden,
+		org.Spec.CustomPages.IdentityDenied,
+	} {
+		if ref == nil {
+			continue
+		}
+		if ref.Name != "" {
+			ns := ref.Namespace
+			if ns == "" {
+				ns = org.Namespace
+			}
+			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: ref.Name}})
+			continue
+		}
+		if ref.ExternalID != "" {
+			externalIDs = append(externalIDs, ref.ExternalID)
+		}
+	}
+	if len(externalIDs) > 0 {
+		var list v1alpha1.AccessCustomPageList
+		if err := r.List(ctx, &list); err == nil {
+			for i := range list.Items {
+				page := &list.Items[i]
+				if page.DeletionTimestamp.IsZero() || page.Status.CustomPageID == "" {
+					continue
+				}
+				for _, id := range externalIDs {
+					if page.Status.CustomPageID == id {
+						requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: page.Namespace, Name: page.Name}})
+						break
+					}
+				}
+			}
+		}
+	}
+	return requests
 }
 
 func pagesForCustomPageRefs(defaultNamespace string, refs []v1alpha1.AccessCustomPageReference) []reconcile.Request {

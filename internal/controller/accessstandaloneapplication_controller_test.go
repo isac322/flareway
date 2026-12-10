@@ -764,7 +764,7 @@ func (f *standaloneControllerFixture) createPrerequisites() {
 		}},
 	}}
 	gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
-	ginkgo.DeferCleanup(func() { _ = testClient.Delete(context.Background(), account) })
+	ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
 	gomega.Eventually(func(g gomega.Gomega) {
 		var current v1alpha1.CloudflareAccount
 		g.Expect(testAPIReader.Get(testContext, types.NamespacedName{Name: f.accountName}, &current)).To(gomega.Succeed())

@@ -2315,7 +2315,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 
 		// The ObserveOnly transition is the explicit revocation path: it must
 		// still clear credential refs, verified ownership, and DNS records.
-		testTunnelCloudflare.PutTunnel(flarecloudflare.Tunnel{ID: "observed-preserve", Name: "observed-preserve"})
+		testTunnelCloudflare.PutTunnel(flarecloudflare.Tunnel{ID: "observed-preserve", Name: "observed-preserve", AccountTag: tunnel.Status.AccountID})
 		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 		before := tunnel.DeepCopy()
 		tunnel.Spec.ManagementPolicy = v1alpha1.ManagementPolicyObserveOnly
@@ -2439,7 +2439,7 @@ func (f *tunnelFixture) create() {
 		},
 	}
 	gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
-	ginkgo.DeferCleanup(func() { _ = testClient.Delete(context.Background(), account) })
+	ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
 	gomega.Eventually(func() error {
 		var current v1alpha1.CloudflareAccount
 		if err := testClient.Get(testContext, types.NamespacedName{Name: f.account}, &current); err != nil {

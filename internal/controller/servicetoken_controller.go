@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -48,6 +49,7 @@ import (
 const (
 	serviceTokenAccountIndex  = accessAccountIndex + ".serviceToken"
 	serviceTokenRefreshBefore = 7 * 24 * time.Hour
+	serviceTokenDeleteRequeue = 2 * time.Second
 )
 
 // ServiceTokenReconciler manages Cloudflare Access service tokens and their one-time Secrets.
@@ -85,7 +87,7 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	}
 	if !object.DeletionTimestamp.IsZero() {
 		r.clearServiceTokenCreateBackoff(request.NamespacedName)
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.ServiceTokenFinalizer) {
 		base := client.MergeFrom(object.DeepCopy())
@@ -679,33 +681,51 @@ func (r *ServiceTokenReconciler) recoverTokenID(ctx context.Context, object *v1a
 	}
 	return secret.Annotations[v1alpha1.ServiceTokenIDAnnotation], nil
 }
-func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.ServiceToken) error {
+func serviceTokenDeletionPolicy(policy v1alpha1.DeletionPolicy) v1alpha1.DeletionPolicy {
+	if policy == "" {
+		return v1alpha1.DeletionPolicyDelete
+	}
+	return policy
+}
+
+func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.ServiceToken) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.ServiceTokenFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
 	}
 	journalSecret, journal, journalErr := r.loadServiceTokenJournal(ctx, object)
 	if journalErr != nil && !errors.Is(journalErr, errServiceTokenJournalForeign) {
-		return r.patchCleanupBlocked(ctx, object, "JournalError", journalErr)
+		return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "JournalError", journalErr)
 	}
 	attemptMarked := controllerutil.ContainsFinalizer(object, serviceTokenAttemptFinalizer)
 	if journal != nil && journal.phase == serviceTokenJournalPhaseRejected {
 		if bad := journal.validateRejected(); bad != nil {
-			return r.patchCleanupBlocked(ctx, object, "JournalError", bad)
+			return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "JournalError", bad)
 		}
 		deleteDestination := object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly
 		if err := r.cleanupRejectedServiceTokenAttempt(ctx, object, journalSecret, journal, deleteDestination); err != nil {
-			return r.patchCleanupBlocked(ctx, object, "JournalError", err)
+			return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "JournalError", err)
 		}
 		journalSecret = nil
 		journal = nil
 		attemptMarked = false
 	}
-	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete {
+	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && serviceTokenDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete {
 		if object.Status.TokenID != "" && object.Status.OwnershipVerified {
+			references, err := r.referencingConsumers(ctx, object)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if len(references) > 0 {
+				msg := fmt.Sprintf("ServiceToken is still referenced by %s", strings.Join(references, ", "))
+				if patchErr := r.patchCleanupBlockedStatus(ctx, object, "Referenced", msg); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+				return ctrl.Result{RequeueAfter: serviceTokenDeleteRequeue}, nil
+			}
 			recordedAccountID := object.Status.AppliedAccountID
 			api, account, err := accessClientForRecordedZone(ctx, r.apiReader(), object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, recordedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 			if err != nil {
-				return r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
+				return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
 			}
 			scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
 			if object.Status.ZoneID == "" && recordedAccountID == "" && object.Spec.Zone != "" {
@@ -715,45 +735,129 @@ func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1
 					if err == nil {
 						err = errAmbiguousAccountScoped404
 					}
-					return r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
+					return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
 				}
 				if remote.ID != object.Status.TokenID {
 					mismatchErr := fmt.Errorf("%w: remote service token ID %q does not match status.tokenId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.TokenID)
-					return r.patchCleanupBlocked(ctx, object, "Conflict", mismatchErr)
+					return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "Conflict", mismatchErr)
 				}
 				if account.Spec.AccountID == "" {
-					return r.patchCleanupBlocked(ctx, object, "Invalid", errors.New("selected CloudflareAccount spec.accountId is empty"))
+					return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "Invalid", errors.New("selected CloudflareAccount spec.accountId is empty"))
 				}
 				statusBase := client.MergeFromWithOptions(object.DeepCopy(), client.MergeFromWithOptimisticLock{})
 				object.Status.AppliedAccountID = account.Spec.AccountID
 				if err := r.Status().Patch(ctx, object, statusBase); err != nil {
-					return err
+					return ctrl.Result{}, err
 				}
 				recordedAccountID = object.Status.AppliedAccountID
 			}
 			if err = ignoreRecordedScopeDeleteNotFound(api.DeleteServiceToken(ctx, scope, object.Status.TokenID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
-				return r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
+				return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
 			}
 		}
 		if journal != nil && object.Status.TokenID == "" {
 			if err := r.cleanupPendingServiceTokenJournal(ctx, object, journal); err != nil {
-				return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
+				return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "RemoteError", err)
 			}
 		} else if object.Status.TokenID == "" && attemptMarked {
 			if err := r.cleanupUntrackedServiceTokenAttempts(ctx, object); err != nil {
-				return r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
+				return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
 			}
 		}
 	}
 	if journalSecret != nil {
 		if err := r.deleteServiceTokenJournalSecret(ctx, journalSecret); err != nil {
-			return r.patchCleanupBlocked(ctx, object, "JournalError", err)
+			return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "JournalError", err)
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	controllerutil.RemoveFinalizer(object, v1alpha1.ServiceTokenFinalizer)
 	controllerutil.RemoveFinalizer(object, serviceTokenAttemptFinalizer)
-	return r.Patch(ctx, object, base)
+	return ctrl.Result{}, r.Patch(ctx, object, base)
+}
+
+func (r *ServiceTokenReconciler) referencingConsumers(ctx context.Context, token *v1alpha1.ServiceToken) ([]string, error) {
+	reader := r.apiReader()
+	var references []string
+
+	var policies v1alpha1.AccessPolicyList
+	if listed, err := listOptionalObjects(ctx, reader, &policies); err != nil {
+		return nil, fmt.Errorf("list AccessPolicies referencing ServiceToken: %w", err)
+	} else if listed {
+		for index := range policies.Items {
+			policy := &policies.Items[index]
+			if accessRulesContainServiceToken(policy.Spec.Include, policy.Namespace, token.Namespace, token.Name, token.Status.TokenID) ||
+				accessRulesContainServiceToken(policy.Spec.Require, policy.Namespace, token.Namespace, token.Name, token.Status.TokenID) ||
+				accessRulesContainServiceToken(policy.Spec.Exclude, policy.Namespace, token.Namespace, token.Name, token.Status.TokenID) {
+				references = append(references, "AccessPolicy/"+policy.Namespace+"/"+policy.Name)
+			}
+		}
+	}
+
+	var groups v1alpha1.AccessGroupList
+	if listed, err := listOptionalObjects(ctx, reader, &groups); err != nil {
+		return nil, fmt.Errorf("list AccessGroups referencing ServiceToken: %w", err)
+	} else if listed {
+		for index := range groups.Items {
+			group := &groups.Items[index]
+			if accessRulesContainServiceToken(group.Spec.Include, group.Namespace, token.Namespace, token.Name, token.Status.TokenID) ||
+				accessRulesContainServiceToken(group.Spec.Require, group.Namespace, token.Namespace, token.Name, token.Status.TokenID) ||
+				accessRulesContainServiceToken(group.Spec.Exclude, group.Namespace, token.Namespace, token.Name, token.Status.TokenID) {
+				references = append(references, "AccessGroup/"+group.Namespace+"/"+group.Name)
+			}
+		}
+	}
+
+	var applications v1alpha1.AccessApplicationList
+	if listed, err := listOptionalObjects(ctx, reader, &applications); err != nil {
+		return nil, fmt.Errorf("list AccessApplications referencing ServiceToken: %w", err)
+	} else if listed {
+		for index := range applications.Items {
+			app := &applications.Items[index]
+			if scimConfigReferencesServiceToken(app.Spec.Application.SCIMConfig, app.Namespace, token.Namespace, token.Name) {
+				references = append(references, "AccessApplication/"+app.Namespace+"/"+app.Name)
+			}
+		}
+	}
+
+	var standaloneApps v1alpha1.AccessStandaloneApplicationList
+	if listed, err := listOptionalObjects(ctx, reader, &standaloneApps); err != nil {
+		return nil, fmt.Errorf("list AccessStandaloneApplications referencing ServiceToken: %w", err)
+	} else if listed {
+		for index := range standaloneApps.Items {
+			app := &standaloneApps.Items[index]
+			if scimConfigReferencesServiceToken(app.Spec.Application.SCIMConfig, app.Namespace, token.Namespace, token.Name) {
+				references = append(references, "AccessStandaloneApplication/"+app.Namespace+"/"+app.Name)
+				continue
+			}
+			if app.Spec.Infrastructure != nil {
+				for _, pol := range app.Spec.Infrastructure.Policies {
+					if accessRulesContainServiceToken(pol.Include, app.Namespace, token.Namespace, token.Name, token.Status.TokenID) ||
+						accessRulesContainServiceToken(pol.Require, app.Namespace, token.Namespace, token.Name, token.Status.TokenID) ||
+						accessRulesContainServiceToken(pol.Exclude, app.Namespace, token.Namespace, token.Name, token.Status.TokenID) {
+						references = append(references, "AccessStandaloneApplication/"+app.Namespace+"/"+app.Name)
+						break
+					}
+				}
+			}
+		}
+	}
+
+	var organizations v1alpha1.ZeroTrustOrganizationList
+	if listed, err := listOptionalObjects(ctx, reader, &organizations); err != nil {
+		return nil, fmt.Errorf("list ZeroTrustOrganizations referencing ServiceToken: %w", err)
+	} else if listed {
+		for index := range organizations.Items {
+			org := &organizations.Items[index]
+			if org.Spec.DOH != nil &&
+				accessObjectRefMatches(org.Spec.DOH.ServiceTokenRef, org.Namespace, token.Namespace, token.Name, token.Status.TokenID) {
+				references = append(references, "ZeroTrustOrganization/"+org.Namespace+"/"+org.Name)
+			}
+		}
+	}
+
+	slices.Sort(references)
+	return slices.Compact(references), nil
 }
 
 func (r *ServiceTokenReconciler) patchStatus(ctx context.Context, object *v1alpha1.ServiceToken, scope flarecloudflare.AccessScope, remote flarecloudflare.ServiceToken, status metav1.ConditionStatus, reason, message string, update serviceTokenStatusUpdate) error {
@@ -881,17 +985,20 @@ func serviceTokenCleanupErrorReason(err error) string {
 }
 
 func (r *ServiceTokenReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.ServiceToken, reason string, cause error) error {
+	if patchErr := r.patchCleanupBlockedStatus(ctx, object, reason, cause.Error()); patchErr != nil {
+		return errors.Join(cause, patchErr)
+	}
+	return cause
+}
+
+func (r *ServiceTokenReconciler) patchCleanupBlockedStatus(ctx context.Context, object *v1alpha1.ServiceToken, reason, message string) error {
 	base := client.MergeFrom(object.DeepCopy())
-	message := cause.Error()
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
 		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
 		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
 	)
-	if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
-		return errors.Join(cause, patchErr)
-	}
-	return cause
+	return r.Status().Patch(ctx, object, base)
 }
 
 func serviceTokenRefreshWindow(duration string) time.Duration {
@@ -947,6 +1054,11 @@ func (r *ServiceTokenReconciler) SetupWithManager(manager ctrl.Manager) error {
 		For(&v1alpha1.ServiceToken{}, builder.WithPredicates(desiredStateChangedPredicate)).
 		Owns(&corev1.Secret{}).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.tokensForAccount)).
+		Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.tokensForConsumer)).
+		Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.tokensForConsumer)).
+		Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.tokensForConsumer)).
+		Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.tokensForConsumer)).
+		Watches(&v1alpha1.ZeroTrustOrganization{}, handler.EnqueueRequestsFromMapFunc(r.tokensForConsumer)).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.tokensForNamespace))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
@@ -972,6 +1084,20 @@ func (r *ServiceTokenReconciler) tokensForNamespace(ctx context.Context, object 
 	out := make([]reconcile.Request, len(list.Items))
 	for i := range list.Items {
 		out[i] = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}}
+	}
+	return out
+}
+
+func (r *ServiceTokenReconciler) tokensForConsumer(ctx context.Context, _ client.Object) []reconcile.Request {
+	var list v1alpha1.ServiceTokenList
+	if err := r.List(ctx, &list); err != nil {
+		return nil
+	}
+	var out []reconcile.Request
+	for i := range list.Items {
+		if !list.Items[i].DeletionTimestamp.IsZero() {
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}})
+		}
 	}
 	return out
 }

@@ -54,7 +54,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 	ginkgo.It("reconciles policy, group, IdP, posture, and service-token lifecycles", func() {
 		suffix := accessResourceCounter.Add(1)
 		namespace := fmt.Sprintf("access-resources-%d", suffix)
-		accountName := fmt.Sprintf("access-account-%d", suffix)
+		accountName := fmt.Sprintf("access-resources-account-%d", suffix)
 		credential := types.NamespacedName{Namespace: namespace, Name: "credentials"}
 		gomega.Expect(testClient.Create(testContext, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace, Labels: map[string]string{"access-test": namespace}}})).To(gomega.Succeed())
 		ginkgo.DeferCleanup(forceDeleteAccessNamespace, namespace)
@@ -75,7 +75,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			}},
 		}}
 		gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() { _ = testClient.Delete(context.Background(), account) })
+		ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current v1alpha1.CloudflareAccount
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: accountName}, &current)).To(gomega.Succeed())
@@ -406,7 +406,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			}},
 		}}
 		gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() { _ = testClient.Delete(context.Background(), account) })
+		ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current v1alpha1.CloudflareAccount
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: accountName}, &current)).To(gomega.Succeed())
@@ -455,24 +455,32 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
 			g.Expect(accepted.Reason).To(gomega.Equal("TargetNotFound"))
 			g.Expect(accepted.Message).To(gomega.ContainSubstring("AccessGroup"))
-			// Fail closed: the remote policy is retained, never deleted on
-			// reference loss.
+			var deletingGroup v1alpha1.AccessGroup
+			g.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(group), &deletingGroup)).To(gomega.Succeed())
+			cleanupBlocked := statusutil.FindCondition(deletingGroup.Status.Conditions, "CleanupBlocked")
+			g.Expect(cleanupBlocked).NotTo(gomega.BeNil())
+			g.Expect(cleanupBlocked.Status).To(gomega.Equal(metav1.ConditionTrue))
+			g.Expect(cleanupBlocked.Reason).To(gomega.Equal("Referenced"))
+			// Fail closed: both remote policy and remote group stay intact while referenced.
 			testResourceAccessCloudflare.mu.Lock()
 			_, retained := testResourceAccessCloudflare.policies[policyID]
 			_, groupRetained := testResourceAccessCloudflare.groups[fakeAccessGroupKey(flarecloudflare.AccessScope{}, groupID)]
 			testResourceAccessCloudflare.mu.Unlock()
 			g.Expect(retained).To(gomega.BeTrue())
-			g.Expect(groupRetained).To(gomega.BeFalse())
+			g.Expect(groupRetained).To(gomega.BeTrue())
 		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Expect(testClient.Delete(testContext, policy)).To(gomega.Succeed())
 		gomega.Eventually(func() bool {
-			return apierrors.IsNotFound(testAPIReader.Get(testContext, client.ObjectKeyFromObject(policy), &v1alpha1.AccessPolicy{}))
+			return apierrors.IsNotFound(testAPIReader.Get(testContext, client.ObjectKeyFromObject(policy), &v1alpha1.AccessPolicy{})) &&
+				apierrors.IsNotFound(testAPIReader.Get(testContext, client.ObjectKeyFromObject(group), &v1alpha1.AccessGroup{}))
 		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 		testResourceAccessCloudflare.mu.Lock()
 		_, retained := testResourceAccessCloudflare.policies[policyID]
+		_, groupRetained := testResourceAccessCloudflare.groups[fakeAccessGroupKey(flarecloudflare.AccessScope{}, groupID)]
 		testResourceAccessCloudflare.mu.Unlock()
 		gomega.Expect(retained).To(gomega.BeFalse())
+		gomega.Expect(groupRetained).To(gomega.BeFalse())
 	})
 
 	ginkgo.It("re-evaluates ServiceToken authorization when namespace labels change", func() {
@@ -499,7 +507,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			}},
 		}}
 		gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() { _ = testClient.Delete(context.Background(), account) })
+		ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current v1alpha1.CloudflareAccount
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: accountName}, &current)).To(gomega.Succeed())

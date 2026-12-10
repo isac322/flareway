@@ -276,14 +276,24 @@ listeners, which the Cloudflare edge does not allow.
 
 **D15. Delete in block-first order.** When a `CloudflareTunnel` is deleted,
 Flareway first waits for the recorded Gateway UID to switch every hostname to
-403. It then removes managed DNS records, scales that UID's `cloudflared`
-Deployment to zero, and waits for its `AccessApplication` cleanup. A tunnel
-that `NetworkRoute` or `HostnameRoute` objects still reference reports
-`CleanupBlocked` and keeps its finalizer. Last, it evicts connections and
-deletes the remote tunnel, or retains it under `deletionPolicy: Orphan`
-(`internal/controller/cloudflaretunnel_controller.go:646-800`). Rationale:
-removing Access or DNS before the data plane stops could leave a window in
-which a protected origin is reachable without Access.
+403. Under `deletionPolicy: Delete`, it then removes managed DNS records, scales
+that UID's `cloudflared` Deployment to zero, and evicts active remote tunnel
+connections (`WaitingForConnectionEviction`) before waiting for
+`AccessApplication` cleanup (`WaitingForAccessCleanup`). During concurrent
+teardown, a terminating `CloudflareTunnel` that has already cleared DNS records,
+drained Pods, evicted connections, and entered `WaitingForAccessCleanup`
+unblocks `AccessApplication` revocation drain so neither finalizer deadlocks.
+Under `deletionPolicy: Orphan` or `managementPolicy: ObserveOnly`, Flareway
+retains managed DNS records, remote connections, and the remote tunnel; such a
+retained tunnel does not unblock a `Managed` + `Delete` `AccessApplication`.
+A tunnel still referenced by `NetworkRoute` or `HostnameRoute` objects reports
+`CleanupBlocked` (`DependenciesRemain`) and keeps its finalizer. Last, it
+deletes the remote tunnel (`Delete`), or releases the Kubernetes finalizer
+without deleting the remote tunnel under `deletionPolicy: Orphan`
+(`internal/controller/cloudflaretunnel_controller.go:715-920`). Rationale:
+evicting connections and removing DNS before releasing Access prevents
+unprotected traffic from reaching an origin during teardown without creating a
+circular wait during simultaneous deletion.
 
 ### User decisions
 
