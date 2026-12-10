@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/freshness"
 )
@@ -79,7 +80,7 @@ func (r *ZeroTrustOrganizationReconciler) Reconcile(ctx context.Context, request
 		return ctrl.Result{}, nil
 	}
 
-	account, token, err := globalAccountToken(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name)
+	account, token, err := globalAccountTokenWithRequest(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{Zone: object.Spec.Zone, PlatformObject: true})
 	if err != nil {
 		return r.finishError(ctx, object, err)
 	}

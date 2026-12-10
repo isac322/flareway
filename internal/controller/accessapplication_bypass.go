@@ -36,6 +36,7 @@ import (
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/faults"
 	"github.com/isac322/flareway/internal/gatewayapi"
 )
 
@@ -112,7 +113,10 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 	// D13: writes carry exactly one owner marker and one bypass marker — the
 	// signed owner tag when the cluster ownership key is available, the legacy
 	// plaintext tag otherwise. Reads still accept every generation of marker.
-	signingKey, ownerTags, writeOwnerTag := r.accessOwnerTags(ctx, application, ownerTag)
+	signingKey, ownerTags, writeOwnerTag, err := r.accessOwnerTags(ctx, application, ownerTag)
+	if err != nil {
+		return nil, nil, err
+	}
 	ownedRemote, err := listOwnedBypassApplications(ctx, remote, scope, ownerTags, signingKey)
 	if err != nil {
 		return nil, nil, err
@@ -194,10 +198,8 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 			child, err = remote.GetAccessApplication(ctx, scope, declared.ExternalRef.ApplicationID)
 			if err != nil {
 				if isRemoteNotFound(err) {
-					return nil, nil, accessSecurityFailureError{
-						reason: "TargetNotFound",
-						err:    fmt.Errorf("get adopted bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err),
-					}
+					return nil, nil, faults.Wrap(faults.ClassBoundDepDeleted, "TargetNotFound",
+						fmt.Errorf("get adopted bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err))
 				}
 				return nil, nil, fmt.Errorf("get adopted bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err)
 			}
@@ -207,7 +209,7 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 				previous.Name != "" {
 				previousMarkers := accessBypassMarkersForOwners(signingKey, ownerTags, previous.Name)
 				if !ownedBypassApplication(child, ownerTags, previousMarkers, previous.Name) {
-					return nil, nil, fmt.Errorf("ownership conflict: adopted bypass Access application %q is not owned by this resource", previous.ApplicationID)
+					return nil, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: adopted bypass Access application %q is not owned by this resource", previous.ApplicationID))
 				}
 				managedRecovery = true
 			} else if previous.ApplicationID == "" && ownedBypassApplication(child, ownerTags, bypassMarkers, childName) {
@@ -226,7 +228,7 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 				child, err = remote.GetAccessApplication(ctx, scope, previous.ApplicationID)
 				if err == nil {
 					if !ownedBypassApplication(child, ownerTags, bypassMarkers, childName) {
-						return nil, nil, fmt.Errorf("ownership conflict: bypass Access application %q is not owned by this resource", previous.ApplicationID)
+						return nil, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: bypass Access application %q is not owned by this resource", previous.ApplicationID))
 					}
 					origin = previous.Origin
 					if origin == "" {
@@ -245,7 +247,7 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 					continue
 				}
 				if recovered.Name != childName {
-					return nil, nil, fmt.Errorf("ownership conflict: bypass tag %q belongs to Access application name %q, want %q", marker, recovered.Name, childName)
+					return nil, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: bypass tag %q belongs to Access application name %q, want %q", marker, recovered.Name, childName))
 				}
 				child = recovered
 				origin = v1alpha1.AccessBypassApplicationOriginRecovered
@@ -592,17 +594,19 @@ func (r *AccessApplicationReconciler) validateLocalBypassPolicyReferences(
 	account *v1alpha1.CloudflareAccount,
 	accountReady bool,
 ) error {
-	var pendingErr error
+	var audit faults.Audit
+	bound := isCurrentGenerationBound(application)
 	for _, child := range application.Spec.Bypass.Children {
 		if child.PolicyRef == nil {
 			continue
 		}
 		_, err := r.resolveBypassPolicyReference(ctx, application, account, accountReady, nil, *child.PolicyRef)
-		if hardErr := capturePendingError(&pendingErr, err); hardErr != nil {
-			return hardErr
-		}
+		recordAuditDependencyError(&audit, bound, err)
 	}
-	return pendingErr
+	if dominant, ok := audit.Dominant(); ok {
+		return dominant
+	}
+	return nil
 }
 
 func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
@@ -614,16 +618,20 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	reference v1alpha1.AccessApplicationPolicyReference,
 ) (string, error) {
 	if reference.ExternalRef != nil {
+		if account != nil {
+			if err := authorizeAccessExternalReference(ctx, r.Client, application.Namespace, account); err != nil {
+				return "", err
+			}
+		}
 		if remote == nil {
 			return reference.ExternalRef.PolicyID, nil
 		}
 		policy, err := remote.GetAccessPolicy(ctx, reference.ExternalRef.PolicyID)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				return "", accessSecurityFailureError{
-					reason: "TargetNotFound",
-					err:    accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err)},
-				}
+				return "", faults.WrapMessage(faults.ClassBoundDepDeleted, "TargetNotFound",
+					fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err),
+					accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err)})
 			}
 			return "", fmt.Errorf("resolve external bypass Access policy %q: %w", reference.ExternalRef.PolicyID, err)
 		}
@@ -654,10 +662,8 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		accountName = account.Name
 	}
 	if policy.Spec.AccountRef.Name != accountName {
-		return "", accessSecurityFailureError{
-			reason: authz.ReasonRefNotPermitted,
-			err:    fmt.Errorf("the AccessPolicy %s/%s uses CloudflareAccount %q, want %q", namespace, policy.Name, policy.Spec.AccountRef.Name, accountName),
-		}
+		return "", faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted,
+			fmt.Sprintf("the AccessPolicy %s/%s uses CloudflareAccount %q, want %q", namespace, policy.Name, policy.Spec.AccountRef.Name, accountName))
 	}
 	if namespace != application.Namespace {
 		var applicationNamespace corev1.Namespace
@@ -672,22 +678,25 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 			account = loaded
 		}
 		if decision := authz.Evaluate(account, &applicationNamespace, authz.Request{AccessPolicyRef: true}); !decision.Allowed {
-			return "", accessSecurityFailureError{
-				reason: decision.Reason,
-				err: accessValidationError{
+			return "", faults.WrapMessage(faults.ClassGrantDenied, decision.Reason,
+				fmt.Sprintf("the AccessPolicy %s/%s: %s", namespace, policy.Name, decision.Message),
+				accessValidationError{
 					reason:  decision.Reason,
 					message: fmt.Sprintf("the AccessPolicy %s/%s: %s", namespace, policy.Name, decision.Message),
-				},
-			}
+				})
 		}
 	}
 	if !policy.DeletionTimestamp.IsZero() {
 		return "", accessDependencyDeletedError{err: accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is deleting", namespace, policy.Name)}}
 	}
+	bound := isCurrentGenerationBound(application)
+	var bypassAudit faults.Audit
 	if policy.Status.PolicyID == "" {
-		return "", unacceptedDependencyError(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name), policy.Status.Conditions, "TargetNotFound")
+		recordAuditDependencyError(&bypassAudit, bound, unacceptedDependencyFault(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name), policy.Status.Conditions, "TargetNotFound"))
+		recordAuditDependencyError(&bypassAudit, bound, r.validateLocalAccessPolicyRules(ctx, namespace, account, accountReady, bound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude))
+		dominant, _ := bypassAudit.Dominant()
+		return "", dominant
 	}
-	var pendingErr error
 	statusErr := r.verifyAccessDependencyStatus(
 		ctx, namespace, account, authz.Request{PlatformObject: true},
 		policy.Generation, policy.Status.AppliedGeneration, policy.Status.AppliedAccountID, policy.Status.Conditions, accessApplicationConditionAccepted,
@@ -695,24 +704,19 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		accessDependencyPendingError{message: fmt.Sprintf("the bypass AccessPolicy %s/%s is recovering after account verification", namespace, policy.Name)},
 		accountReady,
 	)
-	if hardErr := capturePendingError(&pendingErr, statusErr); hardErr != nil {
-		return "", hardErr
-	}
-	if hardErr := capturePendingError(&pendingErr, r.validateLocalAccessPolicyRules(ctx, namespace, account, accountReady, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude)); hardErr != nil {
-		return "", hardErr
-	}
-	if pendingErr != nil {
-		return "", pendingErr
+	recordAuditDependencyError(&bypassAudit, bound, statusErr)
+	recordAuditDependencyError(&bypassAudit, bound, r.validateLocalAccessPolicyRules(ctx, namespace, account, accountReady, bound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude))
+	if dominant, ok := bypassAudit.Dominant(); ok {
+		return "", dominant
 	}
 	policyID := policy.Status.PolicyID
 	if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		observed, err := remote.GetAccessPolicy(ctx, policyID)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				return "", accessSecurityFailureError{
-					reason: "TargetNotFound",
-					err:    accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err)},
-				}
+				return "", faults.WrapMessage(faults.ClassBoundDepDeleted, "TargetNotFound",
+					fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err),
+					accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err)})
 			}
 			return "", fmt.Errorf("resolve AccessPolicy %s/%s remote policy: %w", namespace, policy.Name, err)
 		}

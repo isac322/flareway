@@ -42,6 +42,7 @@ import (
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/faults"
 	"github.com/isac322/flareway/internal/ownership"
 )
 
@@ -71,7 +72,11 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 		observed, err := remote.GetAccessApplication(ctx, scope, application.Spec.ExternalRef.ApplicationID)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				return flarecloudflare.AccessApplication{}, accessSecurityFailureError{reason: "TargetNotFound", err: err}
+				class := faults.ClassInvalid
+				if isCurrentGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+					class = faults.ClassBoundDepDeleted
+				}
+				return flarecloudflare.AccessApplication{}, faults.Wrap(class, "TargetNotFound", err)
 			}
 			return flarecloudflare.AccessApplication{}, err
 		}
@@ -83,12 +88,18 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	if input.Type == flarecloudflare.AccessApplicationTypeProxyEndpoint {
 		return r.reconcileProxyEndpointApplication(ctx, remote, accountID, scope, application, input)
 	}
-	signingKey, ownerTags, _ := r.accessOwnerTags(ctx, application, ownerTag)
+	signingKey, ownerTags, _, err := r.accessOwnerTags(ctx, application, ownerTag)
+	if err != nil {
+		return flarecloudflare.AccessApplication{}, err
+	}
 	if err := r.checkRecordedScopeConflict(ctx, remote, accountID, scope, application, ownerTag); err != nil {
 		return flarecloudflare.AccessApplication{}, err
 	}
 	crossZoneCleared := accessApplicationZoneRecorded(application) && application.Status.ZoneID != scope.ZoneID
-	input = r.writtenApplicationInput(ctx, application, input, ownerTag)
+	input, err = r.writtenApplicationInput(ctx, application, input, ownerTag)
+	if err != nil {
+		return flarecloudflare.AccessApplication{}, err
+	}
 	if application.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID {
 		if application.Spec.ExternalRef == nil {
 			return flarecloudflare.AccessApplication{}, errors.New("adoption mode AdoptById for AccessApplication requires externalRef")
@@ -97,7 +108,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 			current, err := remote.GetAccessApplication(ctx, scope, application.Status.ApplicationID)
 			if err == nil {
 				if hasAccessTag(current.Tags, accessManagedTag) && hasAnyAccessTag(current.Tags, ownerTags) {
-					return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: Access application %q is still owned by this resource", application.Status.ApplicationID)
+					return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: Access application %q is still owned by this resource", application.Status.ApplicationID))
 				}
 			} else if !isRemoteNotFound(err) {
 				return flarecloudflare.AccessApplication{}, err
@@ -113,13 +124,17 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 				return flarecloudflare.AccessApplication{}, err
 			}
 			if found && pendingOwned.ID != application.Spec.ExternalRef.ApplicationID {
-				return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: Access application %q is still owned by this resource", pendingOwned.ID)
+				return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: Access application %q is still owned by this resource", pendingOwned.ID))
 			}
 		}
 		observed, err := remote.GetAccessApplication(ctx, scope, application.Spec.ExternalRef.ApplicationID)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				return flarecloudflare.AccessApplication{}, accessSecurityFailureError{reason: "TargetNotFound", err: err}
+				class := faults.ClassInvalid
+				if isCurrentGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+					class = faults.ClassBoundDepDeleted
+				}
+				return flarecloudflare.AccessApplication{}, faults.Wrap(class, "TargetNotFound", err)
 			}
 			return flarecloudflare.AccessApplication{}, err
 		}
@@ -143,7 +158,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 		current, err := remote.GetAccessApplication(ctx, scope, application.Status.ApplicationID)
 		if err == nil {
 			if !hasAnyAccessTag(current.Tags, ownerTags) || !hasAccessTag(current.Tags, accessManagedTag) {
-				return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: Access application %q is not owned by this resource", application.Status.ApplicationID)
+				return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: Access application %q is not owned by this resource", application.Status.ApplicationID))
 			}
 			if accessApplicationMatchesInput(current, input) {
 				return current, nil
@@ -203,22 +218,25 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 // ownership key is available, the legacy plaintext tag otherwise. Reads still
 // accept either form, so legacy-marked remotes are recognized and upgraded to
 // the signed marker on the next write.
-func (r *AccessApplicationReconciler) writtenApplicationInput(ctx context.Context, application *v1alpha1.AccessApplication, input flarecloudflare.AccessApplicationInput, ownerTag string) flarecloudflare.AccessApplicationInput {
-	_, _, writeTag := r.accessOwnerTags(ctx, application, ownerTag)
+func (r *AccessApplicationReconciler) writtenApplicationInput(ctx context.Context, application *v1alpha1.AccessApplication, input flarecloudflare.AccessApplicationInput, ownerTag string) (flarecloudflare.AccessApplicationInput, error) {
+	_, _, writeTag, err := r.accessOwnerTags(ctx, application, ownerTag)
+	if err != nil {
+		return flarecloudflare.AccessApplicationInput{}, err
+	}
 	if writeTag != ownerTag {
 		input.Tags = append(removeAccessTags(input.Tags, ownerTag), writeTag)
 		slices.Sort(input.Tags)
 		input.Tags = slices.Compact(input.Tags)
 	}
-	return input
+	return input, nil
 }
 
 func verifyAccessApplicationExpectation(observed flarecloudflare.AccessApplication, expected v1alpha1.AdoptionExpect) error {
 	if expected.Name != "" && observed.Name != expected.Name {
-		return fmt.Errorf("adoption conflict: Access application name %q does not match expected %q", observed.Name, expected.Name)
+		return faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("adoption conflict: Access application name %q does not match expected %q", observed.Name, expected.Name))
 	}
 	if expected.Domain != "" && observed.Domain != expected.Domain {
-		return fmt.Errorf("adoption conflict: Access application domain %q does not match expected %q", observed.Domain, expected.Domain)
+		return faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("adoption conflict: Access application domain %q does not match expected %q", observed.Domain, expected.Domain))
 	}
 	return nil
 }
@@ -249,8 +267,8 @@ func findOwnedParentApplicationByNames(
 			continue
 		}
 		if foreign := foreignAccessOwnerTags(application.Tags, ownerTags); len(foreign) > 0 {
-			return flarecloudflare.AccessApplication{}, false, fmt.Errorf(
-				"access application %q (%s) carries conflicting owner markers %v", application.Name, application.ID, foreign)
+			return flarecloudflare.AccessApplication{}, false, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf(
+				"access application %q (%s) carries conflicting owner markers %v", application.Name, application.ID, foreign))
 		}
 		if _, isBypass := ownedBypassApplicationTag(application, ownerTags, signingKey); isBypass {
 			continue
@@ -433,8 +451,8 @@ func (r *AccessApplicationReconciler) parseVerifiedRemoteAttempt(
 		return accessRemoteAttemptPayload{}, false, nil
 	}
 	if payload.AccountID == "" || (accountID != "" && payload.AccountID != accountID) {
-		return accessRemoteAttemptPayload{}, false, fmt.Errorf("ownership conflict: Access remote attempt binds Cloudflare account %q, not account %q; restore accountRef to manage or delete it",
-			payload.AccountID, accountID)
+		return accessRemoteAttemptPayload{}, false, faults.New(faults.ClassAccountMismatch, "Pending", fmt.Sprintf("ownership conflict: Access remote attempt binds Cloudflare account %q, not account %q; restore accountRef to manage or delete it",
+			payload.AccountID, accountID))
 	}
 	return payload, true, nil
 }
@@ -552,8 +570,8 @@ func (r *AccessApplicationReconciler) checkCandidateScopeConflict(
 			}
 		}
 	}
-	return fmt.Errorf("ownership conflict: Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
-		match.ID, candidateScope.ZoneID, currentScope.ZoneID)
+	return faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
+		match.ID, candidateScope.ZoneID, currentScope.ZoneID))
 }
 
 // checkRecordedScopeConflict prevents a spec.zone change from abandoning live
@@ -585,7 +603,10 @@ func (r *AccessApplicationReconciler) checkRecordedScopeConflictWithCheckpoint(
 		return nil
 	}
 	isProxy := application.Spec.Type == v1alpha1.AccessApplicationTypeProxyEndpoint
-	signingKey, ownerTags, _ := r.accessOwnerTags(ctx, application, ownerTag)
+	signingKey, ownerTags, _, err := r.accessOwnerTags(ctx, application, ownerTag)
+	if err != nil {
+		return err
+	}
 	includeUnownedStatus := false
 
 	if isProxy {
@@ -648,8 +669,8 @@ func (r *AccessApplicationReconciler) checkRecordedScopeConflictWithCheckpoint(
 			return fmt.Errorf("list Access applications in account scope for legacy zone check: %w", err)
 		}
 		if match, found := matchRemoteInRecordedScope(application, acctApps, ownerTags, signingKey, includeUnownedStatus); found {
-			return fmt.Errorf("ownership conflict: Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
-				match.ID, "", scope.ZoneID)
+			return faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
+				match.ID, "", scope.ZoneID))
 		}
 		zoneApps, err := remote.ListAccessApplications(ctx, scope)
 		if err != nil {
@@ -658,8 +679,8 @@ func (r *AccessApplicationReconciler) checkRecordedScopeConflictWithCheckpoint(
 		if _, found := matchRemoteInRecordedScope(application, zoneApps, ownerTags, signingKey, true); found {
 			return nil
 		}
-		return fmt.Errorf("ownership conflict: AccessApplication status identifies Access applications without recording their zone, and they are in neither zone %q nor the account scope; restore spec.zone to the zone they were created in",
-			scope.ZoneID)
+		return faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: AccessApplication status identifies Access applications without recording their zone, and they are in neither zone %q nor the account scope; restore spec.zone to the zone they were created in",
+			scope.ZoneID))
 	}
 
 	if verifiedAttempt && attempt.ZoneID != nil && *attempt.ZoneID != scope.ZoneID {
@@ -820,8 +841,8 @@ func proxyEndpointCheckpointMatchesApplication(checkpoint accessApplicationProxy
 }
 
 func proxyEndpointAccountConflict(checkpoint accessApplicationProxyCheckpoint, accountID string) error {
-	return fmt.Errorf("ownership conflict: ProxyEndpoint checkpoint binds Access application %q in Cloudflare account %q, not account %q; restore accountRef to manage or delete it",
-		checkpoint.ApplicationID, checkpoint.AccountID, accountID)
+	return faults.New(faults.ClassAccountMismatch, "Pending", fmt.Sprintf("ownership conflict: ProxyEndpoint checkpoint binds Access application %q in Cloudflare account %q, not account %q; restore accountRef to manage or delete it",
+		checkpoint.ApplicationID, checkpoint.AccountID, accountID))
 }
 
 // proxyEndpointAttemptName is the name a create attempt gives the Cloudflare
@@ -1053,7 +1074,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 		}
 		if checkpoint != nil {
 			if checkpoint.ApplicationID != id {
-				return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint checkpoint identifies Access application %q, not adopted application %q", checkpoint.ApplicationID, id)
+				return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint checkpoint identifies Access application %q, not adopted application %q", checkpoint.ApplicationID, id))
 			}
 			if bound := checkpoint.scope(); bound != scope {
 				observedBound, err := remote.GetAccessApplication(ctx, bound, id)
@@ -1061,8 +1082,8 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 					if err := verifyProxyEndpointType(observedBound, id); err != nil {
 						return flarecloudflare.AccessApplication{}, err
 					}
-					return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
-						checkpoint.ApplicationID, bound.ZoneID, scope.ZoneID)
+					return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
+						checkpoint.ApplicationID, bound.ZoneID, scope.ZoneID))
 				}
 				if !isRemoteNotFound(err) {
 					return flarecloudflare.AccessApplication{}, err
@@ -1077,7 +1098,11 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 		observed, err := remote.GetAccessApplication(ctx, scope, id)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				return flarecloudflare.AccessApplication{}, accessSecurityFailureError{reason: "TargetNotFound", err: err}
+				class := faults.ClassInvalid
+				if isCurrentGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+					class = faults.ClassBoundDepDeleted
+				}
+				return flarecloudflare.AccessApplication{}, faults.Wrap(class, "TargetNotFound", err)
 			}
 			return flarecloudflare.AccessApplication{}, err
 		}
@@ -1129,7 +1154,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 		}
 		recovered := proxyEndpointCheckpointFromStatus(application, accountID)
 		if recovered.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
-			return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type)
+			return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type))
 		}
 		recovered.ZoneID = zone
 		written, err := r.persistProxyEndpointCheckpointState(ctx, application, recovered)
@@ -1171,12 +1196,12 @@ func locateProxyEndpointApplication(
 		}
 	}
 	if len(zones) > 1 {
-		return "", flarecloudflare.AccessApplication{}, false, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is in neither zone %q nor the account scope; restore spec.zone to the zone it was created in",
-			application.Status.ApplicationID, scope.ZoneID)
+		return "", flarecloudflare.AccessApplication{}, false, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is in neither zone %q nor the account scope; restore spec.zone to the zone it was created in",
+			application.Status.ApplicationID, scope.ZoneID))
 	}
 	if failClosedOnUnknownZone && application.Status.ZoneID == "" {
-		return "", flarecloudflare.AccessApplication{}, false, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is not in the account scope; restore spec.zone to the zone it was created in",
-			application.Status.ApplicationID)
+		return "", flarecloudflare.AccessApplication{}, false, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint status identifies Access application %q without recording its zone, and it is not in the account scope; restore spec.zone to the zone it was created in",
+			application.Status.ApplicationID))
 	}
 	return zones[0], flarecloudflare.AccessApplication{}, false, nil
 }
@@ -1201,7 +1226,7 @@ func (r *AccessApplicationReconciler) reconcileBoundProxyEndpoint(
 	if checkpoint.ApplicationID == "" {
 		if bound == scope {
 			if !proxyEndpointCheckpointMatchesInput(checkpoint, input) {
-				return flarecloudflare.AccessApplication{}, errors.New("ownership conflict: pending ProxyEndpoint create intent does not exactly match the desired type, domain, and destinations")
+				return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", "ownership conflict: pending ProxyEndpoint create intent does not exactly match the desired type, domain, and destinations")
 			}
 			return r.recoverProxyEndpointCreateIntent(ctx, remote, accountID, scope, application, input, checkpoint)
 		}
@@ -1241,8 +1266,8 @@ func (r *AccessApplicationReconciler) reconcileBoundProxyEndpoint(
 		return flarecloudflare.AccessApplication{}, err
 	}
 	if bound != scope {
-		return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
-			checkpoint.ApplicationID, bound.ZoneID, scope.ZoneID)
+		return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
+			checkpoint.ApplicationID, bound.ZoneID, scope.ZoneID))
 	}
 	return r.updateCheckpointedProxyEndpoint(ctx, remote, accountID, scope, application, observed, input, checkpoint)
 }
@@ -1321,17 +1346,17 @@ func (r *AccessApplicationReconciler) updateCheckpointedProxyEndpoint(
 	checkpoint accessApplicationProxyCheckpoint,
 ) (flarecloudflare.AccessApplication, error) {
 	if checkpoint.ApplicationID != observed.ID {
-		return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint checkpoint identifies Access application %q, not %q", checkpoint.ApplicationID, observed.ID)
+		return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint checkpoint identifies Access application %q, not %q", checkpoint.ApplicationID, observed.ID))
 	}
 	if !checkpoint.authenticated {
-		return flarecloudflare.AccessApplication{}, errors.New("ownership conflict: ProxyEndpoint checkpoint is not authenticated")
+		return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", "ownership conflict: ProxyEndpoint checkpoint is not authenticated")
 	}
 	if checkpoint.AccountID != accountID {
 		return flarecloudflare.AccessApplication{}, proxyEndpointAccountConflict(checkpoint, accountID)
 	}
 	if checkpoint.ZoneID != scope.ZoneID {
-		return flarecloudflare.AccessApplication{}, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
-			checkpoint.ApplicationID, checkpoint.ZoneID, scope.ZoneID)
+		return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
+			checkpoint.ApplicationID, checkpoint.ZoneID, scope.ZoneID))
 	}
 	if accessApplicationMatchesInput(observed, input) {
 		if !proxyEndpointCheckpointMatchesInput(checkpoint, input) {
@@ -1356,7 +1381,7 @@ func (r *AccessApplicationReconciler) updateCheckpointedProxyEndpoint(
 
 func verifyProxyEndpointType(observed flarecloudflare.AccessApplication, id string) error {
 	if observed.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
-		return fmt.Errorf("ownership conflict: Access application %q has type %q, not ProxyEndpoint", id, observed.Type)
+		return faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: Access application %q has type %q, not ProxyEndpoint", id, observed.Type))
 	}
 	return nil
 }
@@ -1393,7 +1418,7 @@ func (r *AccessApplicationReconciler) proxyEndpointCheckpoint(ctx context.Contex
 			return nil, err
 		}
 		if !signed || checkpoint.AccountID == "" {
-			return nil, fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s carries a signature that does not verify; delete it to start over", key.Namespace, key.Name)
+			return nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s carries a signature that does not verify; delete it to start over", key.Namespace, key.Name))
 		}
 		checkpoint.authenticated = true
 	}
@@ -1456,7 +1481,7 @@ func (r *AccessApplicationReconciler) replaceUnsignedProxyEndpointCheckpointStat
 ) (*corev1.Secret, error) {
 	written, _, err := r.writeProxyEndpointCheckpointState(ctx, application, checkpoint, priorSecret, true, false, func(current accessApplicationProxyCheckpoint) error {
 		if current.authenticated {
-			return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s became signed before replacement", application.Namespace, proxyEndpointCheckpointName(application.UID))
+			return faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s became signed before replacement", application.Namespace, proxyEndpointCheckpointName(application.UID)))
 		}
 		if current.ApplicationID != replacedID {
 			return fmt.Errorf("refuse to replace ProxyEndpoint identity checkpoint for Access application %q: it now identifies %q", replacedID, current.ApplicationID)
@@ -1545,7 +1570,7 @@ func (r *AccessApplicationReconciler) writeProxyEndpointCheckpointState(
 	getErr := r.Get(ctx, key, &secret)
 	if apierrors.IsNotFound(getErr) {
 		if enforcePrior && priorSecret != nil {
-			return nil, nil, fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s disappeared before replacement", key.Namespace, key.Name)
+			return nil, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s disappeared before replacement", key.Namespace, key.Name))
 		}
 		secret = corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}
 		if err := controllerutil.SetControllerReference(application, &secret, r.Scheme); err != nil {
@@ -1562,7 +1587,7 @@ func (r *AccessApplicationReconciler) writeProxyEndpointCheckpointState(
 		return nil, nil, fmt.Errorf("get ProxyEndpoint identity checkpoint Secret: %w", getErr)
 	}
 	if enforcePrior && priorSecret == nil {
-		return nil, nil, fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s appeared concurrently before create", key.Namespace, key.Name)
+		return nil, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s appeared concurrently before create", key.Namespace, key.Name))
 	}
 	if secret.Type != corev1.SecretTypeOpaque {
 		return nil, nil, fmt.Errorf("ProxyEndpoint identity checkpoint Secret %s/%s has type %q", key.Namespace, key.Name, secret.Type)
@@ -1583,19 +1608,19 @@ func (r *AccessApplicationReconciler) writeProxyEndpointCheckpointState(
 		if secret.UID != priorSecret.UID ||
 			secret.ResourceVersion != priorSecret.ResourceVersion ||
 			!maps.EqualFunc(secret.Data, priorSecret.Data, bytes.Equal) {
-			return nil, nil, fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed before replacement", key.Namespace, key.Name)
+			return nil, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed before replacement", key.Namespace, key.Name))
 		}
 		if requirePriorSignature {
 			sig := secret.Data[accessApplicationProxySignatureKey]
 			if current.AccountID == "" || len(sig) == 0 || !hmac.Equal(sig, proxyEndpointCheckpointSignature(signingKey, application.UID, payload)) {
-				return nil, nil, fmt.Errorf("ownership conflict: existing ProxyEndpoint identity checkpoint Secret %s/%s carries an unverified signature", key.Namespace, key.Name)
+				return nil, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: existing ProxyEndpoint identity checkpoint Secret %s/%s carries an unverified signature", key.Namespace, key.Name))
 			}
 		}
 		priorData = cloneSecretData(secret.Data)
 	}
 	if sig := secret.Data[accessApplicationProxySignatureKey]; len(sig) > 0 {
 		if !hmac.Equal(sig, proxyEndpointCheckpointSignature(signingKey, application.UID, payload)) || current.AccountID == "" {
-			return nil, nil, fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s carries a signature that does not verify; delete it to start over", key.Namespace, key.Name)
+			return nil, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s carries a signature that does not verify; delete it to start over", key.Namespace, key.Name))
 		}
 		current.authenticated = true
 	}
@@ -1704,13 +1729,13 @@ func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpointSecret(
 	}
 	if enforceVersion {
 		if secret.UID != expectedUID || expectedDataDigest == "" || proxyEndpointSecretDataDigest(secret.Data) != expectedDataDigest {
-			return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed after cleanup verification", key.Namespace, key.Name)
+			return faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed after cleanup verification", key.Namespace, key.Name))
 		}
 		if secret.ResourceVersion != expectedResourceVersion {
 			// Metadata-only update (same UID and data): revalidate the Secret
 			// type and signature before retrying with the fresh ResourceVersion.
 			if secret.Type != corev1.SecretTypeOpaque {
-				return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed type %q after cleanup verification", key.Namespace, key.Name, secret.Type)
+				return faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s changed type %q after cleanup verification", key.Namespace, key.Name, secret.Type))
 			}
 			if sig := secret.Data[accessApplicationProxySignatureKey]; len(sig) > 0 {
 				signed, err := r.proxyEndpointCheckpointSigned(ctx, application.UID, secret.Data[accessApplicationProxyIdentityKey], sig)
@@ -1718,7 +1743,7 @@ func (r *AccessApplicationReconciler) deleteProxyEndpointCheckpointSecret(
 					return err
 				}
 				if !signed {
-					return fmt.Errorf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s signature no longer verifies", key.Namespace, key.Name)
+					return faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint identity checkpoint Secret %s/%s signature no longer verifies", key.Namespace, key.Name))
 				}
 			}
 		}
@@ -1785,21 +1810,21 @@ func (r *AccessApplicationReconciler) verifiedProxyEndpointApplicationIDWithChec
 			return "", scope, nil, nil
 		}
 		if !allowStatusFallback {
-			return "", scope, nil, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q lacks a controller-owned checkpoint Secret", status)
+			return "", scope, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint Access application %q lacks a controller-owned checkpoint Secret", status))
 		}
 		// Status alone names the application; locate it below and write the
 		// checkpoint only for the zone where it was verified.
 		recovered := proxyEndpointCheckpointFromStatus(application, accountID)
 		if recovered.Type != flarecloudflare.AccessApplicationTypeProxyEndpoint {
-			return "", scope, nil, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type)
+			return "", scope, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint status records type %q", recovered.Type))
 		}
 		checkpoint = &recovered
 		fromStatus = true
 	case status == "":
-		return "", scope, nil, fmt.Errorf("ownership conflict: unsigned ProxyEndpoint checkpoint cannot be verified while status.applicationId is empty; delete Secret %s/%s to release it",
-			application.Namespace, proxyEndpointCheckpointName(application.UID))
+		return "", scope, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: unsigned ProxyEndpoint checkpoint cannot be verified while status.applicationId is empty; delete Secret %s/%s to release it",
+			application.Namespace, proxyEndpointCheckpointName(application.UID)))
 	case checkpoint.ApplicationID != status:
-		return "", scope, nil, fmt.Errorf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its unsigned checkpoint identifies %q", status, checkpoint.ApplicationID)
+		return "", scope, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint status identifies Access application %q, but its unsigned checkpoint identifies %q", status, checkpoint.ApplicationID))
 	}
 	zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, true)
 	if err != nil {
@@ -1860,7 +1885,7 @@ func (r *AccessApplicationReconciler) verifiedBoundProxyEndpointApplicationID(
 		return "", bound, checkpoint.secret, err
 	}
 	if checkpoint.ApplicationID == "" && !granted {
-		return "", bound, checkpoint.secret, fmt.Errorf("ownership conflict: ProxyEndpoint Access application %q has only a pending create intent, which grant-exempt cleanup does not act on", application.Name)
+		return "", bound, checkpoint.secret, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint Access application %q has only a pending create intent, which grant-exempt cleanup does not act on", application.Name))
 	}
 	if checkpoint.ApplicationID == "" {
 		applications, err := remote.ListAccessApplications(ctx, bound)
@@ -2065,7 +2090,7 @@ func (r *AccessApplicationReconciler) revokeProxyEndpointTokensWithCheckpoint(
 		return scope, nil
 	}
 	if application.Status.Type != "" && application.Status.Type != v1alpha1.AccessApplicationTypeProxyEndpoint {
-		return scope, fmt.Errorf("ownership conflict: ProxyEndpoint status records type %q", application.Status.Type)
+		return scope, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint status records type %q", application.Status.Type))
 	}
 	zone, observed, found, err := locateProxyEndpointApplication(ctx, remote, application, scope, true)
 	if err != nil {

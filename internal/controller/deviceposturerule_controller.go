@@ -40,6 +40,7 @@ import (
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/faults"
 	"github.com/isac322/flareway/internal/freshness"
 )
 
@@ -122,7 +123,7 @@ func (r *DevicePostureRuleReconciler) Reconcile(ctx context.Context, request ctr
 	connectionID, err := r.resolveIntegrationID(ctx, object, account, api)
 	if err != nil {
 		reason := accessReferenceErrorReason(err)
-		if reason == "CloudflareError" {
+		if reason == "CloudflareError" || faults.IsTransient(err) {
 			return r.finishRemoteError(ctx, object, err)
 		}
 		if patchErr := r.patchStatus(ctx, object, "", nil, object.Status.RuleID, metav1.ConditionFalse, reason, err.Error()); patchErr != nil {
@@ -228,6 +229,9 @@ func (r *DevicePostureRuleReconciler) resolveIntegrationID(ctx context.Context, 
 	if targetNamespace == "" {
 		targetNamespace = object.Namespace
 	}
+	if err := authorizeAccessReference(ctx, r.Client, object.Namespace, targetNamespace, account, "DevicePostureIntegration"); err != nil {
+		return "", err
+	}
 	var integration v1alpha1.DevicePostureIntegration
 	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.ObjectRef.Name}, &integration); err != nil {
 		return "", err
@@ -239,7 +243,7 @@ func (r *DevicePostureRuleReconciler) resolveIntegrationID(ctx context.Context, 
 		return "", fmt.Errorf("referenced DevicePostureIntegration type %q is not valid for %s; want %q", integration.Spec.Type, object.Spec.Type, expected)
 	}
 	if integration.Status.IntegrationID == "" {
-		return "", errors.New("referenced DevicePostureIntegration is not ready")
+		return "", accessReferencePendingError{message: "referenced DevicePostureIntegration is not ready"}
 	}
 	return integration.Status.IntegrationID, nil
 }

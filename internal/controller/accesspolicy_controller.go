@@ -128,6 +128,40 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if err != nil {
 		return r.finishAccessPolicyError(ctx, object, "Pending", err)
 	}
+	if effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly {
+		var peers v1alpha1.AccessPolicyList
+		if err := r.List(ctx, &peers, client.InNamespace(object.Namespace)); err != nil {
+			return ctrl.Result{}, err
+		}
+		candidates := make([]accessNamedCandidate, 0, len(peers.Items))
+		for i := range peers.Items {
+			peer := &peers.Items[i]
+			peerName, nameErr := accessRemoteName(ctx, r.Client, peer.Namespace, peer.Spec.Name)
+			if nameErr != nil {
+				return r.finishAccessPolicyError(ctx, object, "Pending", nameErr)
+			}
+			candidates = append(candidates, accessNamedCandidate{
+				key:        client.ObjectKeyFromObject(peer),
+				uid:        peer.UID,
+				deleting:   !peer.DeletionTimestamp.IsZero(),
+				account:    peer.Spec.AccountRef.Name,
+				remoteID:   peer.Status.PolicyID,
+				remoteName: peerName,
+				created:    peer.CreationTimestamp,
+			})
+		}
+		if blocker, collided := hasSameNamespaceAccessNameCollision(accessNamedCandidate{
+			key:        client.ObjectKeyFromObject(object),
+			uid:        object.UID,
+			account:    object.Spec.AccountRef.Name,
+			remoteID:   object.Status.PolicyID,
+			remoteName: name,
+			created:    object.CreationTimestamp,
+		}, candidates); collided {
+			forgetGate(r.Invalidator, "AccessPolicy", request.NamespacedName)
+			return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "Conflict", fmt.Sprintf("remote Access policy name %q conflicts with AccessPolicy %s", name, blocker.key))
+		}
+	}
 	input := accessPolicyInput(object.Spec, name, include, require, exclude)
 
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {

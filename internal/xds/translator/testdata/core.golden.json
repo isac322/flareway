@@ -34,7 +34,8 @@
       "clusters": [
         "backend-a:80"
       ],
-      "pathRewrite": "/new",
+      "regexPattern": "^.*$",
+      "regexReplacement": "/new",
       "hostRewrite": "upstream.example",
       "timeout": "0s",
       "cors": true

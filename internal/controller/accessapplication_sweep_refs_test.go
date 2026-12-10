@@ -61,7 +61,10 @@ func TestBypassExpectationFollowsListing(t *testing.T) {
 	}
 	kube := accessApplicationTestClientBuilder(scheme).
 		WithStatusSubresource(&v1alpha1.AccessApplication{}).
-		WithObjects(application.DeepCopy()).
+		WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: "cluster-uid"}},
+			application.DeepCopy(),
+		).
 		Build()
 	reconciler := &AccessApplicationReconciler{Client: kube, Scheme: scheme}
 	remote := newFakeAccessApplicationCloudflare()

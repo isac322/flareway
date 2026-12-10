@@ -18,6 +18,7 @@ package gatewayapi
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -119,18 +120,21 @@ func compileRules(in Inputs, route *gatewayv1.HTTPRoute) ([]compiledRoute, gatew
 		if len(matches) == 0 {
 			matches = []gatewayv1.HTTPRouteMatch{{}}
 		}
+		ruleCompiled := make([]compiledRoute, 0, len(matches))
+		ruleValid := true
 		for matchIndex := range matches {
 			match, reason := compileMatch(matches[matchIndex])
 			if reason != nil {
 				dropped = append(dropped, ruleID+" "+reason.Message)
 				dropReason = gatewayv1.RouteReasonUnsupportedValue
-				continue
+				ruleValid = false
+				break
 			}
 			name := route.Namespace + "/" + route.Name + "/" + fmt.Sprint(ruleIndex) + "/" + fmt.Sprint(matchIndex)
 			if rule.Name != nil {
 				name = route.Namespace + "/" + route.Name + "/" + string(*rule.Name) + "/" + fmt.Sprint(matchIndex)
 			}
-			compiled = append(compiled, compiledRoute{
+			ruleCompiled = append(ruleCompiled, compiledRoute{
 				route: ir.Route{
 					Name: name,
 					Source: ir.RouteSource{
@@ -158,6 +162,9 @@ func compileRules(in Inputs, route *gatewayv1.HTTPRoute) ([]compiledRoute, gatew
 				ruleIndex:  ruleIndex,
 				matchIndex: matchIndex,
 			})
+		}
+		if ruleValid {
+			compiled = append(compiled, ruleCompiled...)
 		}
 	}
 	return compiled, resolvedReason, resolvedMessage, dropped, dropReason
@@ -188,7 +195,12 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 			}
 		}
 		switch pathType {
-		case gatewayv1.PathMatchExact, gatewayv1.PathMatchPathPrefix, gatewayv1.PathMatchRegularExpression:
+		case gatewayv1.PathMatchExact, gatewayv1.PathMatchPathPrefix:
+			result.path = ir.PathMatch{Type: string(pathType), Value: value}
+		case gatewayv1.PathMatchRegularExpression:
+			if _, err := regexp.Compile(value); err != nil {
+				return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses invalid path regular expression %q: %v", value, err)}
+			}
 			result.path = ir.PathMatch{Type: string(pathType), Value: value}
 		default:
 			return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses unsupported path match type %q", pathType)}
@@ -205,7 +217,13 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 		if header.Type != nil {
 			matchType = *header.Type
 		}
-		if matchType != gatewayv1.HeaderMatchExact && matchType != gatewayv1.HeaderMatchRegularExpression {
+		switch matchType {
+		case gatewayv1.HeaderMatchExact:
+		case gatewayv1.HeaderMatchRegularExpression:
+			if _, err := regexp.Compile(header.Value); err != nil {
+				return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses invalid header regular expression %q: %v", header.Value, err)}
+			}
+		default:
 			return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses unsupported header match type %q", matchType)}
 		}
 		result.headers = append(result.headers, ir.HeaderMatch{Name: name, Type: string(matchType), Value: header.Value})
@@ -221,7 +239,13 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 		if query.Type != nil {
 			matchType = *query.Type
 		}
-		if matchType != gatewayv1.QueryParamMatchExact && matchType != gatewayv1.QueryParamMatchRegularExpression {
+		switch matchType {
+		case gatewayv1.QueryParamMatchExact:
+		case gatewayv1.QueryParamMatchRegularExpression:
+			if _, err := regexp.Compile(query.Value); err != nil {
+				return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses invalid query regular expression %q: %v", query.Value, err)}
+			}
+		default:
 			return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses unsupported query match type %q", matchType)}
 		}
 		result.query = append(result.query, ir.QueryMatch{Name: name, Type: string(matchType), Value: query.Value})
@@ -263,12 +287,20 @@ func compileFilters(in Inputs, route *gatewayv1.HTTPRoute, filters []gatewayv1.H
 			if filter.RequestHeaderModifier == nil {
 				return result, unsupportedFilter("RequestHeaderModifier has no configuration"), resolvedReason, resolvedMessage
 			}
-			result.RequestHeaders = compileHeaderModifier(*filter.RequestHeaderModifier)
+			mod, reason := compileHeaderModifier(*filter.RequestHeaderModifier)
+			if reason != nil {
+				return result, reason, resolvedReason, resolvedMessage
+			}
+			result.RequestHeaders = mod
 		case gatewayv1.HTTPRouteFilterResponseHeaderModifier:
 			if filter.ResponseHeaderModifier == nil {
 				return result, unsupportedFilter("ResponseHeaderModifier has no configuration"), resolvedReason, resolvedMessage
 			}
-			result.ResponseHeaders = compileHeaderModifier(*filter.ResponseHeaderModifier)
+			mod, reason := compileHeaderModifier(*filter.ResponseHeaderModifier)
+			if reason != nil {
+				return result, reason, resolvedReason, resolvedMessage
+			}
+			result.ResponseHeaders = mod
 		case gatewayv1.HTTPRouteFilterRequestRedirect:
 			hasRedirect = true
 			if filter.RequestRedirect == nil {
@@ -312,21 +344,59 @@ func compileFilters(in Inputs, route *gatewayv1.HTTPRoute, filters []gatewayv1.H
 	return result, nil, resolvedReason, resolvedMessage
 }
 
-func compileHeaderModifier(filter gatewayv1.HTTPHeaderFilter) *ir.HeaderModifier {
+func compileHeaderModifier(filter gatewayv1.HTTPHeaderFilter) (*ir.HeaderModifier, *ir.Reason) {
 	result := &ir.HeaderModifier{}
 	for _, header := range filter.Set {
-		result.Set = append(result.Set, ir.HeaderValue{Name: strings.ToLower(string(header.Name)), Value: header.Value})
+		name := strings.ToLower(string(header.Name))
+		if err := validateHeaderName(name); err != nil {
+			return nil, unsupportedFilter(err.Error())
+		}
+		if err := validateHeaderValue(name, header.Value); err != nil {
+			return nil, unsupportedFilter(err.Error())
+		}
+		result.Set = append(result.Set, ir.HeaderValue{Name: name, Value: header.Value})
 	}
 	for _, header := range filter.Add {
-		result.Add = append(result.Add, ir.HeaderValue{Name: strings.ToLower(string(header.Name)), Value: header.Value})
+		name := strings.ToLower(string(header.Name))
+		if err := validateHeaderName(name); err != nil {
+			return nil, unsupportedFilter(err.Error())
+		}
+		if err := validateHeaderValue(name, header.Value); err != nil {
+			return nil, unsupportedFilter(err.Error())
+		}
+		result.Add = append(result.Add, ir.HeaderValue{Name: name, Value: header.Value})
 	}
 	for _, header := range filter.Remove {
-		result.Remove = append(result.Remove, strings.ToLower(header))
+		name := strings.ToLower(header)
+		if err := validateHeaderName(name); err != nil {
+			return nil, unsupportedFilter(err.Error())
+		}
+		result.Remove = append(result.Remove, name)
 	}
 	slices.SortFunc(result.Set, compareHeaderValues)
 	slices.SortFunc(result.Add, compareHeaderValues)
 	slices.Sort(result.Remove)
-	return result
+	return result, nil
+}
+
+func validateHeaderName(name string) error {
+	if name == "" {
+		return fmt.Errorf("header modifier has empty header name")
+	}
+	if name == "host" || strings.HasPrefix(name, ":") {
+		return fmt.Errorf("header modifier cannot modify %q", name)
+	}
+	if strings.ContainsAny(name, "\r\n\x00") {
+		return fmt.Errorf("header modifier header name %q contains forbidden control characters", name)
+	}
+	return nil
+}
+
+func validateHeaderValue(name, value string) error {
+	if strings.ContainsAny(value, "\r\n\x00") {
+		return fmt.Errorf("header modifier value for %q contains forbidden control characters", name)
+	}
+	return nil
 }
 
 func compareHeaderValues(a, b ir.HeaderValue) int {

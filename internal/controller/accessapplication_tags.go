@@ -28,11 +28,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/faults"
 	"github.com/isac322/flareway/internal/ownership"
 )
 
@@ -165,14 +165,15 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 		missing string
 	}
 	references := make([]pageReference, 0, len(application.Spec.Application.CustomPageRefs))
-	var pendingErr error
+	var pageAudit faults.Audit
 	for index, reference := range application.Spec.Application.CustomPageRefs {
 		if reference.ExternalID != "" {
 			references = append(references, pageReference{id: reference.ExternalID, missing: fmt.Sprintf("external Access custom page %q", reference.ExternalID)})
 			continue
 		}
 		if reference.ObjectRef == nil {
-			return nil, accessValidationError{reason: "Invalid", message: fmt.Sprintf("customPageRefs[%d] is empty", index)}
+			recordAuditDependencyError(&pageAudit, false, accessValidationError{reason: "Invalid", message: fmt.Sprintf("customPageRefs[%d] is empty", index)})
+			continue
 		}
 		targetNamespace := reference.ObjectRef.Namespace
 		if targetNamespace == "" {
@@ -182,18 +183,23 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 		key := types.NamespacedName{Namespace: targetNamespace, Name: reference.ObjectRef.Name}
 		if err := r.Get(ctx, key, &object); err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s was not found", key)}
+				recordAuditDependencyError(&pageAudit, false, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s was not found", key)})
+				continue
 			}
-			return nil, fmt.Errorf("get AccessCustomPage %s: %w", key, err)
+			recordAuditDependencyError(&pageAudit, false, fmt.Errorf("get AccessCustomPage %s: %w", key, err))
+			continue
 		}
 		if !object.DeletionTimestamp.IsZero() {
-			return nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is deleting", key)}
+			recordAuditDependencyError(&pageAudit, false, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is deleting", key)})
+			continue
 		}
 		if object.Spec.AccountRef.Name != account.Name {
-			return nil, accessValidationError{reason: "RefNotPermitted", message: fmt.Sprintf("the AccessCustomPage %s uses CloudflareAccount %q, want %q", key, object.Spec.AccountRef.Name, account.Name)}
+			recordAuditDependencyError(&pageAudit, false, faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("the AccessCustomPage %s uses CloudflareAccount %q, want %q", key, object.Spec.AccountRef.Name, account.Name)))
+			continue
 		}
 		if object.Status.CustomPageID == "" {
-			return nil, unacceptedDependencyError(fmt.Sprintf("the AccessCustomPage %s is not accepted", key), object.Status.Conditions, "TargetNotFound")
+			recordAuditDependencyError(&pageAudit, false, unacceptedDependencyFault(fmt.Sprintf("the AccessCustomPage %s is not accepted", key), object.Status.Conditions, "TargetNotFound"))
+			continue
 		}
 		statusErr := r.verifyAccessDependencyStatus(
 			ctx, object.Namespace, account, authz.Request{PlatformObject: true},
@@ -202,13 +208,11 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 			accessDependencyPendingError{message: fmt.Sprintf("the AccessCustomPage %s is recovering after account verification", key)},
 			remote != nil,
 		)
-		if hardErr := capturePendingError(&pendingErr, statusErr); hardErr != nil {
-			return nil, hardErr
-		}
+		recordAuditDependencyError(&pageAudit, false, statusErr)
 		references = append(references, pageReference{id: object.Status.CustomPageID, missing: fmt.Sprintf("the AccessCustomPage %s remote page", key)})
 	}
-	if pendingErr != nil {
-		return nil, pendingErr
+	if dominant, ok := pageAudit.Dominant(); ok {
+		return nil, dominant
 	}
 	if len(references) == 0 {
 		return []string{}, nil
@@ -253,7 +257,7 @@ func authorizeCustomPageReferences(ctx context.Context, kube client.Client, name
 	}
 	decision := authz.Evaluate(account, &namespace, request)
 	if !decision.Allowed {
-		return accessValidationError{reason: decision.Reason, message: decision.Message}
+		return faults.WrapMessage(faults.ClassGrantDenied, decision.Reason, decision.Message, accessValidationError{reason: decision.Reason, message: decision.Message})
 	}
 	return nil
 }
@@ -353,8 +357,7 @@ func (r *AccessApplicationReconciler) accessClusterID(ctx context.Context) (stri
 }
 
 // accessOwnershipKey resolves the cluster HMAC key for remote ownership
-// markers. Failures degrade to a nil key (legacy plaintext markers) rather
-// than failing the reconcile; the caller surfaces the error in status.
+// markers.
 func (r *AccessApplicationReconciler) accessOwnershipKey(ctx context.Context) ([]byte, error) {
 	if r.Client == nil {
 		return nil, nil
@@ -364,23 +367,25 @@ func (r *AccessApplicationReconciler) accessOwnershipKey(ctx context.Context) ([
 }
 
 // accessSigningIdentity resolves the HMAC key and the signed owner tag for one
-// AccessApplication. Any failure degrades to empty values: writes then carry
-// only the legacy plaintext marker, matching pre-D8 behavior.
-func (r *AccessApplicationReconciler) accessSigningIdentity(ctx context.Context, application *v1alpha1.AccessApplication) ([]byte, string) {
+// AccessApplication, propagating ownership key or cluster ID resolution errors
+// so transient K8s failures cannot silently degrade signed checks into legacy
+// false ownership conflicts.
+func (r *AccessApplicationReconciler) accessSigningIdentity(ctx context.Context, application *v1alpha1.AccessApplication) ([]byte, string, error) {
+	if r.Client == nil {
+		return nil, "", nil
+	}
 	key, err := r.accessOwnershipKey(ctx)
 	if err != nil {
-		log.FromContext(ctx).Info("ownership key unavailable; using legacy ownership markers", "error", err.Error())
-		return nil, ""
+		return nil, "", fmt.Errorf("ownership key unavailable: %w", err)
 	}
 	if len(key) == 0 {
-		return nil, ""
+		return nil, "", nil
 	}
 	clusterID, err := r.accessClusterID(ctx)
 	if err != nil {
-		log.FromContext(ctx).Info("cluster ID unavailable; using legacy ownership markers", "error", err.Error())
-		return nil, ""
+		return nil, "", fmt.Errorf("cluster ID unavailable: %w", err)
 	}
-	return key, flarecloudflare.SignAccessOwnerTag(key, clusterID, application.Namespace, application.Name, application.UID)
+	return key, flarecloudflare.SignAccessOwnerTag(key, clusterID, application.Namespace, application.Name, application.UID), nil
 }
 
 // accessOwnerTags resolves the markers for one AccessApplication: the signing
@@ -388,13 +393,16 @@ func (r *AccessApplicationReconciler) accessSigningIdentity(ctx context.Context,
 // HMAC tag when the cluster key is available), and the single owner tag this
 // reconcile writes (D13). All ownership judgments share the accepted set so
 // write, read, and status paths cannot diverge.
-func (r *AccessApplicationReconciler) accessOwnerTags(ctx context.Context, application *v1alpha1.AccessApplication, ownerTag string) (key []byte, ownerTags []string, writeTag string) {
-	key, signedTag := r.accessSigningIdentity(ctx, application)
+func (r *AccessApplicationReconciler) accessOwnerTags(ctx context.Context, application *v1alpha1.AccessApplication, ownerTag string) (key []byte, ownerTags []string, writeTag string, err error) {
+	key, signedTag, err := r.accessSigningIdentity(ctx, application)
+	if err != nil {
+		return nil, nil, "", err
+	}
 	ownerTags = []string{ownerTag}
 	writeTag = ownerTag
 	if signedTag != "" && signedTag != ownerTag {
 		ownerTags = append(ownerTags, signedTag)
 		writeTag = signedTag
 	}
-	return key, ownerTags, writeTag
+	return key, ownerTags, writeTag, nil
 }

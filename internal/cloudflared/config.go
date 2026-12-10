@@ -124,13 +124,20 @@ func directOrigin(in *ir.OriginRequest) *originRequest {
 		}
 	}
 	if in.Access != nil {
-		out.Access = &access{
-			AUDTag:   canonicalStrings(in.Access.AUDTags),
-			TeamName: in.Access.TeamName,
-			Required: clonePointer(in.Access.Required),
-		}
+		out.Access = directOriginAccess(in.Access)
 	}
 	return out
+}
+
+func directOriginAccess(in *ir.OriginAccess) *access {
+	if in == nil {
+		return nil
+	}
+	return &access{
+		AUDTag:   canonicalStrings(in.AUDTags),
+		TeamName: in.TeamName,
+		Required: clonePointer(in.Required),
+	}
 }
 
 func directWARPRouting(in *ir.WARPRouting) *warpRouting {

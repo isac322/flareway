@@ -324,7 +324,7 @@ func buildRedirect(in *ir.Redirect) (*routev3.RedirectAction, error) {
 	if in.Path != nil {
 		switch in.Path.Type {
 		case ir.PathModifierReplaceFullPath:
-			out.PathRewriteSpecifier = &routev3.RedirectAction_PathRewrite{PathRewrite: in.Path.Replace}
+			out.PathRewriteSpecifier = &routev3.RedirectAction_PathRedirect{PathRedirect: in.Path.Replace}
 		case ir.PathModifierReplacePrefixMatch:
 			out.PathRewriteSpecifier = &routev3.RedirectAction_PrefixRewrite{PrefixRewrite: in.Path.Replace}
 		default:
@@ -346,7 +346,10 @@ func applyURLRewrite(action *routev3.RouteAction, rewrite *ir.URLRewrite, match 
 	}
 	switch rewrite.Path.Type {
 	case ir.PathModifierReplaceFullPath:
-		action.PathRewrite = rewrite.Path.Replace
+		action.RegexRewrite = &matcherv3.RegexMatchAndSubstitute{
+			Pattern:      regexMatcher("^.*$"),
+			Substitution: strings.ReplaceAll(rewrite.Path.Replace, "\\", "\\\\"),
+		}
 	case ir.PathModifierReplacePrefixMatch:
 		if match.Type == ir.PathMatchPathPrefix && match.Value != "/" && strings.HasSuffix(rewrite.Path.Replace, "/") {
 			action.RegexRewrite = &matcherv3.RegexMatchAndSubstitute{
@@ -422,6 +425,8 @@ func applyTimeouts(action *routev3.RouteAction, timeouts ir.Timeouts, retries ..
 			}
 		case timeouts.BackendRequest != nil:
 			action.Timeout = durationpb.New(*timeouts.BackendRequest)
+		default:
+			action.Timeout = durationpb.New(0)
 		}
 		if (timeouts.Request != nil && *timeouts.Request == 0) ||
 			(timeouts.BackendRequest != nil && *timeouts.BackendRequest == 0) {
@@ -429,7 +434,8 @@ func applyTimeouts(action *routev3.RouteAction, timeouts ir.Timeouts, retries ..
 		}
 		return
 	}
-	if timeouts.Request != nil {
+	switch {
+	case timeouts.Request != nil:
 		action.Timeout = durationpb.New(*timeouts.Request)
 		if *timeouts.Request == 0 {
 			action.MaxStreamDuration = &routev3.RouteAction_MaxStreamDuration{
@@ -437,11 +443,13 @@ func applyTimeouts(action *routev3.RouteAction, timeouts ir.Timeouts, retries ..
 			}
 			action.IdleTimeout = durationpb.New(0)
 		}
-	} else if timeouts.BackendRequest != nil {
+	case timeouts.BackendRequest != nil:
 		action.Timeout = durationpb.New(0)
 		if *timeouts.BackendRequest == 0 {
 			action.IdleTimeout = durationpb.New(0)
 		}
+	default:
+		action.Timeout = durationpb.New(0)
 	}
 }
 
@@ -465,7 +473,7 @@ func buildCORS(in *ir.CORS) (*anypb.Any, error) {
 	if in.MaxAge != nil {
 		policy.MaxAge = strconv.FormatInt(int64(*in.MaxAge), 10)
 	}
-	return anypb.New(policy)
+	return marshalValidatedAny(policy, "CORS filter config")
 }
 
 func applyHeaderModifier(route *routev3.Route, modifier *ir.HeaderModifier, request bool) {
@@ -506,7 +514,7 @@ func headerOptions(values []ir.HeaderValue, action corev3.HeaderValueOption_Head
 	out := make([]*corev3.HeaderValueOption, 0, len(values))
 	for _, value := range values {
 		out = append(out, &corev3.HeaderValueOption{
-			Header:       &corev3.HeaderValue{Key: value.Name, Value: value.Value},
+			Header:       &corev3.HeaderValue{Key: value.Name, Value: strings.ReplaceAll(value.Value, "%", "%%")},
 			AppendAction: action,
 		})
 	}

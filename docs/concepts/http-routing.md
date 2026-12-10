@@ -85,6 +85,8 @@ A rule cannot combine `RequestRedirect` and rule-level `URLRewrite`; Flareway dr
 | `HTTPRouteRequestTimeout` | `timeouts.request` bounds the whole request. |
 | `HTTPRouteBackendTimeout` | `timeouts.backendRequest` bounds each request to a backend. |
 
+Routes that omit both `timeouts.request` and `timeouts.backendRequest` set Envoy's per-route timeout to `0s` (disabling Envoy's 15s default timeout), bounded instead by explicit route timeouts and `GatewayClassConfig.spec.proxy.streamIdleTimeout`.
+
 ### CORS
 
 | Feature | What it adds |

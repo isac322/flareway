@@ -494,12 +494,19 @@ func TestEnvoyPathNormalizationAndUnprotectedHeaderStripping(t *testing.T) {
 		t.Fatalf("legitimate header dropped: %#v", gotHeaders)
 	}
 
-	// Protected /admin with /public/../admin path traversal: unauthenticated fails 401, OPTIONS bypasses, valid JWT passes 200 (normalized to /admin).
+	// Protected /admin with /public/../admin path traversal: unauthenticated fails 401, plain OPTIONS fails 401, CORS preflight OPTIONS bypasses, valid JWT passes 200 (normalized to /admin).
 	st, _, _, err = doHostRequest(http.MethodGet, adminAddr+"/public/../admin", "admin.example.com", nil)
 	if err != nil || st != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated traversal /public/../admin = %d (err=%v), want 401", st, err)
 	}
 	st, _, _, err = doHostRequest(http.MethodOptions, adminAddr+"/public/../admin", "admin.example.com", nil)
+	if err != nil || st != http.StatusUnauthorized {
+		t.Fatalf("plain OPTIONS /public/../admin = %d (err=%v), want 401", st, err)
+	}
+	st, _, _, err = doHostRequest(http.MethodOptions, adminAddr+"/public/../admin", "admin.example.com", http.Header{
+		"Origin":                        {"https://app.example.com"},
+		"Access-Control-Request-Method": {http.MethodGet},
+	})
 	if err != nil || st != http.StatusOK {
 		t.Fatalf("OPTIONS preflight /public/../admin = %d (err=%v), want 200", st, err)
 	}

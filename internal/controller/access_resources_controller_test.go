@@ -453,7 +453,7 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			accepted := statusutil.FindCondition(policy.Status.Conditions, "Accepted")
 			g.Expect(accepted).NotTo(gomega.BeNil())
 			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
-			g.Expect(accepted.Reason).To(gomega.Equal("RefNotPermitted"))
+			g.Expect(accepted.Reason).To(gomega.Equal("TargetNotFound"))
 			g.Expect(accepted.Message).To(gomega.ContainSubstring("AccessGroup"))
 			// Fail closed: the remote policy is retained, never deleted on
 			// reference loss.

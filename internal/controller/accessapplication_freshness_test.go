@@ -92,6 +92,7 @@ func newAccessFreshnessWorld(t *testing.T, configure ...func(*v1alpha1.AccessApp
 			Grants: []v1alpha1.CloudflareAccountGrant{{
 				NamespaceSelector: metav1.LabelSelector{}, Hostnames: []string{"*"}, Zones: []string{"*"},
 				Exposures: []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+				PlatformObjects: v1alpha1.GrantPermissionAllowed,
 			}},
 		},
 		Status: v1alpha1.CloudflareAccountStatus{Conditions: []metav1.Condition{

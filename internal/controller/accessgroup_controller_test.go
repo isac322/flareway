@@ -136,21 +136,21 @@ func TestAccessGroupErrorPreservesRecordedZoneID(t *testing.T) {
 			mutate: func(g *v1alpha1.AccessGroup) {
 				g.Spec.Include = missingRule
 			},
-			wantReason: "RefNotPermitted",
+			wantReason: "TargetNotFound",
 		},
 		{
 			name: "require_rule_error_preserves_recorded_zone",
 			mutate: func(g *v1alpha1.AccessGroup) {
 				g.Spec.Require = missingRule
 			},
-			wantReason: "RefNotPermitted",
+			wantReason: "TargetNotFound",
 		},
 		{
 			name: "exclude_rule_error_preserves_recorded_zone",
 			mutate: func(g *v1alpha1.AccessGroup) {
 				g.Spec.Exclude = missingRule
 			},
-			wantReason: "RefNotPermitted",
+			wantReason: "TargetNotFound",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -314,8 +314,7 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 				Grants: []v1alpha1.CloudflareAccountGrant{{
 					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
 					PlatformObjects:   perm,
-					// Deliberately omit a.example.com / b.example.com to verify AccessGroup keeps PlatformObject-only authz.
-					Zones: []string{"unrelated.example.com"},
+					Zones:             []string{"a.example.com", "b.example.com"},
 				}},
 			},
 			Status: v1alpha1.CloudflareAccountStatus{
