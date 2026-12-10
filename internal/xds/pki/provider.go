@@ -386,10 +386,9 @@ func (p *ServerTLSProvider) refreshLocked(ctx context.Context) (bool, error) {
 	restoredFromSecret := false
 	if persisted != nil {
 		shouldAdoptPersisted := cur == nil ||
+			persisted.generation > cur.generation ||
 			(!bytes.Equal(cur.caRaw, caCert.Raw) && bytes.Equal(persisted.caRaw, caCert.Raw)) ||
-			(bytes.Equal(cur.caRaw, persisted.caRaw) &&
-				(persisted.generation > cur.generation ||
-					(persisted.generation == cur.generation && persisted.resourceVersion != cur.resourceVersion)))
+			(bytes.Equal(cur.caRaw, persisted.caRaw) && persisted.generation == cur.generation && persisted.resourceVersion != cur.resourceVersion)
 		if shouldAdoptPersisted {
 			cur = persisted
 			p.state.Store(cur)

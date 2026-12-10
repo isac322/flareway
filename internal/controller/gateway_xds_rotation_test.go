@@ -511,6 +511,71 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 	if err != nil || !adopted {
 		t.Fatalf("checker() after live adoption = (%v, %v), want (true, nil)", adopted, err)
 	}
+
+	// Cloudflare-mode native sidecar Pod: envoy runs in InitContainerStatuses while
+	// ContainerStatuses contains only cloudflared. Verify NewAuthorizedClientAdoptionChecker
+	// detects the envoy sidecar nodeID in requiredNodeIDs (including while cloudflared is Pending).
+	cfAllowedNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "allowed-cf", Labels: map[string]string{"grant": "allowed-cf"}},
+	}
+	cfAllowedGW := makeGW("allowed-cf", "cf-allowed-gw", cfClass.Name, "cf-allowed-uid")
+	cfTunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "allowed-cf",
+			Name:            "cf-allowed-gw",
+			OwnerReferences: []metav1.OwnerReference{gwOwner(cfAllowedGW)},
+		},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: restrictedAccount.Name},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{
+			TunnelID:                "tun-1",
+			AccountID:               "0123456789abcdef0123456789abcdef",
+			OwnershipVerified:       true,
+			ConnectorTokenSecretRef: &corev1.LocalObjectReference{Name: "tok"},
+			GatewayRef:              &corev1.LocalObjectReference{Name: "cf-allowed-gw"},
+			GatewayUID:              "cf-allowed-uid",
+		},
+	}
+	cfSidecarPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: cfAllowedGW.Namespace,
+			Name:      "cf-allowed-envoy-0",
+			UID:       "cf-pod-uid-1",
+			Labels:    map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(cfAllowedGW.Name)},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "envoy",
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			}},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "cloudflared",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}},
+			}},
+		},
+	}
+	for _, obj := range []client.Object{cfAllowedNS, cfTunnel, cfAllowedGW, cfSidecarPod} {
+		if err := backing.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pki.EnsureClientCertInNamespaceAt(
+		ctx, backing, client.ObjectKeyFromObject(cfAllowedGW), gwOwner(cfAllowedGW), dataplane.DefaultOperatorNamespace, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	adopted, err = checker(ctx, ca1Cert, nil, now.Add(3*time.Minute))
+	if err != nil || !adopted {
+		t.Fatalf("checker() with Cloudflare sidecar pod = (%v, %v), want (true, nil)", adopted, err)
+	}
+	wantCFNodeID := dataplane.EnvoyNodeID(cfSidecarPod.Namespace, cfAllowedGW.Name, string(cfSidecarPod.UID))
+	if gotNodes := fakeObs.lastRequired[client.ObjectKeyFromObject(cfAllowedGW).String()]; len(gotNodes) != 1 || gotNodes[0] != wantCFNodeID {
+		t.Fatalf("Cloudflare sidecar Pod missing from requiredNodeIDs: got %#v, want [%q]", fakeObs.lastRequired, wantCFNodeID)
+	}
 }
 
 type fakeXDSAdoptionObserver struct {

@@ -321,6 +321,19 @@ func isGatewayAuthorizedForXDSRotation(ctx context.Context, c client.Client, gw 
 		return helper.isAuthorizedForPreservedDeployment(ctx, gw)
 	}
 	if cfg.Spec.ConformanceMode {
+		if tunnelName, explicit, supported := referencedTunnelName(gw); supported && explicit {
+			if tunnelName == "" {
+				tunnelName = gw.Name
+			}
+			var tunnel v1alpha1.CloudflareTunnel
+			if tErr := c.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: tunnelName}, &tunnel); tErr == nil {
+				if tunnelConfigurationMode(&tunnel) == v1alpha1.CloudflareTunnelConfigurationModeDirect {
+					return false, nil
+				}
+			} else if !apierrors.IsNotFound(tErr) {
+				return false, tErr
+			}
+		}
 		return true, nil
 	}
 	tunnel, account, _, block, ctxErr := helper.resolveCloudflareContextWithOptions(ctx, gw, cfg, false)
@@ -408,11 +421,17 @@ func (r *GatewayReconciler) isAuthorizedForPreservedDeployment(ctx context.Conte
 }
 
 func envoyContainerRunning(pod *corev1.Pod) bool {
-	if pod == nil || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
+	if pod == nil || !pod.DeletionTimestamp.IsZero() {
 		return false
 	}
-	if len(pod.Status.ContainerStatuses) == 0 {
-		return true
+	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return false
+	}
+	for i := range pod.Status.InitContainerStatuses {
+		cs := &pod.Status.InitContainerStatuses[i]
+		if cs.Name == "envoy" {
+			return cs.State.Running != nil
+		}
 	}
 	for i := range pod.Status.ContainerStatuses {
 		cs := &pod.Status.ContainerStatuses[i]
@@ -420,7 +439,9 @@ func envoyContainerRunning(pod *corev1.Pod) bool {
 			return cs.State.Running != nil
 		}
 	}
-	return false
+	return len(pod.Status.InitContainerStatuses) == 0 &&
+		len(pod.Status.ContainerStatuses) == 0 &&
+		pod.Status.Phase == corev1.PodRunning
 }
 
 // NewAuthorizedClientAdoptionChecker returns a ClientAdoptionChecker that
