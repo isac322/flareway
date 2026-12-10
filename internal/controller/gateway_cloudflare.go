@@ -1562,23 +1562,26 @@ func buildBoundedSecurityPublishGateway(compiled *ir.Gateway, tunnel *v1alpha1.C
 		return nil
 	}
 	activeHosts := activeTunnelHostSet(tunnel)
-	keepBounded := func(forceBlockAll bool) *ir.Gateway {
+	keepBounded := func(forceBlockAll bool) (*ir.Gateway, bool) {
 		candidate := *compiled
 		candidate.Listeners = nil
 		candidate.Domains = nil
+		droppedBlocked := false
 
 		// First try preserving GuardBlocked domains and active-host-filtered
-		// non-blocked domains up to CRD bounds; if GuardBlocked alone exceeds
-		// bounds, fail closed by blocking kept entries under the status caps.
+		// non-blocked domains up to CRD bounds; if any GuardBlocked entry is
+		// dropped by status caps, fail closed by blocking kept entries too.
 		type domainEntry struct {
-			domain ir.ProtectionDomain
-			tier   int // 0 = blocked matching active/revocation, 1 = other blocked, 2 = active non-blocked
+			domain         ir.ProtectionDomain
+			tier           int // 0 = blocked matching active/revocation, 1 = other blocked, 2 = active non-blocked
+			origGuardBlock bool
 		}
 		var ranked []domainEntry
 		for _, domain := range compiled.Domains {
+			origBlocked := domain.Guard == ir.GuardBlocked
 			tier := 2
 			filteredVHs := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
-			if domain.Guard == ir.GuardBlocked {
+			if origBlocked {
 				tier = 1
 				if domain.BlockReason == ir.BlockReasonRevocation {
 					tier = 0
@@ -1611,7 +1614,7 @@ func buildBoundedSecurityPublishGateway(compiled *ir.Gateway, tunnel *v1alpha1.C
 				d.Guard = ir.GuardBlocked
 				d.BlockReason = ir.BlockReasonAccessNotReady
 			}
-			ranked = append(ranked, domainEntry{domain: d, tier: tier})
+			ranked = append(ranked, domainEntry{domain: d, tier: tier, origGuardBlock: origBlocked})
 		}
 		sort.SliceStable(ranked, func(i, j int) bool {
 			return ranked[i].tier < ranked[j].tier
@@ -1623,14 +1626,16 @@ func buildBoundedSecurityPublishGateway(compiled *ir.Gateway, tunnel *v1alpha1.C
 		for _, item := range ranked {
 			d := item.domain
 			if _, ok := seenListeners[d.ListenerName]; !ok && len(seenListeners) >= maxTunnelStatusListeners {
+				if item.origGuardBlock {
+					droppedBlocked = true
+				}
 				continue
 			}
 			if domainCountByListener[d.ListenerName] >= maxTunnelStatusProtectionDomains {
+				if item.origGuardBlock {
+					droppedBlocked = true
+				}
 				continue
-			}
-			if forceBlockAll && d.Guard != ir.GuardBlocked {
-				d.Guard = ir.GuardBlocked
-				d.BlockReason = ir.BlockReasonAccessNotReady
 			}
 			var keptVHs []ir.VirtualHost
 			for _, vh := range d.VirtualHosts {
@@ -1640,16 +1645,18 @@ func buildBoundedSecurityPublishGateway(compiled *ir.Gateway, tunnel *v1alpha1.C
 				}
 				hostKey := ir.NormalizeHostname(vh.Hostname) + "\x00" + d.Name + "\x00" + d.AccessApplication
 				if _, exists := seenHostKeys[hostKey]; !exists && len(seenHostKeys) >= maxTunnelStatusHostnames {
-					if item.tier > 0 {
-						continue
+					if item.origGuardBlock {
+						droppedBlocked = true
 					}
-					// If even tier-0 blocked hosts exceed 256, stop adding overflow.
 					continue
 				}
 				seenHostKeys[hostKey] = struct{}{}
 				keptVHs = append(keptVHs, vh)
 			}
 			if len(d.VirtualHosts) > 0 && len(keptVHs) == 0 {
+				if item.origGuardBlock {
+					droppedBlocked = true
+				}
 				continue
 			}
 			d.VirtualHosts = keptVHs
@@ -1662,16 +1669,16 @@ func buildBoundedSecurityPublishGateway(compiled *ir.Gateway, tunnel *v1alpha1.C
 				candidate.Listeners = append(candidate.Listeners, listener)
 			}
 		}
-		return &candidate
+		return &candidate, droppedBlocked
 	}
 
-	selective := keepBounded(false)
-	if validateTunnelStatusBounds(selective) == nil {
+	selective, droppedBlocked := keepBounded(false)
+	if !droppedBlocked && validateTunnelStatusBounds(selective) == nil {
 		if _, _, err := cloudflaredconfig.Compile(selective); err == nil {
 			return selective
 		}
 	}
-	failClosed := keepBounded(true)
+	failClosed, _ := keepBounded(true)
 	if validateTunnelStatusBounds(failClosed) == nil {
 		if _, _, err := cloudflaredconfig.Compile(failClosed); err == nil {
 			return failClosed

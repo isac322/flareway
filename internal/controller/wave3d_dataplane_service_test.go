@@ -188,3 +188,148 @@ func TestWave3D_GatewayExceedingStatusBoundsPreservesLKG(t *testing.T) {
 		t.Fatalf("Cloudflare desired version changed on bounds rejection: got %d, want LKG %d", afterTunnel.Status.ConfigVersion.Desired, initialRemoteVersion)
 	}
 }
+
+func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreservesDefer(t *testing.T) {
+	h := newManagerHarnessWith(t, func(gw *GatewayReconciler, _ *CloudflareTunnelReconciler) {
+		gw.DriftPolicy = DriftPolicyHold
+	})
+	f := h.buildFixture(t, managerFixtureSpec{
+		dnsMode:     v1alpha1.DNSModeExternal,
+		withAccount: true,
+		mutateGateway: func(gw *gatewayv1.Gateway) {
+			gw.Spec.Listeners = []gatewayv1.Listener{
+				{Name: "healthy", Hostname: new(gatewayv1.Hostname("healthy.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+				{Name: "secret", Hostname: new(gatewayv1.Hostname("secret.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+				{Name: "bulk", Hostname: new(gatewayv1.Hostname("*.bulk.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			}
+		},
+	})
+	defer h.deleteFixture(t, f)
+
+	h.create(t, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: f.serviceName, Namespace: f.namespace},
+		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt(8080)}}},
+	})
+	h.create(t, &gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "base-route", Namespace: f.namespace},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{
+				ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(f.gatewayName)}},
+			},
+			Hostnames: []gatewayv1.Hostname{"healthy.example.com", "secret.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{{
+				BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+					BackendObjectReference: gatewayv1.BackendObjectReference{Name: gatewayv1.ObjectName(f.serviceName), Port: new(gatewayv1.PortNumber(80))},
+				}}},
+			}},
+		},
+	})
+	h.waitConverged(t, f)
+	hasHost := func(hostnames []v1alpha1.CloudflareTunnelHostnameStatus, target string) bool {
+		for _, entry := range hostnames {
+			if entry.Hostname == target {
+				return true
+			}
+		}
+		return false
+	}
+	h.waitFor(t, 15*time.Second, "initial tunnel status hostnames recorded", func() (bool, error) {
+		tun := h.getTunnel(t, f.tunnelKey)
+		return tun.Status.ConfigVersion.Applied > 0 &&
+			hasHost(tun.Status.Hostnames, "healthy.example.com") &&
+			hasHost(tun.Status.Hostnames, "secret.example.com"), nil
+	})
+
+	convergedTunnel := h.getTunnel(t, f.tunnelKey)
+	baselineVersion := convergedTunnel.Status.ConfigVersion.Applied
+	gwKey := f.gatewayKey.String()
+	h.snapshots.mu.Lock()
+	lkgVersion := h.snapshots.versions[gwKey]
+	h.snapshots.mu.Unlock()
+
+	// Inject out-of-band remote drift so DriftPolicyHold defers remote writes.
+	h.remote.mu.Lock()
+	drifted := h.remote.configs[convergedTunnel.Status.TunnelID]
+	drifted.Version = baselineVersion + 5
+	h.remote.configs[convergedTunnel.Status.TunnelID] = drifted
+	h.remote.mu.Unlock()
+
+	// Remove the secret listener/host while keeping healthy.example.com and
+	// overflowing >256 hosts on *.bulk.example.com.
+	curGW := h.getGateway(t, f.gatewayKey)
+	curGW.Spec.Listeners = []gatewayv1.Listener{
+		{Name: "healthy", Hostname: new(gatewayv1.Hostname("healthy.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		{Name: "bulk", Hostname: new(gatewayv1.Hostname("*.bulk.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+	}
+	if err := h.direct.Update(h.ctx, curGW); err != nil {
+		t.Fatal(err)
+	}
+	for chunk := range 17 {
+		chunkHosts := make([]gatewayv1.Hostname, 0, 16)
+		for i := range 16 {
+			chunkHosts = append(chunkHosts, gatewayv1.Hostname(fmt.Sprintf("extra-%02d-%02d.bulk.example.com", chunk, i)))
+		}
+		h.create(t, &gatewayv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("extra-%02d", chunk), Namespace: f.namespace},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{
+					ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(f.gatewayName)}},
+				},
+				Hostnames: chunkHosts,
+				Rules: []gatewayv1.HTTPRouteRule{{
+					BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{
+						BackendObjectReference: gatewayv1.BackendObjectReference{Name: gatewayv1.ObjectName(f.serviceName), Port: new(gatewayv1.PortNumber(80))},
+					}}},
+				}},
+			},
+		})
+	}
+
+	// While held by DriftPolicyHold: Envoy snapshot updates to bounded set,
+	// ConfigApplied=False(ConfigurationError), and tunnel.Status.Hostnames preserves secret.example.com.
+	h.waitFor(t, 20*time.Second, "bounded snapshot published while remote push deferred", func() (bool, error) {
+		gw := h.getGateway(t, f.gatewayKey)
+		tun := h.getTunnel(t, f.tunnelKey)
+		prog := meta.FindStatusCondition(gw.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+		cfg := meta.FindStatusCondition(tun.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		h.snapshots.mu.Lock()
+		curSnapVersion := h.snapshots.versions[gwKey]
+		h.snapshots.mu.Unlock()
+		return prog != nil && prog.Status == metav1.ConditionFalse && prog.Reason == string(gatewayv1.GatewayReasonInvalid) &&
+			cfg != nil && cfg.Status == metav1.ConditionFalse && cfg.Reason == "ConfigurationError" &&
+			curSnapVersion != "" && curSnapVersion != lkgVersion, nil
+	})
+	deferredTunnel := h.getTunnel(t, f.tunnelKey)
+	if !hasHost(deferredTunnel.Status.Hostnames, "secret.example.com") {
+		t.Fatalf("tunnel.Status.Hostnames overwrote secret.example.com before deferred remote push succeeded: %#v", deferredTunnel.Status.Hostnames)
+	}
+
+	// Clear remote drift and nudge Gateway: now Cloudflare remote push succeeds
+	// and tunnel.Status.Hostnames updates to omit secret.example.com while keeping healthy.example.com.
+	h.remote.mu.Lock()
+	restored := h.remote.configs[convergedTunnel.Status.TunnelID]
+	restored.Version = baselineVersion
+	h.remote.configs[convergedTunnel.Status.TunnelID] = restored
+	h.remote.mu.Unlock()
+
+	curGW = h.getGateway(t, f.gatewayKey)
+	if curGW.Annotations == nil {
+		curGW.Annotations = map[string]string{}
+	}
+	curGW.Annotations["test.flareway.bhyoo.com/retrigger"] = "1"
+	if err := h.direct.Update(h.ctx, curGW); err != nil {
+		t.Fatal(err)
+	}
+
+	h.waitFor(t, 20*time.Second, "bounded status written once remote Cloudflare push completes", func() (bool, error) {
+		tun := h.getTunnel(t, f.tunnelKey)
+		if tun.Status.ConfigVersion.Desired <= convergedTunnel.Status.ConfigVersion.Desired {
+			return false, nil
+		}
+		if hasHost(tun.Status.Hostnames, "secret.example.com") || !hasHost(tun.Status.Hostnames, "healthy.example.com") {
+			return false, nil
+		}
+		cfg := meta.FindStatusCondition(tun.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		return cfg != nil && cfg.Status == metav1.ConditionFalse && cfg.Reason == "ConfigurationError", nil
+	})
+}

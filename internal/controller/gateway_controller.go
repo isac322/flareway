@@ -509,12 +509,17 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		if compiled.Cloudflare == nil || !compiled.Cloudflare.Teardown {
 			if boundsErr := validateTunnelStatusBounds(compiled); boundsErr != nil {
+				compileErr := &cloudflaredConfigCompileError{err: boundsErr}
 				if hasSecurityBlockForActiveTunnel(compiled, tunnel) {
-					if err := r.publishBoundedSecurityBlocks(ctx, req.NamespacedName, snapshotBuilder, cfg, compiled, tunnel, account); err != nil {
+					demoted, err := r.publishBoundedSecurityBlocks(ctx, req.NamespacedName, snapshotBuilder, cfg, compiled, tunnel, account, compileErr)
+					if err != nil {
 						return ctrl.Result{}, err
 					}
+					if demoted {
+						return ctrl.Result{}, r.handleGatewayCompileFailure(ctx, req.NamespacedName, &gateway, routes, inputs.BackendTLSPolicies, &statuses, compileErr.Error(), compileErr.Error(), compileErr)
+					}
 				}
-				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, &cloudflaredConfigCompileError{err: boundsErr})
+				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, compileErr)
 			}
 		}
 	}
@@ -1910,8 +1915,12 @@ func (r *GatewayReconciler) failCloudflaredCompile(
 
 // publishBoundedSecurityBlocks pushes a bounded xDS snapshot and remote
 // cloudflared config containing active security blocks (for example revocation
-// tombstones or grant denials) before failCloudflaredCompile rejects an
-// oversized Gateway, so LKG preservation never leaves a revoked domain open.
+// tombstones or grant denials) before compile rejection so LKG preservation
+// never leaves a revoked domain open. It updates tunnel.Status data only when
+// Cloudflare remote config was actually confirmed/applied (demoted == true);
+// deferred writes (AccountUnavailable, DriftHold, ObserveOnly) preserve
+// existing tunnel.Status.Hostnames so recovery still detects and pushes the
+// security block.
 func (r *GatewayReconciler) publishBoundedSecurityBlocks(
 	ctx context.Context,
 	key types.NamespacedName,
@@ -1920,22 +1929,26 @@ func (r *GatewayReconciler) publishBoundedSecurityBlocks(
 	compiled *ir.Gateway,
 	tunnel *v1alpha1.CloudflareTunnel,
 	account *v1alpha1.CloudflareAccount,
-) error {
+	compileErr error,
+) (bool, error) {
 	bounded := buildBoundedSecurityPublishGateway(compiled, tunnel)
 	boundedSnapshot, err := snapshotBuilder(bounded, cfg)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := r.Snapshots.SetSnapshot(ctx, key.String(), boundedSnapshot); err != nil {
-		return fmt.Errorf("publish bounded security snapshot for %s: %w", key, err)
+		return false, fmt.Errorf("publish bounded security snapshot for %s: %w", key, err)
 	}
 	result, err := r.reconcileCloudflaredConfiguration(ctx, bounded, tunnel, account)
 	if err != nil {
-		var compileErr *cloudflaredConfigCompileError
-		if errors.As(err, &compileErr) {
-			return nil
+		var cfgErr *cloudflaredConfigCompileError
+		if errors.As(err, &cfgErr) {
+			return false, nil
 		}
-		return err
+		return false, err
+	}
+	if result.accountUnready || result.held || result.drift || result.pending != "" || result.version == 0 {
+		return false, nil
 	}
 	config := tunnel.Status.ConfigVersion
 	if result.version > 0 {
@@ -1947,10 +1960,13 @@ func (r *GatewayReconciler) publishBoundedSecurityBlocks(
 	}
 	config.Remote = result.remoteVersion
 	config.CreatedAt = result.remoteCreatedAt
-	if err := r.demoteTunnelConfigApplied(ctx, bounded, tunnel, r.gatewayNow(), "ConfigurationError", "Gateway exceeds CloudflareTunnel status bounds; published bounded security blocks"); err != nil {
-		return err
+	if err := r.demoteTunnelConfigApplied(ctx, bounded, tunnel, r.gatewayNow(), "ConfigurationError", compileErr.Error()); err != nil {
+		return false, err
 	}
-	return r.patchTunnelGatewayData(ctx, bounded, tunnel, config, desiredTunnelHostnames(bounded, tunnel.Status.ConfigVersion.Applied), desiredTunnelListeners(bounded))
+	if err := r.patchTunnelGatewayData(ctx, bounded, tunnel, config, desiredTunnelHostnames(bounded, tunnel.Status.ConfigVersion.Applied), desiredTunnelListeners(bounded)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *GatewayReconciler) handleSnapshotBuildFailure(
