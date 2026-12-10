@@ -540,5 +540,134 @@ func TestWave1AuthzRegressions(t *testing.T) {
 		if _, collided := hasSameNamespaceAccessNameCollision(newer, []accessNamedCandidate{unprovisionedOlder, newer}); collided {
 			t.Fatal("unprovisioned candidate wrongly displaced converged owner")
 		}
+
+		// haechibot P1 + Fix Verifier Findings #1/#2: unaccepted outer AccessPolicy/AccessGroup/DevicePostureRule still audits nested bound deletion, and unaccepted RefNotPermitted propagates ClassGrantDenied.
+		allowedAcct := &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "acct"},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID: "acct-1",
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"ns": "tenant"}},
+					PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				}},
+			},
+		}
+		for _, tc := range []struct {
+			name     string
+			policyID string
+		}{
+			{name: "unaccepted bound AccessPolicy retaining PolicyID still detects deleted AccessGroup", policyID: "cf-pol-1"},
+			{name: "unaccepted bound AccessPolicy with empty PolicyID still detects deleted AccessGroup", policyID: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				unaccPol := &v1alpha1.AccessPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "pol-bound", Namespace: "tenant", Generation: 1},
+					Spec: v1alpha1.AccessPolicySpec{
+						AccountRef: corev1.LocalObjectReference{Name: "acct"},
+						Decision:   v1alpha1.AccessPolicyDecisionAllow,
+						Name:       "pol-bound",
+						Include:    []v1alpha1.AccessRule{{Group: &v1alpha1.AccessGroupRule{GroupRef: v1alpha1.AccessObjectReference{Name: "deleted-group"}}}},
+					},
+					Status: v1alpha1.AccessPolicyStatus{
+						PolicyID: tc.policyID,
+						Conditions: []metav1.Condition{{
+							Type:               "Accepted",
+							Status:             metav1.ConditionFalse,
+							Reason:             "TargetNotFound",
+							Message:            "referenced AccessGroup was not found",
+							ObservedGeneration: 1,
+							LastTransitionTime: epoch,
+						}},
+					},
+				}
+				boundApp := &v1alpha1.AccessApplication{
+					ObjectMeta: metav1.ObjectMeta{Name: "app-bound", Namespace: "tenant", Generation: 1},
+					Spec: v1alpha1.AccessApplicationSpec{
+						AccountRef: corev1.LocalObjectReference{Name: "acct"},
+						Policies:   []v1alpha1.AccessApplicationPolicyReference{{PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "pol-bound"}}},
+					},
+					Status: v1alpha1.AccessApplicationStatus{
+						ApplicationID: "cf-app-1",
+						Conditions:    []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1, LastTransitionTime: epoch}},
+					},
+				}
+				rec := &AccessApplicationReconciler{
+					Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tenantNS, allowedAcct, unaccPol).Build(),
+					Scheme: scheme,
+				}
+				_, err := rec.resolvePolicies(ctx, boundApp, allowedAcct, nil, &remoteReferenceChecks{})
+				if faults.ClassOf(err) != faults.ClassBoundDepDeleted {
+					t.Fatalf("resolvePolicies class = %s (err=%v), want ClassBoundDepDeleted", faults.ClassOf(err), err)
+				}
+			})
+		}
+
+		// Nested outer AccessGroup (Accepted=False) -> inner deleted AccessGroup still triggers ClassBoundDepDeleted,
+		// and DevicePostureRule (Accepted=False) -> deleted DevicePostureIntegration still triggers ClassBoundDepDeleted.
+		outerGrp := &v1alpha1.AccessGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "outer-grp", Namespace: "tenant", Generation: 1},
+			Spec: v1alpha1.AccessGroupSpec{
+				AccountRef: corev1.LocalObjectReference{Name: "acct"},
+				Name:       "outer-grp",
+				Include:    []v1alpha1.AccessRule{{Group: &v1alpha1.AccessGroupRule{GroupRef: v1alpha1.AccessObjectReference{Name: "missing-inner"}}}},
+			},
+			Status: v1alpha1.AccessGroupStatus{
+				GroupID:    "grp-1",
+				Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, Reason: "TargetNotFound", ObservedGeneration: 1, LastTransitionTime: epoch}},
+			},
+		}
+		postureRule := &v1alpha1.DevicePostureRule{
+			ObjectMeta: metav1.ObjectMeta{Name: "posture", Namespace: "tenant", Generation: 1},
+			Spec: v1alpha1.DevicePostureRuleSpec{
+				AccountRef: corev1.LocalObjectReference{Name: "acct"},
+				Name:       "posture",
+				Type:       v1alpha1.DevicePostureRuleTypeCrowdstrikeS2S,
+				Input:      v1alpha1.DevicePostureInput{IntegrationRef: &v1alpha1.DevicePostureIntegrationReference{ObjectRef: &v1alpha1.NamespacedLocalObjectReference{Name: "missing-int"}}},
+			},
+			Status: v1alpha1.DevicePostureRuleStatus{
+				RuleID:     "rule-1",
+				Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, Reason: "TargetNotFound", ObservedGeneration: 1, LastTransitionTime: epoch}},
+			},
+		}
+		nestedRec := &AccessApplicationReconciler{
+			Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tenantNS, allowedAcct, outerGrp, postureRule).Build(),
+			Scheme: scheme,
+		}
+		if err := nestedRec.validateLocalAccessPolicyRules(ctx, "tenant", allowedAcct, true, true, nil, []v1alpha1.AccessRule{{Group: &v1alpha1.AccessGroupRule{GroupRef: v1alpha1.AccessObjectReference{Name: "outer-grp"}}}}); faults.ClassOf(err) != faults.ClassBoundDepDeleted {
+			t.Fatalf("unaccepted outer AccessGroup nested deletion class = %s (err=%v), want ClassBoundDepDeleted", faults.ClassOf(err), err)
+		}
+		if err := nestedRec.validateLocalAccessPolicyRules(ctx, "tenant", allowedAcct, true, true, nil, []v1alpha1.AccessRule{{DevicePosture: &v1alpha1.AccessDevicePostureRuleReference{RuleRef: v1alpha1.AccessObjectReference{Name: "posture"}}}}); faults.ClassOf(err) != faults.ClassBoundDepDeleted {
+			t.Fatalf("unaccepted DevicePostureRule missing integration class = %s (err=%v), want ClassBoundDepDeleted", faults.ClassOf(err), err)
+		}
+
+		// Fix Verifier #1 & #2 & Minor note: unaccepted RefNotPermitted propagates ClassGrantDenied on bypass AccessPolicy, IdentityProvider, and SCIM ServiceToken.
+		deniedBypassPol := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "bypass-denied", Namespace: "tenant", Generation: 1},
+			Spec:       v1alpha1.AccessPolicySpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, Decision: v1alpha1.AccessPolicyDecisionBypass, Name: "bypass-denied"},
+			Status:     v1alpha1.AccessPolicyStatus{Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, Reason: authz.ReasonRefNotPermitted, Message: "denied", ObservedGeneration: 1, LastTransitionTime: epoch}}},
+		}
+		deniedIDP := &v1alpha1.IdentityProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "idp-denied", Namespace: "tenant", Generation: 1},
+			Spec:       v1alpha1.IdentityProviderSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, Name: "idp", Type: v1alpha1.IdentityProviderTypeGitHub},
+			Status:     v1alpha1.IdentityProviderStatus{Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, Reason: authz.ReasonRefNotPermitted, Message: "denied", ObservedGeneration: 1, LastTransitionTime: epoch}}},
+		}
+		deniedTok := &v1alpha1.ServiceToken{
+			ObjectMeta: metav1.ObjectMeta{Name: "tok-denied", Namespace: "tenant", Generation: 1},
+			Spec:       v1alpha1.ServiceTokenSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, SecretRef: corev1.LocalObjectReference{Name: "sec"}},
+			Status:     v1alpha1.ServiceTokenStatus{Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, Reason: authz.ReasonRefNotPermitted, Message: "denied", ObservedGeneration: 1, LastTransitionTime: epoch}}},
+		}
+		grantCheckRec := &AccessApplicationReconciler{
+			Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tenantNS, allowedAcct, deniedBypassPol, deniedIDP, deniedTok).Build(),
+			Scheme: scheme,
+		}
+		if _, err := grantCheckRec.resolveBypassPolicyReference(ctx, &v1alpha1.AccessApplication{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant"}}, allowedAcct, true, nil, v1alpha1.AccessApplicationPolicyReference{PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "bypass-denied"}}); faults.ClassOf(err) != faults.ClassGrantDenied {
+			t.Fatalf("bypass PolicyID==\"\" RefNotPermitted class = %s (err=%v), want ClassGrantDenied", faults.ClassOf(err), err)
+		}
+		if _, err := grantCheckRec.resolveIdentityProviderReference(ctx, "tenant", v1alpha1.AccessIdentityProviderReference{Name: "idp-denied"}, allowedAcct, nil, &remoteReferenceChecks{}, false); faults.ClassOf(err) != faults.ClassGrantDenied {
+			t.Fatalf("IdentityProvider IDPID==\"\" RefNotPermitted class = %s (err=%v), want ClassGrantDenied", faults.ClassOf(err), err)
+		}
+		if _, err := resolveSCIMServiceTokenCredentials(ctx, grantCheckRec.Client, "AccessApplication", "tenant", allowedAcct, v1alpha1.NamespacedLocalObjectReference{Name: "tok-denied"}, nil); faults.ClassOf(err) != faults.ClassGrantDenied {
+			t.Fatalf("SCIM ServiceToken TokenID==\"\" RefNotPermitted class = %s (err=%v), want ClassGrantDenied", faults.ClassOf(err), err)
+		}
 	})
 }

@@ -611,9 +611,10 @@ func resolveSCIMServiceTokenCredentials(
 		)
 	}
 	if token.Status.TokenID == "" || token.Status.ClientID == "" {
-		return flarecloudflare.AccessSCIMAuthenticationInput{}, accessValidationError{
-			reason: "TargetNotFound", message: fmt.Sprintf("the ServiceToken %s/%s is not accepted for CloudflareAccount %q", targetNamespace, token.Name, account.Name),
-		}
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, unacceptedDependencyFault(
+			fmt.Sprintf("the ServiceToken %s/%s is not accepted for CloudflareAccount %q", targetNamespace, token.Name, account.Name),
+			token.Status.Conditions, "TargetNotFound",
+		)
 	}
 	var pendingErr error
 	if checkStatus != nil {

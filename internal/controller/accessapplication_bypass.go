@@ -595,12 +595,13 @@ func (r *AccessApplicationReconciler) validateLocalBypassPolicyReferences(
 	accountReady bool,
 ) error {
 	var audit faults.Audit
+	bound := isCurrentGenerationBound(application)
 	for _, child := range application.Spec.Bypass.Children {
 		if child.PolicyRef == nil {
 			continue
 		}
 		_, err := r.resolveBypassPolicyReference(ctx, application, account, accountReady, nil, *child.PolicyRef)
-		recordAuditDependencyError(&audit, application, err)
+		recordAuditDependencyError(&audit, bound, err)
 	}
 	if dominant, ok := audit.Dominant(); ok {
 		return dominant
@@ -688,10 +689,14 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	if !policy.DeletionTimestamp.IsZero() {
 		return "", accessDependencyDeletedError{err: accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is deleting", namespace, policy.Name)}}
 	}
+	bound := isCurrentGenerationBound(application)
+	var bypassAudit faults.Audit
 	if policy.Status.PolicyID == "" {
-		return "", unacceptedDependencyError(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name), policy.Status.Conditions, "TargetNotFound")
+		recordAuditDependencyError(&bypassAudit, bound, unacceptedDependencyFault(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name), policy.Status.Conditions, "TargetNotFound"))
+		recordAuditDependencyError(&bypassAudit, bound, r.validateLocalAccessPolicyRules(ctx, namespace, account, accountReady, bound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude))
+		dominant, _ := bypassAudit.Dominant()
+		return "", dominant
 	}
-	var pendingErr error
 	statusErr := r.verifyAccessDependencyStatus(
 		ctx, namespace, account, authz.Request{PlatformObject: true},
 		policy.Generation, policy.Status.AppliedGeneration, policy.Status.AppliedAccountID, policy.Status.Conditions, accessApplicationConditionAccepted,
@@ -699,14 +704,10 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		accessDependencyPendingError{message: fmt.Sprintf("the bypass AccessPolicy %s/%s is recovering after account verification", namespace, policy.Name)},
 		accountReady,
 	)
-	if hardErr := capturePendingError(&pendingErr, statusErr); hardErr != nil {
-		return "", hardErr
-	}
-	if hardErr := capturePendingError(&pendingErr, r.validateLocalAccessPolicyRules(ctx, namespace, account, accountReady, isCurrentGenerationBound(application), nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude)); hardErr != nil {
-		return "", hardErr
-	}
-	if pendingErr != nil {
-		return "", pendingErr
+	recordAuditDependencyError(&bypassAudit, bound, statusErr)
+	recordAuditDependencyError(&bypassAudit, bound, r.validateLocalAccessPolicyRules(ctx, namespace, account, accountReady, bound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude))
+	if dominant, ok := bypassAudit.Dominant(); ok {
+		return "", dominant
 	}
 	policyID := policy.Status.PolicyID
 	if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {

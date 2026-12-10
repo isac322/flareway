@@ -172,7 +172,7 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 			continue
 		}
 		if reference.ObjectRef == nil {
-			recordAuditDependencyError(&pageAudit, nil, accessValidationError{reason: "Invalid", message: fmt.Sprintf("customPageRefs[%d] is empty", index)})
+			recordAuditDependencyError(&pageAudit, false, accessValidationError{reason: "Invalid", message: fmt.Sprintf("customPageRefs[%d] is empty", index)})
 			continue
 		}
 		targetNamespace := reference.ObjectRef.Namespace
@@ -183,27 +183,22 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 		key := types.NamespacedName{Namespace: targetNamespace, Name: reference.ObjectRef.Name}
 		if err := r.Get(ctx, key, &object); err != nil {
 			if apierrors.IsNotFound(err) {
-				recordAuditDependencyError(&pageAudit, nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s was not found", key)})
+				recordAuditDependencyError(&pageAudit, false, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s was not found", key)})
 				continue
 			}
-			recordAuditDependencyError(&pageAudit, nil, fmt.Errorf("get AccessCustomPage %s: %w", key, err))
+			recordAuditDependencyError(&pageAudit, false, fmt.Errorf("get AccessCustomPage %s: %w", key, err))
 			continue
 		}
 		if !object.DeletionTimestamp.IsZero() {
-			recordAuditDependencyError(&pageAudit, nil, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is deleting", key)})
+			recordAuditDependencyError(&pageAudit, false, accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessCustomPage %s is deleting", key)})
 			continue
 		}
 		if object.Spec.AccountRef.Name != account.Name {
-			recordAuditDependencyError(&pageAudit, nil, faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("the AccessCustomPage %s uses CloudflareAccount %q, want %q", key, object.Spec.AccountRef.Name, account.Name)))
+			recordAuditDependencyError(&pageAudit, false, faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("the AccessCustomPage %s uses CloudflareAccount %q, want %q", key, object.Spec.AccountRef.Name, account.Name)))
 			continue
 		}
 		if object.Status.CustomPageID == "" {
-			unaccepted := unacceptedDependencyError(fmt.Sprintf("the AccessCustomPage %s is not accepted", key), object.Status.Conditions, "TargetNotFound")
-			if unaccepted.reason == authz.ReasonRefNotPermitted {
-				recordAuditDependencyError(&pageAudit, nil, faults.WrapMessage(faults.ClassGrantDenied, unaccepted.reason, unaccepted.message, unaccepted))
-			} else {
-				recordAuditDependencyError(&pageAudit, nil, unaccepted)
-			}
+			recordAuditDependencyError(&pageAudit, false, unacceptedDependencyFault(fmt.Sprintf("the AccessCustomPage %s is not accepted", key), object.Status.Conditions, "TargetNotFound"))
 			continue
 		}
 		statusErr := r.verifyAccessDependencyStatus(
@@ -213,7 +208,7 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 			accessDependencyPendingError{message: fmt.Sprintf("the AccessCustomPage %s is recovering after account verification", key)},
 			remote != nil,
 		)
-		recordAuditDependencyError(&pageAudit, nil, statusErr)
+		recordAuditDependencyError(&pageAudit, false, statusErr)
 		references = append(references, pageReference{id: object.Status.CustomPageID, missing: fmt.Sprintf("the AccessCustomPage %s remote page", key)})
 	}
 	if dominant, ok := pageAudit.Dominant(); ok {

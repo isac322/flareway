@@ -47,19 +47,6 @@ func isAccessDependencyPendingError(err error) bool {
 	return errors.As(err, &pendingErr)
 }
 
-func capturePendingError(pending *error, err error) error {
-	if err == nil {
-		return nil
-	}
-	if isAccessDependencyPendingError(err) {
-		if *pending == nil {
-			*pending = err
-		}
-		return nil
-	}
-	return err
-}
-
 func isConvergedPendingDependency(
 	generation int64,
 	appliedGeneration int64,
@@ -214,21 +201,21 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 		if obj.Spec.AccountRef.Name != account.Name {
 			return faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("referenced AccessGroup uses CloudflareAccount %q, want %q", obj.Spec.AccountRef.Name, account.Name))
 		}
+		var groupAudit faults.Audit
 		if obj.Status.GroupID == "" {
-			return accessValidationError{reason: "Pending", message: "referenced AccessGroup is not ready"}
-		}
-		var pendingErr error
-		if hardErr := capturePendingError(&pendingErr, checkStatus(targetNamespace, "AccessGroup", obj.Generation, obj.Status.AppliedGeneration, obj.Status.AppliedAccountID, obj.Status.Conditions, authz.Request{PlatformObject: true})); hardErr != nil {
-			return hardErr
+			recordAuditDependencyError(&groupAudit, bound, unacceptedDependencyFault("referenced AccessGroup is not ready", obj.Status.Conditions, "Pending"))
+		} else {
+			recordAuditDependencyError(&groupAudit, bound, checkStatus(targetNamespace, "AccessGroup", obj.Generation, obj.Status.AppliedGeneration, obj.Status.AppliedAccountID, obj.Status.Conditions, authz.Request{PlatformObject: true}))
 		}
 		groupKey := types.NamespacedName{Namespace: targetNamespace, Name: obj.Name}
 		if _, seen := visited[groupKey]; !seen {
 			visited[groupKey] = struct{}{}
-			if hardErr := capturePendingError(&pendingErr, r.validateLocalAccessPolicyRules(ctx, targetNamespace, account, accountReady, bound, visited, obj.Spec.Include, obj.Spec.Require, obj.Spec.Exclude)); hardErr != nil {
-				return hardErr
-			}
+			recordAuditDependencyError(&groupAudit, bound, r.validateLocalAccessPolicyRules(ctx, targetNamespace, account, accountReady, bound, visited, obj.Spec.Include, obj.Spec.Require, obj.Spec.Exclude))
 		}
-		return pendingErr
+		if dominant, ok := groupAudit.Dominant(); ok {
+			return dominant
+		}
+		return nil
 	case rule.AzureAD != nil, rule.GitHubOrganization != nil, rule.GSuite != nil, rule.Okta != nil, rule.SAML != nil, rule.OIDC != nil, rule.LoginMethod != nil, rule.AuthContext != nil:
 		var ref v1alpha1.AccessObjectReference
 		switch {
@@ -319,50 +306,61 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 		if obj.Spec.AccountRef.Name != account.Name {
 			return faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("referenced DevicePostureRule uses CloudflareAccount %q, want %q", obj.Spec.AccountRef.Name, account.Name))
 		}
+		var postureAudit faults.Audit
 		if obj.Status.RuleID == "" {
-			return accessValidationError{reason: "Pending", message: "referenced DevicePostureRule is not ready"}
-		}
-		var pendingErr error
-		if hardErr := capturePendingError(&pendingErr, checkStatus(targetNamespace, "DevicePostureRule", obj.Generation, obj.Status.AppliedGeneration, obj.Status.AppliedAccountID, obj.Status.Conditions, authz.Request{PlatformObject: true})); hardErr != nil {
-			return hardErr
+			recordAuditDependencyError(&postureAudit, bound, unacceptedDependencyFault("referenced DevicePostureRule is not ready", obj.Status.Conditions, "Pending"))
+		} else {
+			recordAuditDependencyError(&postureAudit, bound, checkStatus(targetNamespace, "DevicePostureRule", obj.Generation, obj.Status.AppliedGeneration, obj.Status.AppliedAccountID, obj.Status.Conditions, authz.Request{PlatformObject: true}))
 		}
 		if intRef := obj.Spec.Input.IntegrationRef; intRef != nil && intRef.ExternalID == "" {
-			if intRef.ObjectRef == nil {
-				return accessValidationError{reason: "Invalid", message: "referenced DevicePostureRule has empty integration objectRef"}
-			}
-			integrationNamespace := targetNamespace
-			if intRef.ObjectRef.Namespace != "" {
-				integrationNamespace = intRef.ObjectRef.Namespace
-			}
-			if err := authorizeAccessNamespacePlatformObject(ctx, r.Client, targetNamespace, account, authz.Request{PlatformObject: true, DevicePostureIntegrationRef: integrationNamespace != targetNamespace}); err != nil {
-				return err
-			}
-			var integration v1alpha1.DevicePostureIntegration
-			if err := r.Get(ctx, types.NamespacedName{Namespace: integrationNamespace, Name: intRef.ObjectRef.Name}, &integration); err != nil {
-				if apierrors.IsNotFound(err) {
-					return accessDependencyDeletedError{err: fmt.Errorf("referenced DevicePostureIntegration %s/%s was not found", integrationNamespace, intRef.ObjectRef.Name)}
-				}
-				return err
-			}
-			if !integration.DeletionTimestamp.IsZero() {
-				return accessDependencyDeletedError{err: errors.New("referenced DevicePostureIntegration is deleting")}
-			}
-			if integration.Spec.AccountRef.Name != account.Name {
-				return faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("referenced DevicePostureIntegration uses CloudflareAccount %q, want %q", integration.Spec.AccountRef.Name, account.Name))
-			}
-			if integration.Status.IntegrationID == "" {
-				return accessValidationError{reason: "Pending", message: "referenced DevicePostureIntegration is not ready"}
-			}
-			if expected, ok := devicePostureIntegrationTypeForRule(obj.Spec.Type); ok && integration.Spec.Type != expected {
-				return accessValidationError{reason: "Invalid", message: fmt.Sprintf("referenced DevicePostureIntegration type %q is not valid for %s; want %q", integration.Spec.Type, obj.Spec.Type, expected)}
-			}
-			if hardErr := capturePendingError(&pendingErr, checkStatus(integrationNamespace, "DevicePostureIntegration", integration.Generation, integration.Status.AppliedGeneration, integration.Status.AppliedAccountID, integration.Status.Conditions, authz.Request{PlatformObject: true})); hardErr != nil {
-				return hardErr
-			}
+			recordAuditDependencyError(&postureAudit, bound, r.validatePostureRuleIntegration(ctx, targetNamespace, account, obj.Spec.Type, intRef, checkStatus))
 		}
-		return pendingErr
+		if dominant, ok := postureAudit.Dominant(); ok {
+			return dominant
+		}
+		return nil
 	}
 	return nil
+}
+
+func (r *AccessApplicationReconciler) validatePostureRuleIntegration(
+	ctx context.Context,
+	ruleNamespace string,
+	account *v1alpha1.CloudflareAccount,
+	ruleType v1alpha1.DevicePostureRuleType,
+	intRef *v1alpha1.DevicePostureIntegrationReference,
+	checkStatus func(targetNamespace, kind string, generation, appliedGeneration int64, appliedAccountID string, conditions []metav1.Condition, authzReq authz.Request) error,
+) error {
+	if intRef.ObjectRef == nil {
+		return accessValidationError{reason: "Invalid", message: "referenced DevicePostureRule has empty integration objectRef"}
+	}
+	integrationNamespace := ruleNamespace
+	if intRef.ObjectRef.Namespace != "" {
+		integrationNamespace = intRef.ObjectRef.Namespace
+	}
+	if err := authorizeAccessNamespacePlatformObject(ctx, r.Client, ruleNamespace, account, authz.Request{PlatformObject: true, DevicePostureIntegrationRef: integrationNamespace != ruleNamespace}); err != nil {
+		return err
+	}
+	var integration v1alpha1.DevicePostureIntegration
+	if err := r.Get(ctx, types.NamespacedName{Namespace: integrationNamespace, Name: intRef.ObjectRef.Name}, &integration); err != nil {
+		if apierrors.IsNotFound(err) {
+			return accessDependencyDeletedError{err: fmt.Errorf("referenced DevicePostureIntegration %s/%s was not found", integrationNamespace, intRef.ObjectRef.Name)}
+		}
+		return err
+	}
+	if !integration.DeletionTimestamp.IsZero() {
+		return accessDependencyDeletedError{err: errors.New("referenced DevicePostureIntegration is deleting")}
+	}
+	if integration.Spec.AccountRef.Name != account.Name {
+		return faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("referenced DevicePostureIntegration uses CloudflareAccount %q, want %q", integration.Spec.AccountRef.Name, account.Name))
+	}
+	if integration.Status.IntegrationID == "" {
+		return accessValidationError{reason: "Pending", message: "referenced DevicePostureIntegration is not ready"}
+	}
+	if expected, ok := devicePostureIntegrationTypeForRule(ruleType); ok && integration.Spec.Type != expected {
+		return accessValidationError{reason: "Invalid", message: fmt.Sprintf("referenced DevicePostureIntegration type %q is not valid for %s; want %q", integration.Spec.Type, ruleType, expected)}
+	}
+	return checkStatus(integrationNamespace, "DevicePostureIntegration", integration.Generation, integration.Status.AppliedGeneration, integration.Status.AppliedAccountID, integration.Status.Conditions, authz.Request{PlatformObject: true})
 }
 
 func (r *AccessApplicationReconciler) validateLocalAccessListRule(ctx context.Context, namespace string, account *v1alpha1.CloudflareAccount, rule v1alpha1.AccessListRule, accountReady bool) error {
@@ -504,7 +502,15 @@ func confirmResolvedID(subject, want, got string) error {
 	return nil
 }
 
-func recordAuditDependencyError(audit *faults.Audit, application *v1alpha1.AccessApplication, err error) {
+func unacceptedDependencyFault(message string, conditions []metav1.Condition, defaultReason string) error {
+	unaccepted := unacceptedDependencyError(message, conditions, defaultReason)
+	if unaccepted.reason == authz.ReasonRefNotPermitted {
+		return faults.WrapMessage(faults.ClassGrantDenied, unaccepted.reason, unaccepted.message, unaccepted)
+	}
+	return unaccepted
+}
+
+func recordAuditDependencyError(audit *faults.Audit, bound bool, err error) {
 	if err == nil {
 		return
 	}
@@ -518,7 +524,7 @@ func recordAuditDependencyError(audit *faults.Audit, application *v1alpha1.Acces
 	}
 	if isAccessDependencyDeleted(err) {
 		class := faults.ClassInvalid
-		if application != nil && isCurrentGenerationBound(application) {
+		if bound {
 			class = faults.ClassBoundDepDeleted
 		}
 		audit.RecordFault(faults.WrapMessage(class, "TargetNotFound", err.Error(), err))
@@ -534,8 +540,9 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 		return nil, fmt.Errorf("get AccessApplication namespace: %w", err)
 	}
 	var policyAudit faults.Audit
+	bound := isCurrentGenerationBound(application)
 	recordPolicyErr := func(err error) {
-		recordAuditDependencyError(&policyAudit, application, err)
+		recordAuditDependencyError(&policyAudit, bound, err)
 	}
 	for _, reference := range application.Spec.Policies {
 		if reference.ExternalRef != nil {
@@ -610,12 +617,8 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 			continue
 		}
 		if policy.Status.PolicyID == "" {
-			unaccepted := unacceptedDependencyError(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name), policy.Status.Conditions, "Pending")
-			if unaccepted.reason == authz.ReasonRefNotPermitted {
-				recordPolicyErr(faults.WrapMessage(faults.ClassGrantDenied, unaccepted.reason, unaccepted.message, unaccepted))
-			} else {
-				recordPolicyErr(unaccepted)
-			}
+			recordPolicyErr(unacceptedDependencyFault(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name), policy.Status.Conditions, "Pending"))
+			recordPolicyErr(r.validateLocalAccessPolicyRules(ctx, policyNamespace, account, remote != nil, bound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude))
 			continue
 		}
 		statusErr := r.verifyAccessDependencyStatus(
@@ -625,17 +628,11 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 			accessDependencyPendingError{message: fmt.Sprintf("the AccessPolicy %s/%s is recovering after account verification", policyNamespace, policy.Name)},
 			remote != nil,
 		)
-		if statusErr != nil {
-			recordPolicyErr(statusErr)
-			if !isAccessDependencyPendingError(statusErr) {
-				continue
-			}
-		}
-		if ruleErr := r.validateLocalAccessPolicyRules(ctx, policyNamespace, account, remote != nil, isCurrentGenerationBound(application), nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude); ruleErr != nil {
-			recordPolicyErr(ruleErr)
-			if faults.ClassOf(ruleErr) != faults.ClassPending {
-				continue
-			}
+		recordPolicyErr(statusErr)
+		ruleErr := r.validateLocalAccessPolicyRules(ctx, policyNamespace, account, remote != nil, bound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude)
+		recordPolicyErr(ruleErr)
+		if statusErr != nil || ruleErr != nil {
+			continue
 		}
 		policyID := policy.Status.PolicyID
 		if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
@@ -746,7 +743,7 @@ func (r *AccessApplicationReconciler) resolveIdentityProviderReference(
 		return "", faults.New(faults.ClassGrantDenied, authz.ReasonRefNotPermitted, fmt.Sprintf("the IdentityProvider %s/%s uses CloudflareAccount %q, want %q", namespace, provider.Name, provider.Spec.AccountRef.Name, account.Name))
 	}
 	if provider.Status.IDPID == "" {
-		return "", unacceptedDependencyError(fmt.Sprintf("the IdentityProvider %s/%s is not accepted", namespace, provider.Name), provider.Status.Conditions, "Pending")
+		return "", unacceptedDependencyFault(fmt.Sprintf("the IdentityProvider %s/%s is not accepted", namespace, provider.Name), provider.Status.Conditions, "Pending")
 	}
 	if err := r.verifyAccessDependencyStatus(
 		ctx, namespace, account, authz.Request{PlatformObject: true},
@@ -793,9 +790,9 @@ func (r *AccessApplicationReconciler) resolveApplicationSCIMConfig(
 	}
 	var audit faults.Audit
 	idpID, err := r.resolveIdentityProviderReference(ctx, application.Namespace, config.IDPRef, account, remote, checks, false)
-	recordAuditDependencyError(&audit, nil, err)
+	recordAuditDependencyError(&audit, false, err)
 	authentication, err := r.resolveSCIMAuthentication(ctx, application, account, config.Authentication, remote != nil)
-	recordAuditDependencyError(&audit, nil, err)
+	recordAuditDependencyError(&audit, false, err)
 	if dominant, ok := audit.Dominant(); ok {
 		return nil, dominant
 	}
@@ -840,7 +837,7 @@ func (r *AccessApplicationReconciler) resolveSCIMAuthentication(
 		var audit faults.Audit
 		for _, method := range authentication.Multiple {
 			resolved, err := r.resolveSCIMAuthenticationMethod(ctx, application, account, method, accountReady)
-			recordAuditDependencyError(&audit, nil, err)
+			recordAuditDependencyError(&audit, false, err)
 			result = append(result, resolved)
 		}
 		if dominant, ok := audit.Dominant(); ok {
