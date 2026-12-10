@@ -95,8 +95,22 @@ The chart therefore does not expose global Direct-mode or management-token value
 | `gatewayClass.config.accountRefName` | `""` | Default cluster-scoped `CloudflareAccount` reference. |
 | `gatewayClass.config.conformanceMode` | `false` | Run the generated Gateway class without Cloudflare integration. |
 | `gatewayClass.config.scheduling` | `{}` | Dataplane pod placement (`nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`) rendered into the `GatewayClassConfig`. |
+| `admissionPolicy.enabled` | `false` | Render opt-in Kubernetes `>= 1.30` `ValidatingAdmissionPolicy` resources. |
+| `admissionPolicy.failurePolicy` | `Fail` | Admission policy failure policy (`Fail` or `Ignore`). |
+| `admissionPolicy.validationActions` | `["Deny"]` | Actions applied by each `ValidatingAdmissionPolicyBinding` (`Deny`, `Warn`, `Audit`). |
+| `admissionPolicy.gatewayClassNames` | `[]` | Cloudflare-mode `GatewayClass` names guarded by `gateway-guardrails` (empty defaults to `[gatewayClass.name]` only when `gatewayClass.create=true` and `conformanceMode=false`; required otherwise). |
 
 `helm show values` lists pod placement, security context, resources, Service annotations, and the complete `GatewayClassConfig` defaults. The top-level `nodeSelector`, `tolerations`, `affinity`, and `topologySpreadConstraints` values place only the controller-manager pod; dataplane pods are placed through `gatewayClass.config.scheduling`.
+
+## Admission policies (Kubernetes >= 1.30)
+
+Set `admissionPolicy.enabled=true` on Kubernetes `>= 1.30` clusters (or apply `config/admission-policy` standalone) to install three webhook-free `admissionregistration.k8s.io/v1` `ValidatingAdmissionPolicy` and `ValidatingAdmissionPolicyBinding` pairs:
+
+- **`gateway-guardrails`**: Scoped via `matchConditions` to `admissionPolicy.gatewayClassNames` in Helm (defaulting to `[gatewayClass.name]` only when `gatewayClass.create=true` with `conformanceMode=false`, and failing fast otherwise so pre-existing foreign or conformance `GatewayClass`es are never matched implicitly); standalone `config/admission-policy` selects only `GatewayClass` objects explicitly labeled `flareway.bhyoo.com/admission-policy: enabled` whose `spec.controllerName` is `flareway.bhyoo.com/gateway-controller`. Rejects unsupported top-level `Gateway` fields (`spec.addresses`, `spec.allowedListeners` unless `namespaces.from=None`, `spec.tls.{frontend,backend}`, non-`CloudflareTunnel` `parametersRef`), protocols outside `HTTP`/`HTTPS`, empty listener hostnames, reserved pod-internal ports (`2000`, `8181`, `18000`, `18053`, `19000`, `19001`), TLS on `HTTP` listeners, and non-`Terminate` TLS modes on `HTTPS` listeners.
+- **`access-origin-jwt-guard`**: Rejects `AccessApplication` creation or non-deleting updates with `originJWT.mode: Disabled` unless the target Namespace carries `flareway.bhyoo.com/allow-origin-jwt-disable: "true"`.
+- **`converged-identity-immutability`**: On `UPDATE` (skipping deleting objects), blocks identity mutations that trigger cluster-wide `403` outages, ownership conflicts, or unintended Gateway teardown once converged (`CloudflareAccount.spec.accountId` after verification, `CloudflareTunnel.spec.accountRef` after `status.tunnelId`, switching a Gateway-bound `CloudflareTunnel` to `Direct` while `status.gatewayUid` is set, and `spec.accountRef`/`spec.zone` on converged `AccessApplication`, `AccessStandaloneApplication`, `AccessGroup`, and `ServiceToken` resources).
+
+Because `ValidatingAdmissionPolicy` evaluates single requests in CEL without cross-object lookups, `CloudflareAccount.spec.grants[]`, managed DNS readiness/conflicts, and cross-resource hostname collisions remain enforced by the controllers.
 
 ## Drift detection and freshness
 

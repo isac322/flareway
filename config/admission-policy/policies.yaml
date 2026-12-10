@@ -1,0 +1,125 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: flareway-gateway-guardrails
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: GatewayClass
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["gateway.networking.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["gateways"]
+  matchConditions:
+    - name: skip-deleting-objects
+      expression: "!has(object.metadata.deletionTimestamp)"
+    - name: flareway-gateway-class
+      expression: "params != null && params.spec.controllerName == 'flareway.bhyoo.com/gateway-controller' && object.spec.gatewayClassName == params.metadata.name"
+  validations:
+    - expression: "!has(object.spec.addresses) || size(object.spec.addresses) == 0"
+      message: "spec.addresses is not supported by Flareway Gateways"
+    - expression: "!has(object.spec.allowedListeners) || (has(object.spec.allowedListeners.namespaces) && has(object.spec.allowedListeners.namespaces.from) && object.spec.allowedListeners.namespaces.from == 'None')"
+      message: "spec.allowedListeners is not supported by Flareway Gateways (only namespaces.from=None is permitted)"
+    - expression: "!has(object.spec.tls) || (!has(object.spec.tls.backend) && !has(object.spec.tls.frontend))"
+      message: "spec.tls is not supported by Flareway Gateways"
+    - expression: "!has(object.spec.infrastructure) || !has(object.spec.infrastructure.parametersRef) || (object.spec.infrastructure.parametersRef.group == 'flareway.bhyoo.com' && object.spec.infrastructure.parametersRef.kind == 'CloudflareTunnel')"
+      message: "spec.infrastructure.parametersRef only supports flareway.bhyoo.com/CloudflareTunnel"
+    - expression: "object.spec.listeners.all(l, l.protocol in ['HTTP', 'HTTPS'])"
+      message: "Flareway listeners only support HTTP and HTTPS protocols"
+    - expression: "object.spec.listeners.all(l, has(l.hostname) && size(l.hostname) > 0)"
+      message: "Flareway Gateway listeners require a non-empty hostname"
+    - expression: "object.spec.listeners.all(l, !(int(l.port) in [2000, 8181, 18000, 18053, 19000, 19001]))"
+      message: "ports 2000, 8181, 18000, 18053, 19000, and 19001 are reserved for Flareway data-plane sidecars"
+    - expression: "object.spec.listeners.all(l, l.protocol != 'HTTP' || !has(l.tls))"
+      message: "HTTP listeners must not configure tls"
+    - expression: "object.spec.listeners.all(l, l.protocol != 'HTTPS' || !has(l.tls) || !has(l.tls.mode) || l.tls.mode == 'Terminate')"
+      message: "HTTPS listeners require tls.mode Terminate"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: flareway-gateway-guardrails
+spec:
+  policyName: flareway-gateway-guardrails
+  paramRef:
+    selector:
+      matchLabels:
+        flareway.bhyoo.com/admission-policy: enabled
+    parameterNotFoundAction: Allow
+  validationActions:
+    - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: flareway-access-origin-jwt-guard
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["flareway.bhyoo.com"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["accessapplications"]
+  matchConditions:
+    - name: skip-deleting-objects
+      expression: "!has(object.metadata.deletionTimestamp)"
+  validations:
+    - expression: "!has(object.spec.originJWT) || !has(object.spec.originJWT.mode) || object.spec.originJWT.mode != 'Disabled' || (namespaceObject != null && has(namespaceObject.metadata.labels) && 'flareway.bhyoo.com/allow-origin-jwt-disable' in namespaceObject.metadata.labels && namespaceObject.metadata.labels['flareway.bhyoo.com/allow-origin-jwt-disable'] == 'true')"
+      message: "originJWT.mode=Disabled requires namespace label flareway.bhyoo.com/allow-origin-jwt-disable=true"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: flareway-access-origin-jwt-guard
+spec:
+  policyName: flareway-access-origin-jwt-guard
+  validationActions:
+    - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: flareway-converged-identity-immutability
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["flareway.bhyoo.com"]
+        apiVersions: ["v1alpha1"]
+        operations: ["UPDATE"]
+        resources:
+          - cloudflareaccounts
+          - cloudflaretunnels
+          - accessapplications
+          - accessstandaloneapplications
+          - accessgroups
+          - servicetokens
+  matchConditions:
+    - name: skip-deleting-objects
+      expression: "!has(object.metadata.deletionTimestamp)"
+  validations:
+    - expression: "object.kind != 'CloudflareAccount' || !has(oldObject.status) || !has(oldObject.status.verified) || !has(oldObject.status.verified.accountId) || oldObject.status.verified.accountId == '' || object.spec.accountId == oldObject.spec.accountId"
+      message: "CloudflareAccount spec.accountId is immutable once verified (B4 cluster-wide outage guard)"
+    - expression: "object.kind != 'CloudflareTunnel' || !has(oldObject.status) || !has(oldObject.status.tunnelId) || oldObject.status.tunnelId == '' || object.spec.accountRef.name == oldObject.spec.accountRef.name"
+      message: "CloudflareTunnel spec.accountRef.name is immutable once status.tunnelId is bound"
+    - expression: "object.kind != 'CloudflareTunnel' || !has(oldObject.status) || !has(oldObject.status.gatewayUid) || oldObject.status.gatewayUid == '' || !has(object.spec.configuration) || !has(object.spec.configuration.mode) || object.spec.configuration.mode != 'Direct'"
+      message: "CloudflareTunnel cannot switch configuration.mode to Direct while status.gatewayUid is actively bound"
+    - expression: "!(object.kind in ['AccessApplication', 'AccessStandaloneApplication']) || !has(oldObject.status) || !has(oldObject.status.applicationId) || oldObject.status.applicationId == '' || (object.spec.accountRef.name == oldObject.spec.accountRef.name && (has(object.spec.zone) ? object.spec.zone : '') == (has(oldObject.spec.zone) ? oldObject.spec.zone : ''))"
+      message: "spec.accountRef.name and spec.zone are immutable once status.applicationId is converged"
+    - expression: "object.kind != 'AccessGroup' || !has(oldObject.status) || !has(oldObject.status.groupId) || oldObject.status.groupId == '' || (object.spec.accountRef.name == oldObject.spec.accountRef.name && (has(object.spec.zone) ? object.spec.zone : '') == (has(oldObject.spec.zone) ? oldObject.spec.zone : ''))"
+      message: "AccessGroup spec.accountRef.name and spec.zone are immutable once status.groupId is converged"
+    - expression: "object.kind != 'ServiceToken' || !has(oldObject.status) || !has(oldObject.status.tokenId) || oldObject.status.tokenId == '' || (object.spec.accountRef.name == oldObject.spec.accountRef.name && (has(object.spec.zone) ? object.spec.zone : '') == (has(oldObject.spec.zone) ? oldObject.spec.zone : ''))"
+      message: "ServiceToken spec.accountRef.name and spec.zone are immutable once status.tokenId is converged"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: flareway-converged-identity-immutability
+spec:
+  policyName: flareway-converged-identity-immutability
+  validationActions:
+    - Deny

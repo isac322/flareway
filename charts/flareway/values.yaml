@@ -172,3 +172,15 @@ gatewayClass:
     # nodeSelector, tolerations, affinity, and topologySpreadConstraints
     # values place only the controller-manager pod.
     scheduling: {}
+
+# Optional Kubernetes >= 1.30 ValidatingAdmissionPolicy guardrails. Disabled by
+# default to preserve Kubernetes 1.29 compatibility and leave Gateway API
+# conformance and foreign GatewayClasses untouched.
+admissionPolicy:
+  enabled: false
+  failurePolicy: Fail
+  validationActions:
+    - Deny
+  # Empty defaults to [gatewayClass.name] only when gatewayClass.create=true with
+  # gatewayClass.config.conformanceMode=false; required otherwise.
+  gatewayClassNames: []

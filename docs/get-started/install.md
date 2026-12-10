@@ -60,6 +60,8 @@ helm upgrade --install flareway oci://ghcr.io/isac322/charts/flareway \
 
 This install creates no `GatewayClass`. `gatewayClass.create` defaults to `false` so that an install cannot silently take ownership of an existing `GatewayClass`, and a `GatewayClassConfig` must name a `CloudflareAccount` unless it runs in conformance mode. You create `GatewayClass/flareway` and `GatewayClassConfig/default` in [Connect a Cloudflare account](connect-cloudflare.md), after the account exists.
 
+On Kubernetes `>= 1.30`, you can also pass `--set admissionPolicy.enabled=true` together with `--set admissionPolicy.gatewayClassNames='{flareway}'` (required whenever `gatewayClass.create=false`, the default, or `gatewayClass.config.conformanceMode=true`; only omitted when `gatewayClass.create=true` creates a non-conformance class) to install Flareway's optional webhook-free `ValidatingAdmissionPolicy` guardrails for Cloudflare-mode `Gateway`s, `AccessApplication` `originJWT.mode: Disabled`, and converged identity fields. `admissionPolicy.enabled` defaults to `false` to preserve Kubernetes `1.29` compatibility; see [Helm chart values](../../charts/flareway/README.md#admission-policies-kubernetes--130).
+
 ## Verify the installation
 
 ```sh

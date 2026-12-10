@@ -146,6 +146,16 @@ Managed DNS readiness is checked per public listener. A missing, empty, unknown,
 
 Private VNet, HostnameRoute, and origin-JWT TLS-decryption prerequisites are also checked per listener. A failed prerequisite denies that listener before publication. Shared account or DeviceSettings failures deny all private listeners, except that during a transient CloudflareAccount outage an already-converged private listener keeps last-known-good forwarding when an authorized converged DeviceSettings/default object or a cached or tunnel-persisted healthy DeviceSettings observation (`CloudflareTunnel.status.observedDeviceSettings`) exists for the same account; unprovisioned private listeners and uncached accounts fail closed. Applied configuration status can advance for a snapshot containing these denied rules; Gateway and listener `Programmed` conditions report routing availability.
 
+## Admission guardrails
+
+Every Flareway CRD enforces schema bounds and intra-resource invariants via CRD CEL `x-kubernetes-validations`. On Kubernetes `>= 1.30`, enabling `admissionPolicy.enabled=true` in the Helm chart (or applying `config/admission-policy`) adds three opt-in, webhook-free `ValidatingAdmissionPolicy` checks that CRD CEL cannot express on its own:
+
+- **Namespace-scoped origin-JWT disable check**: Rejects `AccessApplication` `originJWT.mode: Disabled` unless `namespaceObject` carries `flareway.bhyoo.com/allow-origin-jwt-disable: "true"` (skipping deleting objects so finalizer teardown stays unblocked).
+- **Cloudflare-mode `Gateway` guardrails**: Scoped strictly by `matchConditions` to explicit Cloudflare-mode `GatewayClass` names in Helm (`admissionPolicy.gatewayClassNames`, defaulting to `[gatewayClass.name]` only when the chart creates that non-conformance class) or `GatewayClass` objects labeled `flareway.bhyoo.com/admission-policy: enabled` with Flareway's `controllerName` when using `config/admission-policy`, so conformance and foreign controllers remain untouched; rejects unsupported top-level `Gateway` fields, invalid listener protocols or empty hostnames, and pod-internal reserved ports (`2000`, `8181`, `18000`, `18053`, `19000`, `19001`).
+- **Post-convergence identity immutability**: Rejects `UPDATE` edits that change `CloudflareAccount.spec.accountId` after verification, `spec.accountRef`/`spec.zone` after remote IDs converge, or `CloudflareTunnel.spec.configuration.mode` to `Direct` while `status.gatewayUid` is bound.
+
+Cross-object security checks (`CloudflareAccount.spec.grants[]`, `ReferenceGrant`s, DNS conflicts, and cross-resource hostname collisions) cannot be expressed without cluster lookups and remain controller-enforced.
+
 ## Controller RBAC and tenant duties
 
 The Helm chart grants the controller access to:
