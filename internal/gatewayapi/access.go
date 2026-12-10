@@ -60,6 +60,7 @@ type AUDSecret struct {
 	AccountID     string
 	Ready         bool
 	Committed     *CommittedAccessHandoff
+	Candidate     *CommittedAccessHandoff
 }
 
 // AccessDestination is a Cloudflare Access destination compiled from a target.

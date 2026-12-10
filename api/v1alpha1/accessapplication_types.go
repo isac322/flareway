@@ -49,6 +49,8 @@ const (
 	AccessApplicationAccountIDSecretKey = "accountId"
 	// AccessApplicationCommittedHandoffSecretKey stores the JSON-serialized committed AccessApplication handoff snapshot.
 	AccessApplicationCommittedHandoffSecretKey = "committed"
+	// AccessApplicationCandidateHandoffSecretKey stores the JSON-serialized admitted candidate AccessApplication handoff snapshot prior to data-plane acknowledgment.
+	AccessApplicationCandidateHandoffSecretKey = "candidate"
 )
 
 // AccessApplicationType selects a Gateway-attached Access application variant.

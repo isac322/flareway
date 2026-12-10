@@ -175,7 +175,7 @@ func TestWave2A_CommittedAccessHandoffAndUpgradeBridge(t *testing.T) {
 		}
 	})
 
-	t.Run("Corrupted committed handoff JSON fails closed with Ready=false", func(t *testing.T) {
+	t.Run("Corrupted committed or candidate handoff JSON fails closed with Ready=false", func(t *testing.T) {
 		app := makeApp("app-bad-uid", "app-bad", 1, 1, "/secure", v1alpha1.AccessOriginJWTModeRequired)
 		secret := makeAUDSecret(&app, "aud-bad", map[string][]byte{
 			v1alpha1.AccessApplicationCommittedHandoffSecretKey: []byte("{corrupt"),
@@ -184,6 +184,60 @@ func TestWave2A_CommittedAccessHandoffAndUpgradeBridge(t *testing.T) {
 		handoff := auds[client.ObjectKeyFromObject(&app)]
 		if handoff.Ready {
 			t.Fatal("expected corrupted committed handoff payload to fail closed with Ready=false")
+		}
+		secretCandBad := makeAUDSecret(&app, "aud-cand-bad", map[string][]byte{
+			v1alpha1.AccessApplicationCommittedHandoffSecretKey: committedPayload,
+			v1alpha1.AccessApplicationCandidateHandoffSecretKey: []byte("{corrupt"),
+		})
+		auds = verifiedAUDSecrets([]corev1.Secret{secretCandBad}, []v1alpha1.AccessApplication{app}, gw)
+		if auds[client.ObjectKeyFromObject(&app)].Ready {
+			t.Fatal("expected corrupted candidate handoff payload to fail closed with Ready=false")
+		}
+	})
+
+	t.Run("Invalid edit while previous valid generation is still unacknowledged falls back to last acknowledged committed handoff", func(t *testing.T) {
+		v2Path := "/v2-candidate"
+		candidateV2Payload, marshalErr := json.Marshal(gatewayapi.CommittedAccessHandoff{
+			Generation:     2,
+			AccountRefName: "acct",
+			TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+				LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{
+					Group: gatewayv1.GroupName,
+					Kind:  "Gateway",
+					Name:  "edge-v2",
+				},
+			}},
+			PathScope:              &v1alpha1.AccessTargetPath{Value: v2Path},
+			OriginJWT:              v1alpha1.AccessOriginJWTSpec{Mode: v1alpha1.AccessOriginJWTModeRequired},
+			OptionsPreflightBypass: new(false),
+		})
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+
+		// Valid unacknowledged gen 2: candidate==2 matches app.Generation==2, so Gateway receives gen 2.
+		appGen2 := makeApp("app-r1-uid", "app-r1", 1, 2, v2Path, v1alpha1.AccessOriginJWTModeRequired)
+		appGen2.Spec.AccountRef.Name = "acct"
+		appGen2.Spec.TargetRefs[0].Name = "edge-v2"
+		appGen2.Status.Conditions = []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 2}}
+		secret := makeAUDSecret(&appGen2, "aud-r1", map[string][]byte{
+			v1alpha1.AccessApplicationCommittedHandoffSecretKey: committedPayload,
+			v1alpha1.AccessApplicationCandidateHandoffSecretKey: candidateV2Payload,
+		})
+		auds := verifiedAUDSecrets([]corev1.Secret{secret}, []v1alpha1.AccessApplication{appGen2}, gw)
+		eff2 := effectiveAccessApplicationsForDataPlane([]v1alpha1.AccessApplication{appGen2}, auds)
+		if eff2[0].Spec.PathScope == nil || eff2[0].Spec.PathScope.Value != v2Path || eff2[0].Spec.TargetRefs[0].Name != "edge-v2" {
+			t.Fatalf("expected admitted candidate gen 2 to flow to Gateway, got %+v", eff2[0].Spec)
+		}
+
+		// Before gen 2 is acknowledged, invalid gen 3 arrives -> falls back to gen 1 committed, NOT unacknowledged gen 2.
+		appGen3 := makeApp("app-r1-uid", "app-r1", 1, 3, "/invalid-gen3", v1alpha1.AccessOriginJWTModeDisabled)
+		appGen3.Spec.AccountRef.Name = "wrong-acct"
+		appGen3.Status.Conditions = []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, ObservedGeneration: 3}}
+		auds = verifiedAUDSecrets([]corev1.Secret{secret}, []v1alpha1.AccessApplication{appGen3}, gw)
+		eff3 := effectiveAccessApplicationsForDataPlane([]v1alpha1.AccessApplication{appGen3}, auds)
+		if eff3[0].Spec.PathScope == nil || eff3[0].Spec.PathScope.Value != "/secure" || eff3[0].Spec.TargetRefs[0].Name != "edge" {
+			t.Fatalf("expected fallback to last acknowledged gen 1 committed handoff, got %+v", eff3[0].Spec)
 		}
 	})
 }
@@ -199,6 +253,12 @@ func (c *wave2aBypassTestClient) GetAccessApplication(_ context.Context, _ flare
 		return flarecloudflare.AccessApplication{}, cloudflareAPIError(http.StatusNotFound)
 	}
 	return app, nil
+}
+
+func (c *wave2aBypassTestClient) UpdateAccessApplication(_ context.Context, _ flarecloudflare.AccessScope, id string, input flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplication, error) {
+	updated := flarecloudflare.AccessApplication{ID: id, Name: input.Name, Type: input.Type, Domain: input.Domain}
+	c.apps[id] = updated
+	return updated, nil
 }
 
 func TestWave2A_BypassObserve404(t *testing.T) {
@@ -254,7 +314,6 @@ func TestWave2A_ProxyEndpointAdoptByIdAcrossRename(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	scheme := newWave2ATestScheme(t)
-	now := time.Date(2026, time.June, 4, 12, 0, 0, 0, time.UTC)
 
 	app := &v1alpha1.AccessApplication{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pe", UID: types.UID("pe-uid"), Generation: 2},
@@ -268,6 +327,9 @@ func TestWave2A_ProxyEndpointAdoptByIdAcrossRename(t *testing.T) {
 			},
 			ExternalRef: &v1alpha1.AccessApplicationExternalReference{ApplicationID: "pe-cf-1"},
 			Application: v1alpha1.AccessApplicationSettings{Name: "pe"},
+		},
+		Status: v1alpha1.AccessApplicationStatus{
+			ApplicationID: "pe-cf-1",
 		},
 	}
 	r := &AccessApplicationReconciler{
@@ -284,20 +346,27 @@ func TestWave2A_ProxyEndpointAdoptByIdAcrossRename(t *testing.T) {
 	if _, err := r.persistProxyEndpointCheckpointState(ctx, app, checkpoint); err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := r.proxyEndpointCheckpoint(ctx, app)
-	if err != nil || loaded == nil || loaded.ApplicationID != "pe-cf-1" {
-		t.Fatalf("loaded checkpoint = %+v, err=%v", loaded, err)
+	remote := &wave2aBypassTestClient{
+		apps: map[string]flarecloudflare.AccessApplication{
+			"pe-cf-1": {
+				ID:     "pe-cf-1",
+				Name:   "renamed-in-cloudflare",
+				Type:   flarecloudflare.AccessApplicationTypeProxyEndpoint,
+				Domain: "proxy.example.test",
+			},
+		},
 	}
-	remoteRenamed := flarecloudflare.AccessApplication{
-		ID:   "pe-cf-1",
-		Name: "renamed-in-cloudflare",
-		Type: flarecloudflare.AccessApplicationTypeProxyEndpoint,
+	got, err := r.reconcileProxyEndpointApplication(ctx, remote, "acct-1", flarecloudflare.AccessScope{}, app, flarecloudflare.AccessApplicationInput{
+		Type:   flarecloudflare.AccessApplicationTypeProxyEndpoint,
+		Name:   "pe",
+		Domain: "proxy.example.test",
+	})
+	if err != nil {
+		t.Fatalf("reconcileProxyEndpointApplication AdoptById across rename failed: %v", err)
 	}
-	managedRecovery := loaded != nil && loaded.ApplicationID == remoteRenamed.ID
-	if !managedRecovery {
-		t.Fatal("expected checkpointed ProxyEndpoint AdoptById to qualify as managedRecovery across rename")
+	if got.ID != "pe-cf-1" {
+		t.Fatalf("reconcileProxyEndpointApplication returned ID=%q, want pe-cf-1", got.ID)
 	}
-	_ = now
 }
 
 func TestWave2A_ServiceTokenRotateJournalAndGrace(t *testing.T) {
@@ -309,6 +378,7 @@ func TestWave2A_ServiceTokenRotateJournalAndGrace(t *testing.T) {
 		clock := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
 		api := &serviceTokenFakeAPI{now: func() time.Time { return clock }}
 		w := newServiceTokenWorld(t, api, clock)
+		w.reconciler.Now = func() time.Time { return clock }
 		w.reconciler.APIReader = w.kube
 
 		var token v1alpha1.ServiceToken
@@ -407,6 +477,7 @@ func TestWave2A_ServiceTokenRotateJournalAndGrace(t *testing.T) {
 		clock := time.Date(2026, time.June, 2, 12, 0, 0, 0, time.UTC)
 		api := &serviceTokenFakeAPI{now: func() time.Time { return clock }}
 		w := newServiceTokenWorld(t, api, clock)
+		w.reconciler.Now = func() time.Time { return clock }
 		w.reconciler.APIReader = w.kube
 
 		for range 2 {
@@ -462,6 +533,48 @@ func TestWave2A_ServiceTokenRotateJournalAndGrace(t *testing.T) {
 		}
 		if api.rotates != 1 {
 			t.Fatalf("rotates after requestedAt bump = %d, want 1", api.rotates)
+		}
+
+		// Recovery path B: ambiguous 5xx when target Secret ALREADY has committed rotation-requested-at
+		// recovers without a second RotateServiceToken call and reaps the rotating journal.
+		if err := w.kube.Get(ctx, w.request.NamespacedName, &token); err != nil {
+			t.Fatal(err)
+		}
+		req3 := metav1.NewTime(clock.Add(2 * time.Hour))
+		clock = req3.Time
+		token.Spec.Rotation.RequestedAt = &req3
+		token.Generation++
+		if err := w.kube.Update(ctx, &token); err != nil {
+			t.Fatal(err)
+		}
+		api.rotateErr = errors.New("502 ambiguous after Secret commit")
+		if _, err := w.reconciler.Reconcile(ctx, w.request); err == nil {
+			t.Fatal("expected remote rotate error before Secret commit simulation")
+		}
+		api.rotateErr = nil
+		var credSecret corev1.Secret
+		if err := w.kube.Get(ctx, types.NamespacedName{Namespace: token.Namespace, Name: token.Spec.SecretRef.Name}, &credSecret); err != nil {
+			t.Fatal(err)
+		}
+		if credSecret.Annotations == nil {
+			credSecret.Annotations = map[string]string{}
+		}
+		credSecret.Annotations[v1alpha1.ServiceTokenRotationRequestAnnotation] = req3.UTC().Format(time.RFC3339Nano)
+		if err := w.kube.Update(ctx, &credSecret); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.reconciler.Reconcile(ctx, w.request); err != nil {
+			t.Fatalf("recovery path B reconcile err = %v", err)
+		}
+		if api.rotates != 1 {
+			t.Fatalf("rotates after committed Secret recovery = %d, want 1 (no double rotate)", api.rotates)
+		}
+		if err := w.kube.Get(ctx, w.request.NamespacedName, &token); err != nil {
+			t.Fatal(err)
+		}
+		ready = meta.FindStatusCondition(token.Status.Conditions, "Ready")
+		if ready == nil || ready.Status != metav1.ConditionTrue {
+			t.Fatalf("Ready after committed Secret recovery = %+v, want True", ready)
 		}
 	})
 
@@ -614,6 +727,173 @@ func TestWave2A_StandaloneSecuritySCIMAndCustomPages(t *testing.T) {
 			t.Fatalf("duplicate customPageRefs type err = %v (reason=%q), want Conflict", err, accessValidationReason(err))
 		}
 	})
+
+	t.Run("SCIM Secret rotation pushes update when remote matches, but holds when remote drifted under DriftPolicyHold", func(t *testing.T) {
+		scheme := newWave2ATestScheme(t)
+		now := time.Date(2026, time.June, 4, 12, 0, 0, 0, time.UTC)
+		epoch := metav1.NewTime(now)
+		acct := &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 1},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID: "acct-1",
+				Credentials: v1alpha1.CloudflareAccountCredentials{
+					APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "ns", Name: "tok", Key: "token"},
+				},
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"ns": "ns"}},
+					PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				}},
+			},
+			Status: v1alpha1.CloudflareAccountStatus{
+				Verified: v1alpha1.CloudflareAccountVerifiedStatus{AccountID: "acct-1"},
+				Conditions: []metav1.Condition{
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", LastTransitionTime: epoch},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", LastTransitionTime: epoch},
+				},
+			},
+		}
+		idp := &v1alpha1.IdentityProvider{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "idp", Generation: 1},
+			Spec:       v1alpha1.IdentityProviderSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}},
+			Status: v1alpha1.IdentityProviderStatus{
+				IDPID:      "idp-1",
+				Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 1, LastTransitionTime: epoch}},
+			},
+		}
+		svcTok := &v1alpha1.ServiceToken{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "scim-tok", Generation: 1},
+			Spec:       v1alpha1.ServiceTokenSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, SecretRef: corev1.LocalObjectReference{Name: "scim-sec"}},
+			Status: v1alpha1.ServiceTokenStatus{
+				TokenID: "st-1", ClientID: "cid",
+				Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, ObservedGeneration: 1, LastTransitionTime: epoch}},
+			},
+		}
+		scimSec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "scim-sec"},
+			Data: map[string][]byte{
+				v1alpha1.ServiceTokenClientIDKey:     []byte("cid"),
+				v1alpha1.ServiceTokenClientSecretKey: []byte("sec-v1"),
+			},
+		}
+		app := &v1alpha1.AccessStandaloneApplication{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "sa", Generation: 1, Finalizers: []string{v1alpha1.AccessStandaloneApplicationFinalizer}},
+			Spec: v1alpha1.AccessStandaloneApplicationSpec{
+				AccountRef: corev1.LocalObjectReference{Name: "acct"},
+				Type:       v1alpha1.AccessStandaloneApplicationTypeBookmark,
+				Bookmark:   &v1alpha1.AccessBookmarkApplicationSpec{URL: "https://sa.example.test"},
+				Application: v1alpha1.AccessApplicationSettings{
+					Name: "sa",
+					SCIMConfig: &v1alpha1.AccessApplicationSCIMConfig{
+						IDPRef:    v1alpha1.AccessIdentityProviderReference{Name: "idp"},
+						RemoteURI: "https://scim.example.test",
+						Authentication: &v1alpha1.AccessSCIMAuthentication{
+							AccessServiceToken: &v1alpha1.AccessSCIMAccessServiceTokenAuthentication{
+								ServiceTokenRef: v1alpha1.NamespacedLocalObjectReference{Name: "scim-tok"},
+							},
+						},
+					},
+				},
+			},
+		}
+		cf := &wave2aStandaloneSCIMFake{}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&v1alpha1.AccessStandaloneApplication{}).
+			WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns", Labels: map[string]string{"ns": "ns"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "tok"}, Data: map[string][]byte{"token": []byte("t")}},
+				acct, idp, svcTok, scimSec, app,
+			).Build()
+		r := &AccessStandaloneApplicationReconciler{
+			Client:              kube,
+			APIReader:           kube,
+			Scheme:              scheme,
+			DriftPolicy:         DriftPolicyHold,
+			Recorder:            events.NewFakeRecorder(8),
+			NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf, nil },
+			Now:                 func() time.Time { return now },
+		}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "sa"}}
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("initial converge err = %v", err)
+		}
+		var converged v1alpha1.AccessStandaloneApplication
+		if err := kube.Get(ctx, req.NamespacedName, &converged); err != nil {
+			t.Fatal(err)
+		}
+		if converged.Annotations[standaloneSCIMDigestAnnotation] == "" {
+			t.Fatal("expected SCIM digest annotation after convergence")
+		}
+
+		// Rotate SCIM Secret while remote matches non-secret fields -> Update runs even under DriftPolicyHold.
+		scimSec.Data[v1alpha1.ServiceTokenClientSecretKey] = []byte("sec-v2")
+		if err := kube.Update(ctx, scimSec); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("SCIM secret rotation err = %v", err)
+		}
+		if cf.updates != 1 {
+			t.Fatalf("expected 1 update on clean SCIM secret rotation, got %d", cf.updates)
+		}
+
+		// Rotate SCIM Secret again WHILE remote ALSO drifted out of band -> must hold in DriftHold!
+		remoteApp := cf.zones[""][converged.Status.ApplicationID]
+		remoteApp.Name = "out-of-band-rename"
+		cf.zones[""][converged.Status.ApplicationID] = remoteApp
+		scimSec.Data[v1alpha1.ServiceTokenClientSecretKey] = []byte("sec-v3")
+		if err := kube.Update(ctx, scimSec); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("SCIM rotation + drift hold err = %v", err)
+		}
+		if cf.updates != 1 {
+			t.Fatalf("DriftPolicyHold overwritten despite out-of-band remote drift during SCIM rotation: updates=%d", cf.updates)
+		}
+		if err := kube.Get(ctx, req.NamespacedName, &converged); err != nil {
+			t.Fatal(err)
+		}
+		ready := meta.FindStatusCondition(converged.Status.Conditions, "Ready")
+		if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "DriftHold" {
+			t.Fatalf("Ready = %+v, want False/DriftHold", ready)
+		}
+
+		// Simulate pre-Wave2A upgraded object (AppliedHash set, scim-credential-digest annotation absent):
+		// clean remote + SCIM Secret rotation still propagates the first rotation and backfills the digest.
+		remoteApp.Name = "sa"
+		cf.zones[""][converged.Status.ApplicationID] = remoteApp
+		delete(converged.Annotations, standaloneSCIMDigestAnnotation)
+		if err := kube.Update(ctx, &converged); err != nil {
+			t.Fatal(err)
+		}
+		scimSec.Data[v1alpha1.ServiceTokenClientSecretKey] = []byte("sec-v4")
+		if err := kube.Update(ctx, scimSec); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("post-upgrade first SCIM rotation err = %v", err)
+		}
+		if cf.updates != 2 {
+			t.Fatalf("expected 2 updates after post-upgrade first SCIM rotation, got %d", cf.updates)
+		}
+		if err := kube.Get(ctx, req.NamespacedName, &converged); err != nil {
+			t.Fatal(err)
+		}
+		if converged.Annotations[standaloneSCIMDigestAnnotation] == "" {
+			t.Fatal("expected SCIM digest annotation to be backfilled after post-upgrade rotation")
+		}
+	})
+}
+
+type wave2aStandaloneSCIMFake struct {
+	zonedStandaloneCloudflare
+	updates int
+}
+
+func (f *wave2aStandaloneSCIMFake) UpdateAccessApplication(ctx context.Context, scope flarecloudflare.AccessScope, id string, input flarecloudflare.AccessApplicationInput) (flarecloudflare.AccessApplication, error) {
+	f.updates++
+	return f.zonedStandaloneCloudflare.UpdateAccessApplication(ctx, scope, id, input)
 }
 
 type wave2aCustomPageFakeAPI struct {

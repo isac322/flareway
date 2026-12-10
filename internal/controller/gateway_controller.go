@@ -1183,9 +1183,14 @@ func effectiveAccessApplicationsForDataPlane(
 		app := applications[i]
 		key := client.ObjectKeyFromObject(&app)
 		if handoff, ok := audSecrets[key]; ok && handoff.Ready && handoff.Committed != nil {
-			staleCommitted := (app.Status.AppliedGeneration > 0 && app.Status.AppliedGeneration < app.Generation) ||
-				(handoff.Committed.Generation > 0 && handoff.Committed.Generation < app.Generation)
-			if staleCommitted {
+			acceptedCond := meta.FindStatusCondition(app.Status.Conditions, "Accepted")
+			currentRejected := acceptedCond != nil &&
+				acceptedCond.ObservedGeneration == app.Generation &&
+				acceptedCond.Status == metav1.ConditionFalse
+			admittedCandidate := !currentRejected &&
+				handoff.Candidate != nil &&
+				handoff.Candidate.Generation == app.Generation
+			if !admittedCandidate {
 				app = *app.DeepCopy()
 				app.Spec.AccountRef.Name = handoff.Committed.AccountRefName
 				app.Spec.TargetRefs = slices.Clone(handoff.Committed.TargetRefs)
@@ -1342,12 +1347,23 @@ func verifiedAUDSecrets(
 				committed = &parsed
 			}
 		}
+		var candidate *gatewayapi.CommittedAccessHandoff
+		if raw := secret.Data[v1alpha1.AccessApplicationCandidateHandoffSecretKey]; len(raw) > 0 {
+			var parsed gatewayapi.CommittedAccessHandoff
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				// Fail closed if the candidate handoff payload is corrupted.
+				ready = false
+			} else {
+				candidate = &parsed
+			}
+		}
 		result[key] = gatewayapi.AUDSecret{
 			AUD:           string(secret.Data[v1alpha1.AccessApplicationAUDSecretKey]),
 			ApplicationID: string(secret.Data[v1alpha1.AccessApplicationIDSecretKey]),
 			AccountID:     string(secret.Data[v1alpha1.AccessApplicationAccountIDSecretKey]),
 			Ready:         ready,
 			Committed:     committed,
+			Candidate:     candidate,
 		}
 	}
 	return result

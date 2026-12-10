@@ -21,6 +21,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -58,6 +59,7 @@ const (
 	accessStandaloneApplicationSecretID                = "flareway.bhyoo.com/access-standalone-application-id"
 	accessStandaloneApplicationDeleteAccountAnnotation = "flareway.bhyoo.com/delete-account-binding"
 	accessStandaloneDeleteBindingDomain                = "flareway.bhyoo.com/access-standalone-delete-binding/v1"
+	standaloneSCIMDigestAnnotation                     = "flareway.bhyoo.com/scim-credential-digest"
 	accessStandaloneApplicationRequeue                 = 2 * time.Second
 )
 
@@ -192,7 +194,9 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 		return r.finishRemoteError(ctx, object, err)
 	}
 
-	remote, secretRef, driftHeld, err := r.ensureManaged(ctx, api, scope, account.Spec.AccountID, object, input, decision.DesiredHash)
+	scimDigest := standaloneSCIMCredentialDigest(input.SCIMConfig)
+	appliedHashChanged := object.Status.AppliedHash != "" && object.Status.AppliedHash != decision.DesiredHash
+	remote, secretRef, driftHeld, err := r.ensureManaged(ctx, api, scope, account.Spec.AccountID, object, input, scimDigest, appliedHashChanged)
 	if err != nil {
 		if standaloneIsValidationOrSecurityError(err) {
 			return r.finishError(ctx, object, standaloneErrorReason(err), err)
@@ -206,6 +210,9 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 		return ctrl.Result{RequeueAfter: accessStandaloneApplicationRequeue}, r.patchStatus(ctx, object, remote, scope, true, secretRef, metav1.ConditionTrue, metav1.ConditionFalse, "Updating", "Waiting for the updated standalone Access application to be observed", object.Status.AppliedHash, object.Status.AppliedAt, account.Spec.AccountID)
 	}
 	if err := r.patchStatus(ctx, object, remote, scope, true, secretRef, metav1.ConditionTrue, metav1.ConditionTrue, "Ready", "Standalone Access application is synchronized", object.Status.AppliedHash, object.Status.AppliedAt, account.Spec.AccountID); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.syncStandaloneSCIMDigestAnnotation(ctx, object, scimDigest); err != nil {
 		return ctrl.Result{}, err
 	}
 	stamp := newGateStamp(decision.DesiredHash, r.now())
@@ -246,7 +253,7 @@ func accessStandaloneScope(account *v1alpha1.CloudflareAccount, zoneName string)
 	return flarecloudflare.AccessScope{}, fmt.Errorf("zone %q is not verified for CloudflareAccount %q", zoneName, account.Name)
 }
 
-func (r *AccessStandaloneApplicationReconciler) ensureManaged(ctx context.Context, api flarecloudflare.AccessAPI, scope flarecloudflare.AccessScope, accountID string, object *v1alpha1.AccessStandaloneApplication, input flarecloudflare.AccessApplicationInput, desiredHash string) (flarecloudflare.AccessApplication, *corev1.LocalObjectReference, bool, error) {
+func (r *AccessStandaloneApplicationReconciler) ensureManaged(ctx context.Context, api flarecloudflare.AccessAPI, scope flarecloudflare.AccessScope, accountID string, object *v1alpha1.AccessStandaloneApplication, input flarecloudflare.AccessApplicationInput, scimDigest string, appliedHashChanged bool) (flarecloudflare.AccessApplication, *corev1.LocalObjectReference, bool, error) {
 	id := object.Status.ApplicationID
 	secretRef, err := r.existingSaaSSecretRef(ctx, object)
 	if err != nil {
@@ -327,15 +334,19 @@ func (r *AccessStandaloneApplicationReconciler) ensureManaged(ctx context.Contex
 	if remote.Type != input.Type {
 		return remote, secretRef, false, standaloneApplicationInvalid("Conflict", "remote application type %q does not match immutable desired type %q", remote.Type, input.Type)
 	}
-	scimSecretRotated := object.Spec.Application.SCIMConfig != nil &&
-		object.Spec.Application.SCIMConfig.Authentication != nil &&
-		object.Status.AppliedHash != "" && desiredHash != "" && desiredHash != object.Status.AppliedHash &&
-		object.Generation == object.Status.AppliedGeneration
-	if flarecloudflare.AccessApplicationMatchesInput(remote, input) && !scimSecretRotated {
+	remoteMatches := flarecloudflare.AccessApplicationMatchesInput(remote, input)
+	recordedDigest := object.Annotations[standaloneSCIMDigestAnnotation]
+	scimCredentialRotated := scimDigest != "" &&
+		object.Generation == object.Status.AppliedGeneration &&
+		((recordedDigest != "" && recordedDigest != scimDigest) ||
+			(recordedDigest == "" && appliedHashChanged))
+	if remoteMatches && !scimCredentialRotated {
 		r.clearStandaloneApplicationUpdate(object)
 		return remote, secretRef, false, nil
 	}
-	if !scimSecretRotated {
+	// Preserve out-of-band drift protection whenever any observable field
+	// differs, even when SCIM credentials also rotated in the same pass.
+	if !remoteMatches {
 		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
 			r.DriftPolicy, r.Recorder, r.Invalidator, "AccessStandaloneApplication", object, "ReconcileAccessStandaloneApplication",
 			fmt.Sprintf("Standalone Access application changed out of band: remote application %s", id),
@@ -355,7 +366,7 @@ func (r *AccessStandaloneApplicationReconciler) ensureManaged(ctx context.Contex
 			return remote, secretRef, true, nil
 		}
 	}
-	if !scimSecretRotated && (standaloneApplicationStatusUpdatePending(object) || r.standaloneApplicationGenerationUpdatePending(object)) {
+	if !scimCredentialRotated && (standaloneApplicationStatusUpdatePending(object) || r.standaloneApplicationGenerationUpdatePending(object)) {
 		return remote, secretRef, false, nil
 	}
 	if len(input.Tags) != 0 {
@@ -1428,6 +1439,41 @@ func standaloneErrorReason(err error) string {
 		return privateErrorReason(err)
 	}
 	return "Invalid"
+}
+
+func standaloneSCIMCredentialDigest(cfg *flarecloudflare.AccessSCIMConfigInput) string {
+	if cfg == nil || cfg.Authentication == nil {
+		return ""
+	}
+	payload, err := json.Marshal(cfg.Authentication)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
+}
+
+func (r *AccessStandaloneApplicationReconciler) syncStandaloneSCIMDigestAnnotation(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, digest string) error {
+	if object == nil {
+		return nil
+	}
+	current := ""
+	if object.Annotations != nil {
+		current = object.Annotations[standaloneSCIMDigestAnnotation]
+	}
+	if current == digest {
+		return nil
+	}
+	before := object.DeepCopy()
+	if digest == "" {
+		delete(object.Annotations, standaloneSCIMDigestAnnotation)
+	} else {
+		if object.Annotations == nil {
+			object.Annotations = make(map[string]string, 1)
+		}
+		object.Annotations[standaloneSCIMDigestAnnotation] = digest
+	}
+	return r.Patch(ctx, object, client.MergeFrom(before))
 }
 
 func effectiveStandaloneDeletionPolicy(policy v1alpha1.DeletionPolicy) v1alpha1.DeletionPolicy {
