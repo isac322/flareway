@@ -236,7 +236,6 @@ func TestManagedDNSFailureDeniesOnlyAffectedListener(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			blockDomainsForUnreadyDNS(prepared, tunnel)
 			if service := firstEdgeService(t, prepared, "a.example.com"); service == "http_status:403" {
 				t.Fatal("sibling listener's managed DNS failure interrupted the healthy host")
 			}
@@ -255,7 +254,6 @@ func TestManagedDNSFailureDeniesOnlyAffectedListener(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			blockDomainsForUnreadyDNS(released, tunnel)
 			if firstEdgeService(t, released, "b.example.com") == "http_status:403" {
 				t.Fatal("DNS recovery blocked the affected host")
 			}
@@ -270,7 +268,6 @@ func TestExternalDNSDoesNotRequireManagedRecords(t *testing.T) {
 	gateway := listenerConvergenceGateway()
 	tunnel := persistListenerConvergence(t, gateway)
 	tunnel.Spec.DNS.Mode = v1alpha1.DNSModeExternal
-	blockDomainsForUnreadyDNS(gateway, tunnel)
 	for _, host := range []string{"a.example.com", "b.example.com"} {
 		if firstEdgeService(t, gateway, host) == "http_status:403" {
 			t.Fatalf("external DNS mode incorrectly blocked %s for missing managed records", host)
@@ -376,7 +373,6 @@ func TestManagedDNSNormalizesTrailingDotsAndIDN(t *testing.T) {
 	if !publicDNSReady(gw, tunnel) {
 		t.Fatal("publicDNSReady did not normalize Unicode IDN / trailing dot")
 	}
-	blockDomainsForUnreadyDNS(gw, tunnel)
 	if gw.Domains[0].Guard == ir.GuardBlocked {
 		t.Fatal("normalized ready IDN listener was unexpectedly blocked")
 	}

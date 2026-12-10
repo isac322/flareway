@@ -211,7 +211,7 @@ spec:
 
 `targetRefs[]` accepts same-namespace `gateway.networking.k8s.io` `Gateway` and `HTTPRoute` objects. `sectionName` selects a Gateway listener or named HTTPRoute rule. Public destinations are always compiled from these targets; the deprecated Cloudflare `self_hosted_domains` field is not exposed.
 
-`pathScope` requires at least one target. On public listeners, it narrows the target-derived hostname to an `Exact` or `PathPrefix` path; omitted `type` defaults to `PathPrefix`. It creates a more-specific protection domain without changing the HTTPRoute's backend behavior. Private HTTPS listeners do not support per-path Access (`pathScope` or partial-host rule splits) or multiple `AccessApplication`s on the same hostname; use separate hostnames instead.
+`pathScope` requires at least one target. On public listeners, it narrows the target-derived hostname to an `Exact` or `PathPrefix` path; omitted `type` defaults to `PathPrefix`. It creates a more-specific protection domain that consumes routes strictly contained inside its scope and shadows broader routes without changing their backend behavior. Private HTTPS listeners do not support per-path Access (`pathScope` or partial-host rule splits) or multiple `AccessApplication`s on the same hostname; use separate hostnames instead.
 
 `ProxyEndpoint` requires target references and does not accept direct destinations. Other attached application types require targets, destinations, or both.
 
@@ -477,7 +477,7 @@ Each ingress rule selects exactly one service:
 - socket services: `unix`, `unixTLS`;
 - built-ins: `helloWorld`, `httpStatus`, `bastion`.
 
-The final rule must be a catch-all with no hostname or path. `originRequest.access` is valid for HTTP, HTTPS, Unix HTTP, and Unix TLS origins. `originRequest.ipRules` requires `bastion` or `proxyType: SOCKS5`.
+The final rule must be a catch-all with no hostname or path (non-final `hostname: "*"` with empty `path` is rejected, and hostnames are capped at 253 characters). `originRequest.access` is valid for HTTP, HTTPS, Unix HTTP, and Unix TLS origins. Per-rule `originRequest.ipRules` requires `bastion` or `proxyType: SOCKS5`, and top-level `originRequest.ipRules` requires top-level `proxyType: SOCKS5`. Service `address`, `httpHostHeader`, and `originServerName` reject whitespace, control characters, and URI delimiters, and `unix`/`unixTLS` paths must be non-root absolute paths without whitespace or control characters.
 
 The complete Direct `originRequest` surface is `access` (`audTags`, `teamName`, `required`), `caPool`, `connectTimeout`, `disableChunkedEncoding`, `http2Origin`, `httpHostHeader`, `keepAliveConnections`, `keepAliveTimeout`, `matchSNIToHost`, `noHappyEyeballs`, `noTLSVerify`, `originServerName`, `proxyType: Regular|SOCKS5`, `tcpKeepAlive`, `tlsTimeout`, and `ipRules`. `warpRouting` exposes `enabled`, `connectTimeout`, `tcpKeepAlive`, and `maxActiveFlows`.
 

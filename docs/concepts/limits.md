@@ -44,7 +44,7 @@ Some of these are refused with a specific reason:
 
 A public listener is served by Cloudflare's edge, so it follows the edge's rules:
 
-- Only `HTTP` on port 80 and `HTTPS` on port 443. Another port reports reason `PortUnavailable`; another protocol, including `TLS` passthrough, reports reason `UnsupportedProtocol`.
+- Only `HTTP` on port 80 and `HTTPS` on port 443. Another port reports reason `PortUnavailable`; another protocol, including `TLS` passthrough, reports reason `UnsupportedProtocol`. In standard (non-conformance) mode, two public listeners (`HTTP` and `HTTPS`) cannot share the same normalized hostname (`Conflicted=True`, reason `HostnameConflict`).
 - Every listener needs a `hostname`, and the hostname must be granted to the namespace by the `CloudflareAccount`.
 - Cloudflare terminates TLS at the edge. A listener that sets `certificateRefs` is rejected with the message `edge-terminated listener must not reference certificates`. The only accepted TLS option is `flareway.bhyoo.com/edge-tls-mode`, set to `Full` or `Strict`.
 - One hostname cannot be both public and private on the same Gateway. The `CloudflareTunnel` reports `hostname exposure must be unique per Gateway`; use separate hostnames.

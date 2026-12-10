@@ -177,7 +177,7 @@ func buildJWKCluster(host, name string) (*clusterv3.Cluster, error) {
 		Name:                 name,
 		ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: clusterv3.Cluster_LOGICAL_DNS},
 		ConnectTimeout:       durationpb.New(10 * time.Second),
-		DnsLookupFamily:      clusterv3.Cluster_V4_ONLY,
+		DnsLookupFamily:      clusterv3.Cluster_ALL,
 		LbPolicy:             clusterv3.Cluster_ROUND_ROBIN,
 		LoadAssignment: &endpointv3.ClusterLoadAssignment{
 			ClusterName: name,

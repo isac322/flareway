@@ -337,46 +337,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	inputs.CloudflareTunnel = tunnel
 	inputs.CloudflareAccount = account
-	// A blocked tunnel is never written on this Gateway's behalf: latch
-	// release/prune persists into tunnel status and nothing is published.
-	if block == nil {
-		if err := r.applyAUDRevocationLatches(ctx, &gateway, tunnel, &inputs); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
-	compiled, statuses := gatewayapi.Translate(inputs)
-	if compiled == nil {
-		return ctrl.Result{}, errors.New("gateway API translator returned a nil Gateway")
-	}
-	if block != nil {
-		// A blocked tunnel never yields Cloudflare programming state, even
-		// when its status still names this Gateway as a verified owner.
-		compiled.Cloudflare = nil
-	}
-	retainAccessRevocationDomains(compiled, tunnel, inputs.AccessApplications)
-	if block == nil {
-		if err := r.pruneEndedAUDRevocationLatches(ctx, &gateway, compiled, tunnel); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	compiled, _, err = accessBlockFirstGateway(compiled, tunnel)
+	compiled, statuses, privateState, err := r.compileGatewayWithGuards(ctx, &gateway, tunnel, account, &inputs, block)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("prepare Access block-first transition: %w", err)
+		return ctrl.Result{}, err
 	}
-	blockDomainsForUnreadyDNS(compiled, tunnel)
-	privateState := privatePrerequisiteResult{}
-	if !compiled.ConformanceMode && block == nil {
-		privateState, err = r.reconcilePrivatePrerequisites(ctx, compiled, tunnel, account, privateInputsView(
-			inputs.Namespaces, inputs.VirtualNetworks, inputs.NetworkRoutes, inputs.HostnameRoutes, inputs.AccessApplications,
-		))
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("reconcile private listener prerequisites: %w", err)
-		}
-	}
-	blockDomainsForTeardown(compiled)
-
-	r.prepareGatewayStatus(&statuses.Gateway, &gateway)
 	accepted := meta.FindStatusCondition(statuses.Gateway.Conditions, string(gatewayv1.GatewayConditionAccepted))
 	if (accepted == nil || accepted.Status != metav1.ConditionFalse) && !compiled.ConformanceMode && tunnel == nil && (block == nil || accountMissing) {
 		tunnel, account, effectiveConfig, block, err = r.resolveCloudflareContextWithOptions(ctx, &gateway, cfg, true)
@@ -395,39 +359,10 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		inputs.GatewayClassConfig = cfg.DeepCopy()
 		inputs.CloudflareTunnel = tunnel
 		inputs.CloudflareAccount = account
-		if block == nil {
-			if err := r.applyAUDRevocationLatches(ctx, &gateway, tunnel, &inputs); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		compiled, statuses = gatewayapi.Translate(inputs)
-		if compiled == nil {
-			return ctrl.Result{}, errors.New("gateway API translator returned a nil Gateway")
-		}
-		if block != nil {
-			compiled.Cloudflare = nil
-		}
-		retainAccessRevocationDomains(compiled, tunnel, inputs.AccessApplications)
-		if block == nil {
-			if err := r.pruneEndedAUDRevocationLatches(ctx, &gateway, compiled, tunnel); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		compiled, _, err = accessBlockFirstGateway(compiled, tunnel)
+		compiled, statuses, privateState, err = r.compileGatewayWithGuards(ctx, &gateway, tunnel, account, &inputs, block)
 		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("prepare Access block-first transition: %w", err)
+			return ctrl.Result{}, err
 		}
-		blockDomainsForUnreadyDNS(compiled, tunnel)
-		if !compiled.ConformanceMode && block == nil {
-			privateState, err = r.reconcilePrivatePrerequisites(ctx, compiled, tunnel, account, privateInputsView(
-				inputs.Namespaces, inputs.VirtualNetworks, inputs.NetworkRoutes, inputs.HostnameRoutes, inputs.AccessApplications,
-			))
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		blockDomainsForTeardown(compiled)
-		r.prepareGatewayStatus(&statuses.Gateway, &gateway)
 		accepted = meta.FindStatusCondition(statuses.Gateway.Conditions, string(gatewayv1.GatewayConditionAccepted))
 	}
 	if accepted != nil && accepted.Status == metav1.ConditionFalse {
@@ -2138,6 +2073,60 @@ func (r *GatewayReconciler) setProgrammedStatus(status *gatewayv1.GatewayStatus,
 	}
 	return pending
 }
+
+// compileGatewayWithGuards compiles gateway inputs through Stage 1 translation
+// and applies all post-translation controller guards, including Stage 2
+// blocked-path mirroring across sibling VirtualHosts.
+func (r *GatewayReconciler) compileGatewayWithGuards(
+	ctx context.Context,
+	gateway *gatewayv1.Gateway,
+	tunnel *v1alpha1.CloudflareTunnel,
+	account *v1alpha1.CloudflareAccount,
+	inputs *gatewayapi.Inputs,
+	block *tunnelProgrammingBlock,
+) (*ir.Gateway, gatewayapi.Statuses, privatePrerequisiteResult, error) {
+	// A blocked tunnel is never written on this Gateway's behalf: latch
+	// release/prune persists into tunnel status and nothing is published.
+	if block == nil {
+		if err := r.applyAUDRevocationLatches(ctx, gateway, tunnel, inputs); err != nil {
+			return nil, gatewayapi.Statuses{}, privatePrerequisiteResult{}, err
+		}
+	}
+
+	compiled, statuses := gatewayapi.Translate(*inputs)
+	if compiled == nil {
+		return nil, gatewayapi.Statuses{}, privatePrerequisiteResult{}, errors.New("gateway API translator returned a nil Gateway")
+	}
+	if block != nil {
+		// A blocked tunnel never yields Cloudflare programming state, even
+		// when its status still names this Gateway as a verified owner.
+		compiled.Cloudflare = nil
+	}
+	retainAccessRevocationDomains(compiled, tunnel, inputs.AccessApplications)
+	if block == nil {
+		if err := r.pruneEndedAUDRevocationLatches(ctx, gateway, compiled, tunnel); err != nil {
+			return nil, gatewayapi.Statuses{}, privatePrerequisiteResult{}, err
+		}
+	}
+	compiled, _, err := accessBlockFirstGateway(compiled, tunnel)
+	if err != nil {
+		return nil, gatewayapi.Statuses{}, privatePrerequisiteResult{}, fmt.Errorf("prepare Access block-first transition: %w", err)
+	}
+	privateState := privatePrerequisiteResult{}
+	if !compiled.ConformanceMode && block == nil {
+		privateState, err = r.reconcilePrivatePrerequisites(ctx, compiled, tunnel, account, privateInputsView(
+			inputs.Namespaces, inputs.VirtualNetworks, inputs.NetworkRoutes, inputs.HostnameRoutes, inputs.AccessApplications,
+		))
+		if err != nil {
+			return nil, gatewayapi.Statuses{}, privatePrerequisiteResult{}, fmt.Errorf("reconcile private listener prerequisites: %w", err)
+		}
+	}
+	blockDomainsForTeardown(compiled)
+	gatewayapi.InjectBlockedPathGuards(compiled)
+	r.prepareGatewayStatus(&statuses.Gateway, gateway)
+	return compiled, statuses, privateState, nil
+}
+
 func (r *GatewayReconciler) prepareGatewayStatus(status *gatewayv1.GatewayStatus, gateway *gatewayv1.Gateway) {
 	now := metav1.Now()
 	if r.Now != nil {

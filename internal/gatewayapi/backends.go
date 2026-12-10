@@ -140,7 +140,11 @@ func compileBackendFilters(filters []gatewayv1.HTTPRouteFilter) (ir.BackendFilte
 			if filter.URLRewrite == nil {
 				return result, unsupportedFilter("backend URLRewrite has no configuration")
 			}
-			result.URLRewrite = compileURLRewrite(*filter.URLRewrite)
+			rewrite, reason := compileURLRewrite(*filter.URLRewrite)
+			if reason != nil {
+				return result, reason
+			}
+			result.URLRewrite = rewrite
 		default:
 			return result, unsupportedFilter(fmt.Sprintf("uses unsupported backend filter type %q", filter.Type))
 		}

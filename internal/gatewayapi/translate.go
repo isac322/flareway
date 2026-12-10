@@ -157,7 +157,7 @@ func translate(in Inputs, holds *accessRevocationHolds) (*ir.Gateway, Statuses) 
 	}
 
 	publicPorts := newPublicEnvoyPorts(in, holds.reservedPorts(), conformanceMode)
-	listeners, gatewayReason, gatewayMessage := translateListeners(in, out, publicPorts)
+	listeners, gatewayReason, gatewayMessage := translateListeners(in, out, publicPorts, holds)
 	topLevelReason, topLevelMessage, globalInvalid := ValidateTopLevelGateway(in.Gateway)
 	if globalInvalid {
 		gatewayReason = topLevelReason
@@ -191,6 +191,7 @@ func translate(in Inputs, holds *accessRevocationHolds) (*ir.Gateway, Statuses) 
 	compileHTTPRoutes(in, out, listeners, &outStatuses, now)
 	droppedAll, droppedByListener := applyAccessApplications(in, out, &outStatuses, now, holds, publicPorts)
 	pruneAccessDroppedAttachedRoutes(listeners, droppedAll, droppedByListener)
+	InjectBlockedPathGuards(out)
 	populateBackendTLSPolicyStatuses(in, out, &outStatuses, now)
 	out.Clusters = buildClusters(in, out)
 	finalizeIR(out)
@@ -357,7 +358,7 @@ func namespaceByName(namespaces []corev1.Namespace, name string) *corev1.Namespa
 	return nil
 }
 
-func translateListeners(in Inputs, out *ir.Gateway, publicPorts *publicEnvoyPorts) ([]*listenerTranslation, gatewayv1.GatewayConditionReason, string) {
+func translateListeners(in Inputs, out *ir.Gateway, publicPorts *publicEnvoyPorts, holds *accessRevocationHolds) ([]*listenerTranslation, gatewayv1.GatewayConditionReason, string) {
 	listeners := make([]*listenerTranslation, 0, len(in.Gateway.Spec.Listeners))
 	conformance := out.ConformanceMode
 	for i := range in.Gateway.Spec.Listeners {
@@ -381,7 +382,11 @@ func translateListeners(in Inputs, out *ir.Gateway, publicPorts *publicEnvoyPort
 		} else {
 			envoyPort = publicPorts.takeBase(string(spec.Name))
 		}
-		validateListener(in, translated, conformance, envoyPort, out)
+		binding := ""
+		if exposure == v1alpha1.ExposurePrivate {
+			binding = unifiedPrivatePortBinding(in.Gateway.Spec.Listeners, in.CloudflareTunnel, spec.Port)
+		}
+		validateListener(in, translated, conformance, envoyPort, binding, holds, out)
 		listeners = append(listeners, translated)
 	}
 
@@ -396,7 +401,7 @@ func translateListeners(in Inputs, out *ir.Gateway, publicPorts *publicEnvoyPort
 			if !conformance && listeners[i].exposure != listeners[j].exposure {
 				continue
 			}
-			reason := listenerConflictReason(listeners[i].spec, listeners[j].spec)
+			reason := listenerConflictReason(conformance, listeners[i].exposure, listeners[i].spec, listeners[j].exposure, listeners[j].spec)
 			if reason == gatewayv1.ListenerReasonNoConflicts {
 				continue
 			}
@@ -436,7 +441,22 @@ func translateListeners(in Inputs, out *ir.Gateway, publicPorts *publicEnvoyPort
 	return listeners, gatewayv1.GatewayReasonAccepted, "Gateway accepted"
 }
 
-func validateListener(in Inputs, translated *listenerTranslation, conformance bool, cloudflarePort int32, out *ir.Gateway) {
+func unifiedPrivatePortBinding(listeners []gatewayv1.Listener, tunnel *v1alpha1.CloudflareTunnel, port gatewayv1.PortNumber) string {
+	for _, spec := range listeners {
+		if spec.Port != port {
+			continue
+		}
+		if listenerExposure(tunnel, spec.Name) != v1alpha1.ExposurePrivate {
+			continue
+		}
+		if listenerBinding(tunnel, spec.Name) == ir.ListenerBindingPodIP {
+			return ir.ListenerBindingPodIP
+		}
+	}
+	return ir.ListenerBindingLoopback
+}
+
+func validateListener(in Inputs, translated *listenerTranslation, conformance bool, cloudflarePort int32, binding string, holds *accessRevocationHolds, out *ir.Gateway) {
 	listener := translated.spec
 	if listener.Protocol != gatewayv1.HTTPProtocolType && listener.Protocol != gatewayv1.HTTPSProtocolType {
 		invalidateListener(translated, gatewayv1.ListenerReasonUnsupportedProtocol, "only HTTP and HTTPS listeners are supported")
@@ -478,8 +498,8 @@ func validateListener(in Inputs, translated *listenerTranslation, conformance bo
 			invalidateListener(translated, gatewayv1.ListenerReasonPortUnavailable, "public HTTP and HTTPS listeners require ports 80 and 443")
 			return
 		}
-		if translated.exposure == v1alpha1.ExposurePrivate && dataplane.IsReservedPodInternalPort(int32(listener.Port)) {
-			invalidateListener(translated, gatewayv1.ListenerReasonPortUnavailable, fmt.Sprintf("private listener port %d is reserved for pod-internal services", listener.Port))
+		if translated.exposure == v1alpha1.ExposurePrivate && (dataplane.IsReservedPodInternalPort(int32(listener.Port)) || holds.hasPublicTombstonePort(int32(listener.Port))) {
+			invalidateListener(translated, gatewayv1.ListenerReasonPortUnavailable, fmt.Sprintf("private listener port %d is reserved or held by an active public revocation", listener.Port))
 			return
 		}
 	}
@@ -491,15 +511,19 @@ func validateListener(in Inputs, translated *listenerTranslation, conformance bo
 
 	hostname := ""
 	if listener.Hostname != nil {
-		hostname = string(*listener.Hostname)
+		hostname = ir.NormalizeHostname(string(*listener.Hostname))
 	}
 	envoyPort := cloudflarePort
 	if conformance {
 		envoyPort = int32(listener.Port) + 10000
+		if listener.Port < 1 || listener.Port > 65535 || envoyPort > 65535 || dataplane.IsReservedPodInternalPort(envoyPort) {
+			invalidateListener(translated, gatewayv1.ListenerReasonPortUnavailable, fmt.Sprintf("conformance listener port %d maps to unavailable internal port %d", listener.Port, envoyPort))
+			return
+		}
 	}
-	binding := ""
-	if translated.exposure == v1alpha1.ExposurePrivate {
-		binding = listenerBinding(in.CloudflareTunnel, listener.Name)
+	if !conformance && translated.exposure == v1alpha1.ExposurePublic && envoyPort <= 0 {
+		invalidateListener(translated, gatewayv1.ListenerReasonPortUnavailable, "public Envoy port range is exhausted")
+		return
 	}
 	translated.ir = &ir.Listener{
 		Name:      string(listener.Name),
@@ -796,8 +820,9 @@ func pruneAccessDroppedAttachedRoutes(listeners []*listenerTranslation, droppedA
 }
 
 func hasVirtualHost(hosts []ir.VirtualHost, hostname string) bool {
+	target := ir.NormalizeHostname(hostname)
 	for _, host := range hosts {
-		if host.Hostname == hostname {
+		if ir.NormalizeHostname(host.Hostname) == target {
 			return true
 		}
 	}
@@ -1004,12 +1029,13 @@ func hostnameMatches(listenerHostname *gatewayv1.Hostname, host string) bool {
 	if listenerHostname == nil || *listenerHostname == "" {
 		return true
 	}
-	value := string(*listenerHostname)
-	if value == host {
+	value := ir.NormalizeHostname(string(*listenerHostname))
+	target := ir.NormalizeHostname(host)
+	if value == target {
 		return true
 	}
 	if strings.HasPrefix(value, "*.") {
-		return WildcardHostnameMatchesHostname(*listenerHostname, gatewayv1.Hostname(host))
+		return WildcardHostnameMatchesHostname(gatewayv1.Hostname(value), gatewayv1.Hostname(target))
 	}
 	return false
 }
@@ -1018,14 +1044,20 @@ func listenerHostnameSpecificity(hostname *gatewayv1.Hostname) int {
 	if hostname == nil || *hostname == "" {
 		return 0
 	}
-	value := string(*hostname)
+	value := ir.NormalizeHostname(string(*hostname))
 	if strings.HasPrefix(value, "*.") {
 		return len(value)
 	}
 	return 10000 + len(value)
 }
 
-func listenerConflictReason(a, b gatewayv1.Listener) gatewayv1.ListenerConditionReason {
+func listenerConflictReason(conformance bool, aExposure v1alpha1.Exposure, a gatewayv1.Listener, bExposure v1alpha1.Exposure, b gatewayv1.Listener) gatewayv1.ListenerConditionReason {
+	if !conformance && aExposure == v1alpha1.ExposurePublic && bExposure == v1alpha1.ExposurePublic {
+		if a.Hostname != nil && b.Hostname != nil &&
+			ir.NormalizeHostname(string(*a.Hostname)) == ir.NormalizeHostname(string(*b.Hostname)) {
+			return gatewayv1.ListenerReasonHostnameConflict
+		}
+	}
 	if a.Port != b.Port {
 		return gatewayv1.ListenerReasonNoConflicts
 	}
@@ -1038,7 +1070,7 @@ func listenerConflictReason(a, b gatewayv1.Listener) gatewayv1.ListenerCondition
 		}
 		return gatewayv1.ListenerReasonNoConflicts
 	}
-	if *a.Hostname == *b.Hostname {
+	if ir.NormalizeHostname(string(*a.Hostname)) == ir.NormalizeHostname(string(*b.Hostname)) {
 		return gatewayv1.ListenerReasonHostnameConflict
 	}
 	return gatewayv1.ListenerReasonNoConflicts
@@ -1097,37 +1129,7 @@ func routeParentStatus(route *gatewayv1.HTTPRoute, parent gatewayv1.ParentRefere
 }
 
 func compareCompiledRoutes(a, b compiledRoute) int {
-	if cmp := CompareRouteHostnameSpecificity(a.route.Source.RouteHostname, b.route.Source.RouteHostname); cmp != 0 {
-		return cmp
-	}
-	if a.route.Match.Type != b.route.Match.Type {
-		return pathTypeRank(a.route.Match.Type) - pathTypeRank(b.route.Match.Type)
-	}
-	if a.route.Match.Type == ir.PathMatchPathPrefix && len(a.route.Match.Value) != len(b.route.Match.Value) {
-		return len(b.route.Match.Value) - len(a.route.Match.Value)
-	}
-	if (a.route.Method != nil) != (b.route.Method != nil) {
-		if a.route.Method != nil {
-			return -1
-		}
-		return 1
-	}
-	if len(a.route.Headers) != len(b.route.Headers) {
-		return len(b.route.Headers) - len(a.route.Headers)
-	}
-	if len(a.route.Query) != len(b.route.Query) {
-		return len(b.route.Query) - len(a.route.Query)
-	}
-	if cmp := a.creation.Compare(b.creation.Time); cmp != 0 {
-		return cmp
-	}
-	if cmp := strings.Compare(a.objectKey, b.objectKey); cmp != 0 {
-		return cmp
-	}
-	if a.ruleIndex != b.ruleIndex {
-		return a.ruleIndex - b.ruleIndex
-	}
-	return a.matchIndex - b.matchIndex
+	return ir.CompareRoutes(a.route, b.route)
 }
 func mostSpecificMatchingRouteHostname(routeHostnames []gatewayv1.Hostname, vhostHost string) string {
 	best := ""
@@ -1175,52 +1177,11 @@ func routeHostnameIntersectsVHost(routeHost, vhostHost string) bool {
 // CompareRouteHostnameSpecificity orders exact hostnames before wildcard
 // hostnames (with longer wildcard suffixes first), then catch-all hostnames.
 func CompareRouteHostnameSpecificity(a, b string) int {
-	a = strings.ToLower(a)
-	b = strings.ToLower(b)
-	aRank, bRank := routeHostnameSpecificity(a), routeHostnameSpecificity(b)
-	if aRank != bRank {
-		return aRank - bRank
-	}
-	if aRank == 1 && len(a) != len(b) {
-		return len(b) - len(a)
-	}
-	return 0
-}
-
-func routeHostnameSpecificity(hostname string) int {
-	if hostname == "" || hostname == "*" {
-		return 2
-	}
-	if strings.HasPrefix(hostname, "*.") {
-		return 1
-	}
-	return 0
-}
-
-func pathTypeRank(matchType string) int {
-	switch matchType {
-	case ir.PathMatchExact:
-		return 0
-	case ir.PathMatchRegularExpression:
-		return 1
-	default:
-		return 2
-	}
+	return ir.CompareRouteHostnameSpecificity(a, b)
 }
 
 func compareHostnames(a, b string) int {
-	aWildcard := strings.HasPrefix(a, "*.")
-	bWildcard := strings.HasPrefix(b, "*.")
-	if aWildcard != bWildcard {
-		if aWildcard {
-			return 1
-		}
-		return -1
-	}
-	if len(a) != len(b) {
-		return len(b) - len(a)
-	}
-	return strings.Compare(a, b)
+	return ir.CompareHostnames(a, b)
 }
 
 func virtualHostName(listener, hostname string) string {

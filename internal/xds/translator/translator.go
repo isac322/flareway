@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -37,9 +38,11 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	configrbacv3 "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	corsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/cors/v3"
 	jwtauthnv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/jwt_authn/v3"
+	httprbacv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/rbac/v3"
 	routerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
 	tlsinspectorv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
@@ -59,28 +62,31 @@ import (
 
 const (
 	jwtFilterName    = "envoy.filters.http.jwt_authn"
+	rbacFilterName   = "envoy.filters.http.rbac"
 	routerFilterName = "envoy.filters.http.router"
 	hcmFilterName    = "envoy.filters.network.http_connection_manager"
 )
 
 type routeGroup struct {
-	key                string
-	name               string // first protection domain in the group; names it in bind collision errors
-	routeName          string
-	exposure           string
-	conformance        bool
-	address            string
-	port               int32
-	tlsSecret          string
-	isolationKey       string
-	serverNames        []string
-	access             *ir.AccessGuard
-	accessKey          string
-	protected          bool
-	guard              string
-	stripAccessHeaders bool
-	virtualHosts       []ir.VirtualHost
-	virtualHostIndex   map[string]int
+	key                   string
+	name                  string // first protection domain in the group; names it in bind collision errors
+	routeName             string
+	exposure              string
+	defaultRedirectScheme string
+	conformance           bool
+	address               string
+	port                  int32
+	tlsSecret             string
+	isolationKey          string
+	serverNames           []string
+	access                *ir.AccessGuard
+	accessKey             string
+	protected             bool
+	guard                 string
+	stripAccessHeaders    bool
+	ingressPaths          []ir.PathMatch
+	virtualHosts          []ir.VirtualHost
+	virtualHostIndex      map[string]int
 }
 
 // Build compiles gw into Listener, RouteConfiguration, Cluster,
@@ -338,30 +344,49 @@ func groupDomains(gw *ir.Gateway, listeners map[string]ir.Listener) ([]routeGrou
 		if tlsSecret != "" {
 			isolationKey = listener.Name
 		}
-		key := listener.Exposure + "|" + bindAddress + "|" + tlsSecret + "|" + isolationKey + "|" + string(accessKey) + "|" + strconv.FormatBool(domain.Protected) + "|" + domain.Guard + "|" + strconv.FormatBool(domain.StripAccessHeaders)
+		defaultRedirectScheme := ""
+		if !gw.ConformanceMode && listener.Exposure != ir.ExposurePrivate && listener.Protocol == "HTTPS" && listener.TLS == nil {
+			defaultRedirectScheme = "https"
+		}
+		var scopedPaths []ir.PathMatch
+		var scopeKey string
+		if domain.Protected && domain.Guard != ir.GuardBlocked && len(domain.IngressPaths) > 0 && !ingressPathsCoverRoot(domain.IngressPaths) {
+			scopedPaths = slices.Clone(domain.IngressPaths)
+			encodedScope, err := json.Marshal(scopedPaths)
+			if err != nil {
+				return nil, fmt.Errorf("marshal ingress scope: %w", err)
+			}
+			scopeKey = string(encodedScope)
+		}
+		key := listener.Exposure + "|" + defaultRedirectScheme + "|" + bindAddress + "|" + tlsSecret + "|" + isolationKey + "|" + string(accessKey) + "|" + strconv.FormatBool(domain.Protected) + "|" + domain.Guard + "|" + strconv.FormatBool(domain.StripAccessHeaders)
+		if scopeKey != "" {
+			key += "|" + scopeKey
+		}
 		group := byKey[key]
 		if group == nil {
 			group = &routeGroup{
-				key:                key,
-				name:               domain.Name,
-				routeName:          resourceName(domain.Name, "routes"),
-				exposure:           listener.Exposure,
-				conformance:        gw.ConformanceMode,
-				address:            address,
-				port:               port,
-				tlsSecret:          tlsSecret,
-				isolationKey:       isolationKey,
-				access:             domain.Access,
-				accessKey:          string(accessKey),
-				protected:          domain.Protected,
-				guard:              domain.Guard,
-				stripAccessHeaders: domain.StripAccessHeaders,
-				virtualHostIndex:   make(map[string]int),
+				key:                   key,
+				name:                  domain.Name,
+				routeName:             resourceName(domain.Name, "routes"),
+				exposure:              listener.Exposure,
+				defaultRedirectScheme: defaultRedirectScheme,
+				conformance:           gw.ConformanceMode,
+				address:               address,
+				port:                  port,
+				tlsSecret:             tlsSecret,
+				isolationKey:          isolationKey,
+				access:                domain.Access,
+				accessKey:             string(accessKey),
+				protected:             domain.Protected,
+				guard:                 domain.Guard,
+				stripAccessHeaders:    domain.StripAccessHeaders,
+				ingressPaths:          scopedPaths,
+				virtualHostIndex:      make(map[string]int),
 			}
 			byKey[key] = group
 		}
-		if listener.Hostname != "" {
-			group.serverNames = appendUnique(group.serverNames, listener.Hostname)
+		if normalized := ir.NormalizeHostname(listener.Hostname); normalized != "" {
+			group.serverNames = appendUnique(group.serverNames, normalized)
 		}
 		mergeVirtualHosts(group, domain.VirtualHosts)
 	}
@@ -393,6 +418,7 @@ func bindCollisionError(occupant bindOccupant, name string, tls bool, bindKey st
 
 func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*listenerv3.Listener, []*routev3.RouteConfiguration, []*clusterv3.Cluster, error) {
 	listenersByBind := make(map[string]*listenerv3.Listener)
+	portAddresses := make(map[int32]string)
 	// occupants records the first group placed on each bind. A cleartext group
 	// only lands on an empty bind, so a cleartext occupant is the bind's only
 	// chain.
@@ -419,7 +445,14 @@ func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*li
 		if guards == nil {
 			var jwksHost, jwksName string
 			if group.guard != ir.GuardBlocked {
-				filters, jwksHost, jwksName, err = buildHTTPFilters(group.access)
+				var scopeRBAC *httprbacv3.RBAC
+				if len(group.ingressPaths) > 0 {
+					scopeRBAC, err = buildIngressScopeRBAC(group.ingressPaths)
+					if err != nil {
+						return nil, nil, nil, err
+					}
+				}
+				filters, jwksHost, jwksName, err = buildHTTPFiltersWithRBAC(group.access, scopeRBAC)
 				enforcesJWT = group.access != nil
 			} else {
 				filters, err = httpFiltersWithJWT(nil)
@@ -428,7 +461,10 @@ func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*li
 				jwks = []jwksSource{{host: jwksHost, name: jwksName}}
 			}
 		} else {
-			filters, jwks, err = guards.httpFilters()
+			includePassthroughRBAC := slices.ContainsFunc(members, func(m routeGroup) bool {
+				return m.guard != ir.GuardBlocked && len(m.ingressPaths) > 0
+			})
+			filters, jwks, err = guards.httpFilters(includePassthroughRBAC)
 			enforcesJWT = len(guards.providers) > 0
 		}
 		if err != nil {
@@ -498,6 +534,10 @@ func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*li
 		}
 
 		bindKey := net.JoinHostPort(group.address, strconv.Itoa(int(group.port)))
+		if existingAddr, seen := portAddresses[group.port]; seen && existingAddr != group.address && (existingAddr == "0.0.0.0" || group.address == "0.0.0.0") {
+			return nil, nil, nil, fmt.Errorf("protection domain %q on %s conflicts with existing listener on %s:%d (EADDRINUSE)", group.name, bindKey, existingAddr, group.port)
+		}
+		portAddresses[group.port] = group.address
 		listener := listenersByBind[bindKey]
 		if listener == nil {
 			listener = &listenerv3.Listener{
@@ -591,15 +631,26 @@ func buildChainRouteConfig(members, groups []routeGroup, guards *chainGuards) (*
 	misdirectedNames, misdirectedCatchAll := otherTLSClaims(members, groups)
 	blockedDomains := make(map[string]struct{}, len(misdirectedNames)+1)
 	for _, hostname := range misdirectedNames {
-		blockedDomains[hostname] = struct{}{}
+		blockedDomains[ir.NormalizeHostname(hostname)] = struct{}{}
 	}
 	if misdirectedCatchAll {
 		blockedDomains["*"] = struct{}{}
 	}
 	servedBy := make(map[string]string)
 	for _, member := range members {
+		var memberRBACPerRoute *anypb.Any
+		if guards != nil && member.guard != ir.GuardBlocked && len(member.ingressPaths) > 0 {
+			scopeRBAC, err := buildIngressScopeRBAC(member.ingressPaths)
+			if err != nil {
+				return nil, err
+			}
+			memberRBACPerRoute, err = marshalDeterministicAny(&httprbacv3.RBACPerRoute{Rbac: scopeRBAC}, "RBAC per-route filter config")
+			if err != nil {
+				return nil, err
+			}
+		}
 		for _, virtualHost := range member.virtualHosts {
-			hostname := virtualHost.Hostname
+			hostname := ir.NormalizeHostname(virtualHost.Hostname)
 			if hostname == "" {
 				hostname = "*"
 			}
@@ -610,7 +661,7 @@ func buildChainRouteConfig(members, groups []routeGroup, guards *chainGuards) (*
 				return nil, fmt.Errorf("protection domains %q and %q serve host %q with different guards on one TLS filter chain", other, member.name, hostname)
 			}
 			servedBy[hostname] = member.name
-			translated, err := buildDomainVirtualHost(virtualHost, member.guard, member.stripAccessHeaders)
+			translated, err := buildDomainVirtualHostWithScheme(virtualHost, member.guard, member.stripAccessHeaders, member.defaultRedirectScheme)
 			if err != nil {
 				return nil, err
 			}
@@ -624,12 +675,19 @@ func buildChainRouteConfig(members, groups []routeGroup, guards *chainGuards) (*
 			if err := guards.enforce(translated, member); err != nil {
 				return nil, err
 			}
+			if memberRBACPerRoute != nil {
+				if translated.TypedPerFilterConfig == nil {
+					translated.TypedPerFilterConfig = make(map[string]*anypb.Any, 1)
+				}
+				translated.TypedPerFilterConfig[rbacFilterName] = memberRBACPerRoute
+			}
 			routeConfig.VirtualHosts = append(routeConfig.VirtualHosts, translated)
 		}
 	}
 	claimed := func(hostname string) bool {
+		normalized := ir.NormalizeHostname(hostname)
 		for _, member := range members {
-			if _, ok := member.virtualHostIndex[hostname]; ok {
+			if _, ok := member.virtualHostIndex[normalized]; ok {
 				return true
 			}
 		}
@@ -713,9 +771,9 @@ func newChainGuards(members []routeGroup) (*chainGuards, error) {
 
 // httpFilters returns the shared chain's HTTP filters and the JWKS sources
 // its providers fetch.
-func (guards *chainGuards) httpFilters() ([]*hcmv3.HttpFilter, []jwksSource, error) {
+func (guards *chainGuards) httpFilters(includePassthroughRBAC bool) ([]*hcmv3.HttpFilter, []jwksSource, error) {
 	if len(guards.providers) == 0 {
-		filters, err := httpFiltersWithJWT(nil)
+		filters, err := httpFilters(nil, nil, includePassthroughRBAC)
 		return filters, nil, err
 	}
 	names := make([]string, 0, len(guards.providers))
@@ -745,7 +803,7 @@ func (guards *chainGuards) httpFilters() ([]*hcmv3.HttpFilter, []jwksSource, err
 		jwt.RequirementMap[name] = jwtRequirementAny(name, cookieName)
 		sources = append(sources, jwksSource{host: jwksHost, name: jwksName})
 	}
-	filters, err := httpFiltersWithJWT(jwt)
+	filters, err := httpFilters(jwt, nil, includePassthroughRBAC)
 	return filters, sources, err
 }
 
@@ -816,9 +874,10 @@ func newCORSPreflightRoute(route *routev3.Route, addMethodMatcher, setPerRouteDi
 			})
 		}
 	}
-	for _, header := range accessIdentityHeaders {
+	for _, header := range ir.ReservedAccessHeaders {
 		preflight.RequestHeadersToRemove = appendUnique(preflight.RequestHeadersToRemove, header)
 	}
+	stripRouteEntryAccessHeaders(preflight)
 	if setPerRouteDisable {
 		if err := setJWTRequirement(&preflight.TypedPerFilterConfig, ""); err != nil {
 			return nil, err
@@ -924,9 +983,9 @@ func ensureTLSInspector(listener *listenerv3.Listener) error {
 	return nil
 }
 
-func buildHTTPFilters(access *ir.AccessGuard) ([]*hcmv3.HttpFilter, string, string, error) {
+func buildHTTPFiltersWithRBAC(access *ir.AccessGuard, scopeRBAC *httprbacv3.RBAC) ([]*hcmv3.HttpFilter, string, string, error) {
 	if access == nil {
-		filters, err := httpFiltersWithJWT(nil)
+		filters, err := httpFilters(nil, scopeRBAC, false)
 		return filters, "", "", err
 	}
 	headerProvider, cookieProvider, jwksHost, jwksName, err := accessJWTProviders(access)
@@ -949,7 +1008,7 @@ func buildHTTPFilters(access *ir.AccessGuard) ([]*hcmv3.HttpFilter, string, stri
 		Match:           &routev3.RouteMatch{PathSpecifier: &routev3.RouteMatch_Prefix{Prefix: "/"}},
 		RequirementType: &jwtauthnv3.RequirementRule_Requires{Requires: jwtRequirementAny("cloudflare-access", "cloudflare-access-cookie")},
 	})
-	filters, err := httpFiltersWithJWT(jwt)
+	filters, err := httpFilters(jwt, scopeRBAC, false)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -1021,23 +1080,38 @@ func accessJWTProviders(access *ir.AccessGuard) (*jwtauthnv3.JwtProvider, *jwtau
 	return headerProvider, cookieProvider, jwksHost, jwksName, nil
 }
 
-// httpFiltersWithJWT returns the HTTP filter chain: jwt_authn when jwt is
-// set, then CORS and the router.
+// httpFiltersWithJWT returns the HTTP filter chain without RBAC scope enforcement.
 func httpFiltersWithJWT(jwt *jwtauthnv3.JwtAuthentication) ([]*hcmv3.HttpFilter, error) {
-	filters := make([]*hcmv3.HttpFilter, 0, 3)
+	return httpFilters(jwt, nil, false)
+}
+
+// httpFilters returns the HTTP filter chain: jwt_authn when jwt is set,
+// optional rbac scope filter (enforced after HCM path normalization), then CORS
+// and the router.
+func httpFilters(jwt *jwtauthnv3.JwtAuthentication, scopeRBAC *httprbacv3.RBAC, includePassthroughRBAC bool) ([]*hcmv3.HttpFilter, error) {
+	filters := make([]*hcmv3.HttpFilter, 0, 4)
 	if jwt != nil {
-		if err := jwt.ValidateAll(); err != nil {
-			return nil, fmt.Errorf("invalid JWT filter config: %w", err)
-		}
-		// Providers and requirement_map are maps: marshal deterministically so
-		// identical input hashes to the same Listener resource version.
-		typedJWT := &anypb.Any{}
-		if err := anypb.MarshalFrom(typedJWT, jwt, proto.MarshalOptions{Deterministic: true}); err != nil {
-			return nil, fmt.Errorf("marshal JWT filter: %w", err)
+		typedJWT, err := marshalDeterministicAny(jwt, "JWT filter config")
+		if err != nil {
+			return nil, err
 		}
 		filters = append(filters, &hcmv3.HttpFilter{
 			Name:       jwtFilterName,
 			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: typedJWT},
+		})
+	}
+	if scopeRBAC != nil || includePassthroughRBAC {
+		rbacCfg := scopeRBAC
+		if rbacCfg == nil {
+			rbacCfg = &httprbacv3.RBAC{}
+		}
+		typedRBAC, err := marshalDeterministicAny(rbacCfg, "RBAC scope filter")
+		if err != nil {
+			return nil, err
+		}
+		filters = append(filters, &hcmv3.HttpFilter{
+			Name:       rbacFilterName,
+			ConfigType: &hcmv3.HttpFilter_TypedConfig{TypedConfig: typedRBAC},
 		})
 	}
 	typedCORS, err := marshalValidatedAny(&corsv3.Cors{}, "CORS filter")
@@ -1059,14 +1133,94 @@ func httpFiltersWithJWT(jwt *jwtauthnv3.JwtAuthentication) ([]*hcmv3.HttpFilter,
 	})
 	return filters, nil
 }
+
+func ingressPathsCoverRoot(paths []ir.PathMatch) bool {
+	for _, p := range paths {
+		if (p.Type == ir.PathMatchPathPrefix || p.Type == "") && strings.TrimRight(p.Value, "/") == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func buildIngressScopeRBAC(paths []ir.PathMatch) (*httprbacv3.RBAC, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	permissions := make([]*configrbacv3.Permission, 0, len(paths))
+	for _, p := range paths {
+		var perm *configrbacv3.Permission
+		switch p.Type {
+		case ir.PathMatchExact:
+			perm = &configrbacv3.Permission{
+				Rule: &configrbacv3.Permission_UrlPath{
+					UrlPath: &matcherv3.PathMatcher{
+						Rule: &matcherv3.PathMatcher_Path{Path: exactStringMatcher(p.Value)},
+					},
+				},
+			}
+		case ir.PathMatchRegularExpression:
+			if _, err := regexMatcher(p.Value); err != nil {
+				return nil, fmt.Errorf("scope RBAC regex %q: %w", p.Value, err)
+			}
+			safeRegex, err := regexMatcher("^(?:" + p.Value + ")$")
+			if err != nil {
+				return nil, fmt.Errorf("scope RBAC regex %q: %w", p.Value, err)
+			}
+			perm = &configrbacv3.Permission{
+				Rule: &configrbacv3.Permission_UrlPath{
+					UrlPath: &matcherv3.PathMatcher{
+						Rule: &matcherv3.PathMatcher_Path{
+							Path: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_SafeRegex{SafeRegex: safeRegex}},
+						},
+					},
+				},
+			}
+		case ir.PathMatchPathPrefix, "":
+			trimmed := strings.TrimRight(p.Value, "/")
+			if trimmed == "" {
+				perm = &configrbacv3.Permission{Rule: &configrbacv3.Permission_Any{Any: true}}
+			} else {
+				safeRegex, err := regexMatcher("^" + regexp.QuoteMeta(trimmed) + "(/.*|$)")
+				if err != nil {
+					return nil, err
+				}
+				perm = &configrbacv3.Permission{
+					Rule: &configrbacv3.Permission_UrlPath{
+						UrlPath: &matcherv3.PathMatcher{
+							Rule: &matcherv3.PathMatcher_Path{
+								Path: &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_SafeRegex{SafeRegex: safeRegex}},
+							},
+						},
+					},
+				}
+			}
+		default:
+			return nil, fmt.Errorf("unsupported ingress scope path type %q", p.Type)
+		}
+		permissions = append(permissions, perm)
+	}
+	return &httprbacv3.RBAC{
+		Rules: &configrbacv3.RBAC{
+			Action: configrbacv3.RBAC_ALLOW,
+			Policies: map[string]*configrbacv3.Policy{
+				"ingress-scope": {
+					Permissions: permissions,
+					Principals:  []*configrbacv3.Principal{{Identifier: &configrbacv3.Principal_Any{Any: true}}},
+				},
+			},
+		},
+	}, nil
+}
 func protectedExactClaims(current routeGroup, groups []routeGroup) []string {
 	if current.protected || !current.stripAccessHeaders {
 		return nil
 	}
 	wildcards := make([]string, 0)
 	for _, virtualHost := range current.virtualHosts {
-		if strings.HasPrefix(virtualHost.Hostname, "*.") {
-			wildcards = append(wildcards, strings.ToLower(virtualHost.Hostname))
+		normalized := ir.NormalizeHostname(virtualHost.Hostname)
+		if strings.HasPrefix(normalized, "*.") {
+			wildcards = append(wildcards, normalized)
 		}
 	}
 	if len(wildcards) == 0 {
@@ -1081,16 +1235,12 @@ func protectedExactClaims(current routeGroup, groups []routeGroup) []string {
 			continue
 		}
 		for _, virtualHost := range candidate.virtualHosts {
-			hostname := strings.ToLower(virtualHost.Hostname)
+			hostname := ir.NormalizeHostname(virtualHost.Hostname)
 			if hostname == "" || hostname == "*" || strings.HasPrefix(hostname, "*.") {
 				continue
 			}
 			for _, wildcard := range wildcards {
-				suffix := strings.TrimPrefix(wildcard, "*")
-				// Envoy's "*.example.com" matches any depth of subdomain,
-				// not only single-label prefixes.
-				prefix := strings.TrimSuffix(hostname, suffix)
-				if prefix != "" && strings.HasSuffix(hostname, suffix) && virtualHostsOverlapPaths(current.virtualHosts, wildcard, virtualHost) {
+				if ir.WildcardMatches(wildcard, hostname) && virtualHostsOverlapPaths(current.virtualHosts, wildcard, virtualHost) {
 					claims = appendUnique(claims, hostname)
 					break
 				}
@@ -1102,9 +1252,10 @@ func protectedExactClaims(current routeGroup, groups []routeGroup) []string {
 }
 
 func virtualHostsOverlapPaths(currentHosts []ir.VirtualHost, wildcard string, protectedHost ir.VirtualHost) bool {
+	normalizedWildcard := ir.NormalizeHostname(wildcard)
 	var currentRoutes []ir.Route
 	for _, vh := range currentHosts {
-		if strings.EqualFold(vh.Hostname, wildcard) {
+		if ir.NormalizeHostname(vh.Hostname) == normalizedWildcard {
 			currentRoutes = append(currentRoutes, vh.Routes...)
 		}
 	}
@@ -1113,40 +1264,12 @@ func virtualHostsOverlapPaths(currentHosts []ir.VirtualHost, wildcard string, pr
 	}
 	for _, a := range currentRoutes {
 		for _, b := range protectedHost.Routes {
-			if pathsPossiblyOverlap(a.Match, b.Match) {
+			if a.Match.Overlaps(b.Match) {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func pathsPossiblyOverlap(a, b ir.PathMatch) bool {
-	if a.Type == ir.PathMatchRegularExpression || b.Type == ir.PathMatchRegularExpression {
-		return true
-	}
-	aVal, bVal := a.Value, b.Value
-	if aVal == "" || aVal == "/" || bVal == "" || bVal == "/" {
-		return true
-	}
-	if a.Type == ir.PathMatchExact && b.Type == ir.PathMatchExact {
-		return aVal == bVal
-	}
-	if a.Type == ir.PathMatchExact {
-		return prefixMatchesPath(bVal, aVal)
-	}
-	if b.Type == ir.PathMatchExact {
-		return prefixMatchesPath(aVal, bVal)
-	}
-	return prefixMatchesPath(aVal, bVal) || prefixMatchesPath(bVal, aVal)
-}
-
-func prefixMatchesPath(prefix, path string) bool {
-	trimmed := strings.TrimRight(prefix, "/")
-	if trimmed == "" {
-		return true
-	}
-	return path == trimmed || strings.HasPrefix(path, trimmed+"/")
 }
 
 // otherTLSClaims returns the server names other filter chains on the bind of
@@ -1168,7 +1291,10 @@ func otherTLSClaims(members, groups []routeGroup) ([]string, bool) {
 			continue
 		}
 		for _, hostname := range candidate.serverNames {
-			names = appendUnique(names, hostname)
+			canonical := ir.NormalizeHostname(hostname)
+			if canonical != "" {
+				names = appendUnique(names, canonical)
+			}
 		}
 	}
 	sort.Strings(names)
@@ -1300,7 +1426,7 @@ func shortHash(value string) string {
 
 func mergeVirtualHosts(group *routeGroup, incoming []ir.VirtualHost) {
 	for _, virtualHost := range incoming {
-		hostname := virtualHost.Hostname
+		hostname := ir.NormalizeHostname(virtualHost.Hostname)
 		if hostname == "" {
 			hostname = "*"
 		}
@@ -1311,93 +1437,32 @@ func mergeVirtualHosts(group *routeGroup, incoming []ir.VirtualHost) {
 			continue
 		}
 		existing := &group.virtualHosts[index]
-		for _, route := range virtualHost.Routes {
-			duplicate := false
-			for _, current := range existing.Routes {
-				if current.Name == route.Name {
-					duplicate = true
-					break
-				}
-			}
-			if !duplicate {
-				existing.Routes = append(existing.Routes, route)
+		seenNames := make(map[string]struct{}, len(existing.Routes))
+		forwarding := make([]ir.Route, 0, len(existing.Routes)+len(virtualHost.Routes))
+		var denied []ir.Route
+		for _, current := range existing.Routes {
+			seenNames[current.Name] = struct{}{}
+			if current.AccessDenied {
+				denied = append(denied, current)
+			} else {
+				forwarding = append(forwarding, current)
 			}
 		}
-		sort.SliceStable(existing.Routes, func(i, j int) bool {
-			return routePrecedes(existing.Routes[i], existing.Routes[j])
+		for _, route := range virtualHost.Routes {
+			if _, duplicate := seenNames[route.Name]; duplicate {
+				continue
+			}
+			seenNames[route.Name] = struct{}{}
+			if route.AccessDenied {
+				denied = append(denied, route)
+			} else {
+				forwarding = append(forwarding, route)
+			}
+		}
+		sort.SliceStable(forwarding, func(i, j int) bool {
+			return ir.CompareRoutes(forwarding[i], forwarding[j]) < 0
 		})
-	}
-}
-
-func routePrecedes(left, right ir.Route) bool {
-	if cmp := compareRouteHostnameSpecificity(left.Source.RouteHostname, right.Source.RouteHostname); cmp != 0 {
-		return cmp < 0
-	}
-	leftRank := pathMatchRank(left.Match.Type)
-	rightRank := pathMatchRank(right.Match.Type)
-	if leftRank != rightRank {
-		return leftRank < rightRank
-	}
-	if left.Match.Type == ir.PathMatchPathPrefix && len(left.Match.Value) != len(right.Match.Value) {
-		return len(left.Match.Value) > len(right.Match.Value)
-	}
-	if (left.Method != nil) != (right.Method != nil) {
-		return left.Method != nil
-	}
-	if len(left.Headers) != len(right.Headers) {
-		return len(left.Headers) > len(right.Headers)
-	}
-	if len(left.Query) != len(right.Query) {
-		return len(left.Query) > len(right.Query)
-	}
-	if left.Source.CreationTimestamp != right.Source.CreationTimestamp {
-		return left.Source.CreationTimestamp < right.Source.CreationTimestamp
-	}
-	leftKey := left.Source.Namespace + "/" + left.Source.Name
-	rightKey := right.Source.Namespace + "/" + right.Source.Name
-	if leftKey != rightKey {
-		return leftKey < rightKey
-	}
-	if left.Source.RuleIndex != right.Source.RuleIndex {
-		return left.Source.RuleIndex < right.Source.RuleIndex
-	}
-	if left.Source.MatchIndex != right.Source.MatchIndex {
-		return left.Source.MatchIndex < right.Source.MatchIndex
-	}
-	return left.Name < right.Name
-}
-
-func routeHostnameSpecificity(hostname string) int {
-	hostname = strings.ToLower(hostname)
-	if hostname == "" || hostname == "*" {
-		return 2
-	}
-	if strings.HasPrefix(hostname, "*.") {
-		return 1
-	}
-	return 0
-}
-
-func compareRouteHostnameSpecificity(a, b string) int {
-	a = strings.ToLower(a)
-	b = strings.ToLower(b)
-	aRank, bRank := routeHostnameSpecificity(a), routeHostnameSpecificity(b)
-	if aRank != bRank {
-		return aRank - bRank
-	}
-	if aRank == 1 && len(a) != len(b) {
-		return len(b) - len(a)
-	}
-	return 0
-}
-func pathMatchRank(matchType string) int {
-	switch matchType {
-	case ir.PathMatchExact:
-		return 0
-	case ir.PathMatchRegularExpression:
-		return 1
-	default:
-		return 2
+		existing.Routes = ir.InsertAccessDeniedRoutes(forwarding, denied)
 	}
 }
 
@@ -1421,6 +1486,19 @@ func marshalValidatedAny(msg validatableProto, label string) (*anypb.Any, error)
 	}
 	typed, err := anypb.New(msg)
 	if err != nil {
+		return nil, fmt.Errorf("marshal %s: %w", label, err)
+	}
+	return typed, nil
+}
+
+// marshalDeterministicAny validates msg and marshals it deterministically so
+// protobuf maps yield identical resource versions across reconciliations.
+func marshalDeterministicAny(msg validatableProto, label string) (*anypb.Any, error) {
+	if err := msg.ValidateAll(); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", label, err)
+	}
+	typed := &anypb.Any{}
+	if err := anypb.MarshalFrom(typed, msg, proto.MarshalOptions{Deterministic: true}); err != nil {
 		return nil, fmt.Errorf("marshal %s: %w", label, err)
 	}
 	return typed, nil

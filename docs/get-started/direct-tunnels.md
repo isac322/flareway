@@ -43,12 +43,12 @@ Set `spec.configuration.mode: Direct` and put the rules under `spec.configuratio
 
 - `direct.ingress` is an ordered list of up to 200 rules. Each rule has an optional `hostname` and `path` and exactly one service.
 - The services are `http`, `https`, `tcp`, `ssh`, `rdp`, and `smb` with an `address`; `unix` and `unixTLS` with a socket `path`; and the built-ins `helloWorld`, `httpStatus`, and `bastion`.
-- The last rule must be a catch-all with no hostname and no path.
+- The last rule must be a catch-all with no hostname and no path; a wildcard catch-all (`hostname: "*"` with no `path`) before the last rule is rejected, and hostnames cannot exceed 253 characters. `address`, `httpHostHeader`, and `originServerName` reject whitespace, control characters, and URI delimiters, and `unix`/`unixTLS` socket paths must be non-root absolute paths without whitespace or control characters.
 - `originRequest` can be set at the top level of `direct` or on a rule. `originRequest.access` (`audTags`, `teamName`, `required`) is valid only for HTTP, HTTPS, Unix, and Unix TLS origins. You supply the AUD tags and team name yourself; `AccessApplication` attaches only to Gateways and routes.
-- `originRequest.ipRules` requires the `bastion` service or `proxyType: SOCKS5`.
+- Per-rule `originRequest.ipRules` requires the `bastion` service or `proxyType: SOCKS5`; top-level `originRequest.ipRules` requires top-level `proxyType: SOCKS5`.
 - `direct.warpRouting` sets `enabled`, `connectTimeout`, `tcpKeepAlive`, and `maxActiveFlows`.
 
-The API server rejects a manifest that breaks these rules.
+The API server rejects a manifest that violates schema and CEL rules (more than 200 rules, hostnames over 253 characters, a missing or non-final catch-all rule, or per-rule `originRequest.access`/`ipRules` on an incompatible service). Additional compiler checks—rejecting non-final `hostname: "*"` catch-all rules, whitespace, control characters, or URI delimiters in `address`, `httpHostHeader`, and `originServerName`, non-root/control-character `unix` or `unixTLS` paths, and top-level `originRequest.ipRules` without top-level `proxyType: SOCKS5`—are enforced by the controller and reported as `ConfigApplied=False`.
 
 With `originRequest.access`, `cloudflared` verifies the Access JWT at the origin, the same check it runs for protected Gateway hostnames; [Security model](../concepts/security-model.md#access-enforcement) describes it.
 

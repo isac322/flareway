@@ -18,7 +18,9 @@ package gatewayapi
 
 import (
 	"fmt"
+	"net"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"time"
@@ -111,6 +113,17 @@ func compileRules(in Inputs, route *gatewayv1.HTTPRoute) ([]compiledRoute, gatew
 			dropReason = gatewayv1.RouteReasonUnsupportedValue
 			continue
 		}
+		timeoutsIR, timeoutsInvalid := compileTimeouts(rule.Timeouts)
+		if timeoutsInvalid != nil {
+			dropped = append(dropped, ruleID+" "+timeoutsInvalid.Message)
+			dropReason = gatewayv1.RouteReasonUnsupportedValue
+			continue
+		}
+		if hasPrefixMatchRewrite(filters, rule.BackendRefs) && !allMatchesArePathPrefix(rule.Matches) {
+			dropped = append(dropped, ruleID+": ReplacePrefixMatch requires PathPrefix matches")
+			dropReason = gatewayv1.RouteReasonIncompatibleFilters
+			continue
+		}
 
 		if len(backends) == 0 && len(rule.Filters) == 0 && filterInvalid == nil {
 			filterInvalid = &ir.Reason{Code: string(gatewayv1.RouteReasonBackendNotFound), Message: "rule has no backendRefs or terminal filter"}
@@ -153,7 +166,7 @@ func compileRules(in Inputs, route *gatewayv1.HTTPRoute) ([]compiledRoute, gatew
 					Method:   match.method,
 					Filters:  filters,
 					Backends: slices.Clone(backends),
-					Timeouts: compileTimeouts(rule.Timeouts),
+					Timeouts: timeoutsIR,
 					Retry:    retryIR,
 					Invalid:  filterInvalid,
 				},
@@ -188,18 +201,23 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 		if match.Path.Value != nil {
 			value = *match.Path.Value
 		}
-		if pathType == gatewayv1.PathMatchPathPrefix && value != "/" {
-			value = strings.TrimRight(value, "/")
+		switch pathType {
+		case gatewayv1.PathMatchExact:
 			if value == "" {
 				value = "/"
 			}
-		}
-		switch pathType {
-		case gatewayv1.PathMatchExact, gatewayv1.PathMatchPathPrefix:
+			result.path = ir.PathMatch{Type: string(pathType), Value: value}
+		case gatewayv1.PathMatchPathPrefix:
+			if value != "/" {
+				value = strings.TrimRight(value, "/")
+			}
+			if value == "" {
+				value = "/"
+			}
 			result.path = ir.PathMatch{Type: string(pathType), Value: value}
 		case gatewayv1.PathMatchRegularExpression:
-			if _, err := regexp.Compile(value); err != nil {
-				return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses invalid path regular expression %q: %v", value, err)}
+			if err := validateRE2Pattern("path regular expression", value); err != nil {
+				return result, unsupportedFilter(err.Error())
 			}
 			result.path = ir.PathMatch{Type: string(pathType), Value: value}
 		default:
@@ -209,6 +227,12 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 	seenHeaders := make(map[string]struct{}, len(match.Headers))
 	for _, header := range match.Headers {
 		name := strings.ToLower(string(header.Name))
+		if err := validateTokenHeaderName("header match", name); err != nil {
+			return result, unsupportedFilter(err.Error())
+		}
+		if err := validateHeaderValue(name, header.Value); err != nil {
+			return result, unsupportedFilter(err.Error())
+		}
 		if _, found := seenHeaders[name]; found {
 			continue
 		}
@@ -220,8 +244,8 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 		switch matchType {
 		case gatewayv1.HeaderMatchExact:
 		case gatewayv1.HeaderMatchRegularExpression:
-			if _, err := regexp.Compile(header.Value); err != nil {
-				return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses invalid header regular expression %q: %v", header.Value, err)}
+			if err := validateRE2Pattern("header regular expression", header.Value); err != nil {
+				return result, unsupportedFilter(err.Error())
 			}
 		default:
 			return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses unsupported header match type %q", matchType)}
@@ -231,6 +255,9 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 	seenQuery := make(map[string]struct{}, len(match.QueryParams))
 	for _, query := range match.QueryParams {
 		name := string(query.Name)
+		if name == "" || hasForbiddenCTL(name) || hasForbiddenCTL(query.Value) {
+			return result, unsupportedFilter(fmt.Sprintf("query match parameter %q has invalid name or value", name))
+		}
 		if _, found := seenQuery[name]; found {
 			continue
 		}
@@ -242,8 +269,8 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 		switch matchType {
 		case gatewayv1.QueryParamMatchExact:
 		case gatewayv1.QueryParamMatchRegularExpression:
-			if _, err := regexp.Compile(query.Value); err != nil {
-				return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses invalid query regular expression %q: %v", query.Value, err)}
+			if err := validateRE2Pattern("query regular expression", query.Value); err != nil {
+				return result, unsupportedFilter(err.Error())
 			}
 		default:
 			return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: fmt.Sprintf("uses unsupported query match type %q", matchType)}
@@ -270,6 +297,9 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 	})
 	if match.Method != nil {
 		method := string(*match.Method)
+		if method == "" || !isHTTPToken(method) {
+			return result, unsupportedFilter(fmt.Sprintf("uses invalid HTTP method matcher %q", method))
+		}
 		result.method = &method
 	}
 	return result, nil
@@ -306,13 +336,21 @@ func compileFilters(in Inputs, route *gatewayv1.HTTPRoute, filters []gatewayv1.H
 			if filter.RequestRedirect == nil {
 				return result, unsupportedFilter("RequestRedirect has no configuration"), resolvedReason, resolvedMessage
 			}
-			result.Redirect = compileRedirect(*filter.RequestRedirect)
+			redirect, reason := compileRedirect(*filter.RequestRedirect)
+			if reason != nil {
+				return result, reason, resolvedReason, resolvedMessage
+			}
+			result.Redirect = redirect
 		case gatewayv1.HTTPRouteFilterURLRewrite:
 			hasRewrite = true
 			if filter.URLRewrite == nil {
 				return result, unsupportedFilter("URLRewrite has no configuration"), resolvedReason, resolvedMessage
 			}
-			result.URLRewrite = compileURLRewrite(*filter.URLRewrite)
+			rewrite, reason := compileURLRewrite(*filter.URLRewrite)
+			if reason != nil {
+				return result, reason, resolvedReason, resolvedMessage
+			}
+			result.URLRewrite = rewrite
 		case gatewayv1.HTTPRouteFilterRequestMirror:
 			if filter.RequestMirror == nil {
 				return result, unsupportedFilter("RequestMirror has no configuration"), resolvedReason, resolvedMessage
@@ -329,7 +367,11 @@ func compileFilters(in Inputs, route *gatewayv1.HTTPRoute, filters []gatewayv1.H
 			if filter.CORS == nil {
 				return result, unsupportedFilter("CORS has no configuration"), resolvedReason, resolvedMessage
 			}
-			result.CORS = compileCORS(*filter.CORS)
+			cors, reason := compileCORS(*filter.CORS)
+			if reason != nil {
+				return result, reason, resolvedReason, resolvedMessage
+			}
+			result.CORS = cors
 		case gatewayv1.HTTPRouteFilterExtensionRef:
 			resolvedReason = gatewayv1.RouteReasonInvalidKind
 			resolvedMessage = "ExtensionRef filters are not supported"
@@ -379,22 +421,84 @@ func compileHeaderModifier(filter gatewayv1.HTTPHeaderFilter) (*ir.HeaderModifie
 	return result, nil
 }
 
-func validateHeaderName(name string) error {
+func validateTokenHeaderName(contextLabel, name string) error {
 	if name == "" {
-		return fmt.Errorf("header modifier has empty header name")
+		return fmt.Errorf("%s has empty header name", contextLabel)
 	}
 	if name == "host" || strings.HasPrefix(name, ":") {
-		return fmt.Errorf("header modifier cannot modify %q", name)
+		return fmt.Errorf("%s cannot match or modify %q", contextLabel, name)
 	}
-	if strings.ContainsAny(name, "\r\n\x00") {
-		return fmt.Errorf("header modifier header name %q contains forbidden control characters", name)
+	if !isHTTPToken(name) {
+		return fmt.Errorf("%s header name %q contains invalid token characters", contextLabel, name)
 	}
 	return nil
 }
 
+func validateHeaderName(name string) error {
+	return validateTokenHeaderName("header modifier", name)
+}
+
 func validateHeaderValue(name, value string) error {
-	if strings.ContainsAny(value, "\r\n\x00") {
+	if hasForbiddenCTL(value) {
 		return fmt.Errorf("header modifier value for %q contains forbidden control characters", name)
+	}
+	return nil
+}
+
+func hasForbiddenCTL(value string) bool {
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if (b < 0x20 && b != '\t') || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isHTTPToken(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+			continue
+		}
+		switch b {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validateRE2Pattern(label, pattern string) error {
+	if pattern == "" {
+		return fmt.Errorf("uses empty %s", label)
+	}
+	if hasForbiddenCTL(pattern) {
+		return fmt.Errorf("%s %q contains forbidden control characters", label, pattern)
+	}
+	if _, err := syntax.Parse(pattern, syntax.Perl); err != nil {
+		return fmt.Errorf("uses invalid %s %q: %v", label, pattern, err)
+	}
+	if _, err := regexp.Compile(pattern); err != nil {
+		return fmt.Errorf("uses invalid %s %q: %v", label, pattern, err)
+	}
+	return nil
+}
+
+func validateFilterHostname(filterName, hostname string) error {
+	if hostname == "" {
+		return nil
+	}
+	if strings.TrimSpace(hostname) != hostname || hasForbiddenCTL(hostname) || strings.ContainsAny(hostname, "/?#@:\\[]") {
+		if ip := net.ParseIP(strings.Trim(hostname, "[]")); ip != nil {
+			return nil
+		}
+		return fmt.Errorf("%s hostname %q is invalid", filterName, hostname)
 	}
 	return nil
 }
@@ -406,63 +510,151 @@ func compareHeaderValues(a, b ir.HeaderValue) int {
 	return strings.Compare(a.Value, b.Value)
 }
 
-func compileRedirect(filter gatewayv1.HTTPRequestRedirectFilter) *ir.Redirect {
+func compileRedirect(filter gatewayv1.HTTPRequestRedirectFilter) (*ir.Redirect, *ir.Reason) {
 	result := &ir.Redirect{StatusCode: 302}
 	if filter.Scheme != nil {
-		result.Scheme = *filter.Scheme
+		scheme := strings.ToLower(*filter.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return nil, unsupportedFilter(fmt.Sprintf("uses unsupported redirect scheme %q", *filter.Scheme))
+		}
+		result.Scheme = scheme
 	}
 	if filter.Hostname != nil {
-		result.Hostname = string(*filter.Hostname)
+		host := string(*filter.Hostname)
+		if err := validateFilterHostname("RequestRedirect", host); err != nil {
+			return nil, unsupportedFilter(err.Error())
+		}
+		result.Hostname = host
 	}
 	if filter.Port != nil {
+		if *filter.Port < 1 || *filter.Port > 65535 {
+			return nil, unsupportedFilter(fmt.Sprintf("uses invalid redirect port %d", *filter.Port))
+		}
 		result.Port = new(int32(*filter.Port))
 	}
 	if filter.StatusCode != nil {
-		result.StatusCode = *filter.StatusCode
+		switch *filter.StatusCode {
+		case 301, 302, 303, 307, 308:
+			result.StatusCode = *filter.StatusCode
+		default:
+			return nil, unsupportedFilter(fmt.Sprintf("uses unsupported redirect status code %d", *filter.StatusCode))
+		}
 	}
-	result.Path = compilePathModifier(filter.Path)
-	return result
+	pathMod, reason := compilePathModifier(filter.Path)
+	if reason != nil {
+		return nil, reason
+	}
+	result.Path = pathMod
+	return result, nil
 }
 
-func compileURLRewrite(filter gatewayv1.HTTPURLRewriteFilter) *ir.URLRewrite {
+func compileURLRewrite(filter gatewayv1.HTTPURLRewriteFilter) (*ir.URLRewrite, *ir.Reason) {
 	result := &ir.URLRewrite{}
 	if filter.Hostname != nil {
-		result.Hostname = string(*filter.Hostname)
+		host := string(*filter.Hostname)
+		if err := validateFilterHostname("URLRewrite", host); err != nil {
+			return nil, unsupportedFilter(err.Error())
+		}
+		result.Hostname = host
 	}
-	result.Path = compilePathModifier(filter.Path)
-	return result
+	pathMod, reason := compilePathModifier(filter.Path)
+	if reason != nil {
+		return nil, reason
+	}
+	result.Path = pathMod
+	return result, nil
 }
 
-func compilePathModifier(path *gatewayv1.HTTPPathModifier) *ir.PathModifier {
+func compilePathModifier(path *gatewayv1.HTTPPathModifier) (*ir.PathModifier, *ir.Reason) {
 	if path == nil {
-		return nil
+		return nil, nil
 	}
-	result := &ir.PathModifier{Type: string(path.Type)}
-	if path.ReplaceFullPath != nil {
-		result.Replace = *path.ReplaceFullPath
+	switch path.Type {
+	case gatewayv1.FullPathHTTPPathModifier:
+		if path.ReplaceFullPath == nil {
+			return nil, unsupportedFilter("ReplaceFullPath path modifier requires replaceFullPath")
+		}
+		value := *path.ReplaceFullPath
+		if hasForbiddenCTL(value) || !strings.HasPrefix(value, "/") {
+			return nil, unsupportedFilter(fmt.Sprintf("replaceFullPath %q must start with '/' and have no control characters", value))
+		}
+		return &ir.PathModifier{Type: string(path.Type), Replace: value}, nil
+	case gatewayv1.PrefixMatchHTTPPathModifier:
+		if path.ReplacePrefixMatch == nil {
+			return nil, unsupportedFilter("ReplacePrefixMatch path modifier requires replacePrefixMatch")
+		}
+		value := *path.ReplacePrefixMatch
+		if hasForbiddenCTL(value) || (value != "" && !strings.HasPrefix(value, "/")) {
+			return nil, unsupportedFilter(fmt.Sprintf("replacePrefixMatch %q must be empty or start with '/' and have no control characters", value))
+		}
+		return &ir.PathModifier{Type: string(path.Type), Replace: value}, nil
+	default:
+		return nil, unsupportedFilter(fmt.Sprintf("uses unsupported path modifier type %q", path.Type))
 	}
-	if path.ReplacePrefixMatch != nil {
-		result.Replace = *path.ReplacePrefixMatch
-	}
-	return result
 }
 
-func compileCORS(filter gatewayv1.HTTPCORSFilter) *ir.CORS {
+func hasPrefixMatchRewrite(filters ir.Filters, backends []gatewayv1.HTTPBackendRef) bool {
+	if filters.Redirect != nil && filters.Redirect.Path != nil && filters.Redirect.Path.Type == ir.PathModifierReplacePrefixMatch {
+		return true
+	}
+	if filters.URLRewrite != nil && filters.URLRewrite.Path != nil && filters.URLRewrite.Path.Type == ir.PathModifierReplacePrefixMatch {
+		return true
+	}
+	for _, ref := range backends {
+		for _, f := range ref.Filters {
+			if f.Type == gatewayv1.HTTPRouteFilterURLRewrite && f.URLRewrite != nil && f.URLRewrite.Path != nil &&
+				f.URLRewrite.Path.Type == gatewayv1.PrefixMatchHTTPPathModifier {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func allMatchesArePathPrefix(matches []gatewayv1.HTTPRouteMatch) bool {
+	for _, match := range matches {
+		if match.Path != nil && match.Path.Type != nil && *match.Path.Type != gatewayv1.PathMatchPathPrefix {
+			return false
+		}
+	}
+	return true
+}
+
+func compileCORS(filter gatewayv1.HTTPCORSFilter) (*ir.CORS, *ir.Reason) {
+	if filter.MaxAge < 0 {
+		return nil, unsupportedFilter("CORS maxAge must be non-negative")
+	}
 	result := &ir.CORS{MaxAge: new(int32(5))}
 	if filter.MaxAge > 0 {
 		result.MaxAge = new(filter.MaxAge)
 	}
 	for _, value := range filter.AllowOrigins {
-		result.AllowOrigins = append(result.AllowOrigins, string(value))
+		origin := string(value)
+		if origin == "" || hasForbiddenCTL(origin) || strings.ContainsAny(origin, " \t") {
+			return nil, unsupportedFilter(fmt.Sprintf("CORS allowOrigin %q is invalid", origin))
+		}
+		result.AllowOrigins = append(result.AllowOrigins, origin)
 	}
 	for _, value := range filter.AllowMethods {
-		result.AllowMethods = append(result.AllowMethods, string(value))
+		method := string(value)
+		if method == "" || (method != "*" && !isHTTPToken(method)) {
+			return nil, unsupportedFilter(fmt.Sprintf("CORS allowMethod %q is invalid", method))
+		}
+		result.AllowMethods = append(result.AllowMethods, method)
 	}
 	for _, value := range filter.AllowHeaders {
-		result.AllowHeaders = append(result.AllowHeaders, strings.ToLower(string(value)))
+		header := strings.ToLower(string(value))
+		if header != "*" && !isHTTPToken(header) {
+			return nil, unsupportedFilter(fmt.Sprintf("CORS allowHeader %q is invalid", string(value)))
+		}
+		result.AllowHeaders = append(result.AllowHeaders, header)
 	}
 	for _, value := range filter.ExposeHeaders {
-		result.ExposeHeaders = append(result.ExposeHeaders, strings.ToLower(string(value)))
+		header := strings.ToLower(string(value))
+		if header != "*" && !isHTTPToken(header) {
+			return nil, unsupportedFilter(fmt.Sprintf("CORS exposeHeader %q is invalid", string(value)))
+		}
+		result.ExposeHeaders = append(result.ExposeHeaders, header)
 	}
 	if filter.AllowCredentials != nil {
 		result.AllowCredentials = *filter.AllowCredentials
@@ -471,7 +663,7 @@ func compileCORS(filter gatewayv1.HTTPCORSFilter) *ir.CORS {
 	slices.Sort(result.AllowMethods)
 	slices.Sort(result.AllowHeaders)
 	slices.Sort(result.ExposeHeaders)
-	return result
+	return result, nil
 }
 
 func mirrorPercent(filter gatewayv1.HTTPRequestMirrorFilter) float64 {
@@ -488,14 +680,36 @@ func mirrorPercent(filter gatewayv1.HTTPRequestMirrorFilter) float64 {
 	return 100
 }
 
-func compileTimeouts(timeouts *gatewayv1.HTTPRouteTimeouts) ir.Timeouts {
+func compileTimeouts(timeouts *gatewayv1.HTTPRouteTimeouts) (ir.Timeouts, *ir.Reason) {
 	if timeouts == nil {
-		return ir.Timeouts{}
+		return ir.Timeouts{}, nil
 	}
-	return ir.Timeouts{
-		Request:        parseDuration(timeouts.Request),
-		BackendRequest: parseDuration(timeouts.BackendRequest),
+	req, err := parseNonNegativeDuration("timeouts.request", timeouts.Request)
+	if err != nil {
+		return ir.Timeouts{}, unsupportedFilter(err.Error())
 	}
+	backendReq, err := parseNonNegativeDuration("timeouts.backendRequest", timeouts.BackendRequest)
+	if err != nil {
+		return ir.Timeouts{}, unsupportedFilter(err.Error())
+	}
+	if req != nil && backendReq != nil && *req > 0 && *backendReq > *req {
+		return ir.Timeouts{}, unsupportedFilter("timeouts.backendRequest exceeds timeouts.request")
+	}
+	return ir.Timeouts{Request: req, BackendRequest: backendReq}, nil
+}
+
+func parseNonNegativeDuration(field string, value *gatewayv1.Duration) (*time.Duration, error) {
+	if value == nil {
+		return nil, nil
+	}
+	duration, err := time.ParseDuration(string(*value))
+	if err != nil {
+		return nil, fmt.Errorf("uses invalid %s %q: %v", field, *value, err)
+	}
+	if duration < 0 {
+		return nil, fmt.Errorf("uses negative %s %q", field, *value)
+	}
+	return new(duration), nil
 }
 
 func parseDuration(value *gatewayv1.Duration) *time.Duration {

@@ -21,7 +21,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"net/url"
 	pathpkg "path"
 	"slices"
 	"strings"
@@ -293,7 +292,15 @@ func compileAccessApplicationAgainstIR(in Inputs, gateway *ir.Gateway, applicati
 						appendAccessClaim(&result, seenClaim, accessClaim{listener: domain.ListenerName, hostname: virtualHost.Hostname, region: region, wholeHost: wholeHost, shadow: scoped, specificity: specificity})
 					}
 					for _, route := range virtualHost.Routes {
-						appendAccessClaim(&result, seenClaim, accessClaim{listener: domain.ListenerName, hostname: virtualHost.Hostname, routeName: route.Name, region: region, wholeHost: wholeHost, shadow: scoped, specificity: specificity})
+						routeShadow := scoped
+						if scoped {
+							routeRegion, routeErr := accessRegionForRoute(route)
+							if routeErr != nil || !accessRegionsOverlap(routeRegion, pathScope) {
+								continue
+							}
+							routeShadow = !accessRegionContains(pathScope, routeRegion)
+						}
+						appendAccessClaim(&result, seenClaim, accessClaim{listener: domain.ListenerName, hostname: virtualHost.Hostname, routeName: route.Name, region: region, wholeHost: wholeHost, shadow: routeShadow, specificity: specificity})
 					}
 				}
 			}
@@ -323,14 +330,19 @@ func compileAccessApplicationAgainstIR(in Inputs, gateway *ir.Gateway, applicati
 						if target.SectionName != nil {
 							specificity = 25
 						}
+						routeShadow := scoped
 						if scoped {
+							if !accessRegionsOverlap(region, pathScope) {
+								continue
+							}
+							routeShadow = !accessRegionContains(pathScope, region)
 							region = pathScope
 							specificity += 5
 						}
 						if err := appendAccessDestination(&result, seenDestination, in, gateway, domain.ListenerName, virtualHost.Hostname, region); err != nil {
 							return accessFailure("TargetNotFound", err.Error())
 						}
-						appendAccessClaim(&result, seenClaim, accessClaim{listener: domain.ListenerName, hostname: virtualHost.Hostname, routeName: route.Name, region: region, shadow: scoped, specificity: specificity})
+						appendAccessClaim(&result, seenClaim, accessClaim{listener: domain.ListenerName, hostname: virtualHost.Hostname, routeName: route.Name, region: region, shadow: routeShadow, specificity: specificity})
 					}
 				}
 			}
@@ -376,13 +388,15 @@ func accessApplicationPathScope(application *v1alpha1.AccessApplication) (access
 	if application.Spec.PathScope == nil {
 		return accessRegion{}, false, nil
 	}
-	path, err := normalizeAccessPath(application.Spec.PathScope.Value)
-	if err != nil {
-		return accessRegion{}, false, fmt.Errorf("normalize pathScope: %w", err)
-	}
 	matchType := application.Spec.PathScope.Type
 	if matchType == "" {
 		matchType = gatewayv1.PathMatchPathPrefix
+	}
+	rawVal := application.Spec.PathScope.Value
+	preserveTrailing := matchType == gatewayv1.PathMatchExact
+	path, err := normalizeAccessPath(rawVal, preserveTrailing)
+	if err != nil {
+		return accessRegion{}, false, fmt.Errorf("normalize pathScope: %w", err)
 	}
 	switch matchType {
 	case gatewayv1.PathMatchExact:
@@ -723,6 +737,11 @@ func partitionAccessVirtualHost(
 				consumingSpecificity = selected.specificity
 			}
 		}
+		if consumingSpecificity < 0 {
+			// Shadow-only pathScope claims do not consume routes unless a broader
+			// whole-route AccessApplication covers the non-scoped subpaths.
+			unclaimed = append(unclaimed, route)
+		}
 		for owner, selected := range selectedByOwner {
 			if !selected.shadow && selected.specificity < consumingSpecificity {
 				continue
@@ -907,17 +926,21 @@ func partitionAccessVirtualHost(
 				}
 			}
 			containers := make([]string, 0)
-			overlaps := false
+			hasContainedParent := false
+			partialOverlap := false
 			bestSpecificity := -1
 			for owner, ownerRegions := range protectedRegions {
 				for _, p := range ownerRegions {
 					if !accessRegionsOverlap(p, q) {
 						continue
 					}
-					overlaps = true
 					if !accessRegionContains(p, q) {
+						if !accessRegionContains(q, p) {
+							partialOverlap = true
+						}
 						continue
 					}
+					hasContainedParent = true
 					specificity := accessClaimSpecificity(statuses.AccessApplications[parseNamespacedName(owner)], base.ListenerName, host.Hostname, p)
 					if specificity > bestSpecificity {
 						bestSpecificity = specificity
@@ -928,7 +951,7 @@ func partitionAccessVirtualHost(
 				}
 			}
 			containers = uniqueStrings(containers)
-			if rejectedOverlap || (overlaps && len(containers) != 1) {
+			if rejectedOverlap || partialOverlap || (hasContainedParent && len(containers) != 1) {
 				message = "split hostname: use separate hostnames"
 			} else if len(containers) == 1 {
 				key := parseNamespacedName(containers[0])
@@ -945,7 +968,6 @@ func partitionAccessVirtualHost(
 		publicIngress = append(publicIngress, accessRegionsToMatches([]accessRegion{q})...)
 	}
 
-	publicDomainIdx := -1
 	if len(keptPublic) > 0 {
 		publicDomain := base
 		publicDomain.Name = base.Name + "-public"
@@ -965,7 +987,6 @@ func partitionAccessVirtualHost(
 		publicDomain.StripAccessHeaders = true
 		publicDomain.IngressPaths = publicIngress
 		publicDomain.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-public", Hostname: host.Hostname, Routes: keptPublic}}
-		publicDomainIdx = len(gateway.Domains)
 		gateway.Domains = append(gateway.Domains, publicDomain)
 	} else if !publicDecision.Allowed && !accessRegionsCoverWholeHost(protectedRegions) && len(rejectedRoutes) == 0 && !rejectedWholeHost && len(rejectedRegions) == 0 {
 		blocked := base
@@ -1003,11 +1024,6 @@ func partitionAccessVirtualHost(
 		blockedRejected.IngressPaths = accessRegionsToMatches(rejectedRegions)
 		blockedRejected.VirtualHosts = []ir.VirtualHost{{Name: host.Name + "-rejected", Hostname: host.Hostname, Routes: rejectedRoutes}}
 		gateway.Domains = append(gateway.Domains, blockedRejected)
-	}
-
-	var blockedMatches []ir.PathMatch
-	if len(rejectedRegions) > 0 {
-		blockedMatches = append(blockedMatches, accessRegionsToMatches(rejectedRegions)...)
 	}
 
 	owners := make([]string, 0, len(regions))
@@ -1071,9 +1087,6 @@ func partitionAccessVirtualHost(
 				protected.BlockReason = ir.BlockReasonAccessNotReady
 			}
 		}
-		if protected.Guard == ir.GuardBlocked {
-			blockedMatches = append(blockedMatches, protected.IngressPaths...)
-		}
 		gateway.Domains = append(gateway.Domains, protected)
 		compilation.DataPlanes = append(compilation.DataPlanes, AccessDataPlane{
 			Tunnel: func() string {
@@ -1085,10 +1098,6 @@ func partitionAccessVirtualHost(
 			Listener: base.ListenerName, ProtectionDomain: protected.Name, EnvoyPort: protected.EnvoyPort,
 		})
 		statuses.AccessApplications[key] = compilation
-	}
-
-	if publicDomainIdx >= 0 && len(blockedMatches) > 0 {
-		injectAccessDeniedRoutes(&gateway.Domains[publicDomainIdx], blockedMatches)
 	}
 }
 
@@ -1126,64 +1135,51 @@ func partitionRejectedRoute(route ir.Route, listener, normalizedHost string, rej
 	return denied, wholeHost, regions
 }
 
-// injectAccessDeniedRoutes mirrors path-scoped blocked/pending-AUD Access
-// paths into a host's public Envoy VirtualHost so Envoy path normalization
-// cannot bypass cloudflared's un-normalized ingress regexes into a broader
-// public route.
-func injectAccessDeniedRoutes(publicDomain *ir.ProtectionDomain, blockedMatches []ir.PathMatch) {
-	if publicDomain == nil || len(publicDomain.VirtualHosts) == 0 || len(blockedMatches) == 0 {
+// injectAccessDeniedRoutesToVHost mirrors path-scoped protection paths into a
+// VirtualHost so Envoy path normalization cannot bypass edge routing into a
+// broader domain.
+func injectAccessDeniedRoutesToVHost(domainName string, vhost *ir.VirtualHost, blockedMatches []ir.PathMatch) {
+	if vhost == nil || len(blockedMatches) == 0 {
 		return
 	}
 	seen := make(map[ir.PathMatch]struct{}, len(blockedMatches))
+	usedNames := make(map[string]struct{}, len(vhost.Routes))
+	for _, r := range vhost.Routes {
+		usedNames[r.Name] = struct{}{}
+		if r.AccessDenied {
+			seen[r.Match] = struct{}{}
+		}
+	}
 	denied := make([]ir.Route, 0, len(blockedMatches))
+	nextSuffix := 0
 	for _, match := range blockedMatches {
 		if _, exists := seen[match]; exists {
 			continue
 		}
 		seen[match] = struct{}{}
+		var name string
+		for {
+			candidate := fmt.Sprintf("%s-access-denied-%d", domainName, nextSuffix)
+			nextSuffix++
+			if _, taken := usedNames[candidate]; !taken {
+				usedNames[candidate] = struct{}{}
+				name = candidate
+				break
+			}
+		}
 		denied = append(denied, ir.Route{
-			Name:         fmt.Sprintf("%s-access-denied-%d", publicDomain.Name, len(denied)),
+			Name:         name,
 			Match:        match,
 			AccessDenied: true,
 		})
 	}
-	slices.SortStableFunc(denied, func(a, b ir.Route) int {
-		aLen, aRank := a.Match.Specificity()
-		bLen, bRank := b.Match.Specificity()
-		if aRank != bRank {
-			return bRank - aRank
-		}
-		return bLen - aLen
-	})
+	if len(denied) == 0 {
+		return
+	}
 	// Preserve existing Gateway API route precedence (hostname > path > header/method/timestamp)
 	// while inserting each denied route immediately ahead of the first existing route
 	// that overlaps its claimed path and is no more specific than it.
-	existing := publicDomain.VirtualHosts[0].Routes
-	before := make([][]ir.Route, len(existing)+1)
-	for _, d := range denied {
-		dLen, dRank := d.Match.Specificity()
-		dReg, dErr := accessRegionForRoute(d)
-		slot := len(existing)
-		for i, route := range existing {
-			rReg, rErr := accessRegionForRoute(route)
-			if dErr == nil && rErr == nil && !accessRegionsOverlap(dReg, rReg) {
-				continue
-			}
-			rLen, rRank := route.Match.Specificity()
-			if dRank > rRank || (dRank == rRank && dLen >= rLen) {
-				slot = i
-				break
-			}
-		}
-		before[slot] = append(before[slot], d)
-	}
-	merged := make([]ir.Route, 0, len(existing)+len(denied))
-	for i, route := range existing {
-		merged = append(merged, before[i]...)
-		merged = append(merged, route)
-	}
-	merged = append(merged, before[len(existing)]...)
-	publicDomain.VirtualHosts[0].Routes = merged
+	vhost.Routes = ir.InsertAccessDeniedRoutes(vhost.Routes, denied)
 }
 
 // accessHostSuffix distinguishes one application's per-host protection
@@ -1380,16 +1376,6 @@ func compilationClaimsHostname(compilation AccessApplicationCompilation, listene
 	return false
 }
 
-var reservedAccessHeaders = []string{
-	"cf-access-jwt-assertion",
-	"cf-access-authenticated-user-email",
-	"cf-access-authenticated-user-id",
-	"cf-access-authenticated-user-name",
-	"cf-access-device-posture",
-	"cf-access-client-id",
-	"cf-access-client-secret",
-}
-
 func sanitizeUnprotectedRoute(route ir.Route) ir.Route {
 	route.Filters.RequestHeaders = sanitizeAccessHeaderModifier(route.Filters.RequestHeaders)
 	route.Backends = slices.Clone(route.Backends)
@@ -1405,16 +1391,16 @@ func sanitizeAccessHeaderModifier(modifier *ir.HeaderModifier) *ir.HeaderModifie
 	}
 	out := &ir.HeaderModifier{Remove: slices.Clone(modifier.Remove)}
 	for _, value := range modifier.Set {
-		if !strings.HasPrefix(strings.ToLower(value.Name), "cf-access-") {
+		if !ir.IsAccessHeader(value.Name) {
 			out.Set = append(out.Set, value)
 		}
 	}
 	for _, value := range modifier.Add {
-		if !strings.HasPrefix(strings.ToLower(value.Name), "cf-access-") {
+		if !ir.IsAccessHeader(value.Name) {
 			out.Add = append(out.Add, value)
 		}
 	}
-	for _, header := range reservedAccessHeaders {
+	for _, header := range ir.ReservedAccessHeaders {
 		present := false
 		for _, removed := range out.Remove {
 			if strings.EqualFold(removed, header) {
@@ -1483,7 +1469,8 @@ func accessRegionForRoute(route ir.Route) (accessRegion, error) {
 	if route.Match.Type == ir.PathMatchRegularExpression || !route.Source.PathExplicit && (route.Method != nil || len(route.Headers) > 0 || len(route.Query) > 0) {
 		return accessRegion{kind: accessRegionPrefix, path: "/"}, nil
 	}
-	normalized, err := normalizeAccessPath(route.Match.Value)
+	preserveTrailing := route.Match.Type == ir.PathMatchExact
+	normalized, err := normalizeAccessPath(route.Match.Value, preserveTrailing)
 	if err != nil {
 		return accessRegion{}, fmt.Errorf("normalize route %s path: %w", route.Name, err)
 	}
@@ -1496,21 +1483,38 @@ func accessRegionForRoute(route ir.Route) (accessRegion, error) {
 	return accessRegion{}, fmt.Errorf("route %s uses unsupported access path match %q", route.Name, route.Match.Type)
 }
 
-func normalizeAccessPath(value string) (string, error) {
+// decodePercentDots normalizes percent-encoded dot segments (%2e / %2E) so
+// path traversal like /public/%2e%2e/admin is canonicalized without mutating
+// unrelated percent-escapes such as %20 or %2F.
+func decodePercentDots(value string) string {
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		if value[i] == '%' && i+2 < len(value) && value[i+1] == '2' && (value[i+2] == 'e' || value[i+2] == 'E') {
+			b.WriteByte('.')
+			i += 2
+			continue
+		}
+		b.WriteByte(value[i])
+	}
+	return b.String()
+}
+
+func normalizeAccessPath(value string, preserveTrailingSlash bool) (string, error) {
 	if value == "" {
 		return "/", nil
 	}
-	decoded, err := url.PathUnescape(value)
-	if err != nil {
-		return "", err
-	}
+	decoded := decodePercentDots(value)
 	if !strings.HasPrefix(decoded, "/") {
 		decoded = "/" + decoded
 	}
+	hasTrailingSlash := strings.HasSuffix(decoded, "/")
 
 	normalized := pathpkg.Clean(decoded)
 	if normalized == "." || normalized == "" {
 		return "/", nil
+	}
+	if preserveTrailingSlash && hasTrailingSlash && normalized != "/" {
+		normalized += "/"
 	}
 	return normalized, nil
 }
@@ -1524,21 +1528,19 @@ func accessClaimSpecificity(compilation AccessApplicationCompilation, listener, 
 	return best
 }
 
+func (r accessRegion) toIRPathMatch() ir.PathMatch {
+	if r.kind == accessRegionExact {
+		return ir.PathMatch{Type: ir.PathMatchExact, Value: r.path}
+	}
+	return ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: r.path}
+}
+
 func accessRegionsOverlap(left, right accessRegion) bool {
-	return accessRegionContains(left, right) || accessRegionContains(right, left)
+	return left.toIRPathMatch().Overlaps(right.toIRPathMatch())
 }
 
 func accessRegionContains(container, candidate accessRegion) bool {
-	if container.kind == accessRegionExact {
-		return candidate.kind == accessRegionExact && container.path == candidate.path
-	}
-	if container.path == "/" {
-		return true
-	}
-	if candidate.path == container.path {
-		return true
-	}
-	return strings.HasPrefix(candidate.path, container.path+"/")
+	return container.toIRPathMatch().Contains(candidate.toIRPathMatch())
 }
 
 func accessRegionsCoverWholeHost(regions map[string][]accessRegion) bool {
@@ -1960,15 +1962,12 @@ func minimizeAccessDestinations(destinations []AccessDestination) []AccessDestin
 func accessURIContains(container, candidate string) bool {
 	containerHost, containerPath, _ := strings.Cut(container, "/")
 	candidateHost, candidatePath, _ := strings.Cut(candidate, "/")
-	if containerHost != candidateHost {
+	if ir.NormalizeHostname(containerHost) != ir.NormalizeHostname(candidateHost) {
 		return false
 	}
-	containerPath = strings.Trim(containerPath, "/")
-	candidatePath = strings.Trim(candidatePath, "/")
-	if containerPath == "" {
-		return true
-	}
-	return candidatePath == containerPath || strings.HasPrefix(candidatePath, containerPath+"/")
+	containerMatch := ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/" + strings.TrimPrefix(containerPath, "/")}
+	candidateMatch := ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/" + strings.TrimPrefix(candidatePath, "/")}
+	return containerMatch.Contains(candidateMatch)
 }
 
 func authorizePlatformDestination(in Inputs, namespace string) *AccessApplicationCompilation {

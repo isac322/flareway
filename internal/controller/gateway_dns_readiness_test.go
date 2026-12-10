@@ -56,7 +56,6 @@ func TestManagedDNSRequiresUniqueExplicitReadyRecord(t *testing.T) {
 				}
 				tunnel.Status.DNSRecords = append(tunnel.Status.DNSRecords, v1alpha1.CloudflareTunnelDNSRecordStatus{Hostname: hostname, State: state})
 			}
-			blockDomainsForUnreadyDNS(gateway, tunnel)
 			if firstEdgeService(t, gateway, "a.example.com") == "http_status:403" {
 				t.Fatal("unrelated healthy listener was blocked")
 			}
@@ -87,7 +86,6 @@ func TestManagedDNSRequiresUniqueExplicitReadyRecord(t *testing.T) {
 			tunnel.Status.DNSRecords = tunnel.Status.DNSRecords[:1]
 			tunnel.Status.DNSRecords = append(tunnel.Status.DNSRecords, v1alpha1.CloudflareTunnelDNSRecordStatus{Hostname: "B.EXAMPLE.COM", State: dnsRecordStateReady})
 			recovered := listenerConvergenceGateway()
-			blockDomainsForUnreadyDNS(recovered, tunnel)
 			if firstEdgeService(t, recovered, "b.example.com") == "http_status:403" || !publicDNSReady(recovered, tunnel) {
 				t.Fatal("unique Ready record did not restore forwarding")
 			}

@@ -17,6 +17,7 @@ limitations under the License.
 package translator
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -39,19 +40,13 @@ import (
 
 const corsFilterName = "envoy.filters.http.cors"
 
-var accessIdentityHeaders = []string{
-	"Cf-Access-Jwt-Assertion",
-	"Cf-Access-Authenticated-User-Email",
-	"Cf-Access-Authenticated-User-Id",
-	"Cf-Access-Authenticated-User-Name",
-	"Cf-Access-Device-Posture",
-	"Cf-Access-Client-Id",
-	"Cf-Access-Client-Secret",
+func buildDomainVirtualHost(in ir.VirtualHost, guard string, stripAccessHeaders bool) (*routev3.VirtualHost, error) {
+	return buildDomainVirtualHostWithScheme(in, guard, stripAccessHeaders, "")
 }
 
-func buildDomainVirtualHost(in ir.VirtualHost, guard string, stripAccessHeaders bool) (*routev3.VirtualHost, error) {
+func buildDomainVirtualHostWithScheme(in ir.VirtualHost, guard string, stripAccessHeaders bool, defaultRedirectScheme string) (*routev3.VirtualHost, error) {
 	if guard == ir.GuardBlocked {
-		hostname := in.Hostname
+		hostname := ir.NormalizeHostname(in.Hostname)
 		if hostname == "" {
 			hostname = "*"
 		}
@@ -67,12 +62,12 @@ func buildDomainVirtualHost(in ir.VirtualHost, guard string, stripAccessHeaders 
 			}},
 		}, nil
 	}
-	out, err := buildVirtualHost(in)
+	out, err := buildVirtualHostWithScheme(in, defaultRedirectScheme)
 	if err != nil {
 		return nil, err
 	}
 	if stripAccessHeaders {
-		out.RequestHeadersToRemove = append(out.RequestHeadersToRemove, accessIdentityHeaders...)
+		out.RequestHeadersToRemove = append(out.RequestHeadersToRemove, ir.ReservedAccessHeaders...)
 		stripRouteAccessHeaders(out)
 	}
 	return out, nil
@@ -80,18 +75,25 @@ func buildDomainVirtualHost(in ir.VirtualHost, guard string, stripAccessHeaders 
 
 func stripRouteAccessHeaders(vhost *routev3.VirtualHost) {
 	for _, route := range vhost.Routes {
-		route.RequestHeadersToAdd = filterNonAccessHeaders(route.RequestHeadersToAdd)
-		action, ok := route.Action.(*routev3.Route_Route)
-		if !ok || action.Route == nil {
-			continue
-		}
-		weighted, ok := action.Route.ClusterSpecifier.(*routev3.RouteAction_WeightedClusters)
-		if !ok || weighted.WeightedClusters == nil {
-			continue
-		}
-		for _, cluster := range weighted.WeightedClusters.Clusters {
-			cluster.RequestHeadersToAdd = filterNonAccessHeaders(cluster.RequestHeadersToAdd)
-		}
+		stripRouteEntryAccessHeaders(route)
+	}
+}
+
+func stripRouteEntryAccessHeaders(route *routev3.Route) {
+	if route == nil {
+		return
+	}
+	route.RequestHeadersToAdd = filterNonAccessHeaders(route.RequestHeadersToAdd)
+	action, ok := route.Action.(*routev3.Route_Route)
+	if !ok || action.Route == nil {
+		return
+	}
+	weighted, ok := action.Route.ClusterSpecifier.(*routev3.RouteAction_WeightedClusters)
+	if !ok || weighted.WeightedClusters == nil {
+		return
+	}
+	for _, cluster := range weighted.WeightedClusters.Clusters {
+		cluster.RequestHeadersToAdd = filterNonAccessHeaders(cluster.RequestHeadersToAdd)
 	}
 }
 
@@ -101,7 +103,7 @@ func filterNonAccessHeaders(headers []*corev3.HeaderValueOption) []*corev3.Heade
 	}
 	out := headers[:0]
 	for _, option := range headers {
-		if option.GetHeader() != nil && isAccessIdentityHeader(option.GetHeader().GetKey()) {
+		if option.GetHeader() != nil && ir.IsAccessHeader(option.GetHeader().GetKey()) {
 			continue
 		}
 		out = append(out, option)
@@ -109,17 +111,8 @@ func filterNonAccessHeaders(headers []*corev3.HeaderValueOption) []*corev3.Heade
 	return out
 }
 
-func isAccessIdentityHeader(name string) bool {
-	for _, header := range accessIdentityHeaders {
-		if strings.EqualFold(name, header) {
-			return true
-		}
-	}
-	return false
-}
-
-func buildVirtualHost(in ir.VirtualHost) (*routev3.VirtualHost, error) {
-	hostname := in.Hostname
+func buildVirtualHostWithScheme(in ir.VirtualHost, defaultRedirectScheme string) (*routev3.VirtualHost, error) {
+	hostname := ir.NormalizeHostname(in.Hostname)
 	if hostname == "" {
 		hostname = "*"
 	}
@@ -128,7 +121,7 @@ func buildVirtualHost(in ir.VirtualHost) (*routev3.VirtualHost, error) {
 		Domains: []string{hostname},
 	}
 	for _, route := range in.Routes {
-		translated, err := buildRoutes(route)
+		translated, err := buildRoutesWithScheme(route, defaultRedirectScheme)
 		if err != nil {
 			return nil, fmt.Errorf("translate route %q: %w", route.Name, err)
 		}
@@ -145,6 +138,10 @@ func buildVirtualHost(in ir.VirtualHost) (*routev3.VirtualHost, error) {
 }
 
 func buildRoutes(in ir.Route) ([]*routev3.Route, error) {
+	return buildRoutesWithScheme(in, "")
+}
+
+func buildRoutesWithScheme(in ir.Route, defaultRedirectScheme string) ([]*routev3.Route, error) {
 	match, err := buildRouteMatch(in)
 	if err != nil {
 		return nil, err
@@ -168,7 +165,7 @@ func buildRoutes(in ir.Route) ([]*routev3.Route, error) {
 		return []*routev3.Route{base}, nil
 	}
 	if in.Filters.Redirect != nil {
-		redirect, err := buildRedirect(in.Filters.Redirect)
+		redirect, err := buildRedirectWithScheme(in.Filters.Redirect, in.Match, defaultRedirectScheme)
 		if err != nil {
 			return nil, err
 		}
@@ -219,12 +216,17 @@ func buildRouteMatch(in ir.Route) (*routev3.RouteMatch, error) {
 	case ir.PathMatchExact:
 		out.PathSpecifier = &routev3.RouteMatch_Path{Path: in.Match.Value}
 	case ir.PathMatchRegularExpression:
-		out.PathSpecifier = &routev3.RouteMatch_SafeRegex{SafeRegex: regexMatcher(in.Match.Value)}
+		safeRegex, err := regexMatcher(in.Match.Value)
+		if err != nil {
+			return nil, fmt.Errorf("path regex: %w", err)
+		}
+		out.PathSpecifier = &routev3.RouteMatch_SafeRegex{SafeRegex: safeRegex}
 	case ir.PathMatchPathPrefix, "":
-		if in.Match.Value == "" || in.Match.Value == "/" {
+		trimmed := strings.TrimRight(in.Match.Value, "/")
+		if trimmed == "" {
 			out.PathSpecifier = &routev3.RouteMatch_Prefix{Prefix: "/"}
 		} else {
-			out.PathSpecifier = &routev3.RouteMatch_PathSeparatedPrefix{PathSeparatedPrefix: in.Match.Value}
+			out.PathSpecifier = &routev3.RouteMatch_PathSeparatedPrefix{PathSeparatedPrefix: trimmed}
 		}
 	default:
 		return nil, fmt.Errorf("unsupported path match type %q", in.Match.Type)
@@ -303,20 +305,28 @@ func buildRouteAction(in ir.Route, valid []ir.BackendRef) (*routev3.RouteAction,
 	applyRetry(action, in.Retry, in.Timeouts)
 	applyTimeouts(action, in.Timeouts, in.Retry)
 	if in.Filters.URLRewrite != nil {
-		applyURLRewrite(action, in.Filters.URLRewrite, in.Match)
+		if err := applyURLRewrite(action, in.Filters.URLRewrite, in.Match); err != nil {
+			return nil, err
+		}
 	} else if len(valid) == 1 && valid[0].Filters.URLRewrite != nil {
-		applyURLRewrite(action, valid[0].Filters.URLRewrite, in.Match)
+		if err := applyURLRewrite(action, valid[0].Filters.URLRewrite, in.Match); err != nil {
+			return nil, err
+		}
 	}
 	return action, nil
 }
 
-func buildRedirect(in *ir.Redirect) (*routev3.RedirectAction, error) {
+func buildRedirectWithScheme(in *ir.Redirect, match ir.PathMatch, defaultScheme string) (*routev3.RedirectAction, error) {
 	out := &routev3.RedirectAction{
 		HostRedirect: in.Hostname,
 		ResponseCode: redirectCode(in.StatusCode),
 	}
-	if in.Scheme != "" {
-		out.SchemeRewriteSpecifier = &routev3.RedirectAction_SchemeRedirect{SchemeRedirect: in.Scheme}
+	scheme := in.Scheme
+	if scheme == "" {
+		scheme = defaultScheme
+	}
+	if scheme != "" {
+		out.SchemeRewriteSpecifier = &routev3.RedirectAction_SchemeRedirect{SchemeRedirect: scheme}
 	}
 	if in.Port != nil {
 		out.PortRedirect = uint32(*in.Port)
@@ -324,9 +334,21 @@ func buildRedirect(in *ir.Redirect) (*routev3.RedirectAction, error) {
 	if in.Path != nil {
 		switch in.Path.Type {
 		case ir.PathModifierReplaceFullPath:
-			out.PathRewriteSpecifier = &routev3.RedirectAction_PathRedirect{PathRedirect: in.Path.Replace}
+			replace := in.Path.Replace
+			if replace == "" {
+				replace = "/"
+			}
+			out.PathRewriteSpecifier = &routev3.RedirectAction_PathRedirect{PathRedirect: replace}
 		case ir.PathModifierReplacePrefixMatch:
-			out.PathRewriteSpecifier = &routev3.RedirectAction_PrefixRewrite{PrefixRewrite: in.Path.Replace}
+			regexRewrite, prefixRewrite, err := buildPrefixRewriteSpec(match, in.Path.Replace)
+			if err != nil {
+				return nil, err
+			}
+			if regexRewrite != nil {
+				out.PathRewriteSpecifier = &routev3.RedirectAction_RegexRewrite{RegexRewrite: regexRewrite}
+			} else {
+				out.PathRewriteSpecifier = &routev3.RedirectAction_PrefixRewrite{PrefixRewrite: prefixRewrite}
+			}
 		default:
 			return nil, fmt.Errorf("unsupported redirect path modifier %q", in.Path.Type)
 		}
@@ -334,32 +356,98 @@ func buildRedirect(in *ir.Redirect) (*routev3.RedirectAction, error) {
 	return out, nil
 }
 
-func applyURLRewrite(action *routev3.RouteAction, rewrite *ir.URLRewrite, match ir.PathMatch) {
+func applyURLRewrite(action *routev3.RouteAction, rewrite *ir.URLRewrite, match ir.PathMatch) error {
 	if rewrite == nil {
-		return
+		return nil
 	}
 	if rewrite.Hostname != "" {
 		action.HostRewriteSpecifier = &routev3.RouteAction_HostRewriteLiteral{HostRewriteLiteral: rewrite.Hostname}
 	}
 	if rewrite.Path == nil {
-		return
+		return nil
 	}
 	switch rewrite.Path.Type {
 	case ir.PathModifierReplaceFullPath:
+		pattern, err := regexMatcher("^.*$")
+		if err != nil {
+			return err
+		}
+		replace := rewrite.Path.Replace
+		if replace == "" {
+			replace = "/"
+		}
 		action.RegexRewrite = &matcherv3.RegexMatchAndSubstitute{
-			Pattern:      regexMatcher("^.*$"),
-			Substitution: strings.ReplaceAll(rewrite.Path.Replace, "\\", "\\\\"),
+			Pattern:      pattern,
+			Substitution: strings.ReplaceAll(replace, "\\", "\\\\"),
 		}
 	case ir.PathModifierReplacePrefixMatch:
-		if match.Type == ir.PathMatchPathPrefix && match.Value != "/" && strings.HasSuffix(rewrite.Path.Replace, "/") {
-			action.RegexRewrite = &matcherv3.RegexMatchAndSubstitute{
-				Pattern:      regexMatcher("^" + regexp.QuoteMeta(match.Value) + "/?(.*)$"),
-				Substitution: rewrite.Path.Replace + "\\1",
-			}
-			return
+		regexRewrite, prefixRewrite, err := buildPrefixRewriteSpec(match, rewrite.Path.Replace)
+		if err != nil {
+			return err
 		}
-		action.PrefixRewrite = rewrite.Path.Replace
+		if regexRewrite != nil {
+			action.RegexRewrite = regexRewrite
+		} else {
+			action.PrefixRewrite = prefixRewrite
+		}
 	}
+	return nil
+}
+
+func buildPrefixRewriteSpec(match ir.PathMatch, replace string) (*matcherv3.RegexMatchAndSubstitute, string, error) {
+	if replace == "" {
+		replace = "/"
+	}
+	if match.Type != ir.PathMatchPathPrefix && match.Type != "" {
+		return nil, replace, nil
+	}
+	prefix := strings.TrimRight(match.Value, "/")
+	if prefix == "" {
+		prefix = "/"
+	}
+	escapedReplace := strings.ReplaceAll(replace, "\\", "\\\\")
+	if prefix == "/" {
+		if replace == "/" {
+			return nil, "/", nil
+		}
+		pattern, err := regexMatcher("^/(.*)$")
+		if err != nil {
+			return nil, "", err
+		}
+		sub := escapedReplace + "\\1"
+		if !strings.HasSuffix(replace, "/") {
+			sub = escapedReplace + "/\\1"
+		}
+		return &matcherv3.RegexMatchAndSubstitute{
+			Pattern:      pattern,
+			Substitution: sub,
+		}, "", nil
+	}
+	if strings.HasSuffix(prefix, "/") {
+		pattern, err := regexMatcher("^" + regexp.QuoteMeta(prefix) + "(.*)$")
+		if err != nil {
+			return nil, "", err
+		}
+		sub := escapedReplace + "\\1"
+		if !strings.HasSuffix(replace, "/") {
+			sub = escapedReplace + "/\\1"
+		}
+		return &matcherv3.RegexMatchAndSubstitute{
+			Pattern:      pattern,
+			Substitution: sub,
+		}, "", nil
+	}
+	if strings.HasSuffix(replace, "/") {
+		pattern, err := regexMatcher("^" + regexp.QuoteMeta(prefix) + "/?(.*)$")
+		if err != nil {
+			return nil, "", err
+		}
+		return &matcherv3.RegexMatchAndSubstitute{
+			Pattern:      pattern,
+			Substitution: escapedReplace + "\\1",
+		}, "", nil
+	}
+	return nil, replace, nil
 }
 
 func buildMirrors(in []ir.Mirror) []*routev3.RouteAction_RequestMirrorPolicy {
@@ -463,8 +551,12 @@ func buildCORS(in *ir.CORS) (*anypb.Any, error) {
 	}
 	for _, origin := range in.AllowOrigins {
 		if strings.Contains(origin, "*") {
+			safeRegex, err := regexMatcher(globToRegex(origin))
+			if err != nil {
+				return nil, fmt.Errorf("CORS allowOrigin %q: %w", origin, err)
+			}
 			policy.AllowOriginStringMatch = append(policy.AllowOriginStringMatch, &matcherv3.StringMatcher{
-				MatchPattern: &matcherv3.StringMatcher_SafeRegex{SafeRegex: regexMatcher(globToRegex(origin))},
+				MatchPattern: &matcherv3.StringMatcher_SafeRegex{SafeRegex: safeRegex},
 			})
 		} else {
 			policy.AllowOriginStringMatch = append(policy.AllowOriginStringMatch, exactStringMatcher(origin))
@@ -526,7 +618,11 @@ func stringMatcher(matchType, value string) (*matcherv3.StringMatcher, error) {
 	case ir.StringMatchExact, "":
 		return exactStringMatcher(value), nil
 	case ir.StringMatchRegularExpression:
-		return &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_SafeRegex{SafeRegex: regexMatcher(value)}}, nil
+		safeRegex, err := regexMatcher(value)
+		if err != nil {
+			return nil, err
+		}
+		return &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_SafeRegex{SafeRegex: safeRegex}}, nil
 	default:
 		return nil, fmt.Errorf("unsupported string match type %q", matchType)
 	}
@@ -536,8 +632,14 @@ func exactStringMatcher(value string) *matcherv3.StringMatcher {
 	return &matcherv3.StringMatcher{MatchPattern: &matcherv3.StringMatcher_Exact{Exact: value}}
 }
 
-func regexMatcher(value string) *matcherv3.RegexMatcher {
-	return &matcherv3.RegexMatcher{Regex: value}
+func regexMatcher(value string) (*matcherv3.RegexMatcher, error) {
+	if value == "" {
+		return nil, errors.New("regular expression must not be empty")
+	}
+	if _, err := regexp.Compile(value); err != nil {
+		return nil, fmt.Errorf("invalid RE2 regular expression %q: %w", value, err)
+	}
+	return &matcherv3.RegexMatcher{Regex: value}, nil
 }
 
 func fractionalPercent(percent float64) *corev3.RuntimeFractionalPercent {
