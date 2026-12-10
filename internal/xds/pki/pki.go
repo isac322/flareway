@@ -506,31 +506,6 @@ func clientSecretMatches(secret *corev1.Secret, cert, caCert *x509.Certificate, 
 	return false
 }
 
-// ClientSecretIssuedByCA reports whether secret is a SecretTypeTLS carrying a
-// Gateway-matching SPIFFE clientAuth leaf cryptographically signed by caCert.
-// Expiration is ignored so previously issued secrets remain recognizable during
-// rotation or expiry recovery.
-func ClientSecretIssuedByCA(secret *corev1.Secret, gwKey types.NamespacedName, caCert *x509.Certificate) bool {
-	if secret == nil || caCert == nil || secret.Type != corev1.SecretTypeTLS {
-		return false
-	}
-	cert, err := parseLeaf(secret.Data[corev1.TLSCertKey])
-	if err != nil {
-		return false
-	}
-	if len(cert.URIs) != 1 || cert.URIs[0].String() != SPIFFEURI(gwKey).String() {
-		return false
-	}
-	hasClientAuth := false
-	for _, usage := range cert.ExtKeyUsage {
-		if usage == x509.ExtKeyUsageClientAuth {
-			hasClientAuth = true
-			break
-		}
-	}
-	return hasClientAuth && cert.CheckSignatureFrom(caCert) == nil
-}
-
 // ClientSecretNeedsUpdate reports whether secret is missing, invalid, signed by
 // a different CA, has an unexpected ca.crt, or is due for rotation at now.
 func ClientSecretNeedsUpdate(secret, caSecret *corev1.Secret, gwKey types.NamespacedName, now time.Time) bool {

@@ -388,7 +388,10 @@ func main() {
 			SweepEvents:       sweepEventsFor("CloudflareTunnel"),
 			XDSEvents:         xdsServer.Events(),
 			PrepareXDSClientTrust: tlsProvider.Refresh,
-			OnXDSCASecretChange:   tlsProvider.Notify,
+			OnXDSCASecretChange: func() {
+				tlsProvider.Notify()
+				certWatcher.Notify()
+			},
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to set up Gateway controller")
 			os.Exit(1)

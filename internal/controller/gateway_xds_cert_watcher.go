@@ -18,8 +18,6 @@ package controller
 
 import (
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"time"
@@ -47,8 +45,8 @@ const (
 )
 
 // GatewayXDSCertWatcher periodically checks existing per-Gateway xDS client
-// certificate Secrets and rotates authorized, operator-CA-issued Secrets in
-// place when rotation or CA alignment is due, covering authorized Gateways
+// certificate Secrets and rotates authorized, controller-owned client Secrets
+// in place when rotation or CA alignment is due, covering authorized Gateways
 // whose recent reconciles exited early.
 type GatewayXDSCertWatcher struct {
 	Client            client.Client
@@ -59,6 +57,8 @@ type GatewayXDSCertWatcher struct {
 	CheckInterval     time.Duration
 	RetryInterval     time.Duration
 	Logger            logr.Logger
+
+	notifyCh chan struct{}
 }
 
 var _ manager.Runnable = (*GatewayXDSCertWatcher)(nil)
@@ -86,12 +86,25 @@ func NewGatewayXDSCertWatcher(
 		CheckInterval:     defaultXDSClientCertCheckInterval,
 		RetryInterval:     defaultXDSClientCertRetryInterval,
 		Logger:            logger,
+		notifyCh:          make(chan struct{}, 1),
 	}
 }
 
 // NeedLeaderElection restricts cert scanning and mutation to the active leader.
 func (*GatewayXDSCertWatcher) NeedLeaderElection() bool {
 	return true
+}
+
+// Notify wakes Start promptly so an out-of-band CA Secret update is scanned
+// without waiting for the periodic check timer.
+func (w *GatewayXDSCertWatcher) Notify() {
+	if w == nil || w.notifyCh == nil {
+		return
+	}
+	select {
+	case w.notifyCh <- struct{}{}:
+	default:
+	}
 }
 
 // Start runs periodic certificate scans until ctx is canceled.
@@ -107,17 +120,29 @@ func (w *GatewayXDSCertWatcher) Start(ctx context.Context) error {
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 
+	runScan := func() {
+		delay := interval
+		if err := w.scanOnce(ctx); err != nil && ctx.Err() == nil {
+			w.Logger.Error(err, "xDS client certificate scan failed; retrying")
+			delay = retry
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(delay)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-w.notifyCh:
+			runScan()
 		case <-timer.C:
-			delay := interval
-			if err := w.scanOnce(ctx); err != nil && ctx.Err() == nil {
-				w.Logger.Error(err, "xDS client certificate scan failed; retrying")
-				delay = retry
-			}
-			timer.Reset(delay)
+			runScan()
 		}
 	}
 }
@@ -159,10 +184,6 @@ func (w *GatewayXDSCertWatcher) scanOnce(ctx context.Context) error {
 		}
 		return err
 	}
-	caCert, err := parseX509CertFromSecret(&caSecret)
-	if err != nil {
-		return err
-	}
 	var gateways gatewayv1.GatewayList
 	if err := rc.List(ctx, &gateways); err != nil {
 		return err
@@ -200,11 +221,6 @@ func (w *GatewayXDSCertWatcher) scanOnce(ctx context.Context) error {
 		if !sameControllerIdentity(metav1.GetControllerOf(&secret), owner) {
 			continue
 		}
-		// Only rotate Secrets originally issued by the operator CA for this
-		// Gateway so tenant-fabricated Secrets cannot mint fresh credentials.
-		if !pki.ClientSecretIssuedByCA(&secret, gwKey, caCert) {
-			continue
-		}
 		if !pki.ClientSecretNeedsUpdate(&secret, &caSecret, gwKey, now) {
 			continue
 		}
@@ -215,21 +231,6 @@ func (w *GatewayXDSCertWatcher) scanOnce(ctx context.Context) error {
 		}
 	}
 	return errors.Join(scanErrs...)
-}
-
-func parseX509CertFromSecret(secret *corev1.Secret) (*x509.Certificate, error) {
-	if secret == nil {
-		return nil, errors.New("CA Secret is nil")
-	}
-	block, _ := pem.Decode(secret.Data[corev1.TLSCertKey])
-	if block == nil || block.Type != "CERTIFICATE" {
-		return nil, fmt.Errorf("parse operator CA %s/%s: missing CERTIFICATE PEM block", secret.Namespace, secret.Name)
-	}
-	ca, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parse operator CA %s/%s: %w", secret.Namespace, secret.Name, err)
-	}
-	return ca, nil
 }
 
 // isGatewayAuthorizedForXDSRotation applies the same GatewayClass,

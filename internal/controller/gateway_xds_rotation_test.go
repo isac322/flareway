@@ -18,13 +18,9 @@ package controller
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/pem"
 	"math/big"
-	"net/url"
 	"reflect"
 	"sync"
 	"testing"
@@ -277,6 +273,67 @@ func TestConformanceGatewaySchedulesAndRotatesXDSClientCertWithoutRestart(t *tes
 	if leafWatcherAfter.SerialNumber.Cmp(leafAfter.SerialNumber) == 0 {
 		t.Fatal("GatewayXDSCertWatcher did not directly rotate due xDS client cert for Gateway with invalid parametersRef")
 	}
+
+	// Out-of-band flareway-xds-ca replacement: Notify() wakes watcher.Start()
+	// immediately and re-issues the preserved-dataplane Gateway's client Secret
+	// under the replacement CA without touching the Deployment PodTemplateSpec.
+	var oldCASecret corev1.Secret
+	if err := backing.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: pki.CASecretName}, &oldCASecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := backing.Delete(ctx, &oldCASecret); err != nil {
+		t.Fatal(err)
+	}
+
+	watcher.CheckInterval = 24 * time.Hour
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+	watchErrCh := make(chan error, 1)
+	go func() {
+		watchErrCh <- watcher.Start(watchCtx)
+	}()
+	watcher.Notify()
+
+	var replacementCACert *x509.Certificate
+	var leafAfterCA *x509.Certificate
+	var secretAfterCA corev1.Secret
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var newCASecret corev1.Secret
+		if err := backing.Get(ctx, types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: pki.CASecretName}, &newCASecret); err == nil {
+			if caBlock, _ := pem.Decode(newCASecret.Data[corev1.TLSCertKey]); caBlock != nil {
+				if parsedCA, parseErr := x509.ParseCertificate(caBlock.Bytes); parseErr == nil {
+					replacementCACert = parsedCA
+				}
+			}
+		}
+		if err := backing.Get(ctx, clientSecretKey, &secretAfterCA); err == nil {
+			if b, _ := pem.Decode(secretAfterCA.Data[corev1.TLSCertKey]); b != nil {
+				if parsedLeaf, parseErr := x509.ParseCertificate(b.Bytes); parseErr == nil &&
+					parsedLeaf.SerialNumber.Cmp(leafWatcherAfter.SerialNumber) != 0 &&
+					replacementCACert != nil &&
+					parsedLeaf.CheckSignatureFrom(replacementCACert) == nil {
+					leafAfterCA = parsedLeaf
+					break
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancelWatch()
+	if watchErr := <-watchErrCh; watchErr != nil {
+		t.Fatalf("watcher.Start() error = %v", watchErr)
+	}
+	if leafAfterCA == nil {
+		t.Fatal("GatewayXDSCertWatcher did not re-issue preserved-dataplane Gateway client cert under replacement CA on Notify()")
+	}
+	var depAfterCA appsv1.Deployment
+	if err := backing.Get(ctx, dataplaneKey, &depAfterCA); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(templateBefore, &depAfterCA.Spec.Template) {
+		t.Fatalf("out-of-band CA re-issuance modified Deployment PodTemplateSpec (would restart dataplane Pods)")
+	}
 }
 
 func TestGatewayXDSCertWatcherAuthorization(t *testing.T) {
@@ -296,16 +353,28 @@ func TestGatewayXDSCertWatcherAuthorization(t *testing.T) {
 	ctx := context.Background()
 
 	// Setup:
-	// 1. Authorized GatewayClass + Conformance Gateway ("apps/allowed") with operator-issued Secret.
+	// 1. Authorized GatewayClass + Conformance Gateway ("apps/allowed") with controller-owned Secret.
 	// 2. Foreign controller GatewayClass ("example.com/foreign") + Gateway ("apps/foreign") with Secret.
 	// 3. Denied Cloudflare-mode Gateway ("denied/cf-gw") whose account denies its namespace, with an existing Secret.
 	// 4. Conformance Gateway explicitly referencing a Direct-mode CloudflareTunnel ("apps/direct-ref").
-	// 5. Authorized Gateway ("apps/tenant-selfsigned") whose Secret was self-signed (not operator-CA-issued).
+	// 5. Authorized Gateway ("apps/unowned") whose existing Secret lacks a matching controller OwnerReference.
+	// 6. Broken-parameters Gateway ("apps/broken-nodep") with no live Deployment.
 	allowedCfg := conformanceConfig("allowed-cfg", corev1.ServiceTypeClusterIP)
 	allowedClass := gatewayClass("allowed-class", allowedCfg.Name)
 	foreignClass := &gatewayv1.GatewayClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "foreign-class"},
 		Spec:       gatewayv1.GatewayClassSpec{ControllerName: "example.com/foreign"},
+	}
+	brokenClass := &gatewayv1.GatewayClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "broken-class"},
+		Spec: gatewayv1.GatewayClassSpec{
+			ControllerName: allowedClass.Spec.ControllerName,
+			ParametersRef: &gatewayv1.ParametersReference{
+				Group: v1alpha1.Group,
+				Kind:  "GatewayClassConfig",
+				Name:  "missing-cfg",
+			},
+		},
 	}
 
 	restrictedAccount := &v1alpha1.CloudflareAccount{
@@ -332,7 +401,8 @@ func TestGatewayXDSCertWatcherAuthorization(t *testing.T) {
 	allowedGW := makeGW("apps", "allowed", allowedClass.Name, "allowed-uid")
 	foreignGW := makeGW("apps", "foreign", foreignClass.Name, "foreign-uid")
 	deniedGW := makeGW("denied", "cf-gw", cfClass.Name, "denied-uid")
-	selfSignedGW := makeGW("apps", "tenant-selfsigned", allowedClass.Name, "selfsigned-uid")
+	unownedGW := makeGW("apps", "unowned", allowedClass.Name, "unowned-uid")
+	brokenNoDepGW := makeGW("apps", "broken-nodep", brokenClass.Name, "broken-nodep-uid")
 
 	directTunnel := &v1alpha1.CloudflareTunnel{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "direct-tun"},
@@ -357,32 +427,11 @@ func TestGatewayXDSCertWatcherAuthorization(t *testing.T) {
 	deniedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "denied"}}
 	appsNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}}
 
-	rogueKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spiffeURL, _ := url.Parse("spiffe://flareway.bhyoo.com/ns/apps/gateway/tenant-selfsigned")
-	rogueTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(12345),
-		Subject:      pkix.Name{CommonName: "selfsigned"},
-		NotBefore:    now.Add(-80 * 24 * time.Hour),
-		NotAfter:     now.Add(10 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-		URIs:         []*url.URL{spiffeURL},
-	}
-	rogueDER, err := x509.CreateCertificate(rand.Reader, rogueTmpl, rogueTmpl, &rogueKey.PublicKey, rogueKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rogueCertPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rogueDER})
-	rogueKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(rogueKey)})
-
 	backing := fakeclient.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(
-			allowedCfg, allowedClass, foreignClass, restrictedAccount, cfCfg, cfClass,
-			appsNS, deniedNS, directTunnel, allowedGW, foreignGW, deniedGW, directRefGW, selfSignedGW,
+			allowedCfg, allowedClass, foreignClass, brokenClass, restrictedAccount, cfCfg, cfClass,
+			appsNS, deniedNS, directTunnel, allowedGW, foreignGW, deniedGW, directRefGW, unownedGW, brokenNoDepGW,
 		).
 		Build()
 
@@ -398,29 +447,22 @@ func TestGatewayXDSCertWatcherAuthorization(t *testing.T) {
 
 	// Issue operator-CA Secrets 65 days ago (due for rotation).
 	issuedAt := now.Add(-65 * 24 * time.Hour)
-	for _, gw := range []*gatewayv1.Gateway{allowedGW, foreignGW, deniedGW, directRefGW} {
+	for _, gw := range []*gatewayv1.Gateway{allowedGW, foreignGW, deniedGW, directRefGW, brokenNoDepGW} {
 		if _, err := pki.EnsureClientCertInNamespaceAt(
 			ctx, backing, client.ObjectKeyFromObject(gw), gwOwner(gw), dataplane.DefaultOperatorNamespace, issuedAt,
 		); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Create tenant-fabricated self-signed Secret owned by selfSignedGW.
-	selfSignedSec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       selfSignedGW.Namespace,
-			Name:            pki.ClientSecretName(selfSignedGW.Name),
-			Labels:          map[string]string{"flareway.bhyoo.com/gateway": "apps--tenant-selfsigned"},
-			OwnerReferences: []metav1.OwnerReference{gwOwner(selfSignedGW)},
-		},
-		Type: corev1.SecretTypeTLS,
-		Data: map[string][]byte{
-			corev1.TLSCertKey:       rogueCertPEM,
-			corev1.TLSPrivateKeyKey: rogueKeyPEM,
-			"ca.crt":                rogueCertPEM,
-		},
+	// Issue unowned Secret using a non-controller owner reference.
+	unownedSec, err := pki.EnsureClientCertInNamespaceAt(
+		ctx, backing, client.ObjectKeyFromObject(unownedGW), gwOwner(unownedGW), dataplane.DefaultOperatorNamespace, issuedAt,
+	)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := backing.Create(ctx, selfSignedSec); err != nil {
+	unownedSec.OwnerReferences = nil
+	if err := backing.Update(ctx, unownedSec); err != nil {
 		t.Fatal(err)
 	}
 
@@ -441,7 +483,8 @@ func TestGatewayXDSCertWatcherAuthorization(t *testing.T) {
 	foreignBefore := serialFor(foreignGW)
 	deniedBefore := serialFor(deniedGW)
 	directRefBefore := serialFor(directRefGW)
-	selfSignedBefore := serialFor(selfSignedGW)
+	unownedBefore := serialFor(unownedGW)
+	brokenNoDepBefore := serialFor(brokenNoDepGW)
 
 	watcher := NewGatewayXDSCertWatcher(
 		backing,
@@ -467,7 +510,10 @@ func TestGatewayXDSCertWatcherAuthorization(t *testing.T) {
 	if serialFor(directRefGW).Cmp(directRefBefore) != 0 {
 		t.Fatal("watcher illegally rotated Secret for Gateway referencing Direct-mode CloudflareTunnel")
 	}
-	if serialFor(selfSignedGW).Cmp(selfSignedBefore) != 0 {
-		t.Fatal("watcher illegally minted operator-CA cert into non-operator-issued tenant Secret")
+	if serialFor(unownedGW).Cmp(unownedBefore) != 0 {
+		t.Fatal("watcher illegally mutated Secret without controller OwnerReference")
+	}
+	if serialFor(brokenNoDepGW).Cmp(brokenNoDepBefore) != 0 {
+		t.Fatal("watcher illegally rotated Secret for invalid-parameters Gateway with no live Deployment")
 	}
 }

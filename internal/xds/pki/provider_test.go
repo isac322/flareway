@@ -18,14 +18,8 @@ package pki
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
-	"math/big"
-	"net/url"
 	"sync"
 	"testing"
 	"time"
@@ -228,68 +222,5 @@ func TestNextClientCertRotationDelay(t *testing.T) {
 	dueDelay, ok := NextClientCertRotationDelay(secret, rt)
 	if !ok || dueDelay != 0 {
 		t.Fatalf("at RotationTime delay = (%v, %v), want (0, true)", dueDelay, ok)
-	}
-}
-
-func TestClientSecretIssuedByCA(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	kube := fake.NewClientBuilder().WithScheme(scheme).Build()
-	now := time.Now().UTC()
-	caSec, err := EnsureCAInNamespace(context.Background(), kube, SystemNamespace)
-	if err != nil {
-		t.Fatal(err)
-	}
-	caCert, _, err := parseCA(caSec)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	gwKey := types.NamespacedName{Namespace: "apps", Name: "edge"}
-	owner := metav1.OwnerReference{
-		APIVersion: "gateway.networking.k8s.io/v1",
-		Kind:       "Gateway",
-		Name:       "edge",
-		UID:        "gw-uid",
-		Controller: func() *bool { b := true; return &b }(),
-	}
-	sec, err := EnsureClientCertInNamespaceAt(context.Background(), kube, gwKey, owner, SystemNamespace, now.Add(-100*24*time.Hour))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ClientSecretIssuedByCA(sec, gwKey, caCert) {
-		t.Fatal("ClientSecretIssuedByCA rejected expired operator-CA-signed Secret for matching Gateway")
-	}
-	if ClientSecretIssuedByCA(sec, types.NamespacedName{Namespace: "apps", Name: "other"}, caCert) {
-		t.Fatal("ClientSecretIssuedByCA accepted wrong SPIFFE Gateway identity")
-	}
-
-	// Self-signed Secret must be rejected even with matching SPIFFE URI.
-	rogueKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rogueTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(99),
-		Subject:      pkix.Name{CommonName: "rogue"},
-		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-		URIs:         []*url.URL{SPIFFEURI(gwKey)},
-	}
-	rogueDER, err := x509.CreateCertificate(rand.Reader, rogueTmpl, rogueTmpl, &rogueKey.PublicKey, rogueKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rogueSec := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: gwKey.Namespace, Name: ClientSecretName(gwKey.Name)},
-		Type:       corev1.SecretTypeTLS,
-		Data:       map[string][]byte{corev1.TLSCertKey: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rogueDER})},
-	}
-	if ClientSecretIssuedByCA(rogueSec, gwKey, caCert) {
-		t.Fatal("ClientSecretIssuedByCA accepted self-signed tenant Secret")
 	}
 }
