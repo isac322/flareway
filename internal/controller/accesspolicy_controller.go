@@ -20,6 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -43,7 +45,10 @@ import (
 	"github.com/isac322/flareway/internal/freshness"
 )
 
-const accessPolicyAccountIndex = accessAccountIndex + ".accessPolicy"
+const (
+	accessPolicyAccountIndex  = accessAccountIndex + ".accessPolicy"
+	accessPolicyDeleteRequeue = 2 * time.Second
+)
 
 // AccessPolicyReconciler manages reusable Cloudflare Access policies.
 type AccessPolicyReconciler struct {
@@ -71,7 +76,7 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "AccessPolicy", request.NamespacedName, err)
 	}
 	if !object.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessPolicyFinalizer) {
 		base := client.MergeFrom(object.DeepCopy())
@@ -614,25 +619,97 @@ func accessPolicyErrorReason(err error) string {
 	return "CloudflareError"
 }
 
-func (r *AccessPolicyReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.AccessPolicy) error {
+func (r *AccessPolicyReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.AccessPolicy) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessPolicyFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
 	}
-	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete && object.Status.PolicyID != "" && object.Status.OwnershipVerified {
+	needsRemoteDelete := object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly &&
+		object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete &&
+		object.Status.PolicyID != "" && object.Status.OwnershipVerified
+	if needsRemoteDelete {
+		references, err := r.referencingConsumers(ctx, object)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(references) > 0 {
+			message := "Access policy is still referenced by " + strings.Join(references, ", ")
+			if patchErr := r.patchCleanupBlocked(ctx, object, message); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+			return ctrl.Result{RequeueAfter: accessPolicyDeleteRequeue}, nil
+		}
 		api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
-			return err
+			return ctrl.Result{}, err
 		}
 		if err = checkDeleteAccountMatch("AccessPolicy", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
-			return err
+			return ctrl.Result{}, err
 		}
 		if err = ignoreRemoteNotFound(api.DeleteAccessPolicy(ctx, object.Status.PolicyID)); err != nil {
-			return err
+			return ctrl.Result{}, err
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	controllerutil.RemoveFinalizer(object, v1alpha1.AccessPolicyFinalizer)
-	return r.Patch(ctx, object, base)
+	return ctrl.Result{}, r.Patch(ctx, object, base)
+}
+
+func (r *AccessPolicyReconciler) referencingConsumers(ctx context.Context, policy *v1alpha1.AccessPolicy) ([]string, error) {
+	var references []string
+	var applications v1alpha1.AccessApplicationList
+	if listed, err := listOptionalObjects(ctx, r.Client, &applications); err != nil {
+		return nil, fmt.Errorf("list AccessApplications referencing policy: %w", err)
+	} else if listed {
+		for index := range applications.Items {
+			app := &applications.Items[index]
+			if accessApplicationReferencesPolicy(app, policy) {
+				references = append(references, "AccessApplication/"+app.Namespace+"/"+app.Name)
+			}
+		}
+	}
+	var standaloneApps v1alpha1.AccessStandaloneApplicationList
+	if listed, err := listOptionalObjects(ctx, r.Client, &standaloneApps); err != nil {
+		return nil, fmt.Errorf("list AccessStandaloneApplications referencing policy: %w", err)
+	} else if listed {
+		for index := range standaloneApps.Items {
+			app := &standaloneApps.Items[index]
+			for i := range app.Spec.Policies {
+				if accessPolicyRefMatches(&app.Spec.Policies[i], app.Namespace, policy.Namespace, policy.Name, policy.Status.PolicyID) {
+					references = append(references, "AccessStandaloneApplication/"+app.Namespace+"/"+app.Name)
+					break
+				}
+			}
+		}
+	}
+	slices.Sort(references)
+	return slices.Compact(references), nil
+}
+
+func accessApplicationReferencesPolicy(app *v1alpha1.AccessApplication, policy *v1alpha1.AccessPolicy) bool {
+	if app == nil || policy == nil {
+		return false
+	}
+	for i := range app.Spec.Policies {
+		if accessPolicyRefMatches(&app.Spec.Policies[i], app.Namespace, policy.Namespace, policy.Name, policy.Status.PolicyID) {
+			return true
+		}
+	}
+	for i := range app.Spec.Bypass.Children {
+		if accessPolicyRefMatches(app.Spec.Bypass.Children[i].PolicyRef, app.Namespace, policy.Namespace, policy.Name, policy.Status.PolicyID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *AccessPolicyReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.AccessPolicy, message string) error {
+	base := client.MergeFrom(object.DeepCopy())
+	object.Status.ObservedGeneration = object.Generation
+	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
+		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, "Referenced", message),
+		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
+	)
+	return r.Status().Patch(ctx, object, base)
 }
 func (r *AccessPolicyReconciler) patchAccessPolicyStatus(ctx context.Context, object *v1alpha1.AccessPolicy, accountID string, remote *flarecloudflare.AccessPolicy, owned bool, wouldApply *v1alpha1.AccessPolicyObservedState, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
@@ -752,7 +829,7 @@ func (r *AccessPolicyReconciler) SetupWithManager(manager ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index AccessPolicy accounts: %w", err)
 	}
-	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessPolicy{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.policiesForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.policiesForNamespace))
+	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessPolicy{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.policiesForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConsumer)).Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConsumer)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.policiesForNamespace))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
@@ -777,6 +854,20 @@ func (r *AccessPolicyReconciler) policiesForDependency(ctx context.Context, _ cl
 	out := make([]reconcile.Request, len(list.Items))
 	for i := range list.Items {
 		out[i] = reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}}
+	}
+	return out
+}
+
+func (r *AccessPolicyReconciler) policiesForConsumer(ctx context.Context, _ client.Object) []reconcile.Request {
+	var list v1alpha1.AccessPolicyList
+	if err := r.List(ctx, &list); err != nil {
+		return nil
+	}
+	var out []reconcile.Request
+	for i := range list.Items {
+		if !list.Items[i].DeletionTimestamp.IsZero() {
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}})
+		}
 	}
 	return out
 }

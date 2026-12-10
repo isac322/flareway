@@ -3465,7 +3465,7 @@ func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context
 		if err != nil {
 			return false, "", "", err
 		}
-		if tunnel == nil {
+		if tunnel == nil || tunnelTeardownDrained(tunnel) {
 			continue
 		}
 		if !claimAcknowledgedOnTunnel(tunnel, application, previouslyAcknowledged, claim, applicationKey) {
@@ -3491,7 +3491,7 @@ func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context
 		if err != nil {
 			return false, "", "", err
 		}
-		if tunnel == nil {
+		if tunnel == nil || tunnelTeardownDrained(tunnel) {
 			continue
 		}
 		if hostname := dataPlaneForwardingOnTunnel(tunnel, dataPlane, applicationKey); hostname != "" {
@@ -3499,6 +3499,42 @@ func (r *AccessApplicationReconciler) revocationAcknowledged(ctx context.Context
 		}
 	}
 	return true, "Every Access protection domain acknowledged a fresh Blocked version", "", nil
+}
+
+// tunnelTeardownDrained reports whether tunnel is actively tearing down and
+// has already completed DNS removal, local dataplane drain, and remote
+// connection eviction before waiting for AccessApplication cleanup.
+func tunnelTeardownDrained(tunnel *v1alpha1.CloudflareTunnel) bool {
+	if tunnel == nil || tunnel.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if tunnel.Annotations[v1alpha1.CloudflareTunnelTeardownAnnotation] != "true" {
+		return false
+	}
+	cleanupCond := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionCleanupBlocked)
+	if cleanupCond == nil ||
+		cleanupCond.Status != metav1.ConditionTrue ||
+		cleanupCond.Reason != "WaitingForAccessCleanup" ||
+		cleanupCond.ObservedGeneration != tunnel.Generation {
+		return false
+	}
+	needsRemote := tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly &&
+		tunnel.Status.OwnershipVerified &&
+		tunnel.Spec.DeletionPolicy != v1alpha1.DeletionPolicyOrphan
+	if !needsRemote {
+		return true
+	}
+	for _, record := range tunnel.Status.DNSRecords {
+		if record.RecordID != "" {
+			return false
+		}
+	}
+	for _, c := range tunnel.Status.Clients {
+		if len(c.Connections) > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func revocationClaimForwarding(tunnel *v1alpha1.CloudflareTunnel, claim accessRevocationClaim, applicationKey string) bool {
@@ -3621,11 +3657,9 @@ func accessRevocationPublisherAvailable(ctx context.Context, reader client.Reade
 		}
 		return false, fmt.Errorf("get recorded Gateway %s while waiting for Access revocation: %w", key, err)
 	}
-	if gateway.UID != tunnel.Status.GatewayUID || !gatewayClaimsTunnel(&gateway, tunnel) {
+	if gateway.UID != tunnel.Status.GatewayUID || !gateway.DeletionTimestamp.IsZero() || !gatewayClaimsTunnel(&gateway, tunnel) {
 		return false, nil
 	}
-	// A deleting Gateway is still the recorded publisher; keep polling so its
-	// normal drain/recovery path can acknowledge the claim.
 	return true, nil
 }
 

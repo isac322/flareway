@@ -28,11 +28,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -42,8 +45,9 @@ import (
 )
 
 const (
-	cloudflareAccountSecretIndex = ".spec.credentials.apiTokenSecretRef"
-	cloudflareAccountRefresh     = 10 * time.Minute
+	cloudflareAccountSecretIndex   = ".spec.credentials.apiTokenSecretRef"
+	cloudflareAccountRefresh       = 10 * time.Minute
+	cloudflareAccountDeleteRequeue = time.Second
 )
 
 // CloudflareAccountReconciler verifies account credentials and publishes safe metadata.
@@ -54,8 +58,9 @@ type CloudflareAccountReconciler struct {
 	Now        func() time.Time
 }
 
-// +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflareaccounts,verbs=get;list;watch
+// +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflareaccounts,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflareaccounts/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflareaccounts/finalizers,verbs=patch;update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 
 // Reconcile verifies the token, lists account zones, and observes the Zero Trust organization.
@@ -67,13 +72,26 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 	if err := r.Get(ctx, request.NamespacedName, account); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	if !account.DeletionTimestamp.IsZero() {
+		return r.reconcileDelete(ctx, account)
+	}
+	if !controllerutil.ContainsFinalizer(account, v1alpha1.CloudflareAccountFinalizer) {
+		before := account.DeepCopy()
+		controllerutil.AddFinalizer(account, v1alpha1.CloudflareAccountFinalizer)
+		if err := r.Patch(ctx, account, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return r.reconcileVerification(ctx, account)
+}
 
+func (r *CloudflareAccountReconciler) reconcileVerification(ctx context.Context, account *v1alpha1.CloudflareAccount, extraConditions ...metav1.Condition) (ctrl.Result, error) {
 	now := metav1.NewTime(r.now())
 	secretRef := account.Spec.Credentials.APITokenSecretRef
 	secret := new(corev1.Secret)
 	if err := r.Get(ctx, types.NamespacedName{Namespace: secretRef.Namespace, Name: secretRef.Name}, secret); err != nil {
 		if apierrors.IsNotFound(err) {
-			return r.fail(ctx, account, now, "SecretNotFound", fmt.Sprintf("API token Secret %s/%s was not found", secretRef.Namespace, secretRef.Name), false, nil)
+			return r.fail(ctx, account, now, "SecretNotFound", fmt.Sprintf("API token Secret %s/%s was not found", secretRef.Namespace, secretRef.Name), false, nil, extraConditions...)
 		}
 		return ctrl.Result{}, err
 	}
@@ -84,7 +102,7 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 	}
 	token := secret.Data[key]
 	if len(token) == 0 {
-		return r.fail(ctx, account, now, "SecretKeyNotFound", fmt.Sprintf("API token Secret %s/%s has no non-empty %q key", secretRef.Namespace, secretRef.Name, key), false, nil)
+		return r.fail(ctx, account, now, "SecretKeyNotFound", fmt.Sprintf("API token Secret %s/%s has no non-empty %q key", secretRef.Namespace, secretRef.Name, key), false, nil, extraConditions...)
 	}
 	if r.Cloudflare == nil {
 		return ctrl.Result{}, fmt.Errorf("cloudflare client factory is required")
@@ -94,7 +112,7 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 	verification, err := api.VerifyToken(ctx)
 	if err != nil {
 		if permanentCredentialError(err) {
-			return r.fail(ctx, account, now, "CredentialsInvalid", "Cloudflare API token verification failed", false, nil)
+			return r.fail(ctx, account, now, "CredentialsInvalid", "Cloudflare API token verification failed", false, nil, extraConditions...)
 		}
 		return ctrl.Result{}, err
 	}
@@ -102,7 +120,7 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 		if strings.EqualFold(verification.Status, "unknown") && verifiedStatusMatchesAccount(account) && metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) {
 			return ctrl.Result{}, fmt.Errorf("cloudflare API token verification returned transient status %q", verification.Status)
 		}
-		return r.fail(ctx, account, now, "CredentialsInvalid", fmt.Sprintf("Cloudflare API token status is %q", verification.Status), false, nil)
+		return r.fail(ctx, account, now, "CredentialsInvalid", fmt.Sprintf("Cloudflare API token status is %q", verification.Status), false, nil, extraConditions...)
 	}
 
 	zones, err := api.ListZones(ctx)
@@ -110,20 +128,20 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 		if flarecloudflare.IsTransient(err) && verifiedStatusMatchesAccount(account) && metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) {
 			return ctrl.Result{}, err
 		}
-		return r.fail(ctx, account, now, "CloudflareAPIError", "Cloudflare zones could not be listed", true, err)
+		return r.fail(ctx, account, now, "CloudflareAPIError", "Cloudflare zones could not be listed", true, err, extraConditions...)
 	}
 	organization, err := api.GetOrganization(ctx)
 	if err != nil {
 		if flarecloudflare.IsTransient(err) && verifiedStatusMatchesAccount(account) && metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) {
 			return ctrl.Result{}, err
 		}
-		return r.fail(ctx, account, now, "CloudflareAPIError", "Cloudflare Zero Trust organization could not be read", true, err)
+		return r.fail(ctx, account, now, "CloudflareAPIError", "Cloudflare Zero Trust organization could not be read", true, err, extraConditions...)
 	}
 
 	authDomain := normalizeAuthDomain(organization.AuthDomain)
 	teamName, ok := teamNameFromAuthDomain(authDomain)
 	if !ok {
-		return r.fail(ctx, account, now, "InvalidOrganization", "Cloudflare Zero Trust organization returned an invalid auth domain", true, nil)
+		return r.fail(ctx, account, now, "InvalidOrganization", "Cloudflare Zero Trust organization returned an invalid auth domain", true, nil, extraConditions...)
 	}
 
 	verifiedZones := make([]v1alpha1.CloudflareVerifiedZone, 0, len(zones))
@@ -160,12 +178,13 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 		TokenPermissions: nil,
 	}
 	grantsCond, readyCond := accountGrantAndReadyConditions(account)
-	account.Status.Conditions = statusutil.MergeConditions(account.Status.Conditions, now,
+	updates := append([]metav1.Condition{
 		accountCondition(account, v1alpha1.CloudflareAccountConditionCredentialsValid, metav1.ConditionTrue, "Verified", "Cloudflare API token is active"),
 		accountCondition(account, v1alpha1.CloudflareAccountConditionAccepted, metav1.ConditionTrue, "Accepted", "Cloudflare account is verified"),
 		grantsCond,
 		readyCond,
-	)
+	}, extraConditions...)
+	account.Status.Conditions = statusutil.MergeConditions(account.Status.Conditions, now, updates...)
 	if !equality.Semantic.DeepEqual(*beforeStatus, account.Status) {
 		if err := r.Status().Patch(ctx, account, base); err != nil {
 			return ctrl.Result{}, err
@@ -174,8 +193,8 @@ func (r *CloudflareAccountReconciler) Reconcile(ctx context.Context, request ctr
 	return ctrl.Result{RequeueAfter: cloudflareAccountRefresh}, nil
 }
 
-func (r *CloudflareAccountReconciler) fail(ctx context.Context, account *v1alpha1.CloudflareAccount, now metav1.Time, reason, message string, credentialsValid bool, retryErr error) (ctrl.Result, error) {
-	if err := r.patchFailure(ctx, account, now, reason, message, credentialsValid); err != nil {
+func (r *CloudflareAccountReconciler) fail(ctx context.Context, account *v1alpha1.CloudflareAccount, now metav1.Time, reason, message string, credentialsValid bool, retryErr error, extraConditions ...metav1.Condition) (ctrl.Result, error) {
+	if err := r.patchFailure(ctx, account, now, reason, message, credentialsValid, extraConditions...); err != nil {
 		return ctrl.Result{}, err
 	}
 	if retryErr != nil {
@@ -184,7 +203,7 @@ func (r *CloudflareAccountReconciler) fail(ctx context.Context, account *v1alpha
 	return ctrl.Result{RequeueAfter: cloudflareAccountRefresh}, nil
 }
 
-func (r *CloudflareAccountReconciler) patchFailure(ctx context.Context, account *v1alpha1.CloudflareAccount, now metav1.Time, reason, message string, credentialsValid bool) error {
+func (r *CloudflareAccountReconciler) patchFailure(ctx context.Context, account *v1alpha1.CloudflareAccount, now metav1.Time, reason, message string, credentialsValid bool, extraConditions ...metav1.Condition) error {
 	beforeStatus := account.Status.DeepCopy()
 	base := client.MergeFromWithOptions(account.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	// Retain previously verified control-plane facts only when they still match
@@ -203,12 +222,13 @@ func (r *CloudflareAccountReconciler) patchFailure(ctx context.Context, account 
 		credentialsMessage = "Cloudflare API token is active"
 	}
 	grantsCond, _ := accountGrantAndReadyConditions(account)
-	account.Status.Conditions = statusutil.MergeConditions(account.Status.Conditions, now,
+	updates := append([]metav1.Condition{
 		accountCondition(account, v1alpha1.CloudflareAccountConditionCredentialsValid, credentialsStatus, credentialsReason, credentialsMessage),
 		accountCondition(account, v1alpha1.CloudflareAccountConditionAccepted, metav1.ConditionFalse, reason, message),
 		grantsCond,
 		accountCondition(account, v1alpha1.CloudflareAccountConditionReady, metav1.ConditionFalse, reason, message),
-	)
+	}, extraConditions...)
+	account.Status.Conditions = statusutil.MergeConditions(account.Status.Conditions, now, updates...)
 	if equality.Semantic.DeepEqual(*beforeStatus, account.Status) {
 		return nil
 	}
@@ -370,4 +390,129 @@ func teamNameFromAuthDomain(authDomain string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+var cloudflareAccountDependentKinds = []string{
+	"CloudflareTunnel",
+	"AccessApplication",
+	"AccessStandaloneApplication",
+	"AccessPolicy",
+	"AccessGroup",
+	"AccessCustomPage",
+	"AccessInfrastructureTarget",
+	"IdentityProvider",
+	"ServiceToken",
+	"DevicePostureIntegration",
+	"DevicePostureRule",
+	"DeviceProfile",
+	"DeviceSettings",
+	"ZeroTrustOrganization",
+	"ZeroTrustList",
+	"ZeroTrustGatewayPolicy",
+	"VirtualNetwork",
+	"NetworkRoute",
+	"HostnameRoute",
+	"WARPConnector",
+}
+
+func (r *CloudflareAccountReconciler) reconcileDelete(ctx context.Context, account *v1alpha1.CloudflareAccount) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(account, v1alpha1.CloudflareAccountFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	dependents, err := r.referencingDependents(ctx, account.Name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(dependents) > 0 {
+		const maxShown = 5
+		summary := strings.Join(dependents[:min(len(dependents), maxShown)], ", ")
+		if len(dependents) > maxShown {
+			summary = fmt.Sprintf("%s (+%d more)", summary, len(dependents)-maxShown)
+		}
+		message := "CloudflareAccount is still referenced by " + summary
+		cleanupCond := accountCondition(account, v1alpha1.CloudflareAccountConditionCleanupBlocked, metav1.ConditionTrue, "Referenced", message)
+		patchCleanupBlocked := func() error {
+			beforeStatus := account.Status.DeepCopy()
+			base := client.MergeFromWithOptions(account.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			account.Status.Conditions = statusutil.MergeConditions(account.Status.Conditions, metav1.NewTime(r.now()), cleanupCond)
+			if !equality.Semantic.DeepEqual(*beforeStatus, account.Status) {
+				return r.Status().Patch(ctx, account, base)
+			}
+			return nil
+		}
+		if r.deleteNeedsVerification(ctx, account) {
+			if _, verifyErr := r.reconcileVerification(ctx, account, cleanupCond); verifyErr != nil {
+				existing := statusutil.FindCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCleanupBlocked)
+				if existing == nil ||
+					existing.Status != metav1.ConditionTrue ||
+					existing.Reason != cleanupCond.Reason ||
+					existing.Message != cleanupCond.Message ||
+					existing.ObservedGeneration != account.Generation {
+					if patchErr := patchCleanupBlocked(); patchErr != nil {
+						return ctrl.Result{}, patchErr
+					}
+				}
+				return ctrl.Result{}, verifyErr
+			}
+			return ctrl.Result{RequeueAfter: cloudflareAccountDeleteRequeue}, nil
+		}
+		if patchErr := patchCleanupBlocked(); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{RequeueAfter: cloudflareAccountDeleteRequeue}, nil
+	}
+	before := account.DeepCopy()
+	controllerutil.RemoveFinalizer(account, v1alpha1.CloudflareAccountFinalizer)
+	return ctrl.Result{}, r.Patch(ctx, account, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+func (r *CloudflareAccountReconciler) deleteNeedsVerification(ctx context.Context, account *v1alpha1.CloudflareAccount) bool {
+	if r.Cloudflare == nil {
+		return false
+	}
+	accepted := statusutil.FindCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)
+	creds := statusutil.FindCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+	if accepted == nil || creds == nil {
+		return true
+	}
+	if account.Generation > 0 && (accepted.ObservedGeneration != account.Generation || creds.ObservedGeneration != account.Generation) {
+		return true
+	}
+	secretRef := account.Spec.Credentials.APITokenSecretRef
+	var secret corev1.Secret
+	if err := r.Get(ctx, types.NamespacedName{Namespace: secretRef.Namespace, Name: secretRef.Name}, &secret); err != nil {
+		return creds.Status == metav1.ConditionTrue
+	}
+	if account.Status.Verified.SecretResourceVersion != "" && secret.ResourceVersion != account.Status.Verified.SecretResourceVersion {
+		return true
+	}
+	return creds.Status != metav1.ConditionTrue && (creds.Reason == "SecretNotFound" || creds.Reason == "SecretKeyNotFound")
+}
+
+func (r *CloudflareAccountReconciler) referencingDependents(ctx context.Context, accountName string) ([]string, error) {
+	var dependents []string
+	for _, kind := range cloudflareAccountDependentKinds {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(schema.GroupVersionKind{
+			Group:   v1alpha1.Group,
+			Version: v1alpha1.GroupVersion.Version,
+			Kind:    kind + "List",
+		})
+		listed, err := listOptionalObjects(ctx, r.Client, list)
+		if err != nil {
+			return nil, fmt.Errorf("list %s referencing CloudflareAccount %q: %w", kind, accountName, err)
+		}
+		if !listed {
+			continue
+		}
+		for index := range list.Items {
+			item := &list.Items[index]
+			refName, _, _ := unstructured.NestedString(item.Object, "spec", "accountRef", "name")
+			if refName == accountName {
+				dependents = append(dependents, kind+"/"+item.GetNamespace()+"/"+item.GetName())
+			}
+		}
+	}
+	slices.Sort(dependents)
+	return dependents, nil
 }

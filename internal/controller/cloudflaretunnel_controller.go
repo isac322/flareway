@@ -756,7 +756,7 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 	hasManagedDNS := hasManagedDNSRecords(tunnel.Status.DNSRecords)
 	verifiedManagement := tunnel.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && tunnel.Status.OwnershipVerified
 	needsRemote := verifiedManagement && tunnel.Spec.DeletionPolicy != v1alpha1.DeletionPolicyOrphan
-	manageDNS := verifiedManagement
+	manageDNS := needsRemote
 	var cf TunnelCloudflareClient
 	accountID := ""
 	if manageDNS && hasManagedDNS || needsRemote {
@@ -826,6 +826,42 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 		return ctrl.Result{RequeueAfter: tunnelRequeue}, nil
 	}
 
+	// Evict active remote tunnel connections before waiting on AccessApplication cleanup
+	// so simultaneous Gateway/Tunnel/AccessApplication deletion drains fail-closed without
+	// forming a 3-way circular finalizer deadlock.
+	remoteTunnelPresent := false
+	if needsRemote && tunnel.Status.TunnelID != "" {
+		remote, err := cf.GetTunnel(ctx, tunnel.Status.TunnelID)
+		if err != nil && !isRemoteNotFound(err) {
+			return r.cleanupFailure(ctx, tunnel, status, clearIntent, "TunnelObserveFailed", fmt.Errorf("get Cloudflare Tunnel before deletion: %w", err))
+		}
+		if err == nil {
+			if validationErr := validateRemoteTunnel(remote, accountID); validationErr != nil {
+				return r.cleanupFailure(ctx, tunnel, status, clearIntent, "OwnershipMismatch", validationErr)
+			}
+			if err := cf.EvictTunnelConnections(ctx, tunnel.Status.TunnelID, nil); err != nil && !isRemoteNotFound(err) {
+				return r.cleanupFailure(ctx, tunnel, status, clearIntent, "ConnectionEvictionFailed", err)
+			}
+			clients, _, err := cf.ListTunnelConnections(ctx, tunnel.Status.TunnelID, tunnelObservationLimit)
+			if err != nil && !isRemoteNotFound(err) {
+				return r.cleanupFailure(ctx, tunnel, status, clearIntent, "ConnectionObservationFailed", err)
+			}
+			remoteTunnelPresent = true
+			status.Clients = tunnelClientStatuses(clients)
+			clearIntent.Clients = true
+			if tunnelClientsHaveConnections(clients) {
+				setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionCleanupBlocked, metav1.ConditionTrue, "WaitingForConnectionEviction", "Cloudflare Tunnel connections were evicted; waiting for the edge to report zero connections", tunnel.Generation, now), now)
+				if err := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: tunnelRequeue}, nil
+			}
+		} else {
+			status.Clients = []v1alpha1.CloudflareTunnelClientStatus{}
+			clearIntent.Clients = true
+		}
+	}
+
 	accessPending, err := r.pendingAccessApplications(ctx, dependencyTunnel)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -864,34 +900,9 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 		if err := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); err != nil {
 			return ctrl.Result{}, err
 		}
-	} else if tunnel.Status.TunnelID != "" {
-		remote, err := cf.GetTunnel(ctx, tunnel.Status.TunnelID)
-		if err != nil && !isRemoteNotFound(err) {
-			return r.cleanupFailure(ctx, tunnel, status, clearIntent, "TunnelObserveFailed", fmt.Errorf("get Cloudflare Tunnel before deletion: %w", err))
-		}
-		if err == nil {
-			if validationErr := validateRemoteTunnel(remote, accountID); validationErr != nil {
-				return r.cleanupFailure(ctx, tunnel, status, clearIntent, "OwnershipMismatch", validationErr)
-			}
-			if err := cf.EvictTunnelConnections(ctx, tunnel.Status.TunnelID, nil); err != nil && !isRemoteNotFound(err) {
-				return r.cleanupFailure(ctx, tunnel, status, clearIntent, "ConnectionEvictionFailed", err)
-			}
-			clients, _, err := cf.ListTunnelConnections(ctx, tunnel.Status.TunnelID, tunnelObservationLimit)
-			if err != nil && !isRemoteNotFound(err) {
-				return r.cleanupFailure(ctx, tunnel, status, clearIntent, "ConnectionObservationFailed", err)
-			}
-			status.Clients = tunnelClientStatuses(clients)
-			clearIntent.Clients = true
-			if tunnelClientsHaveConnections(clients) {
-				setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionCleanupBlocked, metav1.ConditionTrue, "WaitingForConnectionEviction", "Cloudflare Tunnel connections were evicted; waiting for the edge to report zero connections", tunnel.Generation, now), now)
-				if err := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); err != nil {
-					return ctrl.Result{}, err
-				}
-				return ctrl.Result{RequeueAfter: tunnelRequeue}, nil
-			}
-			if err := cf.DeleteTunnel(ctx, tunnel.Status.TunnelID, true); err != nil && !isRemoteNotFound(err) {
-				return r.cleanupFailure(ctx, tunnel, status, clearIntent, "TunnelDeleteFailed", fmt.Errorf("delete Cloudflare Tunnel: %w", err))
-			}
+	} else if remoteTunnelPresent && tunnel.Status.TunnelID != "" {
+		if err := cf.DeleteTunnel(ctx, tunnel.Status.TunnelID, true); err != nil && !isRemoteNotFound(err) {
+			return r.cleanupFailure(ctx, tunnel, status, clearIntent, "TunnelDeleteFailed", fmt.Errorf("delete Cloudflare Tunnel: %w", err))
 		}
 	}
 
@@ -2707,9 +2718,10 @@ func namespacedReferenceMatches(
 	return namespace == targetNamespace && ref.Name == targetName
 }
 func optionalResourceUnavailable(err error) bool {
-	return runtime.IsNotRegisteredError(err) ||
+	return err != nil && (runtime.IsNotRegisteredError(err) ||
+		meta.IsNoMatchError(err) ||
 		strings.Contains(err.Error(), "no matches for kind") ||
-		strings.Contains(err.Error(), "could not find the requested resource")
+		strings.Contains(err.Error(), "could not find the requested resource"))
 }
 
 func allHostnamesBlocked(hostnames []v1alpha1.CloudflareTunnelHostnameStatus) bool {
@@ -3413,6 +3425,7 @@ func (r *CloudflareTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapDataplaneToTunnel)).
 		Watches(&v1alpha1.HostnameRoute{}, handler.EnqueueRequestsFromMapFunc(r.mapPrivateRouteToTunnel)).
 		Watches(&v1alpha1.NetworkRoute{}, handler.EnqueueRequestsFromMapFunc(r.mapPrivateRouteToTunnel)).
+		Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.mapAccessApplicationToTunnels)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1})
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
@@ -3467,6 +3480,23 @@ func (r *CloudflareTunnelReconciler) mapPrivateRouteToTunnel(_ context.Context, 
 		return nil
 	}
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: ref.Name}}}
+}
+
+func (r *CloudflareTunnelReconciler) mapAccessApplicationToTunnels(ctx context.Context, object client.Object) []reconcile.Request {
+	if object == nil || object.GetNamespace() == "" {
+		return nil
+	}
+	var tunnels v1alpha1.CloudflareTunnelList
+	if err := r.List(ctx, &tunnels, client.InNamespace(object.GetNamespace())); err != nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range tunnels.Items {
+		if !tunnels.Items[i].DeletionTimestamp.IsZero() {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&tunnels.Items[i])})
+		}
+	}
+	return requests
 }
 
 func (r *CloudflareTunnelReconciler) mapAccountToTunnels(ctx context.Context, object client.Object) []reconcile.Request {

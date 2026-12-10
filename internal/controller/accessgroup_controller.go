@@ -45,7 +45,10 @@ import (
 	"github.com/isac322/flareway/internal/freshness"
 )
 
-const accessGroupAccountIndex = accessAccountIndex + ".accessGroup"
+const (
+	accessGroupAccountIndex  = accessAccountIndex + ".accessGroup"
+	accessGroupDeleteRequeue = 2 * time.Second
+)
 
 // AccessGroupReconciler manages reusable Cloudflare Access groups.
 type AccessGroupReconciler struct {
@@ -74,7 +77,7 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "AccessGroup", request.NamespacedName, err)
 	}
 	if !object.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessGroupFinalizer) {
 		base := client.MergeFrom(object.DeepCopy())
@@ -452,42 +455,185 @@ func accessGroupErrorReason(err error) string {
 	return "CloudflareError"
 }
 
-func (r *AccessGroupReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.AccessGroup) error {
+func (r *AccessGroupReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.AccessGroup) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessGroupFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
 	}
-	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete && object.Status.GroupID != "" && object.Status.OwnershipVerified {
+	needsRemoteDelete := object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly &&
+		object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete &&
+		object.Status.GroupID != "" && object.Status.OwnershipVerified
+	if needsRemoteDelete {
+		references, err := r.referencingConsumers(ctx, object)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if len(references) > 0 {
+			message := "Access group is still referenced by " + strings.Join(references, ", ")
+			if patchErr := r.patchCleanupBlocked(ctx, object, message); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+			return ctrl.Result{RequeueAfter: accessGroupDeleteRequeue}, nil
+		}
 		recordedAccountID := object.Status.AppliedAccountID
 		api, account, err := accessClientForRecordedZoneAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, recordedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
-			return err
+			return ctrl.Result{}, err
 		}
 		scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
 		if object.Status.ZoneID == "" && recordedAccountID == "" && object.Spec.Zone != "" {
 			remote, getErr := api.GetAccessGroup(ctx, scope, object.Status.GroupID)
 			if getErr != nil {
-				return ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
+				return ctrl.Result{}, ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
 			}
 			if remote.ID != object.Status.GroupID {
-				return fmt.Errorf("%w: remote Access group ID %q does not match status.groupId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.GroupID)
+				return ctrl.Result{}, fmt.Errorf("%w: remote Access group ID %q does not match status.groupId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.GroupID)
 			}
 			if account.Spec.AccountID == "" {
-				return errors.New("selected CloudflareAccount spec.accountId is empty")
+				return ctrl.Result{}, errors.New("selected CloudflareAccount spec.accountId is empty")
 			}
 			statusBase := client.MergeFromWithOptions(object.DeepCopy(), client.MergeFromWithOptimisticLock{})
 			object.Status.AppliedAccountID = account.Spec.AccountID
 			if err := r.Status().Patch(ctx, object, statusBase); err != nil {
-				return err
+				return ctrl.Result{}, err
 			}
 			recordedAccountID = object.Status.AppliedAccountID
 		}
 		if err = ignoreRecordedScopeDeleteNotFound(api.DeleteAccessGroup(ctx, scope, object.Status.GroupID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
-			return err
+			return ctrl.Result{}, err
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	controllerutil.RemoveFinalizer(object, v1alpha1.AccessGroupFinalizer)
-	return r.Patch(ctx, object, base)
+	return ctrl.Result{}, r.Patch(ctx, object, base)
+}
+
+func (r *AccessGroupReconciler) referencingConsumers(ctx context.Context, group *v1alpha1.AccessGroup) ([]string, error) {
+	reader := r.reader()
+	var references []string
+
+	var policies v1alpha1.AccessPolicyList
+	if listed, err := listOptionalObjects(ctx, reader, &policies); err != nil {
+		return nil, fmt.Errorf("list AccessPolicies referencing group: %w", err)
+	} else if listed {
+		for index := range policies.Items {
+			policy := &policies.Items[index]
+			if accessRulesContainGroup(policy.Spec.Include, policy.Namespace, group.Namespace, group.Name, group.Status.GroupID) ||
+				accessRulesContainGroup(policy.Spec.Require, policy.Namespace, group.Namespace, group.Name, group.Status.GroupID) ||
+				accessRulesContainGroup(policy.Spec.Exclude, policy.Namespace, group.Namespace, group.Name, group.Status.GroupID) {
+				references = append(references, "AccessPolicy/"+policy.Namespace+"/"+policy.Name)
+			}
+		}
+	}
+
+	var standaloneApps v1alpha1.AccessStandaloneApplicationList
+	if listed, err := listOptionalObjects(ctx, reader, &standaloneApps); err != nil {
+		return nil, fmt.Errorf("list AccessStandaloneApplications referencing group: %w", err)
+	} else if listed {
+		for index := range standaloneApps.Items {
+			app := &standaloneApps.Items[index]
+			if app.Spec.Infrastructure == nil {
+				continue
+			}
+			for _, pol := range app.Spec.Infrastructure.Policies {
+				if accessRulesContainGroup(pol.Include, app.Namespace, group.Namespace, group.Name, group.Status.GroupID) ||
+					accessRulesContainGroup(pol.Require, app.Namespace, group.Namespace, group.Name, group.Status.GroupID) ||
+					accessRulesContainGroup(pol.Exclude, app.Namespace, group.Namespace, group.Name, group.Status.GroupID) {
+					references = append(references, "AccessStandaloneApplication/"+app.Namespace+"/"+app.Name)
+					break
+				}
+			}
+		}
+	}
+
+	var groups v1alpha1.AccessGroupList
+	if listed, err := listOptionalObjects(ctx, reader, &groups); err != nil {
+		return nil, fmt.Errorf("list AccessGroups referencing group: %w", err)
+	} else if listed {
+		objectKey := client.ObjectKeyFromObject(group)
+		deletingByGroupID := make(map[string]types.NamespacedName)
+		for index := range groups.Items {
+			g := &groups.Items[index]
+			if !g.DeletionTimestamp.IsZero() && g.Status.GroupID != "" {
+				deletingByGroupID[g.Status.GroupID] = client.ObjectKeyFromObject(g)
+			}
+		}
+		deletingDeps := make(map[types.NamespacedName][]types.NamespacedName)
+		for index := range groups.Items {
+			g := &groups.Items[index]
+			if g.DeletionTimestamp.IsZero() {
+				continue
+			}
+			gKey := client.ObjectKeyFromObject(g)
+			deps := appendGroupRuleNamespacedNames(nil, g.Namespace, g.Spec.Include, g.Spec.Require, g.Spec.Exclude)
+			for _, sliceRules := range [][]v1alpha1.AccessRule{g.Spec.Include, g.Spec.Require, g.Spec.Exclude} {
+				for _, rule := range sliceRules {
+					if rule.Group != nil && rule.Group.GroupRef.ExternalID != "" {
+						if targetKey, ok := deletingByGroupID[rule.Group.GroupRef.ExternalID]; ok {
+							deps = append(deps, targetKey)
+						}
+					}
+				}
+			}
+			deletingDeps[gKey] = deps
+		}
+		for index := range groups.Items {
+			peer := &groups.Items[index]
+			if peer.UID == group.UID || (peer.Namespace == group.Namespace && peer.Name == group.Name) {
+				continue
+			}
+			if !accessRulesContainGroup(peer.Spec.Include, peer.Namespace, group.Namespace, group.Name, group.Status.GroupID) &&
+				!accessRulesContainGroup(peer.Spec.Require, peer.Namespace, group.Namespace, group.Name, group.Status.GroupID) &&
+				!accessRulesContainGroup(peer.Spec.Exclude, peer.Namespace, group.Namespace, group.Name, group.Status.GroupID) {
+				continue
+			}
+			// Break mutual deletion cycles among deleting AccessGroups deterministically
+			// while still blocking non-cyclic parent -> child ordering.
+			peerKey := client.ObjectKeyFromObject(peer)
+			if !peer.DeletionTimestamp.IsZero() &&
+				objectKey.String() > peerKey.String() &&
+				accessGroupGraphReaches(deletingDeps, objectKey, peerKey) {
+				continue
+			}
+			references = append(references, "AccessGroup/"+peer.Namespace+"/"+peer.Name)
+		}
+	}
+
+	slices.Sort(references)
+	return slices.Compact(references), nil
+}
+
+func accessGroupGraphReaches(deps map[types.NamespacedName][]types.NamespacedName, start, target types.NamespacedName) bool {
+	if start == target {
+		return true
+	}
+	visited := map[types.NamespacedName]bool{start: true}
+	queue := []types.NamespacedName{start}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, next := range deps[cur] {
+			if next == target {
+				return true
+			}
+			if !visited[next] {
+				if _, isDeleting := deps[next]; isDeleting {
+					visited[next] = true
+					queue = append(queue, next)
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (r *AccessGroupReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.AccessGroup, message string) error {
+	base := client.MergeFrom(object.DeepCopy())
+	object.Status.ObservedGeneration = object.Generation
+	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
+		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, "Referenced", message),
+		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
+	)
+	return r.Status().Patch(ctx, object, base)
 }
 func accessGroupObservedState(remote flarecloudflare.AccessGroup) (*v1alpha1.AccessGroupObservedState, error) {
 	include, err := accessRulesObserved(remote.Include)
@@ -655,7 +801,7 @@ func (r *AccessGroupReconciler) SetupWithManager(manager ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index AccessGroup accounts: %w", err)
 	}
-	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessGroup{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.groupsForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.groupsForNamespace))
+	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessGroup{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.groupsForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.groupsForConsumer)).Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.groupsForConsumer)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.groupsForNamespace))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
@@ -674,6 +820,20 @@ func (r *AccessGroupReconciler) groupsForDependency(ctx context.Context, _ clien
 		return nil
 	}
 	return accessGroupRequests(list.Items)
+}
+
+func (r *AccessGroupReconciler) groupsForConsumer(ctx context.Context, _ client.Object) []reconcile.Request {
+	var list v1alpha1.AccessGroupList
+	if err := r.List(ctx, &list); err != nil {
+		return nil
+	}
+	var out []reconcile.Request
+	for i := range list.Items {
+		if !list.Items[i].DeletionTimestamp.IsZero() {
+			out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: list.Items[i].Namespace, Name: list.Items[i].Name}})
+		}
+	}
+	return out
 }
 func (r *AccessGroupReconciler) groupsForNamespace(ctx context.Context, object client.Object) []reconcile.Request {
 	var list v1alpha1.AccessGroupList

@@ -33,6 +33,7 @@ import (
 	gomega "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -1586,7 +1587,7 @@ func (f *accessFixture) create() {
 		},
 	}
 	gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
-	ginkgo.DeferCleanup(func() { _ = testClient.Delete(context.Background(), account) })
+	ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
 	gomega.Eventually(func(g gomega.Gomega) {
 		var current v1alpha1.CloudflareAccount
 		g.Expect(testClient.Get(testContext, types.NamespacedName{Name: f.account}, &current)).To(gomega.Succeed())
@@ -1841,17 +1842,65 @@ func applyAccessTunnelHandshake(tunnel *v1alpha1.CloudflareTunnel, hostname v1al
 	return testClient.Status().Apply(testContext, client.ApplyConfigurationFromUnstructured(apply), client.FieldOwner(gatewayFieldManager), client.ForceOwnership)
 }
 
+func forceDeleteAccount(name string) {
+	ctx := context.Background()
+	key := types.NamespacedName{Name: name}
+	for range 5 {
+		var account v1alpha1.CloudflareAccount
+		err := testAPIReader.Get(ctx, key, &account)
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		if err == nil {
+			if len(account.Finalizers) > 0 {
+				before := account.DeepCopy()
+				account.Finalizers = nil
+				_ = testClient.Patch(ctx, &account, client.MergeFrom(before))
+			}
+			_ = client.IgnoreNotFound(testClient.Delete(ctx, &account, client.GracePeriodSeconds(0)))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func forceDeleteNamespacedList(ctx context.Context, list client.ObjectList, namespace string) {
+	if err := testClient.List(ctx, list, client.InNamespace(namespace)); err != nil {
+		return
+	}
+	items, err := apimeta.ExtractList(list)
+	if err != nil {
+		return
+	}
+	for _, raw := range items {
+		obj, ok := raw.(client.Object)
+		if !ok {
+			continue
+		}
+		if len(obj.GetFinalizers()) > 0 {
+			before := obj.DeepCopyObject().(client.Object)
+			obj.SetFinalizers(nil)
+			_ = testClient.Patch(ctx, obj, client.MergeFrom(before))
+		}
+		_ = client.IgnoreNotFound(testClient.Delete(ctx, obj, client.GracePeriodSeconds(0)))
+	}
+}
+
 func forceDeleteAccessNamespace(namespace string) {
 	ctx := context.Background()
-	var applications v1alpha1.AccessApplicationList
-	if err := testClient.List(ctx, &applications, client.InNamespace(namespace)); err == nil {
-		for i := range applications.Items {
-			if len(applications.Items[i].Finalizers) == 0 {
-				continue
-			}
-			before := applications.Items[i].DeepCopy()
-			applications.Items[i].Finalizers = nil
-			_ = testClient.Patch(ctx, &applications.Items[i], client.MergeFrom(before))
+	lists := []func() client.ObjectList{
+		func() client.ObjectList { return &v1alpha1.AccessApplicationList{} },
+		func() client.ObjectList { return &v1alpha1.AccessStandaloneApplicationList{} },
+		func() client.ObjectList { return &v1alpha1.AccessInfrastructureTargetList{} },
+		func() client.ObjectList { return &v1alpha1.AccessPolicyList{} },
+		func() client.ObjectList { return &v1alpha1.AccessGroupList{} },
+		func() client.ObjectList { return &v1alpha1.AccessCustomPageList{} },
+		func() client.ObjectList { return &v1alpha1.ServiceTokenList{} },
+		func() client.ObjectList { return &v1alpha1.IdentityProviderList{} },
+		func() client.ObjectList { return &v1alpha1.DevicePostureRuleList{} },
+	}
+	for range 2 {
+		for _, newList := range lists {
+			forceDeleteNamespacedList(ctx, newList(), namespace)
 		}
 	}
 	var ledgers corev1.SecretList

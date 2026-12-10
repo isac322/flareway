@@ -963,6 +963,105 @@ func ignoreRemoteNotFound(err error) error {
 
 func trimSecret(value []byte) string { return strings.TrimSpace(string(value)) }
 
+func listOptionalObjects(ctx context.Context, reader client.Reader, list client.ObjectList) (bool, error) {
+	if reader == nil {
+		return false, nil
+	}
+	if err := reader.List(ctx, list); err != nil {
+		if optionalResourceUnavailable(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func namespacedRefMatches(ref *v1alpha1.NamespacedLocalObjectReference, consumerNS, targetNS, targetName string) bool {
+	if ref == nil {
+		return false
+	}
+	ns := ref.Namespace
+	if ns == "" {
+		ns = consumerNS
+	}
+	return ns == targetNS && ref.Name == targetName
+}
+
+func accessObjectRefMatches(ref v1alpha1.AccessObjectReference, consumerNS, targetNS, targetName, targetRemoteID string) bool {
+	if targetRemoteID != "" && ref.ExternalID != "" && ref.ExternalID == targetRemoteID {
+		return true
+	}
+	if ref.Name == "" {
+		return false
+	}
+	ns := ref.Namespace
+	if ns == "" {
+		ns = consumerNS
+	}
+	return ns == targetNS && ref.Name == targetName
+}
+
+func accessPolicyRefMatches(ref *v1alpha1.AccessApplicationPolicyReference, consumerNS, targetNS, targetName, targetRemoteID string) bool {
+	if ref == nil {
+		return false
+	}
+	if targetRemoteID != "" && ref.ExternalRef != nil && ref.ExternalRef.PolicyID == targetRemoteID {
+		return true
+	}
+	return namespacedRefMatches(ref.PolicyRef, consumerNS, targetNS, targetName)
+}
+
+func accessRulesContainGroup(rules []v1alpha1.AccessRule, consumerNS, targetNS, targetName, targetRemoteID string) bool {
+	for _, rule := range rules {
+		if rule.Group != nil && accessObjectRefMatches(rule.Group.GroupRef, consumerNS, targetNS, targetName, targetRemoteID) {
+			return true
+		}
+	}
+	return false
+}
+
+func accessRulesContainServiceToken(rules []v1alpha1.AccessRule, consumerNS, targetNS, targetName, targetRemoteID string) bool {
+	for _, rule := range rules {
+		if rule.ServiceToken != nil && accessObjectRefMatches(rule.ServiceToken.TokenRef, consumerNS, targetNS, targetName, targetRemoteID) {
+			return true
+		}
+	}
+	return false
+}
+
+func scimConfigReferencesServiceToken(scim *v1alpha1.AccessApplicationSCIMConfig, consumerNS, targetNS, targetName string) bool {
+	if scim == nil || scim.Authentication == nil {
+		return false
+	}
+	if scim.Authentication.AccessServiceToken != nil &&
+		namespacedRefMatches(&scim.Authentication.AccessServiceToken.ServiceTokenRef, consumerNS, targetNS, targetName) {
+		return true
+	}
+	for _, method := range scim.Authentication.Multiple {
+		if method.AccessServiceToken != nil &&
+			namespacedRefMatches(&method.AccessServiceToken.ServiceTokenRef, consumerNS, targetNS, targetName) {
+			return true
+		}
+	}
+	return false
+}
+
+func appendGroupRuleNamespacedNames(out []types.NamespacedName, consumerNS string, ruleSlices ...[]v1alpha1.AccessRule) []types.NamespacedName {
+	for _, rules := range ruleSlices {
+		for _, rule := range rules {
+			if rule.Group == nil || rule.Group.GroupRef.Name == "" {
+				continue
+			}
+			ns := rule.Group.GroupRef.Namespace
+			if ns == "" {
+				ns = consumerNS
+			}
+			out = append(out, types.NamespacedName{Namespace: ns, Name: rule.Group.GroupRef.Name})
+		}
+	}
+	return out
+}
+
 const (
 	createRetryBackoffBase = 5 * time.Second
 	createRetryBackoffMax  = 5 * time.Minute

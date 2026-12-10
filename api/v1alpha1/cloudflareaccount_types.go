@@ -19,6 +19,8 @@ package v1alpha1
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 const (
+	// CloudflareAccountFinalizer retains a referenced CloudflareAccount until its dependents finish cleanup.
+	CloudflareAccountFinalizer = "flareway.bhyoo.com/cloudflareaccount"
 	// CloudflareAccountConditionAccepted is a supported API value.
 	CloudflareAccountConditionAccepted = "Accepted"
 	// CloudflareAccountConditionCredentialsValid is a supported API value.
@@ -27,6 +29,8 @@ const (
 	CloudflareAccountConditionGrantsValid = "GrantsValid"
 	// CloudflareAccountConditionReady reports overall CloudflareAccount readiness for kstatus consumers.
 	CloudflareAccountConditionReady = "Ready"
+	// CloudflareAccountConditionCleanupBlocked reports dependents preventing account deletion.
+	CloudflareAccountConditionCleanupBlocked = "CleanupBlocked"
 )
 
 // Exposure selects a Cloudflare public-edge or private-WARP exposure.
