@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -38,6 +39,7 @@ import (
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	cloudflaredconfig "github.com/isac322/flareway/internal/cloudflared"
 	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/gatewayapi"
 	"github.com/isac322/flareway/internal/ir"
@@ -989,5 +991,354 @@ func TestDesiredTunnelListenersReportsEachProtectionDomainOnce(t *testing.T) {
 	}
 	if _, ok := seen["ws-preview-protected"]; !ok {
 		t.Error("deduplication dropped a distinct protection domain")
+	}
+}
+
+func TestWave3D_RetainAccessRevocationUnifiesPrivateBindings(t *testing.T) {
+	cases := []struct {
+		name            string
+		liveBinding     string
+		recordedBinding v1alpha1.ListenerBinding
+	}{
+		{
+			name:            "live loopback + PodIP tombstone",
+			liveBinding:     ir.ListenerBindingLoopback,
+			recordedBinding: v1alpha1.ListenerBindingPodIP,
+		},
+		{
+			name:            "live PodIP + loopback tombstone",
+			liveBinding:     ir.ListenerBindingPodIP,
+			recordedBinding: v1alpha1.ListenerBindingLoopback,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway := &ir.Gateway{
+				Key:        types.NamespacedName{Namespace: "apps", Name: "edge"},
+				Cloudflare: &ir.Cloudflare{TunnelID: "tunnel-1", TunnelName: "edge"},
+				Listeners: []ir.Listener{{
+					Name: "live-priv", Hostname: "live.internal.example", Port: 443, EnvoyPort: 443,
+					Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: tc.liveBinding,
+					TLS: &ir.TLSRef{Secret: "live-cert"},
+				}},
+				Secrets: []ir.TLSSecret{{
+					Name: "live-cert", Certificate: []byte("cert"), PrivateKey: []byte("key"),
+				}},
+				Domains: []ir.ProtectionDomain{{
+					Name: "live-priv", ListenerName: "live-priv", EnvoyPort: 443,
+					Guard:        ir.GuardUnprotected,
+					VirtualHosts: []ir.VirtualHost{{Name: "live", Hostname: "live.internal.example"}},
+				}},
+			}
+			tunnel := &v1alpha1.CloudflareTunnel{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "edge"},
+				Status: v1alpha1.CloudflareTunnelStatus{
+					Listeners: []v1alpha1.CloudflareTunnelListenerStatus{
+						{
+							Name:     "old-priv",
+							Exposure: v1alpha1.ExposurePrivate,
+							Binding:  tc.recordedBinding,
+							ProtectionDomains: []v1alpha1.CloudflareProtectionDomainStatus{{
+								Name: "old-priv", EnvoyPort: 443, Protected: true,
+							}},
+						},
+					},
+					Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{{
+						Hostname:          "revoked.internal.example",
+						ProtectionDomain:  "old-priv",
+						AccessApplication: "app-revoked",
+						Guard:             v1alpha1.HostnameGuardForwarding,
+					}},
+				},
+			}
+			apps := []v1alpha1.AccessApplication{{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:         "apps",
+					Name:              "app-revoked",
+					UID:               types.UID("app-revoked-uid"),
+					DeletionTimestamp: new(metav1.Now()),
+				},
+				Spec: v1alpha1.AccessApplicationSpec{
+					AccountRef: corev1.LocalObjectReference{Name: "account"},
+					Type:       v1alpha1.AccessApplicationTypeSelfHosted,
+					SelfHosted: &v1alpha1.AccessSelfHostedApplicationSpec{},
+					OriginJWT:  v1alpha1.AccessOriginJWTSpec{Mode: v1alpha1.AccessOriginJWTModeRequired, AssumeGatewayTLSDecryption: true},
+				},
+				Status: v1alpha1.AccessApplicationStatus{
+					Destinations: []v1alpha1.AccessApplicationDestinationStatus{{URI: "revoked.internal.example"}},
+					DataPlanes: []v1alpha1.AccessApplicationDataPlaneStatus{{
+						Tunnel:           "edge",
+						ProtectionDomain: "old-priv",
+						Listener:         "old-priv",
+						EnvoyPort:        443,
+					}},
+				},
+			}}
+
+			retainAccessRevocationDomains(gateway, tunnel, apps)
+			if len(gateway.Listeners) != 2 {
+				t.Fatalf("listeners = %#v, want 2 (live + retained tombstone)", gateway.Listeners)
+			}
+			for _, listener := range gateway.Listeners {
+				if listener.Binding != ir.ListenerBindingPodIP {
+					t.Fatalf("listener %q Binding = %q, want PodIP after port-443 unification", listener.Name, listener.Binding)
+				}
+			}
+			if _, err := translator.Build(gateway, nil); err != nil {
+				t.Fatalf("translator.Build failed after unification: %v", err)
+			}
+		})
+	}
+}
+
+func TestWave3D_TunnelStatusBoundsAndTeardownCap(t *testing.T) {
+	// 256 hostnames passes; 257 fails non-teardown validation.
+	hostnames := make([]ir.VirtualHost, 0, maxTunnelStatusHostnames+1)
+	for i := range maxTunnelStatusHostnames {
+		hostnames = append(hostnames, ir.VirtualHost{
+			Name:     fmt.Sprintf("host-%03d", i),
+			Hostname: fmt.Sprintf("h-%03d.example.com", i),
+		})
+	}
+	gw := &ir.Gateway{
+		Listeners: []ir.Listener{{Name: "http", Exposure: ir.ExposurePublic, Port: 80, EnvoyPort: 18080, Protocol: "HTTP"}},
+		Domains: []ir.ProtectionDomain{{
+			Name: "http", ListenerName: "http", EnvoyPort: 18080, VirtualHosts: hostnames,
+		}},
+	}
+	if err := validateTunnelStatusBounds(gw); err != nil {
+		t.Fatalf("validateTunnelStatusBounds failed at exact 256 limit: %v", err)
+	}
+	gw.Domains[0].VirtualHosts = append(gw.Domains[0].VirtualHosts, ir.VirtualHost{
+		Name: "host-256", Hostname: "h-256.example.com",
+	})
+	if err := validateTunnelStatusBounds(gw); err == nil {
+		t.Fatal("validateTunnelStatusBounds passed for 257 hostnames, want error")
+	}
+
+	// Teardown caps hostnames to 256 while preserving any unblocked entry first.
+	teardownGW := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{Teardown: true},
+		Listeners:  gw.Listeners,
+		Domains:    gw.Domains,
+	}
+	if got := tunnelHostnamesForStatus(teardownGW, 1); len(got) != maxTunnelStatusHostnames {
+		t.Fatalf("len(tunnelHostnamesForStatus(teardown)) = %d, want %d", len(got), maxTunnelStatusHostnames)
+	}
+	entries := make([]v1alpha1.CloudflareTunnelHostnameStatus, 0, 260)
+	for i := range 259 {
+		entries = append(entries, v1alpha1.CloudflareTunnelHostnameStatus{
+			Hostname: fmt.Sprintf("a-%03d.example.com", i),
+			Guard:    v1alpha1.HostnameGuardBlocked,
+		})
+	}
+	entries = append(entries, v1alpha1.CloudflareTunnelHostnameStatus{
+		Hostname: "z-unblocked.example.com",
+		Guard:    v1alpha1.HostnameGuardForwarding,
+	})
+	capped := capTunnelHostnamesForTeardown(entries)
+	if len(capped) != maxTunnelStatusHostnames {
+		t.Fatalf("len(capped hostnames) = %d, want %d", len(capped), maxTunnelStatusHostnames)
+	}
+	if allHostnamesBlocked(capped) {
+		t.Fatal("capTunnelHostnamesForTeardown dropped non-Blocked entry, breaking fail-closed allHostnamesBlocked")
+	}
+
+	// 65 listeners fails non-teardown validation and caps to 64 in teardown.
+	manyListeners := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{},
+		Listeners:  make([]ir.Listener, 0, maxTunnelStatusListeners+1),
+	}
+	for i := range maxTunnelStatusListeners + 1 {
+		manyListeners.Listeners = append(manyListeners.Listeners, ir.Listener{
+			Name: fmt.Sprintf("l-%02d", i), Exposure: ir.ExposurePublic, Port: 80, EnvoyPort: int32(18080 + i),
+		})
+	}
+	if err := validateTunnelStatusBounds(manyListeners); err == nil {
+		t.Fatal("validateTunnelStatusBounds passed for 65 listeners, want error")
+	}
+	manyListeners.Cloudflare.Teardown = true
+	cappedListeners := tunnelListenersForStatus(manyListeners)
+	if len(cappedListeners) != maxTunnelStatusListeners {
+		t.Fatalf("len(cappedListeners) = %d, want %d", len(cappedListeners), maxTunnelStatusListeners)
+	}
+
+	// 257 ProtectionDomains on one listener fails validation and caps to 256 in teardown.
+	manyDomains := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{},
+		Listeners:  []ir.Listener{{Name: "https", Exposure: ir.ExposurePublic, Port: 443, EnvoyPort: 18443}},
+		Domains:    make([]ir.ProtectionDomain, 0, maxTunnelStatusProtectionDomains+1),
+	}
+	for i := range maxTunnelStatusProtectionDomains {
+		manyDomains.Domains = append(manyDomains.Domains, ir.ProtectionDomain{
+			Name: fmt.Sprintf("pd-%03d", i), ListenerName: "https", EnvoyPort: int32(18443 + i),
+		})
+	}
+	if err := validateTunnelStatusBounds(manyDomains); err != nil {
+		t.Fatalf("validateTunnelStatusBounds failed at exact 256 protectionDomains limit: %v", err)
+	}
+	manyDomains.Domains = append(manyDomains.Domains, ir.ProtectionDomain{
+		Name: "pd-256", ListenerName: "https", EnvoyPort: 19000,
+	})
+	if err := validateTunnelStatusBounds(manyDomains); err == nil {
+		t.Fatal("validateTunnelStatusBounds passed for 257 protectionDomains, want error")
+	}
+	manyDomains.Cloudflare.Teardown = true
+	cappedDomainListeners := tunnelListenersForStatus(manyDomains)
+	if len(cappedDomainListeners) != 1 || len(cappedDomainListeners[0].ProtectionDomains) != maxTunnelStatusProtectionDomains {
+		t.Fatalf("teardown protectionDomains = %#v, want 1 listener with %d domains", cappedDomainListeners, maxTunnelStatusProtectionDomains)
+	}
+}
+
+func TestWave3D_BoundedSecurityBlockPublishOnOversizedGateway(t *testing.T) {
+	excessVHs := make([]ir.VirtualHost, 0, 260)
+	for i := range 260 {
+		excessVHs = append(excessVHs, ir.VirtualHost{
+			Name:     fmt.Sprintf("excess-%03d", i),
+			Hostname: fmt.Sprintf("excess-%03d.example.com", i),
+		})
+	}
+	excessVHs = append(excessVHs, ir.VirtualHost{
+		Name: "healthy", Hostname: "healthy.example.com",
+	})
+
+	tunnel := &v1alpha1.CloudflareTunnel{
+		Status: v1alpha1.CloudflareTunnelStatus{
+			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Applied: 3, Desired: 3},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{
+				{Hostname: "secret.example.com", ProtectionDomain: "secret", AccessApplication: "app-secret", Guard: v1alpha1.HostnameGuardForwarding},
+				{Hostname: "healthy.example.com", ProtectionDomain: "http", Guard: v1alpha1.HostnameGuardUnprotected},
+			},
+		},
+	}
+
+	// Normal overflow without any blocked active host keeps LKG untouched.
+	noBlockGW := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "acct-id", TunnelID: "tid"},
+		Listeners: []ir.Listener{
+			{Name: "http", Exposure: ir.ExposurePublic, Port: 80, EnvoyPort: 18080, Protocol: "HTTP"},
+			{Name: "https", Exposure: ir.ExposurePublic, Port: 443, EnvoyPort: 18081, Protocol: "HTTPS"},
+		},
+		Domains: []ir.ProtectionDomain{
+			{Name: "secret", ListenerName: "https", EnvoyPort: 18081, Protected: true, AccessApplication: "app-secret", Guard: ir.GuardForwarding, Access: &ir.AccessGuard{AUDs: []string{"aud"}, AuthDomain: "team.cloudflareaccess.com"}, VirtualHosts: []ir.VirtualHost{{Name: "secret", Hostname: "secret.example.com"}}},
+			{Name: "http", ListenerName: "http", EnvoyPort: 18080, Guard: ir.GuardUnprotected, VirtualHosts: excessVHs},
+		},
+	}
+	if hasSecurityBlockForActiveTunnel(noBlockGW, tunnel) {
+		t.Fatal("hasSecurityBlockForActiveTunnel returned true when all active hosts remain non-blocked")
+	}
+
+	// Revocation block on secret.example.com during 260+ overflow must trigger bounded publish.
+	revokedGW := *noBlockGW
+	revokedGW.Domains = append([]ir.ProtectionDomain(nil), noBlockGW.Domains...)
+	revokedGW.Domains[0].Guard = ir.GuardBlocked
+	revokedGW.Domains[0].BlockReason = ir.BlockReasonRevocation
+	if !hasSecurityBlockForActiveTunnel(&revokedGW, tunnel) {
+		t.Fatal("hasSecurityBlockForActiveTunnel returned false when active Forwarding host became GuardBlocked")
+	}
+	bounded := buildBoundedSecurityPublishGateway(&revokedGW, tunnel)
+	if err := validateTunnelStatusBounds(bounded); err != nil {
+		t.Fatalf("bounded gateway still exceeded status bounds: %v", err)
+	}
+	if _, _, err := cloudflaredconfig.Compile(bounded); err != nil {
+		t.Fatalf("cloudflaredconfig.Compile(bounded) failed: %v", err)
+	}
+	if _, err := translator.Build(bounded, nil); err != nil {
+		t.Fatalf("translator.Build(bounded) failed: %v", err)
+	}
+	statuses := desiredTunnelHostnames(bounded, 3)
+	var sawSecretBlocked, sawHealthyUnprotected bool
+	for _, s := range statuses {
+		switch s.Hostname {
+		case "secret.example.com":
+			sawSecretBlocked = s.Guard == v1alpha1.HostnameGuardBlocked
+		case "healthy.example.com":
+			sawHealthyUnprotected = s.Guard == v1alpha1.HostnameGuardUnprotected
+		}
+	}
+	if !sawSecretBlocked || !sawHealthyUnprotected {
+		t.Fatalf("bounded hostnames = %#v, want secret Blocked and healthy Unprotected", statuses)
+	}
+
+	// Even when >256 blocked hosts exist, bounded publish fits status bounds fail-closed.
+	manyBlockedVHs := make([]ir.VirtualHost, 0, 270)
+	for i := range 270 {
+		manyBlockedVHs = append(manyBlockedVHs, ir.VirtualHost{
+			Name:     fmt.Sprintf("blk-%03d", i),
+			Hostname: fmt.Sprintf("blk-%03d.example.com", i),
+		})
+	}
+	manyBlockedGW := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "acct-id", TunnelID: "tid"},
+		Listeners:  []ir.Listener{{Name: "https", Exposure: ir.ExposurePublic, Port: 443, EnvoyPort: 18081, Protocol: "HTTPS"}},
+		Domains:    []ir.ProtectionDomain{{Name: "blk", ListenerName: "https", EnvoyPort: 18081, Guard: ir.GuardBlocked, BlockReason: ir.BlockReasonRevocation, VirtualHosts: manyBlockedVHs}},
+	}
+	boundedMany := buildBoundedSecurityPublishGateway(manyBlockedGW, tunnel)
+	if err := validateTunnelStatusBounds(boundedMany); err != nil {
+		t.Fatalf("bounded many-blocked gateway exceeded bounds: %v", err)
+	}
+	if _, _, err := cloudflaredconfig.Compile(boundedMany); err != nil {
+		t.Fatalf("cloudflaredconfig.Compile(boundedMany) failed: %v", err)
+	}
+}
+
+func TestWave3D_BoundedSecurityBlockFallsBackToForceBlockAllOnOverflow(t *testing.T) {
+	tunnel := &v1alpha1.CloudflareTunnel{
+		Status: v1alpha1.CloudflareTunnelStatus{
+			ConfigVersion: v1alpha1.CloudflareTunnelConfigVersion{Applied: 4, Desired: 4},
+			Hostnames: []v1alpha1.CloudflareTunnelHostnameStatus{
+				{Hostname: "*.example.com", ProtectionDomain: "l-00", Guard: v1alpha1.HostnameGuardUnprotected},
+				{Hostname: "secret.example.com", ProtectionDomain: "pd-64", AccessApplication: "app-secret", Guard: v1alpha1.HostnameGuardForwarding},
+			},
+		},
+	}
+
+	listeners := make([]ir.Listener, 0, maxTunnelStatusListeners+1)
+	domains := make([]ir.ProtectionDomain, 0, maxTunnelStatusListeners+1)
+	// Listener 0 carries an active unprotected wildcard matching secret.example.com.
+	listeners = append(listeners, ir.Listener{Name: "l-00", Exposure: ir.ExposurePublic, Port: 80, EnvoyPort: 18080, Protocol: "HTTP"})
+	domains = append(domains, ir.ProtectionDomain{
+		Name: "l-00", ListenerName: "l-00", EnvoyPort: 18080, Guard: ir.GuardUnprotected,
+		VirtualHosts: []ir.VirtualHost{{Name: "wild", Hostname: "*.example.com"}},
+	})
+	// Listeners 1..63 are GuardBlocked; listener 64 carries a 65th GuardBlocked domain
+	// for secret.example.com (total hostnames = 65 < 256, only listener cap overflows).
+	for i := 1; i < maxTunnelStatusListeners; i++ {
+		name := fmt.Sprintf("l-%02d", i)
+		port := int32(18080 + i)
+		listeners = append(listeners, ir.Listener{Name: name, Exposure: ir.ExposurePublic, Port: 80, EnvoyPort: port, Protocol: "HTTP"})
+		domains = append(domains, ir.ProtectionDomain{
+			Name: name, ListenerName: name, EnvoyPort: port, Guard: ir.GuardBlocked, BlockReason: ir.BlockReasonAccessNotReady,
+			VirtualHosts: []ir.VirtualHost{{Name: name, Hostname: fmt.Sprintf("h-%02d.example.com", i)}},
+		})
+	}
+	listeners = append(listeners, ir.Listener{Name: "l-64", Exposure: ir.ExposurePublic, Port: 443, EnvoyPort: 18144, Protocol: "HTTPS"})
+	domains = append(domains, ir.ProtectionDomain{
+		Name: "pd-64", ListenerName: "l-64", EnvoyPort: 18144, Guard: ir.GuardBlocked, BlockReason: ir.BlockReasonRevocation,
+		VirtualHosts: []ir.VirtualHost{{Name: "secret", Hostname: "secret.example.com"}},
+	})
+
+	gw := &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "acct-id", TunnelID: "tid"},
+		Listeners:  listeners,
+		Domains:    domains,
+	}
+	if !hasSecurityBlockForActiveTunnel(gw, tunnel) {
+		t.Fatal("hasSecurityBlockForActiveTunnel = false, want true")
+	}
+	bounded := buildBoundedSecurityPublishGateway(gw, tunnel)
+	if err := validateTunnelStatusBounds(bounded); err != nil {
+		t.Fatalf("bounded fallback exceeded status bounds: %v", err)
+	}
+	if _, _, err := cloudflaredconfig.Compile(bounded); err != nil {
+		t.Fatalf("cloudflaredconfig.Compile(bounded) failed: %v", err)
+	}
+	if _, err := translator.Build(bounded, nil); err != nil {
+		t.Fatalf("translator.Build(bounded) failed: %v", err)
+	}
+	for _, entry := range desiredTunnelHostnames(bounded, 4) {
+		if entry.Guard != v1alpha1.HostnameGuardBlocked {
+			t.Fatalf("entry %#v stayed %q after GuardBlocked listener overflow; expected forceBlockAll to block kept wildcard", entry, entry.Guard)
+		}
 	}
 }

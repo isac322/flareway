@@ -1411,7 +1411,7 @@ func TestQA1F1_AttachedRoutesExcludesFullyDroppedPreservesPartialDrop(t *testing
 }
 
 func TestQA1G1_PrivateListenerRejectsReservedPodInternalPorts(t *testing.T) {
-	reservedPorts := []gatewayv1.PortNumber{53, 2000, 8181, 18000, 19000, 19001}
+	reservedPorts := []gatewayv1.PortNumber{2000, 8181, 18000, 18053, 19000, 19001}
 	for _, port := range reservedPorts {
 		in := privateWildcardInputs(t)
 		in.CloudflareAccount.Spec.Grants[0].Exposures = []v1alpha1.Exposure{v1alpha1.ExposurePrivate, v1alpha1.ExposurePublic}
@@ -1458,7 +1458,19 @@ func TestQA1REG4_PrivateListenerAllows18080AndConformanceModePreservesReservedPo
 		t.Fatalf("Private listener port 18080 IR = %#v", gateway.Listeners)
 	}
 
-	for _, port := range []gatewayv1.PortNumber{53, 2000, 8181, 18000, 19000, 19001} {
+	// Port 53 is no longer reserved now that CoreDNS runs unprivileged on 18053.
+	in53 := privateWildcardInputs(t)
+	in53.Gateway.Spec.Listeners[0].Port = 53
+	gw53, statuses53 := Translate(in53)
+	accepted53 := findListenerCondition(statuses53.Gateway, "https", gatewayv1.ListenerConditionAccepted)
+	if accepted53 == nil || accepted53.Status != metav1.ConditionTrue {
+		t.Fatalf("Private listener port 53 rejected: %#v", accepted53)
+	}
+	if len(gw53.Listeners) != 1 || gw53.Listeners[0].EnvoyPort != 53 {
+		t.Fatalf("Private listener port 53 IR = %#v", gw53.Listeners)
+	}
+
+	for _, port := range []gatewayv1.PortNumber{2000, 8181, 18000, 18053, 19000, 19001} {
 		conf := baseInputs()
 		conf.GatewayClassConfig.Spec.ConformanceMode = true
 		conf.Gateway.Spec.Listeners = []gatewayv1.Listener{{

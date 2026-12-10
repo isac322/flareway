@@ -38,12 +38,14 @@ runs as a Kubernetes native sidecar (`initContainers` with
 - `cloudflared` opens outbound QUIC or HTTP/2 connections to Cloudflare's edge.
 - Envoy receives decrypted requests from `cloudflared` over loopback and
   applies the routing rules the controller streams to it.
-- The CoreDNS sidecar answers each private listener hostname with `127.0.0.1`
+- The CoreDNS sidecar answers each private listener hostname `A` query with `127.0.0.1`
   (or `{$POD_IP}` for listeners recorded with `PodIPFallback`, unless an
-  overlapping loopback listener or wildcard takes precedence) and exposes
-  `/ready` on port `8181` using local-node kubelet probe semantics (`OnStartup`
-  starts `/ready` before Caddy binds `127.0.0.1:53` and while `hosts` reads
-  `/etc/hosts`), so WARP traffic also passes through Envoy.
+  overlapping loopback listener or wildcard takes precedence), returns empty `NOERROR`
+  (NODATA) on `AAAA` queries for managed private hostnames so IPv6 lookups never
+  fall through upstream, and exposes `/ready` on port `8181` using local-node
+  kubelet probe semantics (`OnStartup` starts `/ready` before Caddy binds
+  `127.0.0.1:18053` unprivileged and while `hosts` reads `/etc/hosts`), so WARP
+  traffic also passes through Envoy.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../assets/architecture/layers-dark.svg">

@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -58,8 +59,24 @@ var _ = ginkgo.Describe("AccessApplication CloudflareAccount recovery", ginkgo.O
 	// whole outage, and the first transient error after the account recovers
 	// is retried only after that accumulated delay (up to about 17 minutes).
 	ginkgo.It("retries a transient token revocation failure promptly after the CloudflareAccount recovers", func() {
+		ginkgo.DeferCleanup(testAccountCloudflare.reset)
 		fixture := newAccessFixture("account-recovery", false, false)
 		fixture.create()
+		gomega.Eventually(func(g gomega.Gomega) {
+			var account v1alpha1.CloudflareAccount
+			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: fixture.account}, &account)).To(gomega.Succeed())
+			g.Expect(controllerutil.ContainsFinalizer(&account, v1alpha1.CloudflareAccountFinalizer)).To(gomega.BeTrue())
+			g.Expect(account.Status.Verified.AccountID).To(gomega.Equal(account.Spec.AccountID))
+			for _, condType := range []string{
+				v1alpha1.CloudflareAccountConditionAccepted,
+				v1alpha1.CloudflareAccountConditionCredentialsValid,
+				v1alpha1.CloudflareAccountConditionReady,
+			} {
+				cond := findCondition(account.Status.Conditions, condType)
+				g.Expect(cond).NotTo(gomega.BeNil())
+				g.Expect(cond.Status).To(gomega.Equal(metav1.ConditionTrue))
+			}
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		var application v1alpha1.AccessApplication
 		programAccessFixture(fixture, &application, 1)
 		revoke := "Revoke:" + application.Status.ApplicationID
@@ -118,26 +135,59 @@ var _ = ginkgo.Describe("AccessApplication CloudflareAccount recovery", ginkgo.O
 	})
 })
 
-// setAccessFixtureAccountReady flips the fixture account's Accepted and
-// CredentialsValid conditions, standing in for a credential verification
-// failure and its recovery.
+// setAccessFixtureAccountReady flips the mock verification response and the
+// fixture account's Accepted, CredentialsValid, and Ready conditions,
+// standing in for a credential verification failure and its recovery.
 func setAccessFixtureAccountReady(name string, ready bool) {
+	verificationStatus := "active"
+	status := metav1.ConditionTrue
+	acceptedReason, credentialsReason, readyReason := "Accepted", "Verified", "Ready"
+	if !ready {
+		verificationStatus = "disabled"
+		status = metav1.ConditionFalse
+		acceptedReason, credentialsReason, readyReason = "CredentialsInvalid", "CredentialsInvalid", "CredentialsInvalid"
+	}
+	testAccountCloudflare.mu.Lock()
+	testAccountCloudflare.verifyErr = nil
+	testAccountCloudflare.verification = flarecloudflare.TokenVerification{ID: "test-token", Status: verificationStatus}
+	testAccountCloudflare.mu.Unlock()
+
+	gomega.Eventually(func(g gomega.Gomega) {
+		var account v1alpha1.CloudflareAccount
+		g.Expect(testAPIReader.Get(testContext, types.NamespacedName{Name: name}, &account)).To(gomega.Succeed())
+		now := metav1.Now()
+		for _, update := range []struct {
+			condType string
+			reason   string
+		}{
+			{v1alpha1.CloudflareAccountConditionAccepted, acceptedReason},
+			{v1alpha1.CloudflareAccountConditionCredentialsValid, credentialsReason},
+			{v1alpha1.CloudflareAccountConditionReady, readyReason},
+		} {
+			meta.SetStatusCondition(&account.Status.Conditions, metav1.Condition{
+				Type:               update.condType,
+				Status:             status,
+				Reason:             update.reason,
+				Message:            "test fixture account state",
+				ObservedGeneration: account.Generation,
+				LastTransitionTime: now,
+			})
+		}
+		g.Expect(testClient.Status().Update(testContext, &account)).To(gomega.Succeed())
+	}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
 	gomega.Eventually(func(g gomega.Gomega) {
 		var account v1alpha1.CloudflareAccount
 		g.Expect(testClient.Get(testContext, types.NamespacedName{Name: name}, &account)).To(gomega.Succeed())
-		status, reason := metav1.ConditionTrue, "Valid"
-		if !ready {
-			status, reason = metav1.ConditionFalse, "CredentialsInvalid"
+		for _, condType := range []string{
+			v1alpha1.CloudflareAccountConditionAccepted,
+			v1alpha1.CloudflareAccountConditionCredentialsValid,
+			v1alpha1.CloudflareAccountConditionReady,
+		} {
+			cond := findCondition(account.Status.Conditions, condType)
+			g.Expect(cond).NotTo(gomega.BeNil())
+			g.Expect(cond.Status).To(gomega.Equal(status))
 		}
-		for i := range account.Status.Conditions {
-			switch account.Status.Conditions[i].Type {
-			case v1alpha1.CloudflareAccountConditionAccepted, v1alpha1.CloudflareAccountConditionCredentialsValid:
-				account.Status.Conditions[i].Status = status
-				account.Status.Conditions[i].Reason = reason
-				account.Status.Conditions[i].LastTransitionTime = metav1.Now()
-			}
-		}
-		g.Expect(testClient.Status().Update(testContext, &account)).To(gomega.Succeed())
 	}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 

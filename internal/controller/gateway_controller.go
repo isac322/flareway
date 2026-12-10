@@ -27,6 +27,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -507,6 +508,21 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if _, _, compileErr := cloudflaredconfig.Compile(compiled); compileErr != nil {
 			return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, &cloudflaredConfigCompileError{err: compileErr})
 		}
+		if compiled.Cloudflare == nil || !compiled.Cloudflare.Teardown {
+			if boundsErr := validateTunnelStatusBounds(compiled); boundsErr != nil {
+				compileErr := &cloudflaredConfigCompileError{err: boundsErr}
+				if hasSecurityBlockForActiveTunnel(compiled, tunnel) {
+					demoted, err := r.publishBoundedSecurityBlocks(ctx, req.NamespacedName, snapshotBuilder, cfg, compiled, tunnel, account, compileErr)
+					if err != nil {
+						return ctrl.Result{}, err
+					}
+					if demoted {
+						return ctrl.Result{}, r.handleGatewayCompileFailure(ctx, req.NamespacedName, &gateway, routes, inputs.BackendTLSPolicies, &statuses, compileErr.Error(), compileErr.Error(), compileErr)
+					}
+				}
+				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, compileErr)
+			}
+		}
 	}
 
 	certRotationRequeue, err := r.ensureXDSClientCertificate(ctx, &gateway)
@@ -601,7 +617,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					return ctrl.Result{}, err
 				}
 				if len(teardownNodeIDs) == 0 || r.Snapshots.IsACKedForNodes(key, version, teardownNodeIDs) {
-					hostnames = desiredTunnelHostnames(compiled, tunnel.Status.ConfigVersion.Applied)
+					hostnames = tunnelHostnamesForStatus(compiled, tunnel.Status.ConfigVersion.Applied)
 				} else {
 					teardownWaitingLocalACK = true
 				}
@@ -627,7 +643,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				tunnel,
 				config,
 				hostnames,
-				desiredTunnelListeners(compiled),
+				tunnelListenersForStatus(compiled),
 				conditions...,
 			); err != nil {
 				return ctrl.Result{}, err
@@ -758,7 +774,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		if ready || denySnapshotApplied {
 			config.Applied = cloudflareResult.version
-			hostnames = desiredTunnelHostnames(compiled, cloudflareResult.version)
+			hostnames = tunnelHostnamesForStatus(compiled, cloudflareResult.version)
 			conditionStatus = metav1.ConditionTrue
 			reason = "Applied"
 			if denySnapshotApplied && !ready {
@@ -791,7 +807,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if err := r.patchTunnelGatewayConditions(ctx, compiled, tunnel, now); err != nil {
 				return ctrl.Result{}, err
 			}
-			if err := r.patchTunnelGatewayData(ctx, compiled, tunnel, config, hostnames, desiredTunnelListeners(compiled)); err != nil {
+			if err := r.patchTunnelGatewayData(ctx, compiled, tunnel, config, hostnames, tunnelListenersForStatus(compiled)); err != nil {
 				return ctrl.Result{}, err
 			}
 			requireGate := !denySnapshotApplied || ready
@@ -822,7 +838,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 		} else {
 			// Demotion commits before the data apply.
-			if err := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, config, hostnames, desiredTunnelListeners(compiled), conditions...); err != nil {
+			if err := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, config, hostnames, tunnelListenersForStatus(compiled), conditions...); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -1898,6 +1914,78 @@ func (r *GatewayReconciler) failCloudflaredCompile(
 	return r.handleGatewayCompileFailure(ctx, key, gateway, routes, policies, statuses, compileErr.Error(), compileErr.Error(), compileErr)
 }
 
+// publishBoundedSecurityBlocks pushes a bounded xDS snapshot and remote
+// cloudflared config containing active security blocks (for example revocation
+// tombstones or grant denials) before compile rejection so LKG preservation
+// never leaves a revoked domain open. It checkpoints Desired/listeners when a
+// remote write proceeds, preserves applied tunnel.Status.Hostnames until both
+// Envoy and every active cloudflared Pod acknowledge the new configuration,
+// and leaves tunnel.Status unchanged across deferred remote writes
+// (AccountUnavailable, DriftHold, ObserveOnly).
+func (r *GatewayReconciler) publishBoundedSecurityBlocks(
+	ctx context.Context,
+	key types.NamespacedName,
+	snapshotBuilder func(*ir.Gateway, *v1alpha1.GatewayClassConfig) (*cachev3.Snapshot, error),
+	cfg *v1alpha1.GatewayClassConfig,
+	compiled *ir.Gateway,
+	tunnel *v1alpha1.CloudflareTunnel,
+	account *v1alpha1.CloudflareAccount,
+	compileErr error,
+) (bool, error) {
+	bounded := buildBoundedSecurityPublishGateway(compiled, tunnel)
+	boundedSnapshot, err := snapshotBuilder(bounded, cfg)
+	if err != nil {
+		return false, err
+	}
+	boundedVersion, err := translator.SnapshotVersion(boundedSnapshot)
+	if err != nil {
+		return false, fmt.Errorf("read bounded security snapshot version for %s: %w", key, err)
+	}
+	if err := r.Snapshots.SetSnapshot(ctx, key.String(), boundedSnapshot); err != nil {
+		return false, fmt.Errorf("publish bounded security snapshot for %s: %w", key, err)
+	}
+	result, err := r.reconcileCloudflaredConfiguration(ctx, bounded, tunnel, account)
+	if err != nil {
+		var cfgErr *cloudflaredConfigCompileError
+		if errors.As(err, &cfgErr) {
+			return false, nil
+		}
+		return false, err
+	}
+	if result.accountUnready || result.held || result.pending != "" || result.version == 0 {
+		return false, nil
+	}
+	config := tunnel.Status.ConfigVersion
+	if result.version > 0 {
+		config.Desired = result.version
+		config.DesiredHash = result.hash
+	}
+	if result.appliedAt != nil {
+		config.AppliedAt = result.appliedAt
+	}
+	config.Remote = result.remoteVersion
+	config.CreatedAt = result.remoteCreatedAt
+	converged, _, _, err := r.cloudflareConverged(ctx, bounded, tunnel, strconv.FormatInt(result.version, 10), boundedVersion)
+	if err != nil {
+		if demoteErr := r.demoteTunnelConfigApplied(ctx, bounded, tunnel, r.gatewayNow(), "GateError", "Cloudflare programming gate observation failed; see controller logs"); demoteErr != nil {
+			return false, fmt.Errorf("%w (recording ConfigApplied=False also failed: %v)", err, demoteErr)
+		}
+		return false, err
+	}
+	hostnames := tunnel.Status.Hostnames
+	if converged {
+		config.Applied = result.version
+		hostnames = desiredTunnelHostnames(bounded, result.version)
+	}
+	if err := r.demoteTunnelConfigApplied(ctx, bounded, tunnel, r.gatewayNow(), "ConfigurationError", compileErr.Error()); err != nil {
+		return false, err
+	}
+	if err := r.patchTunnelGatewayData(ctx, bounded, tunnel, config, hostnames, desiredTunnelListeners(bounded)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (r *GatewayReconciler) handleSnapshotBuildFailure(
 	ctx context.Context,
 	key types.NamespacedName,
@@ -2809,22 +2897,52 @@ func replaceGatewayServicePorts(
 	desired *corev1.Service,
 ) (bool, error) {
 	ports := append([]corev1.ServicePort(nil), desired.Spec.Ports...)
-	for index := range ports {
-		if ports[index].NodePort != 0 {
-			continue
-		}
-		for _, existing := range current.Spec.Ports {
-			if existing.Port == ports[index].Port && existing.Protocol == ports[index].Protocol {
-				ports[index].NodePort = existing.NodePort
-				break
+	if desired.Spec.Type != corev1.ServiceTypeClusterIP {
+		for index := range ports {
+			if ports[index].NodePort != 0 {
+				continue
+			}
+			for _, existing := range current.Spec.Ports {
+				if existing.Port == ports[index].Port && existing.Protocol == ports[index].Protocol {
+					ports[index].NodePort = existing.NodePort
+					break
+				}
 			}
 		}
 	}
-	if reflect.DeepEqual(current.Spec.Ports, ports) {
+
+	needsPatch := current.Spec.Type != desired.Spec.Type || !reflect.DeepEqual(current.Spec.Ports, ports)
+	switch desired.Spec.Type {
+	case corev1.ServiceTypeClusterIP:
+		if !reflect.DeepEqual(current.Spec.Selector, desired.Spec.Selector) ||
+			current.Spec.AllocateLoadBalancerNodePorts != nil ||
+			current.Spec.HealthCheckNodePort != 0 ||
+			current.Spec.ExternalTrafficPolicy != "" {
+			needsPatch = true
+		}
+	case corev1.ServiceTypeNodePort:
+		if current.Spec.AllocateLoadBalancerNodePorts != nil || current.Spec.HealthCheckNodePort != 0 {
+			needsPatch = true
+		}
+	}
+	if !needsPatch {
 		return false, nil
 	}
+
 	before := current.DeepCopy()
+	current.Spec.Type = desired.Spec.Type
 	current.Spec.Ports = ports
+	current.Spec.Selector = desired.Spec.Selector
+	if desired.Spec.Type != corev1.ServiceTypeLoadBalancer {
+		// Clear LoadBalancer/NodePort-only fields in the same optimistic-lock
+		// patch so the subsequent server-side apply for ClusterIP or NodePort
+		// is never rejected by Service API validation.
+		current.Spec.AllocateLoadBalancerNodePorts = nil
+		current.Spec.HealthCheckNodePort = 0
+	}
+	if desired.Spec.Type == corev1.ServiceTypeClusterIP {
+		current.Spec.ExternalTrafficPolicy = ""
+	}
 	if err := kube.Patch(ctx, current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, fmt.Errorf("replace Service %s listener ports: %w", client.ObjectKeyFromObject(current), rejectDataplaneMutation(err))
 	}

@@ -34,7 +34,7 @@ const (
 	EnvoyAdminPort           = int32(19000)
 	EnvoyHealthPort          = int32(19001)
 	CloudflaredMetricsPort   = int32(2000)
-	PrivateDNSPort           = int32(53)
+	PrivateDNSPort           = int32(18053)
 	PrivateDNSReadyPort      = int32(8181)
 	EnvoyRuntimeUID          = int64(65532)
 	CloudflaredRuntimeUID    = int64(65532)

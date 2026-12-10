@@ -17,6 +17,7 @@ limitations under the License.
 package dataplane
 
 import (
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -121,7 +122,10 @@ func BuildDeployment(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, bootstrap
 				},
 			}},
 		},
-		{Name: tmpVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
+		{Name: tmpVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
+			Medium:    corev1.StorageMediumMemory,
+			SizeLimit: ptr.To(resource.MustParse("64Mi")),
+		}}},
 	}
 	if privateDNS {
 		volumes = append(volumes, corev1.Volume{
@@ -253,14 +257,14 @@ func buildCloudflaredContainer(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig)
 	}
 	env := []corev1.EnvVar{
 		{Name: "TUNNEL_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: TunnelTokenSecretName(gw)}, Key: "token"}}},
-		{Name: "TUNNEL_METRICS", Value: "0.0.0.0:2000"},
+		{Name: "TUNNEL_METRICS", Value: fmt.Sprintf(":%d", CloudflaredMetricsPort)},
 		{Name: "TUNNEL_TRANSPORT_PROTOCOL", Value: strings.ToLower(string(protocol))},
 		{Name: "TUNNEL_GRACE_PERIOD", Value: gracePeriod.String()},
 		{Name: "TUNNEL_LOGLEVEL", Value: "info"},
 		{Name: "TUNNEL_EDGE_IP_VERSION", Value: "auto"},
 	}
 	if hasPrivateListeners(gw) {
-		env = append(env, corev1.EnvVar{Name: "TUNNEL_DNS_RESOLVER_ADDRS", Value: "127.0.0.1:53"})
+		env = append(env, corev1.EnvVar{Name: "TUNNEL_DNS_RESOLVER_ADDRS", Value: fmt.Sprintf("127.0.0.1:%d", PrivateDNSPort)})
 	}
 
 	return corev1.Container{
@@ -270,6 +274,7 @@ func buildCloudflaredContainer(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig)
 		Args:            []string{"tunnel", "run"},
 		Env:             env,
 		Ports:           []corev1.ContainerPort{{Name: "metrics", ContainerPort: CloudflaredMetricsPort, Protocol: corev1.ProtocolTCP}},
+		StartupProbe:    httpProbe("/healthcheck", "metrics", 1, 2, 30),
 		ReadinessProbe:  httpProbe("/ready", "metrics", 1, 5, 3),
 		LivenessProbe:   httpProbe("/healthcheck", "metrics", 10, 10, 3),
 		Resources:       resources,
@@ -288,7 +293,6 @@ func buildPrivateDNSContainer(_ *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) c
 		resources = cfg.Spec.PrivateDNS.Resources
 	}
 	securityContext := hardenedContainerSecurityContext(PrivateDNSRuntimeUID)
-	securityContext.Capabilities.Add = []corev1.Capability{"NET_BIND_SERVICE"}
 	return corev1.Container{
 		Name:            "dns",
 		Image:           image,

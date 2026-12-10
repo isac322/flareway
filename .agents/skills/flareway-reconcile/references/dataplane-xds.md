@@ -15,9 +15,10 @@ the per-Pod probes, and the Envoy Delta xDS ACK gate. Apply
 - **cloudflared** (connector container): runs `tunnel run` with
   `TUNNEL_TOKEN` from the controller-owned Secret. It receives its whole
   ingress configuration remotely — the controller writes it via the
-  Cloudflare API, never a mounted config file. Exposes `:2000` with
-  `/ready` (readiness), `/healthcheck` (liveness), `/metrics`, and `/config`
-  (reports the orchestration config version it is running).
+  Cloudflare API, never a mounted config file. Exposes `:2000` (`TUNNEL_METRICS=:2000`)
+  with `/healthcheck` (startup and liveness), `/ready` (readiness), `/metrics`,
+  and `/config` (reports the orchestration config version it is running; probed
+  up to `4 MiB`).
 - **Envoy**: connects to the leader-elected Delta ADS server
   (`flareway-xds.<operator-ns>.svc.cluster.local:18000`) over mTLS with a
   per-Gateway client certificate. Node identity is `cluster =
@@ -32,17 +33,19 @@ the per-Pod probes, and the Envoy Delta xDS ACK gate. Apply
   holds `Gateway.Programmed=False`), while `adsConfigSource()` (`EDS`/`RDS`/`SDS`)
   retains the default timeout so rolling upgrades from `v0.6.1` keep matching
   Envoy Secret/RDS provider keys.
-- **dns sidecar** (private listeners only in Cloudflare mode): pod-local CoreDNS
-  answering each private listener hostname with `127.0.0.1` or `{$POD_IP}`
-  according to its recorded binding (`Loopback` vs `PodIPFallback`) and
-  serving `/ready` on `:8181` (used for `startupProbe` and `readinessProbe`
-  under local-node kubelet probe semantics; CoreDNS starts `/ready` in
-  `OnStartup` before Caddy binds `127.0.0.1:53` and while `hosts` reads
-  `/etc/hosts`, so it confirms CoreDNS startup rather than a `:53` query);
-  `cloudflared` is pointed at `127.0.0.1:53` via `TUNNEL_DNS_RESOLVER_ADDRS`.
-  Pod-internal ports (`53`, `2000`, `8181`, `18000`, `19000`, `19001`) are
-  reserved and rejected on Private listeners in Cloudflare mode
-  (`PortUnavailable`).
+- **dns sidecar** (private listeners only in Cloudflare mode): unprivileged pod-local
+  CoreDNS (no extra Linux capabilities / no `NET_BIND_SERVICE`) answering each
+  private listener hostname `A` query with `127.0.0.1` or `{$POD_IP}`
+  according to its recorded binding (`Loopback` vs `PodIPFallback`), answering
+  `AAAA` queries for managed private hostnames with empty `NOERROR` (NODATA)
+  so IPv6 lookups never fall through upstream, and serving `/ready` on `:8181`
+  (used for `startupProbe` and `readinessProbe` under local-node kubelet probe
+  semantics with no `LivenessProbe`; CoreDNS starts `/ready` in `OnStartup`
+  before Caddy binds `127.0.0.1:18053` and while `hosts` reads `/etc/hosts`, so
+  it confirms CoreDNS startup rather than a `:18053` query); `cloudflared` is
+  pointed at `127.0.0.1:18053` via `TUNNEL_DNS_RESOLVER_ADDRS`. Pod-internal
+  ports (`2000`, `8181`, `18000`, `18053`, `19000`, `19001`) are reserved and
+  rejected on Private listeners in Cloudflare mode (`PortUnavailable`).
 
 `internal/dataplane/` builds the Deployment (Kubernetes `>= 1.29` native sidecars
 in Cloudflare mode on both control plane and data-plane kubelets:

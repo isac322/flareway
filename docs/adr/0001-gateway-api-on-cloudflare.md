@@ -50,13 +50,13 @@ private listeners exist) into Kubernetes native sidecars (`initContainers` with
 `restartPolicy: Always`, requiring Kubernetes `>= 1.29`) gated by
 `startupProbe`s and `initial_fetch_timeout: 0s` on bootstrap `cds_config` and
 `lds_config`. Under unmodified upstream distroless images (`envoy` and
-`coredns`) and loopback-only `:19000`/`:53` invariants, those probes gate
+`coredns`) and loopback-only `:19000`/`:18053` invariants, those probes gate
 `cloudflared` when Envoy cannot reach xDS or CoreDNS has not started: Envoy
 v1.40 can still open `/healthz` (`:19001`) if it receives and NACKs an invalid
 first LDS push (while `AckTracker` holds `Gateway.Programmed=False`), and
 CoreDNS starts `/ready` (`:8181`, using local-node kubelet probe semantics
 with no `NetworkPolicy` ingress opened) in `OnStartup` before Caddy binds
-`127.0.0.1:53` and while `hosts` reads `/etc/hosts`. `cloudflared`
+`127.0.0.1:18053` and while `hosts` reads `/etc/hosts`. `cloudflared`
 carries traffic from the Cloudflare edge into the Pod and enforces origin
 JWT checks per hostname. Envoy implements `HTTPRoute`
 semantics. The controller compiles every attached `HTTPRoute` into Envoy
@@ -71,8 +71,8 @@ Traffic follows one of two paths:
 - **Private path (WARP).** The WARP client asks Cloudflare Gateway DNS for a
   private hostname and receives a synthetic IP. The edge resolves the hostname
   through the tunnel's virtual DNS service. `cloudflared` forwards that query
-  to the Pod-local CoreDNS sidecar (`TUNNEL_DNS_RESOLVER_ADDRS=127.0.0.1:53`,
-  `internal/dataplane/deployment.go:263`), which answers `127.0.0.1` by default
+  to the Pod-local CoreDNS sidecar (`TUNNEL_DNS_RESOLVER_ADDRS=127.0.0.1:18053`,
+  `internal/dataplane/deployment.go`), which answers `127.0.0.1` by default
   (or `{$POD_IP}` for listeners recorded with Pod IP fallback).
   The edge then sends the L4 flow to that listener's resolved address and port,
   `cloudflared` dials it, and Envoy terminates TLS on the port the Gateway
@@ -252,11 +252,11 @@ need a fake edge, while dropping the suite would leave Gateway API behavior
 unverified.
 
 **D13. Private hostnames resolve through a Pod-local DNS sidecar.** A
-Gateway with at least one private listener runs a CoreDNS native sidecar in its
-data-plane Pod, bound to `127.0.0.1:53` (with `/ready` on port `8181`). It answers each private listener
-hostname (exact and single-label wildcard) per listener binding—with `127.0.0.1`
+Gateway with at least one private listener runs an unprivileged CoreDNS native sidecar in its
+data-plane Pod, bound to `127.0.0.1:18053` (with `/ready` on port `8181` and no `NET_BIND_SERVICE` capability). It answers each private listener
+hostname (exact and single-label wildcard) `A` query per listener binding—with `127.0.0.1`
 for loopback listeners and `{$POD_IP}` for listeners recorded with Pod IP
-fallback—and forwards everything else to the Pod's resolver
+fallback—returns empty `NOERROR` (NODATA) for `AAAA` queries on those managed private hostnames, and forwards everything else to the Pod's resolver
 (`internal/dataplane/dns.go`). When a private listener falls back to Pod IP
 binding, Envoy binds that listener on `0.0.0.0`, a NetworkPolicy restricts
 access, and the tunnel reports `PrivateListenerDegraded=True` with reason
