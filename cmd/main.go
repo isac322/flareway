@@ -20,7 +20,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"flag"
 	"net/http"
@@ -326,17 +325,9 @@ func main() {
 			setupLog.Error(err, "Failed to create startup Kubernetes client")
 			os.Exit(1)
 		}
-		certTrigger := make(chan struct{}, 1)
 		tlsProvider = pki.NewServerTLSProvider(
 			bootstrapClient,
 			operatorNamespace,
-			pki.WithLeaderGatedWrites(),
-			pki.WithOnStateChange(func() {
-				select {
-				case certTrigger <- struct{}{}:
-				default:
-				}
-			}),
 			pki.WithLogger(ctrl.Log.WithName("xds-pki")),
 		)
 		startupCtx, cancelStartup := context.WithTimeout(context.Background(), 30*time.Second)
@@ -353,14 +344,13 @@ func main() {
 		xdsServer, err = xdsserver.New(xdsserver.Options{
 			Address:      xdsAddr,
 			TLSConfig:    tlsProvider.TLSConfig(),
-			BeforeListen: tlsProvider.PromoteLeader,
+			BeforeListen: tlsProvider.Refresh,
 			Logger:       ctrl.Log.WithName("xds"),
 		})
 		if err != nil {
 			setupLog.Error(err, "Failed to construct xDS server")
 			os.Exit(1)
 		}
-		tlsProvider.SetClientAdoptionCheck(controller.NewAuthorizedClientAdoptionChecker(bootstrapClient, xdsServer, time.Minute))
 		if err := mgr.Add(xdsServer); err != nil {
 			setupLog.Error(err, "Failed to register xDS server")
 			os.Exit(1)
@@ -369,8 +359,6 @@ func main() {
 			observedClient,
 			operatorNamespace,
 			tlsProvider.Refresh,
-			tlsProvider.ExtraTrustedCAs,
-			certTrigger,
 			ctrl.Log.WithName("xds-cert-watcher"),
 		)
 		certWatcher.APIReader = bootstrapClient
@@ -399,13 +387,8 @@ func main() {
 			Invalidator:       gateLatch,
 			SweepEvents:       sweepEventsFor("CloudflareTunnel"),
 			XDSEvents:         xdsServer.Events(),
-			PrepareXDSClientTrust: func(ctx context.Context) ([]*x509.Certificate, error) {
-				if err := tlsProvider.Refresh(ctx); err != nil {
-					return nil, err
-				}
-				return tlsProvider.ExtraTrustedCAs(time.Now()), nil
-			},
-			OnXDSCASecretChange: tlsProvider.Notify,
+			PrepareXDSClientTrust: tlsProvider.Refresh,
+			OnXDSCASecretChange:   tlsProvider.Notify,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to set up Gateway controller")
 			os.Exit(1)

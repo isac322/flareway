@@ -22,11 +22,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,7 +38,6 @@ import (
 	"github.com/isac322/flareway/internal/authz"
 	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/gatewayapi"
-	"github.com/isac322/flareway/internal/ir"
 	"github.com/isac322/flareway/internal/xds/pki"
 )
 
@@ -49,27 +46,18 @@ const (
 	defaultXDSClientCertRetryInterval = time.Minute
 )
 
-// XDSClientAdoptionObserver inspects live xDS connections and streams to verify
-// whether running Envoy Pods have rotated onto activeCA, and selectively closes
-// lagging connections so Envoy reloads projected Secrets.
-type XDSClientAdoptionObserver interface {
-	CheckClientCAAdoption(activeCA *x509.Certificate, requiredNodeIDs map[string][]string) (adopted bool, laggingConns int, missingNodes []string)
-	RecycleLaggingConnections(activeCA *x509.Certificate) int
-}
-
 // GatewayXDSCertWatcher periodically checks existing per-Gateway xDS client
-// certificate Secrets and rotates authorized, operator-issued Secrets in place
-// whenever rotation or coordinated dual-CA trust alignment is needed.
+// certificate Secrets and rotates authorized, operator-CA-issued Secrets in
+// place when rotation or CA alignment is due, covering authorized Gateways
+// whose recent reconciles exited early.
 type GatewayXDSCertWatcher struct {
 	Client            client.Client
 	APIReader         client.Reader
 	OperatorNamespace string
 	RefreshPKI        func(context.Context) error
-	ExtraTrustedCAs   func(time.Time) []*x509.Certificate
 	Now               func() time.Time
 	CheckInterval     time.Duration
 	RetryInterval     time.Duration
-	TriggerCh         chan struct{}
 	Logger            logr.Logger
 }
 
@@ -77,21 +65,15 @@ var _ manager.Runnable = (*GatewayXDSCertWatcher)(nil)
 var _ manager.LeaderElectionRunnable = (*GatewayXDSCertWatcher)(nil)
 
 // NewGatewayXDSCertWatcher constructs a leader-elected runnable that rotates
-// authorized existing per-Gateway xDS client certificate Secrets directly
-// against the API server.
+// authorized existing per-Gateway xDS client certificate Secrets in place.
 func NewGatewayXDSCertWatcher(
 	c client.Client,
 	operatorNamespace string,
 	refreshPKI func(context.Context) error,
-	extraTrustedCAs func(time.Time) []*x509.Certificate,
-	triggerCh chan struct{},
 	logger logr.Logger,
 ) *GatewayXDSCertWatcher {
 	if operatorNamespace == "" {
 		operatorNamespace = dataplane.DefaultOperatorNamespace
-	}
-	if triggerCh == nil {
-		triggerCh = make(chan struct{}, 1)
 	}
 	if logger.GetSink() == nil {
 		logger = logr.Discard()
@@ -100,11 +82,9 @@ func NewGatewayXDSCertWatcher(
 		Client:            c,
 		OperatorNamespace: operatorNamespace,
 		RefreshPKI:        refreshPKI,
-		ExtraTrustedCAs:   extraTrustedCAs,
 		Now:               time.Now,
 		CheckInterval:     defaultXDSClientCertCheckInterval,
 		RetryInterval:     defaultXDSClientCertRetryInterval,
-		TriggerCh:         triggerCh,
 		Logger:            logger,
 	}
 }
@@ -114,18 +94,7 @@ func (*GatewayXDSCertWatcher) NeedLeaderElection() bool {
 	return true
 }
 
-// Trigger requests an immediate scan outside the periodic tick.
-func (w *GatewayXDSCertWatcher) Trigger() {
-	if w == nil || w.TriggerCh == nil {
-		return
-	}
-	select {
-	case w.TriggerCh <- struct{}{}:
-	default:
-	}
-}
-
-// Start runs periodic and triggered certificate scans until ctx is canceled.
+// Start runs periodic certificate scans until ctx is canceled.
 func (w *GatewayXDSCertWatcher) Start(ctx context.Context) error {
 	interval := w.CheckInterval
 	if interval <= 0 {
@@ -138,29 +107,17 @@ func (w *GatewayXDSCertWatcher) Start(ctx context.Context) error {
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 
-	runScan := func() {
-		delay := interval
-		if err := w.scanOnce(ctx); err != nil && ctx.Err() == nil {
-			w.Logger.Error(err, "xDS client certificate scan failed; retrying")
-			delay = retry
-		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-		timer.Reset(delay)
-	}
-
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-w.TriggerCh:
-			runScan()
 		case <-timer.C:
-			runScan()
+			delay := interval
+			if err := w.scanOnce(ctx); err != nil && ctx.Err() == nil {
+				w.Logger.Error(err, "xDS client certificate scan failed; retrying")
+				delay = retry
+			}
+			timer.Reset(delay)
 		}
 	}
 }
@@ -215,17 +172,9 @@ func (w *GatewayXDSCertWatcher) scanOnce(ctx context.Context) error {
 		nowFn = time.Now
 	}
 	now := nowFn()
-	var extras []*x509.Certificate
-	if w.ExtraTrustedCAs != nil {
-		extras = w.ExtraTrustedCAs(now)
-	}
-	knownCAs := make([]*x509.Certificate, 0, 1+len(extras))
-	knownCAs = append(knownCAs, caCert)
-	knownCAs = append(knownCAs, extras...)
 
 	gwGVK := schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway")
 	var scanErrs []error
-	updatedAny := false
 	for i := range gateways.Items {
 		gw := &gateways.Items[i]
 		gwKey := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
@@ -251,25 +200,18 @@ func (w *GatewayXDSCertWatcher) scanOnce(ctx context.Context) error {
 		if !sameControllerIdentity(metav1.GetControllerOf(&secret), owner) {
 			continue
 		}
-		// Only rotate Secrets originally issued by an operator CA for this
+		// Only rotate Secrets originally issued by the operator CA for this
 		// Gateway so tenant-fabricated Secrets cannot mint fresh credentials.
-		if !pki.ClientSecretIssuedByAnyCA(&secret, gwKey, knownCAs) {
+		if !pki.ClientSecretIssuedByCA(&secret, gwKey, caCert) {
 			continue
 		}
-		if !pki.ClientSecretNeedsUpdate(&secret, &caSecret, gwKey, now, extras) {
+		if !pki.ClientSecretNeedsUpdate(&secret, &caSecret, gwKey, now) {
 			continue
 		}
-		if _, err := pki.EnsureClientCertInNamespaceWithTrustAt(
-			ctx, w.Client, gwKey, *owner, w.OperatorNamespace, now, extras,
+		if _, err := pki.EnsureClientCertInNamespaceAt(
+			ctx, w.Client, gwKey, *owner, w.OperatorNamespace, now,
 		); err != nil {
 			scanErrs = append(scanErrs, fmt.Errorf("rotate %s: %w", gwKey, err))
-			continue
-		}
-		updatedAny = true
-	}
-	if updatedAny && w.RefreshPKI != nil {
-		if err := w.RefreshPKI(ctx); err != nil {
-			scanErrs = append(scanErrs, err)
 		}
 	}
 	return errors.Join(scanErrs...)
@@ -420,166 +362,4 @@ func (r *GatewayReconciler) isAuthorizedForPreservedDeployment(ctx context.Conte
 		return false, err
 	}
 	return authz.Evaluate(account, &ns, authz.Request{}).Allowed, nil
-}
-
-// isScheduledOrStartedDataplanePod reports whether a non-terminating owned
-// dataplane Pod has been scheduled or started containers (including Pods whose
-// envoy container is currently waiting/restarting and may still retain a
-// previous projected bundle), excluding purely unscheduled Pending Pods that
-// have not mounted Secret volumes yet.
-func isScheduledOrStartedDataplanePod(pod *corev1.Pod) bool {
-	if pod == nil || !pod.DeletionTimestamp.IsZero() {
-		return false
-	}
-	if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-		return false
-	}
-	return pod.Spec.NodeName != "" ||
-		pod.Status.PodIP != "" ||
-		pod.Status.Phase == corev1.PodRunning ||
-		len(pod.Status.InitContainerStatuses) > 0 ||
-		len(pod.Status.ContainerStatuses) > 0
-}
-
-// NewAuthorizedClientAdoptionChecker returns a ClientAdoptionChecker that
-// restricts adoption evaluation to authorized, operator-issued Gateway client
-// Secrets and verifies via observer that running Envoy Pods have reconnected
-// with activeCA-signed client certificates (closing lagging connections at most
-// once per recycleInterval).
-func NewAuthorizedClientAdoptionChecker(
-	reader client.Client,
-	observer XDSClientAdoptionObserver,
-	recycleInterval time.Duration,
-) pki.ClientAdoptionChecker {
-	var recycleMu sync.Mutex
-	var lastRecycleAt time.Time
-
-	return func(ctx context.Context, activeCA *x509.Certificate, extraTrustedCAs []*x509.Certificate, now time.Time) (bool, error) {
-		if activeCA == nil {
-			return false, nil
-		}
-		if reader == nil {
-			return true, nil
-		}
-		var gateways gatewayv1.GatewayList
-		if err := reader.List(ctx, &gateways); err != nil {
-			return false, fmt.Errorf("list Gateways for xDS CA adoption check: %w", err)
-		}
-		knownCAs := make([]*x509.Certificate, 0, 1+len(extraTrustedCAs))
-		knownCAs = append(knownCAs, activeCA)
-		knownCAs = append(knownCAs, extraTrustedCAs...)
-		gwGVK := schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway")
-
-		requiredNodeIDs := make(map[string][]string)
-		for i := range gateways.Items {
-			gw := &gateways.Items[i]
-			gwKey := types.NamespacedName{Namespace: gw.Namespace, Name: gw.Name}
-			authorized, err := isGatewayAuthorizedForXDSRotation(ctx, reader, gw)
-			if err != nil {
-				return false, err
-			}
-			if !authorized {
-				continue
-			}
-			var secret corev1.Secret
-			if err := reader.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: pki.ClientSecretName(gw.Name)}, &secret); err != nil {
-				if apierrors.IsNotFound(err) {
-					continue
-				}
-				return false, err
-			}
-			if !secret.DeletionTimestamp.IsZero() {
-				continue
-			}
-			owner := metav1.NewControllerRef(gw, gwGVK)
-			if !sameControllerIdentity(metav1.GetControllerOf(&secret), owner) {
-				continue
-			}
-			if !pki.ClientSecretIssuedByAnyCA(&secret, gwKey, knownCAs) {
-				continue
-			}
-			if !pki.ClientSecretAdoptedCA(&secret, activeCA, extraTrustedCAs, now) {
-				return false, nil
-			}
-			depName := dataplane.ResourceName(&ir.Gateway{Key: gwKey})
-			var dep appsv1.Deployment
-			if err := reader.Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: depName}, &dep); err != nil {
-				if apierrors.IsNotFound(err) {
-					continue
-				}
-				return false, fmt.Errorf("get dataplane Deployment for %s: %w", gwKey, err)
-			}
-			if !dep.DeletionTimestamp.IsZero() || !sameControllerIdentity(metav1.GetControllerOf(&dep), owner) {
-				continue
-			}
-			depOwner := metav1.NewControllerRef(&dep, appsv1.SchemeGroupVersion.WithKind("Deployment"))
-			var rsList appsv1.ReplicaSetList
-			if err := reader.List(ctx, &rsList, client.InNamespace(gw.Namespace)); err != nil {
-				return false, fmt.Errorf("list ReplicaSets for %s: %w", gwKey, err)
-			}
-			ownedRSNames := make(map[types.UID]string)
-			for rIdx := range rsList.Items {
-				rs := &rsList.Items[rIdx]
-				if rs.DeletionTimestamp.IsZero() && sameControllerIdentity(metav1.GetControllerOf(rs), depOwner) {
-					ownedRSNames[rs.UID] = rs.Name
-				}
-			}
-			if len(ownedRSNames) == 0 {
-				continue
-			}
-			matchLabels := client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gw.Name)}
-			if dep.Spec.Selector != nil && len(dep.Spec.Selector.MatchLabels) > 0 {
-				matchLabels = client.MatchingLabels(dep.Spec.Selector.MatchLabels)
-			}
-			var pods corev1.PodList
-			if err := reader.List(
-				ctx,
-				&pods,
-				client.InNamespace(gw.Namespace),
-				matchLabels,
-			); err != nil {
-				return false, fmt.Errorf("list dataplane Pods for %s: %w", gwKey, err)
-			}
-			var nodeIDs []string
-			for pIdx := range pods.Items {
-				pod := &pods.Items[pIdx]
-				podOwner := metav1.GetControllerOf(pod)
-				if podOwner == nil || podOwner.APIVersion != appsv1.SchemeGroupVersion.String() || podOwner.Kind != "ReplicaSet" {
-					continue
-				}
-				rsName, ok := ownedRSNames[podOwner.UID]
-				if !ok || rsName != podOwner.Name {
-					continue
-				}
-				if !isScheduledOrStartedDataplanePod(pod) {
-					continue
-				}
-				nodeIDs = append(nodeIDs, dataplane.EnvoyNodeID(pod.Namespace, gw.Name, string(pod.UID)))
-			}
-			if len(nodeIDs) > 0 {
-				requiredNodeIDs[gwKey.String()] = nodeIDs
-			}
-		}
-
-		if observer != nil {
-			liveAdopted, laggingConns, _ := observer.CheckClientCAAdoption(activeCA, requiredNodeIDs)
-			if laggingConns > 0 {
-				shouldRecycle := false
-				recycleMu.Lock()
-				if recycleInterval <= 0 || lastRecycleAt.IsZero() || !now.Before(lastRecycleAt.Add(recycleInterval)) {
-					lastRecycleAt = now
-					shouldRecycle = true
-				}
-				recycleMu.Unlock()
-				if shouldRecycle {
-					observer.RecycleLaggingConnections(activeCA)
-				}
-				return false, nil
-			}
-			if !liveAdopted {
-				return false, nil
-			}
-		}
-		return true, nil
-	}
 }

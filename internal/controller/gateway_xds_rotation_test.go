@@ -255,8 +255,6 @@ func TestConformanceGatewaySchedulesAndRotatesXDSClientCertWithoutRestart(t *tes
 		backing,
 		dataplane.DefaultOperatorNamespace,
 		provider.Refresh,
-		provider.ExtraTrustedCAs,
-		nil,
 		logr.Discard(),
 	)
 	watcher.APIReader = backing
@@ -281,7 +279,7 @@ func TestConformanceGatewaySchedulesAndRotatesXDSClientCertWithoutRestart(t *tes
 	}
 }
 
-func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
+func TestGatewayXDSCertWatcherAuthorization(t *testing.T) {
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{
 		clientgoscheme.AddToScheme,
@@ -298,10 +296,11 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 	ctx := context.Background()
 
 	// Setup:
-	// 1. Authorized GatewayClass + Conformance Gateway ("apps/allowed") with operator-issued Secret and running Pod.
+	// 1. Authorized GatewayClass + Conformance Gateway ("apps/allowed") with operator-issued Secret.
 	// 2. Foreign controller GatewayClass ("example.com/foreign") + Gateway ("apps/foreign") with Secret.
 	// 3. Denied Cloudflare-mode Gateway ("denied/cf-gw") whose account denies its namespace, with an existing Secret.
-	// 4. Authorized Gateway ("apps/tenant-selfsigned") whose Secret was self-signed (not operator-CA-issued).
+	// 4. Conformance Gateway explicitly referencing a Direct-mode CloudflareTunnel ("apps/direct-ref").
+	// 5. Authorized Gateway ("apps/tenant-selfsigned") whose Secret was self-signed (not operator-CA-issued).
 	allowedCfg := conformanceConfig("allowed-cfg", corev1.ServiceTypeClusterIP)
 	allowedClass := gatewayClass("allowed-class", allowedCfg.Name)
 	foreignClass := &gatewayv1.GatewayClass{
@@ -335,6 +334,26 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 	deniedGW := makeGW("denied", "cf-gw", cfClass.Name, "denied-uid")
 	selfSignedGW := makeGW("apps", "tenant-selfsigned", allowedClass.Name, "selfsigned-uid")
 
+	directTunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "direct-tun"},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: restrictedAccount.Name},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
+			Configuration: v1alpha1.CloudflareTunnelConfiguration{
+				Mode: v1alpha1.CloudflareTunnelConfigurationModeDirect,
+			},
+		},
+	}
+	directRefGW := makeGW("apps", "direct-ref", allowedClass.Name, "directref-uid")
+	directRefGW.Spec.Infrastructure = &gatewayv1.GatewayInfrastructure{
+		ParametersRef: &gatewayv1.LocalParametersReference{
+			Group: v1alpha1.Group,
+			Kind:  "CloudflareTunnel",
+			Name:  directTunnel.Name,
+		},
+	}
+
 	deniedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "denied"}}
 	appsNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps"}}
 
@@ -363,22 +382,12 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 		WithScheme(scheme).
 		WithObjects(
 			allowedCfg, allowedClass, foreignClass, restrictedAccount, cfCfg, cfClass,
-			appsNS, deniedNS, allowedGW, foreignGW, deniedGW, selfSignedGW,
+			appsNS, deniedNS, directTunnel, allowedGW, foreignGW, deniedGW, directRefGW, selfSignedGW,
 		).
 		Build()
 
 	provider := pki.NewServerTLSProvider(backing, dataplane.DefaultOperatorNamespace, pki.WithNow(clock))
 	if err := provider.Refresh(ctx); err != nil {
-		t.Fatal(err)
-	}
-	caKey := types.NamespacedName{Namespace: dataplane.DefaultOperatorNamespace, Name: pki.CASecretName}
-	var caSec corev1.Secret
-	if err := backing.Get(ctx, caKey, &caSec); err != nil {
-		t.Fatal(err)
-	}
-	block, _ := pem.Decode(caSec.Data[corev1.TLSCertKey])
-	ca1Cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -387,9 +396,9 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 		return *metav1.NewControllerRef(gw, gwGVK)
 	}
 
-	// Issue operator-CA Secrets 65 days ago (due for rotation) for allowedGW, foreignGW, and deniedGW.
+	// Issue operator-CA Secrets 65 days ago (due for rotation).
 	issuedAt := now.Add(-65 * 24 * time.Hour)
-	for _, gw := range []*gatewayv1.Gateway{allowedGW, foreignGW, deniedGW} {
+	for _, gw := range []*gatewayv1.Gateway{allowedGW, foreignGW, deniedGW, directRefGW} {
 		if _, err := pki.EnsureClientCertInNamespaceAt(
 			ctx, backing, client.ObjectKeyFromObject(gw), gwOwner(gw), dataplane.DefaultOperatorNamespace, issuedAt,
 		); err != nil {
@@ -401,7 +410,7 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:       selfSignedGW.Namespace,
 			Name:            pki.ClientSecretName(selfSignedGW.Name),
-			Labels:          map[string]string{pki.GatewayClientSecretLabelKey: "true"},
+			Labels:          map[string]string{"flareway.bhyoo.com/gateway": "apps--tenant-selfsigned"},
 			OwnerReferences: []metav1.OwnerReference{gwOwner(selfSignedGW)},
 		},
 		Type: corev1.SecretTypeTLS,
@@ -431,14 +440,13 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 	allowedBefore := serialFor(allowedGW)
 	foreignBefore := serialFor(foreignGW)
 	deniedBefore := serialFor(deniedGW)
+	directRefBefore := serialFor(directRefGW)
 	selfSignedBefore := serialFor(selfSignedGW)
 
 	watcher := NewGatewayXDSCertWatcher(
 		backing,
 		dataplane.DefaultOperatorNamespace,
 		provider.Refresh,
-		provider.ExtraTrustedCAs,
-		nil,
 		logr.Discard(),
 	)
 	watcher.APIReader = backing
@@ -456,245 +464,10 @@ func TestGatewayXDSCertWatcherAuthorizationAndAdoptionGate(t *testing.T) {
 	if serialFor(deniedGW).Cmp(deniedBefore) != 0 {
 		t.Fatal("watcher illegally rotated Secret for unauthorized namespace Gateway")
 	}
+	if serialFor(directRefGW).Cmp(directRefBefore) != 0 {
+		t.Fatal("watcher illegally rotated Secret for Gateway referencing Direct-mode CloudflareTunnel")
+	}
 	if serialFor(selfSignedGW).Cmp(selfSignedBefore) != 0 {
 		t.Fatal("watcher illegally minted operator-CA cert into non-operator-issued tenant Secret")
 	}
-
-	// Verify NewAuthorizedClientAdoptionChecker enforces verified
-	// Gateway -> Deployment -> ReplicaSet -> Pod ownership, includes restarting or
-	// scheduled Pods while excluding pure unscheduled Pending Pods, ignores
-	// label-spoofing Pods, and throttles lagging connection recycling.
-	depGVK := schema.GroupVersion{Group: appsv1.SchemeGroupVersion.Group, Version: appsv1.SchemeGroupVersion.Version}.WithKind("Deployment")
-	rsGVK := schema.GroupVersion{Group: appsv1.SchemeGroupVersion.Group, Version: appsv1.SchemeGroupVersion.Version}.WithKind("ReplicaSet")
-	createOwnedChain := func(gw *gatewayv1.Gateway) metav1.OwnerReference {
-		gwKey := client.ObjectKeyFromObject(gw)
-		lbls := map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gw.Name)}
-		dep := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace:       gw.Namespace,
-				Name:            dataplane.ResourceName(&ir.Gateway{Key: gwKey}),
-				UID:             types.UID(gw.Name + "-dep-uid"),
-				OwnerReferences: []metav1.OwnerReference{gwOwner(gw)},
-			},
-			Spec: appsv1.DeploymentSpec{
-				Selector: &metav1.LabelSelector{MatchLabels: lbls},
-				Template: corev1.PodTemplateSpec{
-					ObjectMeta: metav1.ObjectMeta{Labels: lbls},
-				},
-			},
-		}
-		rs := &appsv1.ReplicaSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace:       gw.Namespace,
-				Name:            dep.Name + "-rs",
-				UID:             types.UID(gw.Name + "-rs-uid"),
-				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(dep, depGVK)},
-			},
-		}
-		for _, obj := range []client.Object{dep, rs} {
-			if err := backing.Create(ctx, obj); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return *metav1.NewControllerRef(rs, rsGVK)
-	}
-	allowedRSOwner := createOwnedChain(allowedGW)
-
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       allowedGW.Namespace,
-			Name:            "allowed-envoy-0",
-			UID:             "pod-uid-1",
-			Labels:          map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(allowedGW.Name)},
-			OwnerReferences: []metav1.OwnerReference{allowedRSOwner},
-		},
-		Spec: corev1.PodSpec{NodeName: "worker-1"},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  "envoy",
-				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
-			}},
-		},
-	}
-	restartingOwnedPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       allowedGW.Namespace,
-			Name:            "allowed-envoy-restarting",
-			UID:             "pod-uid-restarting",
-			Labels:          map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(allowedGW.Name)},
-			OwnerReferences: []metav1.OwnerReference{allowedRSOwner},
-		},
-		Spec: corev1.PodSpec{NodeName: "worker-2"},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  "envoy",
-				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
-			}},
-		},
-	}
-	unscheduledOwnedPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       allowedGW.Namespace,
-			Name:            "allowed-envoy-unscheduled",
-			UID:             "pod-uid-unscheduled",
-			Labels:          map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(allowedGW.Name)},
-			OwnerReferences: []metav1.OwnerReference{allowedRSOwner},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodPending},
-	}
-	spoofedPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: allowedGW.Namespace,
-			Name:      "tenant-spoofed-envoy",
-			UID:       "pod-uid-spoofed",
-			Labels:    map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(allowedGW.Name)},
-		},
-		Spec: corev1.PodSpec{NodeName: "worker-3"},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  "envoy",
-				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
-			}},
-		},
-	}
-	for _, p := range []client.Object{pod, restartingOwnedPod, unscheduledOwnedPod, spoofedPod} {
-		if err := backing.Create(ctx, p); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	fakeObs := &fakeXDSAdoptionObserver{laggingConns: 1}
-	checker := NewAuthorizedClientAdoptionChecker(backing, fakeObs, time.Minute)
-	adopted, err := checker(ctx, ca1Cert, nil, now)
-	if err != nil {
-		t.Fatalf("checker() error = %v", err)
-	}
-	if adopted {
-		t.Fatal("checker returned adopted=true while observer reported lagging connections")
-	}
-	if fakeObs.recycleCalls != 1 {
-		t.Fatalf("recycleCalls = %d, want 1", fakeObs.recycleCalls)
-	}
-	// Second check within 1m recycleInterval must throttle RecycleLaggingConnections.
-	adopted, err = checker(ctx, ca1Cert, nil, now.Add(30*time.Second))
-	if err != nil || adopted || fakeObs.recycleCalls != 1 {
-		t.Fatalf("expected throttled lagging check: adopted=%v err=%v recycleCalls=%d", adopted, err, fakeObs.recycleCalls)
-	}
-	// Check that requiredNodeIDs includes owned running + restarting Pods, and excludes spoofed/unscheduled Pods.
-	wantNodeID := dataplane.EnvoyNodeID(pod.Namespace, allowedGW.Name, string(pod.UID))
-	wantRestartingID := dataplane.EnvoyNodeID(restartingOwnedPod.Namespace, allowedGW.Name, string(restartingOwnedPod.UID))
-	gotAllowed := fakeObs.lastRequired[client.ObjectKeyFromObject(allowedGW).String()]
-	if len(gotAllowed) != 2 {
-		t.Fatalf("lastRequired nodes = %#v, want [%q, %q] (excluding spoofed & unscheduled)", gotAllowed, wantNodeID, wantRestartingID)
-	}
-	hasNode := func(slice []string, target string) bool {
-		for _, v := range slice {
-			if v == target {
-				return true
-			}
-		}
-		return false
-	}
-	if !hasNode(gotAllowed, wantNodeID) || !hasNode(gotAllowed, wantRestartingID) {
-		t.Fatalf("lastRequired missing expected owned nodes: got %#v, want %q and %q", gotAllowed, wantNodeID, wantRestartingID)
-	}
-
-	// Once lagging connections clear and liveAdopted=true, checker passes.
-	fakeObs.laggingConns = 0
-	fakeObs.liveAdopted = true
-	adopted, err = checker(ctx, ca1Cert, nil, now.Add(2*time.Minute))
-	if err != nil || !adopted {
-		t.Fatalf("checker() after live adoption = (%v, %v), want (true, nil)", adopted, err)
-	}
-
-	// Cloudflare-mode native sidecar Pod: envoy runs in InitContainerStatuses while
-	// ContainerStatuses contains only cloudflared. Verify NewAuthorizedClientAdoptionChecker
-	// detects the envoy sidecar nodeID in requiredNodeIDs (including while cloudflared is Pending).
-	cfAllowedNS := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: "allowed-cf", Labels: map[string]string{"grant": "allowed-cf"}},
-	}
-	cfAllowedGW := makeGW("allowed-cf", "cf-allowed-gw", cfClass.Name, "cf-allowed-uid")
-	cfTunnel := &v1alpha1.CloudflareTunnel{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       "allowed-cf",
-			Name:            "cf-allowed-gw",
-			OwnerReferences: []metav1.OwnerReference{gwOwner(cfAllowedGW)},
-		},
-		Spec: v1alpha1.CloudflareTunnelSpec{
-			AccountRef:       corev1.LocalObjectReference{Name: restrictedAccount.Name},
-			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
-			DeletionPolicy:   v1alpha1.DeletionPolicyDelete,
-		},
-		Status: v1alpha1.CloudflareTunnelStatus{
-			TunnelID:                "tun-1",
-			AccountID:               "0123456789abcdef0123456789abcdef",
-			OwnershipVerified:       true,
-			ConnectorTokenSecretRef: &corev1.LocalObjectReference{Name: "tok"},
-			GatewayRef:              &corev1.LocalObjectReference{Name: "cf-allowed-gw"},
-			GatewayUID:              "cf-allowed-uid",
-		},
-	}
-	for _, obj := range []client.Object{cfAllowedNS, cfTunnel, cfAllowedGW} {
-		if err := backing.Create(ctx, obj); err != nil {
-			t.Fatal(err)
-		}
-	}
-	cfRSOwner := createOwnedChain(cfAllowedGW)
-	cfSidecarPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:       cfAllowedGW.Namespace,
-			Name:            "cf-allowed-envoy-0",
-			UID:             "cf-pod-uid-1",
-			Labels:          map[string]string{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(cfAllowedGW.Name)},
-			OwnerReferences: []metav1.OwnerReference{cfRSOwner},
-		},
-		Spec: corev1.PodSpec{NodeName: "worker-cf"},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodPending,
-			InitContainerStatuses: []corev1.ContainerStatus{{
-				Name:  "envoy",
-				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
-			}},
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  "cloudflared",
-				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}},
-			}},
-		},
-	}
-	if err := backing.Create(ctx, cfSidecarPod); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pki.EnsureClientCertInNamespaceAt(
-		ctx, backing, client.ObjectKeyFromObject(cfAllowedGW), gwOwner(cfAllowedGW), dataplane.DefaultOperatorNamespace, now,
-	); err != nil {
-		t.Fatal(err)
-	}
-	adopted, err = checker(ctx, ca1Cert, nil, now.Add(3*time.Minute))
-	if err != nil || !adopted {
-		t.Fatalf("checker() with Cloudflare sidecar pod = (%v, %v), want (true, nil)", adopted, err)
-	}
-	wantCFNodeID := dataplane.EnvoyNodeID(cfSidecarPod.Namespace, cfAllowedGW.Name, string(cfSidecarPod.UID))
-	if gotNodes := fakeObs.lastRequired[client.ObjectKeyFromObject(cfAllowedGW).String()]; len(gotNodes) != 1 || gotNodes[0] != wantCFNodeID {
-		t.Fatalf("Cloudflare sidecar Pod missing from requiredNodeIDs: got %#v, want [%q]", fakeObs.lastRequired, wantCFNodeID)
-	}
-}
-
-type fakeXDSAdoptionObserver struct {
-	liveAdopted  bool
-	laggingConns int
-	recycleCalls int
-	lastRequired map[string][]string
-}
-
-func (f *fakeXDSAdoptionObserver) CheckClientCAAdoption(_ *x509.Certificate, requiredNodeIDs map[string][]string) (bool, int, []string) {
-	f.lastRequired = requiredNodeIDs
-	return f.liveAdopted, f.laggingConns, nil
-}
-
-func (f *fakeXDSAdoptionObserver) RecycleLaggingConnections(*x509.Certificate) int {
-	f.recycleCalls++
-	return f.laggingConns
 }

@@ -22,7 +22,6 @@ package rbac
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=create;delete;get;list;patch;update;watch
-// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=accessapplications;accessgroups;accesspolicies;cloudflareaccounts;cloudflaretunnels;deviceposturerules;deviceprofiles;devicesettings;gatewayclassconfigs;hostnameroutes;identityproviders;networkroutes;servicetokens;virtualnetworks;zerotrustgatewaypolicies;zerotrustlists;zerotrustorganizations,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=accessapplications/status;accessgroups/status;accesspolicies/status;cloudflareaccounts/status;cloudflaretunnels/status;deviceposturerules/status;deviceprofiles/status;devicesettings/status;gatewayclassconfigs/status;hostnameroutes/status;identityproviders/status;networkroutes/status;servicetokens/status;virtualnetworks/status;zerotrustgatewaypolicies/status;zerotrustlists/status;zerotrustorganizations/status,verbs=get;patch;update

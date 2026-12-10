@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -143,9 +142,8 @@ type GatewayReconciler struct {
 	// is registered in SetupWithManager.
 	XDSEvents <-chan event.GenericEvent
 	// PrepareXDSClientTrust refreshes the xDS server trust store before issuing or
-	// updating client certificates and returns any previous CA certificates that
-	// must remain in client trust bundles during an active rollover.
-	PrepareXDSClientTrust func(context.Context) ([]*x509.Certificate, error)
+	// updating client certificates.
+	PrepareXDSClientTrust func(context.Context) error
 	// OnXDSCASecretChange wakes the xDS server TLS provider when the operator CA
 	// Secret changes.
 	OnXDSCASecretChange func()
@@ -171,7 +169,6 @@ func (r *GatewayReconciler) operatorNamespace() string {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
@@ -1528,16 +1525,13 @@ func (r *GatewayReconciler) cleanupOwnedPlatformHostnameRoutes(ctx context.Conte
 
 func (r *GatewayReconciler) ensureXDSClientCertificate(ctx context.Context, gateway *gatewayv1.Gateway) (time.Duration, error) {
 	owner := metav1.NewControllerRef(gateway, schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway"))
-	var extraTrustedCAs []*x509.Certificate
 	if r.PrepareXDSClientTrust != nil {
-		var err error
-		extraTrustedCAs, err = r.PrepareXDSClientTrust(ctx)
-		if err != nil {
+		if err := r.PrepareXDSClientTrust(ctx); err != nil {
 			return 0, fmt.Errorf("prepare xDS server trust store: %w", err)
 		}
 	}
 	now := r.gatewayNow()
-	secret, err := pki.EnsureClientCertInNamespaceWithTrustAt(ctx, r.Client, client.ObjectKeyFromObject(gateway), *owner, r.operatorNamespace(), now, extraTrustedCAs)
+	secret, err := pki.EnsureClientCertInNamespaceAt(ctx, r.Client, client.ObjectKeyFromObject(gateway), *owner, r.operatorNamespace(), now)
 	if err != nil {
 		return 0, fmt.Errorf("ensure xDS client certificate: %w", err)
 	}
