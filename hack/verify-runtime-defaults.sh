@@ -145,3 +145,22 @@ check_manifest "Helm render" "${tmp}/helm.yaml"
 check_manifest "Kustomize render" "${tmp}/kustomize.yaml"
 check_zap_args "Helm render (logging.development=true logging.level=debug logging.encoder=console)" \
   "${tmp}/helm-development.yaml" true debug console
+
+# Verify opt-in ValidatingAdmissionPolicy rendering (disabled by default; fails
+# when conformanceMode=true without explicit gatewayClassNames).
+if grep -q "kind: ValidatingAdmissionPolicy" "${tmp}/helm.yaml"; then
+  echo "Helm default render must not emit ValidatingAdmissionPolicy when admissionPolicy.enabled is false" >&2
+  exit 1
+fi
+"${helm_bin}" template "${release}" "${chart_dir}" --namespace "${namespace}" --set admissionPolicy.enabled=true >"${tmp}/helm-admission.yaml"
+if [[ $(grep -c -E '^kind: ValidatingAdmissionPolicy$' "${tmp}/helm-admission.yaml") -ne 3 ]] || \
+   [[ $(grep -c -E '^kind: ValidatingAdmissionPolicyBinding$' "${tmp}/helm-admission.yaml") -ne 3 ]]; then
+  echo "Helm render with admissionPolicy.enabled=true must emit 3 ValidatingAdmissionPolicy and 3 Binding objects" >&2
+  exit 1
+fi
+if "${helm_bin}" template "${release}" "${chart_dir}" --namespace "${namespace}" \
+  --set admissionPolicy.enabled=true --set gatewayClass.create=true --set gatewayClass.config.conformanceMode=true >/dev/null 2>&1; then
+  echo "Helm render must reject admissionPolicy.enabled=true when gatewayClass.config.conformanceMode=true without gatewayClassNames" >&2
+  exit 1
+fi
+"${kustomize_bin}" build config/admission-policy >/dev/null
