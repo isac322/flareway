@@ -857,10 +857,8 @@ var _ = ginkgo.Describe("AccessApplication reconciler", ginkgo.Ordered, func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			var tunnel v1alpha1.CloudflareTunnel
 			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
-			beforeTunnel := tunnel.DeepCopy()
-			tunnel.Status.OwnershipVerified = true
-			tunnel.Status.AccountID = account.Spec.AccountID
-			g.Expect(testClient.Status().Patch(testContext, &tunnel, client.MergeFrom(beforeTunnel))).To(gomega.Succeed())
+			g.Expect(tunnel.Status.OwnershipVerified).To(gomega.BeTrue())
+			g.Expect(tunnel.Status.AccountID).To(gomega.Equal(account.Spec.AccountID))
 		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var application v1alpha1.AccessApplication
@@ -1767,22 +1765,47 @@ func createLeakedAUDSecret(fixture *accessFixture, applicationKey types.Namespac
 
 func programAccessFixture(fixture *accessFixture, application *v1alpha1.AccessApplication, version int64) {
 	gomega.Eventually(func(g gomega.Gomega) {
-		g.Expect(testClient.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
+		g.Expect(testAPIReader.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
 		g.Expect(application.Status.ApplicationID).NotTo(gomega.BeEmpty())
 		g.Expect(application.Status.DataPlanes).To(gomega.HaveLen(1))
 	}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
-	var tunnel v1alpha1.CloudflareTunnel
-	gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
-	gomega.Expect(applyAccessTunnelHandshake(&tunnel, v1alpha1.CloudflareTunnelHostnameStatus{
-		Hostname: fixture.hostname, ProtectionDomain: application.Status.DataPlanes[0].ProtectionDomain,
-		AccessApplication: fixture.namespace + "/access", Guard: v1alpha1.HostnameGuardForwarding, AppliedVersion: int64(version),
+	expectedEntry := v1alpha1.CloudflareTunnelHostnameStatus{
+		Hostname:                    fixture.hostname,
+		ProtectionDomain:            application.Status.DataPlanes[0].ProtectionDomain,
+		AccessApplication:           fixture.namespace + "/access",
+		Guard:                       v1alpha1.HostnameGuardForwarding,
+		AppliedVersion:              version,
 		AccessApplicationGeneration: application.Generation,
-	}, int64(version))).To(gomega.Succeed())
+	}
+	var tunnel v1alpha1.CloudflareTunnel
+	gomega.Expect(testAPIReader.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
+	gomega.Expect(applyAccessTunnelHandshake(&tunnel, expectedEntry, version)).To(gomega.Succeed())
 	gomega.Eventually(func(g gomega.Gomega) {
-		g.Expect(testClient.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
+		g.Expect(testAPIReader.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
+		expectedEntry.AccessApplicationGeneration = application.Generation
+		var liveTunnel v1alpha1.CloudflareTunnel
+		g.Expect(testAPIReader.Get(testContext, fixture.tunnelKey, &liveTunnel)).To(gomega.Succeed())
+		acknowledged := liveTunnel.Status.ConfigVersion.Applied == version
+		if acknowledged {
+			acknowledged = false
+			for _, entry := range liveTunnel.Status.Hostnames {
+				if entry.Hostname == expectedEntry.Hostname &&
+					entry.ProtectionDomain == expectedEntry.ProtectionDomain &&
+					entry.AccessApplication == expectedEntry.AccessApplication &&
+					entry.Guard == v1alpha1.HostnameGuardForwarding &&
+					entry.AppliedVersion == version &&
+					entry.AccessApplicationGeneration >= application.Generation {
+					acknowledged = true
+					break
+				}
+			}
+		}
+		if !acknowledged {
+			g.Expect(applyAccessTunnelHandshake(&liveTunnel, expectedEntry, version)).To(gomega.Succeed())
+		}
 		condition := findCondition(application.Status.Conditions, accessApplicationConditionProgrammed)
 		g.Expect(condition).NotTo(gomega.BeNil())
-		g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue))
+		g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionTrue), "condition=%+v tunnelConfig=%+v hostnames=%+v appGen=%d", condition, liveTunnel.Status.ConfigVersion, liveTunnel.Status.Hostnames, application.Generation)
 	}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 }
 
