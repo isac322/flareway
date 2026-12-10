@@ -421,7 +421,25 @@ func retainAccessRevocationDomains(gateway *ir.Gateway, tunnel *v1alpha1.Cloudfl
 	for _, name := range listenerNames {
 		gateway.Listeners = append(gateway.Listeners, retainedListeners[name])
 	}
+	unifyRetainedPrivatePortBindings(gateway.Listeners)
 	gateway.Domains = append(gateway.Domains, domains...)
+}
+
+func unifyRetainedPrivatePortBindings(listeners []ir.Listener) {
+	podIPPorts := make(map[int32]bool)
+	for _, listener := range listeners {
+		if listener.Exposure == ir.ExposurePrivate && listener.Binding == ir.ListenerBindingPodIP {
+			podIPPorts[listener.EnvoyPort] = true
+		}
+	}
+	if len(podIPPorts) == 0 {
+		return
+	}
+	for i := range listeners {
+		if listeners[i].Exposure == ir.ExposurePrivate && podIPPorts[listeners[i].EnvoyPort] {
+			listeners[i].Binding = ir.ListenerBindingPodIP
+		}
+	}
 }
 
 // tunnelProgrammingBlock explains why the resolved CloudflareTunnel cannot be
@@ -1025,7 +1043,7 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 		checkpoint.Remote = result.remoteVersion
 		checkpoint.CreatedAt = result.remoteCreatedAt
 		checkpoint.AppliedAt = result.appliedAt
-		if err := r.patchTunnelGatewayData(ctx, gateway, tunnel, checkpoint, tunnel.Status.Hostnames, desiredTunnelListeners(gateway)); err != nil {
+		if err := r.patchTunnelGatewayData(ctx, gateway, tunnel, checkpoint, tunnel.Status.Hostnames, tunnelListenersForStatus(gateway)); err != nil {
 			return cloudflareConfigResult{}, fmt.Errorf("checkpoint Cloudflare Tunnel configuration version: %w", err)
 		}
 	}
@@ -1369,6 +1387,98 @@ func desiredTunnelListeners(gateway *ir.Gateway) []v1alpha1.CloudflareTunnelList
 		result = append(result, status)
 	}
 	return result
+}
+
+const (
+	// Keep in sync with kubebuilder MaxItems markers on CloudflareTunnelStatus
+	// and CloudflareTunnelListenerStatus in api/v1alpha1/cloudflaretunnel_types.go.
+	maxTunnelStatusHostnames         = 256
+	maxTunnelStatusListeners         = 64
+	maxTunnelStatusProtectionDomains = 256
+)
+
+// validateTunnelStatusBounds verifies that the compiled Gateway fits within
+// CloudflareTunnelStatus CRD MaxItems limits so normal operation never silently
+// drops entries from status while reporting ConfigApplied=True.
+func validateTunnelStatusBounds(gateway *ir.Gateway) error {
+	if gateway == nil {
+		return nil
+	}
+	hostnames := desiredTunnelHostnames(gateway, 0)
+	if len(hostnames) > maxTunnelStatusHostnames {
+		return fmt.Errorf("gateway produces %d tunnel hostnames, exceeding CloudflareTunnel status limit of %d", len(hostnames), maxTunnelStatusHostnames)
+	}
+	listeners := desiredTunnelListeners(gateway)
+	if len(listeners) > maxTunnelStatusListeners {
+		return fmt.Errorf("gateway produces %d tunnel listeners, exceeding CloudflareTunnel status limit of %d", len(listeners), maxTunnelStatusListeners)
+	}
+	for _, listener := range listeners {
+		if len(listener.ProtectionDomains) > maxTunnelStatusProtectionDomains {
+			return fmt.Errorf("listener %q produces %d protection domains, exceeding CloudflareTunnel status limit of %d", listener.Name, len(listener.ProtectionDomains), maxTunnelStatusProtectionDomains)
+		}
+	}
+	return nil
+}
+
+func tunnelHostnamesForStatus(gateway *ir.Gateway, appliedVersion int64) []v1alpha1.CloudflareTunnelHostnameStatus {
+	hostnames := desiredTunnelHostnames(gateway, appliedVersion)
+	if gateway == nil || gateway.Cloudflare == nil || !gateway.Cloudflare.Teardown {
+		return hostnames
+	}
+	return capTunnelHostnamesForTeardown(hostnames)
+}
+
+func capTunnelHostnamesForTeardown(hostnames []v1alpha1.CloudflareTunnelHostnameStatus) []v1alpha1.CloudflareTunnelHostnameStatus {
+	if len(hostnames) <= maxTunnelStatusHostnames {
+		return hostnames
+	}
+	// Preserve any non-Blocked entry first so fail-closed allHostnamesBlocked
+	// teardown checks never miss an unblocked hostname when capping status.
+	capped := make([]v1alpha1.CloudflareTunnelHostnameStatus, 0, maxTunnelStatusHostnames)
+	for _, entry := range hostnames {
+		if entry.Guard != v1alpha1.HostnameGuardBlocked {
+			capped = append(capped, entry)
+			if len(capped) == maxTunnelStatusHostnames {
+				return capped
+			}
+		}
+	}
+	for _, entry := range hostnames {
+		if entry.Guard == v1alpha1.HostnameGuardBlocked {
+			capped = append(capped, entry)
+			if len(capped) == maxTunnelStatusHostnames {
+				return capped
+			}
+		}
+	}
+	return capped
+}
+
+func tunnelListenersForStatus(gateway *ir.Gateway) []v1alpha1.CloudflareTunnelListenerStatus {
+	listeners := desiredTunnelListeners(gateway)
+	if gateway == nil || gateway.Cloudflare == nil || !gateway.Cloudflare.Teardown {
+		return listeners
+	}
+	return capTunnelListenersForTeardown(listeners)
+}
+
+func capTunnelListenersForTeardown(listeners []v1alpha1.CloudflareTunnelListenerStatus) []v1alpha1.CloudflareTunnelListenerStatus {
+	sort.Slice(listeners, func(i, j int) bool {
+		return listeners[i].Name < listeners[j].Name
+	})
+	if len(listeners) > maxTunnelStatusListeners {
+		listeners = listeners[:maxTunnelStatusListeners]
+	}
+	for i := range listeners {
+		if len(listeners[i].ProtectionDomains) > maxTunnelStatusProtectionDomains {
+			domains := append([]v1alpha1.CloudflareProtectionDomainStatus(nil), listeners[i].ProtectionDomains...)
+			sort.Slice(domains, func(a, b int) bool {
+				return domains[a].Name < domains[b].Name
+			})
+			listeners[i].ProtectionDomains = domains[:maxTunnelStatusProtectionDomains]
+		}
+	}
+	return listeners
 }
 
 func tunnelGatewayAddresses(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) []gatewayv1.GatewayStatusAddress {

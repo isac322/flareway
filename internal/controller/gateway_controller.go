@@ -507,6 +507,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if _, _, compileErr := cloudflaredconfig.Compile(compiled); compileErr != nil {
 			return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, &cloudflaredConfigCompileError{err: compileErr})
 		}
+		if compiled.Cloudflare == nil || !compiled.Cloudflare.Teardown {
+			if boundsErr := validateTunnelStatusBounds(compiled); boundsErr != nil {
+				return ctrl.Result{}, r.failCloudflaredCompile(ctx, req.NamespacedName, compiled, tunnel, &gateway, routes, inputs.BackendTLSPolicies, &statuses, &cloudflaredConfigCompileError{err: boundsErr})
+			}
+		}
 	}
 
 	certRotationRequeue, err := r.ensureXDSClientCertificate(ctx, &gateway)
@@ -601,7 +606,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					return ctrl.Result{}, err
 				}
 				if len(teardownNodeIDs) == 0 || r.Snapshots.IsACKedForNodes(key, version, teardownNodeIDs) {
-					hostnames = desiredTunnelHostnames(compiled, tunnel.Status.ConfigVersion.Applied)
+					hostnames = tunnelHostnamesForStatus(compiled, tunnel.Status.ConfigVersion.Applied)
 				} else {
 					teardownWaitingLocalACK = true
 				}
@@ -627,7 +632,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 				tunnel,
 				config,
 				hostnames,
-				desiredTunnelListeners(compiled),
+				tunnelListenersForStatus(compiled),
 				conditions...,
 			); err != nil {
 				return ctrl.Result{}, err
@@ -758,7 +763,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		if ready || denySnapshotApplied {
 			config.Applied = cloudflareResult.version
-			hostnames = desiredTunnelHostnames(compiled, cloudflareResult.version)
+			hostnames = tunnelHostnamesForStatus(compiled, cloudflareResult.version)
 			conditionStatus = metav1.ConditionTrue
 			reason = "Applied"
 			if denySnapshotApplied && !ready {
@@ -791,7 +796,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if err := r.patchTunnelGatewayConditions(ctx, compiled, tunnel, now); err != nil {
 				return ctrl.Result{}, err
 			}
-			if err := r.patchTunnelGatewayData(ctx, compiled, tunnel, config, hostnames, desiredTunnelListeners(compiled)); err != nil {
+			if err := r.patchTunnelGatewayData(ctx, compiled, tunnel, config, hostnames, tunnelListenersForStatus(compiled)); err != nil {
 				return ctrl.Result{}, err
 			}
 			requireGate := !denySnapshotApplied || ready
@@ -822,7 +827,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			}
 		} else {
 			// Demotion commits before the data apply.
-			if err := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, config, hostnames, desiredTunnelListeners(compiled), conditions...); err != nil {
+			if err := r.patchTunnelGatewayStatus(ctx, compiled, tunnel, config, hostnames, tunnelListenersForStatus(compiled), conditions...); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
@@ -2809,22 +2814,52 @@ func replaceGatewayServicePorts(
 	desired *corev1.Service,
 ) (bool, error) {
 	ports := append([]corev1.ServicePort(nil), desired.Spec.Ports...)
-	for index := range ports {
-		if ports[index].NodePort != 0 {
-			continue
-		}
-		for _, existing := range current.Spec.Ports {
-			if existing.Port == ports[index].Port && existing.Protocol == ports[index].Protocol {
-				ports[index].NodePort = existing.NodePort
-				break
+	if desired.Spec.Type != corev1.ServiceTypeClusterIP {
+		for index := range ports {
+			if ports[index].NodePort != 0 {
+				continue
+			}
+			for _, existing := range current.Spec.Ports {
+				if existing.Port == ports[index].Port && existing.Protocol == ports[index].Protocol {
+					ports[index].NodePort = existing.NodePort
+					break
+				}
 			}
 		}
 	}
-	if reflect.DeepEqual(current.Spec.Ports, ports) {
+
+	needsPatch := current.Spec.Type != desired.Spec.Type || !reflect.DeepEqual(current.Spec.Ports, ports)
+	switch desired.Spec.Type {
+	case corev1.ServiceTypeClusterIP:
+		if !reflect.DeepEqual(current.Spec.Selector, desired.Spec.Selector) ||
+			current.Spec.AllocateLoadBalancerNodePorts != nil ||
+			current.Spec.HealthCheckNodePort != 0 ||
+			current.Spec.ExternalTrafficPolicy != "" {
+			needsPatch = true
+		}
+	case corev1.ServiceTypeNodePort:
+		if current.Spec.AllocateLoadBalancerNodePorts != nil || current.Spec.HealthCheckNodePort != 0 {
+			needsPatch = true
+		}
+	}
+	if !needsPatch {
 		return false, nil
 	}
+
 	before := current.DeepCopy()
+	current.Spec.Type = desired.Spec.Type
 	current.Spec.Ports = ports
+	current.Spec.Selector = desired.Spec.Selector
+	if desired.Spec.Type != corev1.ServiceTypeLoadBalancer {
+		// Clear LoadBalancer/NodePort-only fields in the same optimistic-lock
+		// patch so the subsequent server-side apply for ClusterIP or NodePort
+		// is never rejected by Service API validation.
+		current.Spec.AllocateLoadBalancerNodePorts = nil
+		current.Spec.HealthCheckNodePort = 0
+	}
+	if desired.Spec.Type == corev1.ServiceTypeClusterIP {
+		current.Spec.ExternalTrafficPolicy = ""
+	}
 	if err := kube.Patch(ctx, current, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, fmt.Errorf("replace Service %s listener ports: %w", client.ObjectKeyFromObject(current), rejectDataplaneMutation(err))
 	}

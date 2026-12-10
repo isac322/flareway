@@ -104,11 +104,11 @@ its `/healthz` `startupProbe` on port `19001` (and `dns` passes `/ready` on port
 Because Envoy bootstrap `cds_config` and `lds_config` set
 `initial_fetch_timeout: 0s`, `:19001/healthz` stays closed while xDS is
 unreachable on cold start, preventing `cloudflared` from registering with the
-Cloudflare edge. Under unmodified distroless images and loopback `:19000`/`:53`,
+Cloudflare edge. Under unmodified distroless images and loopback `:19000`/`:18053`,
 Envoy v1.40 still marks LDS initialized and opens `/healthz` if it receives and
 NACKs an invalid first dynamic LDS push (while `AckTracker` keeps `Gateway`
 `Programmed=False`), and CoreDNS starts `/ready` in `OnStartup` before Caddy
-binds `127.0.0.1:53` and while `hosts` reads `/etc/hosts`.
+binds `127.0.0.1:18053` and while `hosts` reads `/etc/hosts`.
 
 ## Events
 

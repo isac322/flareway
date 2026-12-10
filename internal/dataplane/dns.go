@@ -136,7 +136,7 @@ func renderPrivateCorefile(hosts []privateDNSHost) string {
 	}
 
 	var builder strings.Builder
-	builder.WriteString(".:53 {\n    bind 127.0.0.1\n    ready :8181\n")
+	fmt.Fprintf(&builder, ".:%d {\n    bind 127.0.0.1\n    ready :%d\n", PrivateDNSPort, PrivateDNSReadyPort)
 	// CoreDNS runs `template` before `hosts` regardless of Corefile order, so
 	// emit exact 127.0.0.1 overrides ahead of overlapping PodIP wildcards.
 	for _, host := range exact {
@@ -154,6 +154,14 @@ func renderPrivateCorefile(hosts []privateDNSHost) string {
 		builder.WriteString("    template IN A {\n")
 		fmt.Fprintf(&builder, "        match %q\n", pattern)
 		fmt.Fprintf(&builder, "        answer \"{{ .Name }} 30 IN A %s\"\n", dnsAnswerAddress(wildcard.podIP))
+		builder.WriteString("        fallthrough\n    }\n")
+		// Return an authoritative empty NOERROR (NODATA) for IPv6 queries on
+		// managed private wildcard hostnames so AAAA lookups never fall
+		// through to upstream /etc/resolv.conf resolvers. fallthrough keeps
+		// unmatched query names flowing to `hosts` and `forward`.
+		builder.WriteString("    template IN AAAA {\n")
+		fmt.Fprintf(&builder, "        match %q\n", pattern)
+		builder.WriteString("        rcode NOERROR\n")
 		builder.WriteString("        fallthrough\n    }\n")
 	}
 	if len(exact) > 0 {

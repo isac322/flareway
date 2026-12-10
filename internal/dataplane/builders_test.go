@@ -30,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -162,11 +163,26 @@ func TestBuildDeploymentCloudflareReadyContract(t *testing.T) {
 	if !policyHasIngressPort(policy.Spec.Ingress, CloudflaredMetricsPort) || !policyHasIngressPort(policy.Spec.Ingress, EnvoyHealthPort) {
 		t.Fatalf("Cloudflare-mode probe ports are missing: %#v", policy.Spec.Ingress)
 	}
+	if cloudflared.StartupProbe == nil || cloudflared.StartupProbe.HTTPGet.Path != "/healthcheck" || cloudflared.StartupProbe.HTTPGet.Port.StrVal != "metrics" {
+		t.Fatalf("unexpected cloudflared startup probe: %#v", cloudflared.StartupProbe)
+	}
 	if cloudflared.ReadinessProbe == nil || cloudflared.ReadinessProbe.HTTPGet.Path != "/ready" {
 		t.Fatalf("unexpected cloudflared readiness probe: %#v", cloudflared.ReadinessProbe)
 	}
 	if cloudflared.LivenessProbe == nil || cloudflared.LivenessProbe.HTTPGet.Path != "/healthcheck" {
 		t.Fatalf("unexpected cloudflared liveness probe: %#v", cloudflared.LivenessProbe)
+	}
+	if metrics := envVar(cloudflared, "TUNNEL_METRICS"); metrics == nil || metrics.Value != ":2000" {
+		t.Fatalf("cloudflared TUNNEL_METRICS = %#v, want :2000", metrics)
+	}
+	var tmpSize *resource.Quantity
+	for _, vol := range deployment.Spec.Template.Spec.Volumes {
+		if vol.Name == tmpVolumeName && vol.EmptyDir != nil {
+			tmpSize = vol.EmptyDir.SizeLimit
+		}
+	}
+	if tmpSize == nil || tmpSize.Cmp(resource.MustParse("64Mi")) != 0 {
+		t.Fatalf("tmp EmptyDir SizeLimit = %v, want 64Mi", tmpSize)
 	}
 }
 
@@ -208,11 +224,14 @@ func TestBuildPrivateDNSDataplaneIsPodLocal(t *testing.T) {
 	}
 	corefile := configMap.Data["Corefile"]
 	for _, want := range []string{
+		".:18053 {",
 		"bind 127.0.0.1",
 		"ready :8181",
 		"127.0.0.1 admin.internal.example",
 		`match "^[^.]+[.]apps[.]internal[.]example[.]?$"`,
 		`answer "{{ .Name }} 30 IN A 127.0.0.1"`,
+		"template IN AAAA {",
+		"rcode NOERROR",
 		"forward . /etc/resolv.conf",
 	} {
 		if !strings.Contains(corefile, want) {
@@ -248,15 +267,16 @@ func TestBuildPrivateDNSDataplaneIsPodLocal(t *testing.T) {
 		t.Fatalf("private Envoy capabilities = %#v", envoy.SecurityContext)
 	}
 	cloudflared := deployment.Spec.Template.Spec.Containers[0]
-	if resolver := envVar(cloudflared, "TUNNEL_DNS_RESOLVER_ADDRS"); resolver == nil || resolver.Value != "127.0.0.1:53" {
+	if resolver := envVar(cloudflared, "TUNNEL_DNS_RESOLVER_ADDRS"); resolver == nil || resolver.Value != "127.0.0.1:18053" {
 		t.Fatalf("cloudflared DNS resolver = %#v", resolver)
 	}
 	if !hasMount(dns, privateDNSVolumeName, "/etc/coredns", true) {
 		t.Fatalf("DNS mounts = %v", dns.VolumeMounts)
 	}
 	if dns.SecurityContext == nil || dns.SecurityContext.Capabilities == nil ||
-		!slices.Contains(dns.SecurityContext.Capabilities.Add, corev1.Capability("NET_BIND_SERVICE")) {
-		t.Fatalf("DNS capabilities = %#v", dns.SecurityContext)
+		len(dns.SecurityContext.Capabilities.Add) != 0 ||
+		!slices.Contains(dns.SecurityContext.Capabilities.Drop, corev1.Capability("ALL")) {
+		t.Fatalf("DNS capabilities = %#v, want no added capabilities and Drop=[ALL]", dns.SecurityContext)
 	}
 	policy := BuildNetworkPolicy(gw, cfg, "operator-system")
 	if policyHasIngressPort(policy.Spec.Ingress, 443) || policyHasIngressPort(policy.Spec.Ingress, 8181) {
@@ -1132,5 +1152,28 @@ func TestBuildNetworkPolicyDoesNotExposePrivateDNSProbePort(t *testing.T) {
 	privPolicy := BuildNetworkPolicy(privGW, testConfig(false), "operator-system")
 	if policyHasIngressPort(privPolicy.Spec.Ingress, PrivateDNSReadyPort) {
 		t.Fatalf("private NetworkPolicy exposed port %d without Pod isolation: %#v", PrivateDNSReadyPort, privPolicy.Spec.Ingress)
+	}
+}
+
+func TestWave3D_PrivateDNSCorefileEmitsAAAANODATAWithFallthrough(t *testing.T) {
+	gw := testGateway(false)
+	gw.Listeners = []ir.Listener{
+		{Name: "wild", Hostname: "*.apps.internal.example", Port: 443, EnvoyPort: 443, Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingPodIP},
+		{Name: "override", Hostname: "api.apps.internal.example", Port: 443, EnvoyPort: 443, Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback},
+	}
+	configMap := BuildPrivateDNSConfigMap(gw)
+	if configMap == nil {
+		t.Fatal("private DNS ConfigMap was nil")
+	}
+	corefile := configMap.Data["Corefile"]
+	wantAAAA := strings.Join([]string{
+		"    template IN AAAA {",
+		`        match "^[^.]+[.]apps[.]internal[.]example[.]?$"`,
+		"        rcode NOERROR",
+		"        fallthrough",
+		"    }",
+	}, "\n")
+	if !strings.Contains(corefile, wantAAAA) {
+		t.Fatalf("Corefile missing AAAA NODATA block with fallthrough:\n%s", corefile)
 	}
 }

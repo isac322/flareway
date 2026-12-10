@@ -32,7 +32,7 @@ import (
 const (
 	defaultProbeTimeout = 5 * time.Second
 	maximumProbeTimeout = 10 * time.Second
-	maximumConfigBody   = 64 << 10
+	maximumConfigBody   = 4 << 20
 )
 
 // Prober reports the configuration version and readiness of a cloudflared
