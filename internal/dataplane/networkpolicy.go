@@ -67,7 +67,7 @@ func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operat
 			}}}},
 			Ports: networkPorts([]int32{XDSPort}, corev1.ProtocolTCP),
 		},
-		{Ports: append(networkPorts([]int32{53}, corev1.ProtocolUDP), networkPorts([]int32{53}, corev1.ProtocolTCP)...)},
+		{Ports: append(networkPorts([]int32{53, 5353}, corev1.ProtocolUDP), networkPorts([]int32{53, 5353}, corev1.ProtocolTCP)...)},
 	}
 	if backendPorts := clusterPorts(gw); len(backendPorts) > 0 {
 		egress = append(egress, networkingv1.NetworkPolicyEgressRule{Ports: networkPorts(backendPorts, corev1.ProtocolTCP)})
@@ -80,6 +80,12 @@ func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operat
 			{Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(intstr.FromInt32(7844))},
 			{Protocol: ptr.To(corev1.ProtocolTCP), Port: ptr.To(intstr.FromInt32(443))},
 		}})
+		if gw.Cloudflare != nil && gw.Cloudflare.WARPRouting {
+			// WARP private routing (NetworkRoute / HostnameRoute) forwards
+			// tunnelled traffic to arbitrary private CIDRs and ports. Keep
+			// Ingress isolated while allowing WARP egress out of the Pod.
+			egress = append(egress, networkingv1.NetworkPolicyEgressRule{})
+		}
 	}
 
 	return &networkingv1.NetworkPolicy{

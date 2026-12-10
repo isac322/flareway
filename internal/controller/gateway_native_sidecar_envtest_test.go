@@ -384,7 +384,7 @@ func createDataplanePod(t *testing.T, h *xdsEnvHarness, gwKey types.NamespacedNa
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: gwKey.Namespace,
-			Labels:    map[string]string{dataplane.StandardGatewayLabelKey: gwKey.Name},
+			Labels:    map[string]string{"app.kubernetes.io/name": "flareway-gateway", dataplane.StandardGatewayLabelKey: gwKey.Name},
 		},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "cloudflared", Image: "example.invalid/cloudflared"}}},
 	}

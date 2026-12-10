@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -45,10 +46,17 @@ import (
 )
 
 const (
-	cloudflareAccountSecretIndex   = ".spec.credentials.apiTokenSecretRef"
-	cloudflareAccountRefresh       = 10 * time.Minute
-	cloudflareAccountDeleteRequeue = time.Second
+	cloudflareAccountSecretIndex         = ".spec.credentials.apiTokenSecretRef"
+	cloudflareAccountRefresh             = 10 * time.Minute
+	cloudflareAccountDeleteRequeue       = time.Second
+	cloudflareAccountDeleteVerifyBackoff = 30 * time.Second
 )
+
+type deleteVerifyAttempt struct {
+	secretRV   string
+	generation int64
+	at         time.Time
+}
 
 // CloudflareAccountReconciler verifies account credentials and publishes safe metadata.
 type CloudflareAccountReconciler struct {
@@ -56,6 +64,9 @@ type CloudflareAccountReconciler struct {
 	Scheme     *runtime.Scheme
 	Cloudflare flarecloudflare.AccountClientFactory
 	Now        func() time.Time
+
+	deleteVerifyMu   sync.Mutex
+	lastDeleteVerify map[types.UID]deleteVerifyAttempt
 }
 
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=cloudflareaccounts,verbs=get;list;watch;update;patch
@@ -440,7 +451,8 @@ func (r *CloudflareAccountReconciler) reconcileDelete(ctx context.Context, accou
 			}
 			return nil
 		}
-		if r.deleteNeedsVerification(ctx, account) {
+		if needsVerify, secretRV := r.deleteNeedsVerification(ctx, account); needsVerify {
+			r.recordDeleteVerifyAttempt(account.UID, secretRV, account.Generation, r.now())
 			if _, verifyErr := r.reconcileVerification(ctx, account, cleanupCond); verifyErr != nil {
 				existing := statusutil.FindCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCleanupBlocked)
 				if existing == nil ||
@@ -463,30 +475,77 @@ func (r *CloudflareAccountReconciler) reconcileDelete(ctx context.Context, accou
 	}
 	before := account.DeepCopy()
 	controllerutil.RemoveFinalizer(account, v1alpha1.CloudflareAccountFinalizer)
-	return ctrl.Result{}, r.Patch(ctx, account, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+	if err := r.Patch(ctx, account, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return ctrl.Result{}, err
+	}
+	r.clearDeleteVerifyAttempt(account.UID)
+	return ctrl.Result{}, nil
 }
 
-func (r *CloudflareAccountReconciler) deleteNeedsVerification(ctx context.Context, account *v1alpha1.CloudflareAccount) bool {
+func (r *CloudflareAccountReconciler) deleteVerifyAttemptFor(uid types.UID) (deleteVerifyAttempt, bool) {
+	r.deleteVerifyMu.Lock()
+	defer r.deleteVerifyMu.Unlock()
+	if r.lastDeleteVerify == nil {
+		return deleteVerifyAttempt{}, false
+	}
+	attempt, ok := r.lastDeleteVerify[uid]
+	return attempt, ok
+}
+
+func (r *CloudflareAccountReconciler) recordDeleteVerifyAttempt(uid types.UID, secretRV string, generation int64, at time.Time) {
+	r.deleteVerifyMu.Lock()
+	defer r.deleteVerifyMu.Unlock()
+	if r.lastDeleteVerify == nil {
+		r.lastDeleteVerify = make(map[types.UID]deleteVerifyAttempt)
+	}
+	r.lastDeleteVerify[uid] = deleteVerifyAttempt{secretRV: secretRV, generation: generation, at: at}
+}
+
+func (r *CloudflareAccountReconciler) clearDeleteVerifyAttempt(uid types.UID) {
+	r.deleteVerifyMu.Lock()
+	defer r.deleteVerifyMu.Unlock()
+	delete(r.lastDeleteVerify, uid)
+}
+
+func (r *CloudflareAccountReconciler) deleteNeedsVerification(ctx context.Context, account *v1alpha1.CloudflareAccount) (bool, string) {
 	if r.Cloudflare == nil {
-		return false
+		return false, ""
 	}
 	accepted := statusutil.FindCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)
 	creds := statusutil.FindCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
-	if accepted == nil || creds == nil {
-		return true
-	}
-	if account.Generation > 0 && (accepted.ObservedGeneration != account.Generation || creds.ObservedGeneration != account.Generation) {
-		return true
-	}
 	secretRef := account.Spec.Credentials.APITokenSecretRef
 	var secret corev1.Secret
-	if err := r.Get(ctx, types.NamespacedName{Namespace: secretRef.Namespace, Name: secretRef.Name}, &secret); err != nil {
-		return creds.Status == metav1.ConditionTrue
+	secretErr := r.Get(ctx, types.NamespacedName{Namespace: secretRef.Namespace, Name: secretRef.Name}, &secret)
+	secretRV := ""
+	if secretErr == nil {
+		secretRV = secret.ResourceVersion
+	}
+	if accepted == nil || creds == nil {
+		return true, secretRV
+	}
+	if account.Generation > 0 && (accepted.ObservedGeneration != account.Generation || creds.ObservedGeneration != account.Generation) {
+		return true, secretRV
+	}
+	if secretErr != nil {
+		return creds.Status == metav1.ConditionTrue, ""
+	}
+	if accepted.Status != metav1.ConditionTrue || creds.Status != metav1.ConditionTrue {
+		if creds.Reason == "SecretNotFound" || creds.Reason == "SecretKeyNotFound" {
+			return true, secretRV
+		}
+		if account.Status.Verified.SecretResourceVersion != "" && secret.ResourceVersion != account.Status.Verified.SecretResourceVersion {
+			return true, secretRV
+		}
+		attempt, seen := r.deleteVerifyAttemptFor(account.UID)
+		if !seen || attempt.secretRV != secret.ResourceVersion || attempt.generation != account.Generation {
+			return true, secretRV
+		}
+		return r.now().Sub(attempt.at) >= cloudflareAccountDeleteVerifyBackoff, secretRV
 	}
 	if account.Status.Verified.SecretResourceVersion != "" && secret.ResourceVersion != account.Status.Verified.SecretResourceVersion {
-		return true
+		return true, secretRV
 	}
-	return creds.Status != metav1.ConditionTrue && (creds.Reason == "SecretNotFound" || creds.Reason == "SecretKeyNotFound")
+	return false, secretRV
 }
 
 func (r *CloudflareAccountReconciler) referencingDependents(ctx context.Context, accountName string) ([]string, error) {

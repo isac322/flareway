@@ -193,7 +193,7 @@ func TestAccountRecoveryWakesFrozenControllersWithoutBackoff(t *testing.T) {
 	seed := []client.Object{
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dataplane.DefaultOperatorNamespace}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "apps", Labels: map[string]string{"kubernetes.io/metadata.name": "apps"}}},
-		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "dp-0", Namespace: "apps", Labels: map[string]string{dataplane.StandardGatewayLabelKey: "edge"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "envoy", Image: "envoy:latest"}}}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "dp-0", Namespace: "apps", Labels: map[string]string{"app.kubernetes.io/name": "flareway-gateway", dataplane.StandardGatewayLabelKey: "edge"}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "envoy", Image: "envoy:latest"}}}},
 		&discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "svc-1", Namespace: "apps", Labels: map[string]string{discoveryv1.LabelServiceName: "svc"}}, AddressType: discoveryv1.AddressTypeIPv4, Ports: []discoveryv1.EndpointPort{{Port: &epPort}}, Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"10.244.0.10"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}}},
 		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: "apps"}, Data: map[string][]byte{"token": []byte("tok-1")}},
 		&gatewayv1.GatewayClass{ObjectMeta: metav1.ObjectMeta{Name: "flareway"}, Spec: gatewayv1.GatewayClassSpec{ControllerName: gatewayapi.ControllerName}},

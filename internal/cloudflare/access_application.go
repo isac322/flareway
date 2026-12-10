@@ -1283,15 +1283,15 @@ func accessSaaSApplicationValue(value *AccessSaaSApplicationInput) map[string]an
 func accessInfrastructurePolicyValues(values []AccessInfrastructurePolicyInput) ([]map[string]any, error) {
 	result := make([]map[string]any, 0, len(values))
 	for _, value := range values {
-		include, err := AccessRulesToSDK(value.Include)
+		include, err := AccessRulesForSDK(value.Include)
 		if err != nil {
 			return nil, fmt.Errorf("convert infrastructure policy %q include rules: %w", value.Name, err)
 		}
-		require, err := AccessRulesToSDK(value.Require)
+		require, err := AccessRulesForSDK(value.Require)
 		if err != nil {
 			return nil, fmt.Errorf("convert infrastructure policy %q require rules: %w", value.Name, err)
 		}
-		exclude, err := AccessRulesToSDK(value.Exclude)
+		exclude, err := AccessRulesForSDK(value.Exclude)
 		if err != nil {
 			return nil, fmt.Errorf("convert infrastructure policy %q exclude rules: %w", value.Name, err)
 		}

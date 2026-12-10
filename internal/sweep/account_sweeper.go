@@ -33,10 +33,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
+	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/observability"
 	"github.com/isac322/flareway/internal/ownership"
+)
+
+const (
+	initialSweepRateLimitBackoff = 15 * time.Second
+	maxSweepRateLimitBackoff     = 5 * time.Minute
 )
 
 // errIncompleteListing marks a remote listing that could not be fully
@@ -45,8 +51,8 @@ var errIncompleteListing = errors.New("incomplete remote listing")
 
 // listFailure classifies a remote list error: definitive client-side
 // rejections (HTTP 4xx) propagate as-is (result=error); anything else —
-// mid-pagination 5xx, transport errors — means the listing is incomplete
-// and must not be judged (result=partial).
+// mid-pagination 5xx, 429, transport errors — wraps errIncompleteListing so
+// callers can inspect the underlying cause while treating the pass as partial.
 func listFailure(err error) error {
 	if err == nil {
 		return nil
@@ -58,7 +64,7 @@ func listFailure(err error) error {
 	if flarecloudflare.IsDefinitiveClientError(err) {
 		return err
 	}
-	return errIncompleteListing
+	return fmt.Errorf("%w: %w", errIncompleteListing, err)
 }
 
 // zoneFailure records one listing scope that could not be collected,
@@ -178,12 +184,18 @@ type AccountSweeper struct {
 	remoteMu  sync.Mutex
 	remoteAPI flarecloudflare.API
 
+	zonesMu sync.Mutex
+
+	now func() time.Time
+
 	mu               sync.Mutex
 	zonesCache       []flarecloudflare.Zone
 	zonesCachedAt    time.Time
 	clusterIDCache   string
 	ownershipKeyData []byte
 	ownershipKeyDone bool
+	throttleUntil    time.Time
+	throttleBackoff  time.Duration
 }
 
 // NewAccountSweeper constructs a per-account sweeper. Exported so tests can
@@ -271,6 +283,9 @@ func (as *AccountSweeper) runTargetLoop(ctx context.Context, target TargetDescri
 // runTarget executes one pass, records the result metric, and handles the
 // classified drift items.
 func (as *AccountSweeper) runTarget(ctx context.Context, target TargetDescriptor) {
+	if as.rateLimitActive() {
+		return
+	}
 	items, result, err := as.RunTargetOnce(ctx, target)
 	switch {
 	case err != nil && errors.Is(err, context.Canceled):
@@ -305,7 +320,8 @@ func (as *AccountSweeper) runTarget(ctx context.Context, target TargetDescriptor
 func (as *AccountSweeper) RunTargetOnce(ctx context.Context, target TargetDescriptor) ([]DriftItem, string, error) {
 	// Content confirmations are stamped with the time the pass started: a
 	// listing can only prove what the remote held at some point after that.
-	items, err := target.SweepFunc(context.WithValue(ctx, passStartKey{}, time.Now()), as)
+	start := as.currentTime()
+	items, err := target.SweepFunc(context.WithValue(ctx, passStartKey{}, start), as)
 	var scoped *scopedListingError
 	switch {
 	case err != nil && errors.Is(err, context.Canceled):
@@ -314,12 +330,21 @@ func (as *AccountSweeper) RunTargetOnce(ctx context.Context, target TargetDescri
 		// Typed partial: must precede the errIncompleteListing branch —
 		// scopedListingError.Is matches the sentinel, so the generic branch
 		// would silently discard the safe items.
+		if flarecloudflare.IsRateLimited(err) {
+			as.noteRateLimited(as.currentTime())
+		}
 		observability.ObserveSweep(target.Kind, observability.SweepResultPartial)
 		return items, observability.SweepResultPartial, err
 	case err != nil && errors.Is(err, errIncompleteListing):
+		if flarecloudflare.IsRateLimited(err) {
+			as.noteRateLimited(as.currentTime())
+		}
 		observability.ObserveSweep(target.Kind, observability.SweepResultPartial)
 		return nil, observability.SweepResultPartial, nil
 	case err != nil:
+		if flarecloudflare.IsRateLimited(err) {
+			as.noteRateLimited(as.currentTime())
+		}
 		observability.ObserveSweep(target.Kind, observability.SweepResultError)
 		return nil, observability.SweepResultError, err
 	case items == nil:
@@ -328,10 +353,11 @@ func (as *AccountSweeper) RunTargetOnce(ctx context.Context, target TargetDescri
 		observability.ObserveSweep(target.Kind, observability.SweepResultPartial)
 		return nil, observability.SweepResultPartial, nil
 	}
+	as.clearRateLimit()
 	observability.ObserveSweep(target.Kind, observability.SweepResultOK)
 	// Only a pass that judged a complete listing may publish the
 	// last-success timestamp; partial passes must leave it stale.
-	observability.SetSweepLastSuccess(target.Kind, time.Now())
+	observability.SetSweepLastSuccess(target.Kind, as.currentTime())
 	return items, observability.SweepResultOK, nil
 }
 
@@ -439,11 +465,49 @@ func (as *AccountSweeper) remote() (flarecloudflare.API, func(context.Context) e
 	return as.remoteAPI, as.limiter.Wait
 }
 
-// zones returns the account's zones, cached briefly so several zone-scoped
-// targets share one listing per minute instead of one per target.
-func (as *AccountSweeper) zones(ctx context.Context) ([]flarecloudflare.Zone, error) {
+func (as *AccountSweeper) currentTime() time.Time {
+	if as.now != nil {
+		return as.now()
+	}
+	return time.Now()
+}
+
+func (as *AccountSweeper) rateLimitActive() bool {
 	as.mu.Lock()
-	if as.zonesCache != nil && time.Since(as.zonesCachedAt) < time.Minute {
+	defer as.mu.Unlock()
+	return !as.throttleUntil.IsZero() && as.currentTime().Before(as.throttleUntil)
+}
+
+func (as *AccountSweeper) noteRateLimited(now time.Time) {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	backoff := as.throttleBackoff * 2
+	if backoff <= 0 {
+		backoff = initialSweepRateLimitBackoff
+	}
+	if backoff > maxSweepRateLimitBackoff {
+		backoff = maxSweepRateLimitBackoff
+	}
+	as.throttleBackoff = backoff
+	as.throttleUntil = now.Add(backoff)
+}
+
+func (as *AccountSweeper) clearRateLimit() {
+	as.mu.Lock()
+	defer as.mu.Unlock()
+	as.throttleBackoff = 0
+	as.throttleUntil = time.Time{}
+}
+
+// zones returns the account's zones, cached briefly so several zone-scoped
+// targets share one listing per minute instead of one per target. zonesMu
+// serializes cache refreshes so concurrent goroutines share a single ListZones call.
+func (as *AccountSweeper) zones(ctx context.Context) ([]flarecloudflare.Zone, error) {
+	as.zonesMu.Lock()
+	defer as.zonesMu.Unlock()
+
+	as.mu.Lock()
+	if as.zonesCache != nil && as.currentTime().Sub(as.zonesCachedAt) < time.Minute {
 		cached := as.zonesCache
 		as.mu.Unlock()
 		return cached, nil
@@ -460,9 +524,26 @@ func (as *AccountSweeper) zones(ctx context.Context) ([]flarecloudflare.Zone, er
 	}
 	as.mu.Lock()
 	as.zonesCache = zones
-	as.zonesCachedAt = time.Now()
+	as.zonesCachedAt = as.currentTime()
 	as.mu.Unlock()
 	return zones, nil
+}
+
+// siblingAccountNames returns every CloudflareAccount CR name in the cluster
+// that shares this sweeper's Cloudflare account ID, always including as.accountName.
+func (as *AccountSweeper) siblingAccountNames(ctx context.Context) (map[string]bool, error) {
+	names := map[string]bool{as.accountName: true}
+	var accounts v1alpha1.CloudflareAccountList
+	if err := as.client.List(ctx, &accounts); err != nil {
+		return nil, fmt.Errorf("list CloudflareAccounts for sibling lookup: %w", err)
+	}
+	for i := range accounts.Items {
+		account := &accounts.Items[i]
+		if account.Spec.AccountID == as.accountID && account.Name != "" {
+			names[account.Name] = true
+		}
+	}
+	return names, nil
 }
 
 // clusterID returns the kube-system UID, cached after the first read.

@@ -875,14 +875,14 @@ func TestGatewayCloudflareGateReportsEveryLagDimension(t *testing.T) {
 	pendingPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "dataplane-0", Namespace: key.Namespace,
-			Labels: map[string]string{dataplane.StandardGatewayLabelKey: key.Name},
+			Labels: map[string]string{"app.kubernetes.io/name": "flareway-gateway", dataplane.StandardGatewayLabelKey: key.Name},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
 	succeededPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "dataplane-done", Namespace: key.Namespace,
-			Labels: map[string]string{dataplane.StandardGatewayLabelKey: key.Name},
+			Labels: map[string]string{"app.kubernetes.io/name": "flareway-gateway", dataplane.StandardGatewayLabelKey: key.Name},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
 	}

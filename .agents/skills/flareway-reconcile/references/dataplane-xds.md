@@ -53,8 +53,10 @@ in Cloudflare mode on both control plane and data-plane kubelets:
 `containers: [cloudflared]`, plus `terminationGracePeriodSeconds` =
 `max(90, ceil(connector.gracePeriod) + 45s)`; `conformanceMode` keeps
 `containers: [envoy]` with `90s` grace), bootstrap ConfigMap, Service, PDB,
-shared NetworkPolicy (allowing node probe ingress on `19001` only and leaving
-`:8181` closed to cluster peers under local-node kubelet probe semantics),
+shared NetworkPolicy (allowing node probe ingress on `19001` only, leaving
+`:8181` closed to cluster peers under local-node kubelet probe semantics,
+allowing DNS egress on `53`/`5353`, and permitting unrestricted egress only when
+WARP private routing is enabled on the tunnel),
 and the private-DNS ConfigMap. The bootstrap ConfigMap hash lands in the
 `flareway.bhyoo.com/config-hash` label/annotation so bootstrap changes roll
 the Pods.

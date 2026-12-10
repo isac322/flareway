@@ -1164,14 +1164,14 @@ func (r *GatewayReconciler) cloudflareConverged(
 		prober = dataplane.NewHTTPProber(5 * time.Second)
 	}
 
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(gateway.Key.Namespace), client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gateway.Key.Name)}); err != nil {
-		return false, nil, false, fmt.Errorf("list dataplane Pods: %w", err)
+	pods, err := r.listGatewayDataplanePods(ctx, gateway)
+	if err != nil {
+		return false, nil, false, err
 	}
 	activePods := 0
 	var nodeIDs []string
-	for index := range pods.Items {
-		pod := &pods.Items[index]
+	for index := range pods {
+		pod := &pods[index]
 		if !isActiveDataplanePod(pod, false) {
 			continue
 		}
@@ -1875,14 +1875,35 @@ func isActiveDataplanePod(pod *corev1.Pod, skipUnscheduledPending bool) bool {
 	return true
 }
 
-func (r *GatewayReconciler) activeDataplaneEnvoyNodeIDs(ctx context.Context, gateway *ir.Gateway, skipUnscheduledPending bool) ([]string, error) {
+func (r *GatewayReconciler) listGatewayDataplanePods(ctx context.Context, gateway *ir.Gateway) ([]corev1.Pod, error) {
 	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(gateway.Key.Namespace), client.MatchingLabels{dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gateway.Key.Name)}); err != nil {
+	if err := r.List(ctx, &pods, client.InNamespace(gateway.Key.Namespace), client.MatchingLabels{
+		"app.kubernetes.io/name":         "flareway-gateway",
+		dataplane.StandardGatewayLabelKey: dataplane.StandardGatewayLabelValue(gateway.Key.Name),
+	}); err != nil {
 		return nil, fmt.Errorf("list dataplane Pods: %w", err)
 	}
-	nodeIDs := make([]string, 0, len(pods.Items))
+	expectedLabel := dataplane.GatewayLabelValueForKey(gateway.Key.Namespace, gateway.Key.Name)
+	legacyLabel := dataplane.LegacyGatewayLabelValueForKey(gateway.Key.Namespace, gateway.Key.Name)
+	filtered := make([]corev1.Pod, 0, len(pods.Items))
 	for index := range pods.Items {
 		pod := &pods.Items[index]
+		if label := pod.Labels[dataplane.GatewayLabelKey]; label != "" && label != expectedLabel && label != legacyLabel {
+			continue
+		}
+		filtered = append(filtered, *pod)
+	}
+	return filtered, nil
+}
+
+func (r *GatewayReconciler) activeDataplaneEnvoyNodeIDs(ctx context.Context, gateway *ir.Gateway, skipUnscheduledPending bool) ([]string, error) {
+	pods, err := r.listGatewayDataplanePods(ctx, gateway)
+	if err != nil {
+		return nil, err
+	}
+	nodeIDs := make([]string, 0, len(pods))
+	for index := range pods {
+		pod := &pods[index]
 		if !isActiveDataplanePod(pod, skipUnscheduledPending) {
 			continue
 		}
@@ -2165,6 +2186,9 @@ func (r *GatewayReconciler) mapAccountToGateways(ctx context.Context, object cli
 }
 
 func (r *GatewayReconciler) mapPodToGateway(_ context.Context, object client.Object) []reconcile.Request {
+	if object.GetLabels()["app.kubernetes.io/name"] != "flareway-gateway" {
+		return nil
+	}
 	if managed := object.GetAnnotations()[dataplane.ManagedByLabelKey]; managed != "" {
 		if namespace, name, ok := strings.Cut(managed, "/"); ok && namespace == object.GetNamespace() && name != "" {
 			return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: namespace, Name: name}}}

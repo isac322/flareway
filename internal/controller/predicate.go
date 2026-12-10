@@ -47,3 +47,17 @@ var desiredStateChangedPredicate = predicate.Funcs{
 }
 
 var _ predicate.Predicate = desiredStateChangedPredicate
+
+// namespaceLabelsChangedPredicate filters Namespace update events that do not
+// alter metadata.labels while passing Create, Delete, and Generic events.
+var namespaceLabelsChangedPredicate = predicate.Funcs{
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldObject, newObject := e.ObjectOld, e.ObjectNew
+		if oldObject == nil || newObject == nil {
+			return false
+		}
+		return !maps.Equal(oldObject.GetLabels(), newObject.GetLabels())
+	},
+}
+
+var _ predicate.Predicate = namespaceLabelsChangedPredicate
