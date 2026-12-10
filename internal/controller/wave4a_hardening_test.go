@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -495,7 +497,12 @@ func TestWave4DemoteRetractedGatewayTunnelRespectsLKGAndOwnership(t *testing.T) 
 		ObjectMeta: metav1.ObjectMeta{Namespace: "apps", Name: "edge", UID: "gw-uid-1"},
 		Spec: gatewayv1.GatewaySpec{
 			GatewayClassName: "flareway",
-			Listeners:        []gatewayv1.Listener{{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType}},
+			Infrastructure: &gatewayv1.GatewayInfrastructure{
+				ParametersRef: &gatewayv1.LocalParametersReference{
+					Group: gatewayv1.Group(v1alpha1.Group), Kind: "CloudflareTunnel", Name: "edge",
+				},
+			},
+			Listeners: []gatewayv1.Listener{{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType}},
 		},
 	}
 	replicas := int32(1)
@@ -542,5 +549,35 @@ func TestWave4DemoteRetractedGatewayTunnelRespectsLKGAndOwnership(t *testing.T) 
 	_ = kube.Get(ctx, client.ObjectKeyFromObject(deploy), &updatedDeploy)
 	if updatedDeploy.Spec.Replicas == nil || *updatedDeploy.Spec.Replicas != 0 {
 		t.Fatalf("expected dataplane Deployment scaled to 0, got %v", updatedDeploy.Spec.Replicas)
+	}
+
+	// Transient CloudflareTunnel read errors during demotion must propagate so
+	// controller-runtime requeues instead of leaving ConfigApplied=True.
+	transientErr := errors.New("apiserver temporary timeout")
+	errClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*v1alpha1.CloudflareTunnel); ok {
+					return transientErr
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		WithStatusSubresource(gw, tunnel).
+		WithObjects(gw, deploy, tunnel).
+		Build()
+	rErr := &GatewayReconciler{
+		Client: errClient, APIReader: errClient, Scheme: scheme,
+		Snapshots:   newFakeSnapshotPublisher(),
+		Invalidator: freshness.NewLatch(),
+	}
+	if _, err := rErr.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(gw)}); !errors.Is(err, transientErr) {
+		t.Fatalf("expected transient demotion error to propagate for requeue, got %v", err)
+	}
+	// Missing CloudflareTunnel returns nil cleanly without spurious error requeues.
+	noTunnelClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(gw).WithObjects(gw).Build()
+	rNoTunnel := &GatewayReconciler{Client: noTunnelClient, APIReader: noTunnelClient, Scheme: scheme, Snapshots: newFakeSnapshotPublisher()}
+	if err := rNoTunnel.demoteRetractedGatewayTunnel(ctx, gw, "Pending", "missing"); err != nil {
+		t.Fatalf("expected nil when CloudflareTunnel is NotFound, got %v", err)
 	}
 }

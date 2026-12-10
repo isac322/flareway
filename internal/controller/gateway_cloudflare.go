@@ -64,6 +64,11 @@ var errTunnelConvergenceLost = errors.New("tunnel convergence evidence lost")
 // demote ConfigApplied and still surface the error.
 var errTunnelGateObservation = errors.New("tunnel gate observation failed")
 
+// errGatewayTunnelOwnershipLost marks writer-fence rejections caused by
+// missing, deleted, recreated, unverified, or reassigned Gateway/Tunnel
+// ownership rather than transient API failures.
+var errGatewayTunnelOwnershipLost = errors.New("gateway no longer owns CloudflareTunnel")
+
 type cloudflaredConfigCompileError struct {
 	err error
 }
@@ -686,22 +691,28 @@ func (r *GatewayReconciler) directReader() client.Reader {
 
 func (r *GatewayReconciler) validateGatewayTunnelWriter(ctx context.Context, gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) (*v1alpha1.CloudflareTunnel, error) {
 	if gateway == nil || gateway.UID == "" || tunnel == nil {
-		return nil, errors.New("gateway Tunnel writer requires non-empty Gateway UID and Tunnel")
+		return nil, fmt.Errorf("%w: gateway Tunnel writer requires non-empty Gateway UID and Tunnel", errGatewayTunnelOwnershipLost)
 	}
 	reader := r.directReader()
 	var currentGateway gatewayv1.Gateway
 	if err := reader.Get(ctx, gateway.Key, &currentGateway); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: revalidate Gateway %s before Tunnel write: %w", errGatewayTunnelOwnershipLost, gateway.Key, err)
+		}
 		return nil, fmt.Errorf("revalidate Gateway %s before Tunnel write: %w", gateway.Key, err)
 	}
 	if currentGateway.UID != gateway.UID || !currentGateway.DeletionTimestamp.IsZero() {
-		return nil, fmt.Errorf("gateway %s UID %s is no longer the live writer", gateway.Key, gateway.UID)
+		return nil, fmt.Errorf("%w: gateway %s UID %s is no longer the live writer", errGatewayTunnelOwnershipLost, gateway.Key, gateway.UID)
 	}
 	var currentTunnel v1alpha1.CloudflareTunnel
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(tunnel), &currentTunnel); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("%w: revalidate CloudflareTunnel %s/%s before Gateway write: %w", errGatewayTunnelOwnershipLost, tunnel.Namespace, tunnel.Name, err)
+		}
 		return nil, fmt.Errorf("revalidate CloudflareTunnel %s/%s before Gateway write: %w", tunnel.Namespace, tunnel.Name, err)
 	}
 	if tunnel.UID != "" && currentTunnel.UID != tunnel.UID {
-		return nil, fmt.Errorf("CloudflareTunnel %s/%s was recreated before Gateway write", tunnel.Namespace, tunnel.Name)
+		return nil, fmt.Errorf("%w: CloudflareTunnel %s/%s was recreated before Gateway write", errGatewayTunnelOwnershipLost, tunnel.Namespace, tunnel.Name)
 	}
 	// The fresh read may only replace the observed snapshot when it is the
 	// same spec revision and the same remote/owner identity: adopting a
@@ -710,29 +721,31 @@ func (r *GatewayReconciler) validateGatewayTunnelWriter(ctx context.Context, gat
 	// would let promotion compare fresh provenance against itself. Other
 	// status fields (dnsRecords, conditions) legitimately move mid-pass and
 	// are not identity.
-	if currentTunnel.Generation != tunnel.Generation ||
-		tunnelConfigurationMode(&currentTunnel) != tunnelConfigurationMode(tunnel) {
+	if tunnelConfigurationMode(&currentTunnel) != tunnelConfigurationMode(tunnel) {
+		return nil, fmt.Errorf("%w: CloudflareTunnel %s/%s configuration mode changed since this pass observed it", errGatewayTunnelOwnershipLost, tunnel.Namespace, tunnel.Name)
+	}
+	if currentTunnel.Generation != tunnel.Generation {
 		return nil, fmt.Errorf("CloudflareTunnel %s/%s spec changed since this pass observed it (generation %d -> %d)", tunnel.Namespace, tunnel.Name, tunnel.Generation, currentTunnel.Generation)
 	}
 	if currentTunnel.Status.TunnelID != tunnel.Status.TunnelID ||
 		currentTunnel.Status.AccountID != tunnel.Status.AccountID ||
 		currentTunnel.Status.GatewayUID != tunnel.Status.GatewayUID ||
 		localRefName(currentTunnel.Status.GatewayRef) != localRefName(tunnel.Status.GatewayRef) {
-		return nil, fmt.Errorf("CloudflareTunnel %s/%s remote or owner identity changed since this pass observed it", tunnel.Namespace, tunnel.Name)
+		return nil, fmt.Errorf("%w: CloudflareTunnel %s/%s remote or owner identity changed since this pass observed it", errGatewayTunnelOwnershipLost, tunnel.Namespace, tunnel.Name)
 	}
 	selected, _, waitingForDrain, err := selectLiveTunnelGateway(ctx, reader, &currentTunnel)
 	if err != nil {
 		return nil, err
 	}
 	if waitingForDrain || !sameGatewayIdentity(&currentGateway, selected) || !tunnelGatewayStatusIdentityMatches(&currentTunnel, &currentGateway) {
-		return nil, fmt.Errorf("gateway %s UID %s does not hold the current UID-bound Tunnel ownership", gateway.Key, gateway.UID)
+		return nil, fmt.Errorf("%w: gateway %s UID %s does not hold the current UID-bound Tunnel ownership", errGatewayTunnelOwnershipLost, gateway.Key, gateway.UID)
 	}
 	if currentTunnel.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly ||
 		currentTunnel.Status.DeletedAt != nil ||
 		!currentTunnel.Status.OwnershipVerified ||
 		currentTunnel.Status.TunnelID == "" ||
 		currentTunnel.Status.ConnectorTokenSecretRef == nil {
-		return nil, fmt.Errorf("CloudflareTunnel %s/%s is not verified for managed Gateway writes", currentTunnel.Namespace, currentTunnel.Name)
+		return nil, fmt.Errorf("%w: CloudflareTunnel %s/%s is not verified for managed Gateway writes", errGatewayTunnelOwnershipLost, currentTunnel.Namespace, currentTunnel.Name)
 	}
 	return &currentTunnel, nil
 }

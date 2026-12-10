@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	"github.com/cloudflare/cloudflare-go/v7/option"
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -273,5 +274,71 @@ func TestSiblingAccountsDoNotReportFalseOrphans(t *testing.T) {
 		if len(items) != 0 {
 			t.Fatalf("%s reported false drift across sibling CloudflareAccount CR: %s", target.Kind, fmt.Sprintf("%#v", items))
 		}
+	}
+}
+
+func TestConcurrentSuccessDoesNotClearNewer429CooldownAndSiblingsShareCooldown(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	sharedCooldown := newSweepCooldown()
+	now := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+
+	siblingCalls := 0
+	swA := NewAccountSweeper(AccountSweeperOptions{
+		AccountName: "acct-a", AccountID: "account-1", Cooldown: sharedCooldown, Logger: logr.Discard(),
+	})
+	swA.now = func() time.Time { return now }
+	swB := NewAccountSweeper(AccountSweeperOptions{
+		AccountName: "acct-b", AccountID: "account-1", Cooldown: sharedCooldown, Logger: logr.Discard(),
+	})
+	swB.now = func() time.Time { return now }
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan string, 1)
+	go func() {
+		_, result, _ := swA.RunTargetOnce(ctx, TargetDescriptor{
+			Kind:  "DNSRecord",
+			Grade: freshness.GradeTraffic,
+			SweepFunc: func(context.Context, *AccountSweeper) ([]DriftItem, error) {
+				close(started)
+				<-release
+				return []DriftItem{}, nil
+			},
+		})
+		done <- result
+	}()
+
+	<-started
+	_, result429, _ := swA.RunTargetOnce(ctx, TargetDescriptor{
+		Kind:  "AccessApplication",
+		Grade: freshness.GradeAuthz,
+		SweepFunc: func(context.Context, *AccountSweeper) ([]DriftItem, error) {
+			return nil, listFailure(&cloudflaresdk.Error{StatusCode: http.StatusTooManyRequests})
+		},
+	})
+	if result429 != observability.SweepResultPartial {
+		t.Fatalf("result429 = %q, want partial", result429)
+	}
+	close(release)
+	if okResult := <-done; okResult != observability.SweepResultOK {
+		t.Fatalf("older concurrent pass result = %q, want ok", okResult)
+	}
+	if !swA.rateLimitActive() {
+		t.Fatal("older concurrent OK pass cleared newer 429 cooldown")
+	}
+
+	// Sibling sweeper for the same Cloudflare account ID must honor the shared cooldown.
+	swB.runTarget(ctx, TargetDescriptor{
+		Kind:  "CloudflareTunnel",
+		Grade: freshness.GradeTraffic,
+		SweepFunc: func(context.Context, *AccountSweeper) ([]DriftItem, error) {
+			siblingCalls++
+			return []DriftItem{}, nil
+		},
+	})
+	if siblingCalls != 0 {
+		t.Fatalf("sibling runTarget executed %d call(s) while shared 429 cooldown was active", siblingCalls)
 	}
 }

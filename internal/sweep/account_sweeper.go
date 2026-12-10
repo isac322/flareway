@@ -151,6 +151,11 @@ type AccountSweeperOptions struct {
 	// Limiter, when set, is the sweep budget shared by every sweeper for the
 	// same Cloudflare account; RateLimit and RateBurst are then ignored.
 	Limiter *rate.Limiter
+	// Cooldown, when set, shares per-account HTTP 429 cooldown state across
+	// every target goroutine and sibling CloudflareAccount sweeper for the same
+	// Cloudflare account ID. When nil, NewAccountSweeper allocates an isolated
+	// cooldown tracker for this sweeper.
+	Cooldown *sweepCooldown
 	// Targets defaults to all sweepable kinds only when nil. A non-nil empty
 	// selection starts no target loops.
 	Targets []TargetDescriptor
@@ -194,8 +199,59 @@ type AccountSweeper struct {
 	clusterIDCache   string
 	ownershipKeyData []byte
 	ownershipKeyDone bool
-	throttleUntil    time.Time
-	throttleBackoff  time.Duration
+	cooldown         *sweepCooldown
+}
+
+// sweepCooldown coordinates exponential 429 cooldown across all target loops and
+// any sibling CloudflareAccount sweepers sharing one Cloudflare account ID. An
+// epoch counter prevents an older concurrent pass that finishes OK from clearing
+// a newer 429 cooldown recorded after that pass began.
+type sweepCooldown struct {
+	mu      sync.Mutex
+	epoch   uint64
+	until   time.Time
+	backoff time.Duration
+}
+
+func newSweepCooldown() *sweepCooldown {
+	return &sweepCooldown{}
+}
+
+func (c *sweepCooldown) active(now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.until.IsZero() && now.Before(c.until)
+}
+
+func (c *sweepCooldown) currentEpoch() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.epoch
+}
+
+func (c *sweepCooldown) record(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	backoff := c.backoff * 2
+	if backoff <= 0 {
+		backoff = initialSweepRateLimitBackoff
+	}
+	if backoff > maxSweepRateLimitBackoff {
+		backoff = maxSweepRateLimitBackoff
+	}
+	c.epoch++
+	c.backoff = backoff
+	c.until = now.Add(backoff)
+}
+
+func (c *sweepCooldown) clearIfUninterrupted(passEpoch uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != passEpoch {
+		return
+	}
+	c.backoff = 0
+	c.until = time.Time{}
 }
 
 // NewAccountSweeper constructs a per-account sweeper. Exported so tests can
@@ -214,6 +270,10 @@ func NewAccountSweeper(opts AccountSweeperOptions) *AccountSweeper {
 	if limiter == nil {
 		limiter = rate.NewLimiter(rate.Limit(opts.RateLimit), opts.RateBurst)
 	}
+	cooldown := opts.Cooldown
+	if cooldown == nil {
+		cooldown = newSweepCooldown()
+	}
 	return &AccountSweeper{
 		accountName:       opts.AccountName,
 		accountID:         opts.AccountID,
@@ -225,6 +285,7 @@ func NewAccountSweeper(opts AccountSweeperOptions) *AccountSweeper {
 		policy:            opts.Policy,
 		operatorNamespace: opts.OperatorNamespace,
 		limiter:           limiter,
+		cooldown:          cooldown,
 		targets:           opts.Targets,
 		events:            opts.Events,
 		eventSink:         opts.EventSink,
@@ -321,6 +382,7 @@ func (as *AccountSweeper) RunTargetOnce(ctx context.Context, target TargetDescri
 	// Content confirmations are stamped with the time the pass started: a
 	// listing can only prove what the remote held at some point after that.
 	start := as.currentTime()
+	passEpoch := as.cooldownEpoch()
 	items, err := target.SweepFunc(context.WithValue(ctx, passStartKey{}, start), as)
 	var scoped *scopedListingError
 	switch {
@@ -353,7 +415,7 @@ func (as *AccountSweeper) RunTargetOnce(ctx context.Context, target TargetDescri
 		observability.ObserveSweep(target.Kind, observability.SweepResultPartial)
 		return nil, observability.SweepResultPartial, nil
 	}
-	as.clearRateLimit()
+	as.clearRateLimit(passEpoch)
 	observability.ObserveSweep(target.Kind, observability.SweepResultOK)
 	// Only a pass that judged a complete listing may publish the
 	// last-success timestamp; partial passes must leave it stale.
@@ -473,30 +535,31 @@ func (as *AccountSweeper) currentTime() time.Time {
 }
 
 func (as *AccountSweeper) rateLimitActive() bool {
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	return !as.throttleUntil.IsZero() && as.currentTime().Before(as.throttleUntil)
+	if as.cooldown == nil {
+		return false
+	}
+	return as.cooldown.active(as.currentTime())
+}
+
+func (as *AccountSweeper) cooldownEpoch() uint64 {
+	if as.cooldown == nil {
+		return 0
+	}
+	return as.cooldown.currentEpoch()
 }
 
 func (as *AccountSweeper) noteRateLimited(now time.Time) {
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	backoff := as.throttleBackoff * 2
-	if backoff <= 0 {
-		backoff = initialSweepRateLimitBackoff
+	if as.cooldown == nil {
+		return
 	}
-	if backoff > maxSweepRateLimitBackoff {
-		backoff = maxSweepRateLimitBackoff
-	}
-	as.throttleBackoff = backoff
-	as.throttleUntil = now.Add(backoff)
+	as.cooldown.record(now)
 }
 
-func (as *AccountSweeper) clearRateLimit() {
-	as.mu.Lock()
-	defer as.mu.Unlock()
-	as.throttleBackoff = 0
-	as.throttleUntil = time.Time{}
+func (as *AccountSweeper) clearRateLimit(passEpoch uint64) {
+	if as.cooldown == nil {
+		return
+	}
+	as.cooldown.clearIfUninterrupted(passEpoch)
 }
 
 // zones returns the account's zones, cached briefly so several zone-scoped

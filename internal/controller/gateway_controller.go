@@ -205,7 +205,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 				return ctrl.Result{}, err
 			}
-			r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", "Owning GatewayClass was not found")
+			if err := r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", "Owning GatewayClass was not found"); err != nil {
+				return ctrl.Result{}, err
+			}
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
@@ -215,7 +217,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 			return ctrl.Result{}, err
 		}
-		r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", "GatewayClass is not managed by Flareway")
+		if err := r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", "GatewayClass is not managed by Flareway"); err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{}, nil
 	}
 	if r.Snapshots == nil {
@@ -276,15 +280,20 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 					}
 				}
 			}
-			if !hasLiveDeployment || secBlocked {
+			retracted := !hasLiveDeployment || secBlocked
+			if retracted {
 				r.clearSnapshot(req.NamespacedName)
 				if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 					return ctrl.Result{}, err
 				}
-				r.demoteRetractedGatewayTunnel(ctx, &gateway, string(gatewayv1.GatewayReasonInvalidParameters), "GatewayClass parametersRef cannot be resolved")
 			}
 			if err := r.rejectGatewayAdmission(ctx, &gateway, string(gatewayv1.GatewayReasonInvalidParameters), err.Error(), "GatewayClass parametersRef cannot be resolved"); err != nil {
 				return ctrl.Result{}, err
+			}
+			if retracted {
+				if err := r.demoteRetractedGatewayTunnel(ctx, &gateway, string(gatewayv1.GatewayReasonInvalidParameters), "GatewayClass parametersRef cannot be resolved"); err != nil {
+					return ctrl.Result{}, err
+				}
 			}
 			return ctrl.Result{}, nil
 		}
@@ -434,7 +443,6 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
 				return ctrl.Result{}, err
 			}
-			r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", programmedMessage)
 		}
 		if stale, err := r.patchGatewayStatusChecked(ctx, &gateway, statuses.Gateway); err != nil {
 			return ctrl.Result{}, err
@@ -446,6 +454,11 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		if err := r.patchBackendTLSPolicyStatuses(ctx, inputs.BackendTLSPolicies, statuses.BackendTLSPolicies, req.NamespacedName); err != nil {
 			return ctrl.Result{}, err
+		}
+		if retractDataplane {
+			if err := r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", programmedMessage); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		if block != nil && !block.terminal && !topLevelInvalid {
 			return ctrl.Result{RequeueAfter: programmedRequeue}, nil
@@ -1765,30 +1778,46 @@ func (r *GatewayReconciler) retractGatewayDataplane(ctx context.Context, gateway
 	return nil
 }
 
-// demoteRetractedGatewayTunnel best-effort demotes ConfigApplied=False on the
+// demoteRetractedGatewayTunnel demotes ConfigApplied=False on the
 // Gateway-mode CloudflareTunnel owned by gw when the live Gateway retracts its
-// dataplane upon admission rejection. The writer guard rejects non-owners and
-// Direct-mode tunnels cleanly, leaving them untouched.
-func (r *GatewayReconciler) demoteRetractedGatewayTunnel(ctx context.Context, gw *gatewayv1.Gateway, reason, message string) {
-	if r == nil || gw == nil || gw.UID == "" || (r.APIReader == nil && r.Client == nil) {
-		return
+// dataplane upon admission rejection. Missing, Direct-mode, unowned, or
+// unverified tunnels return nil cleanly; transient read or status-write errors
+// are returned so controller-runtime requeues until ConfigApplied reflects the
+// retracted dataplane.
+func (r *GatewayReconciler) demoteRetractedGatewayTunnel(ctx context.Context, gw *gatewayv1.Gateway, reason, message string) error {
+	if r == nil || gw == nil || gw.UID == "" || !gw.DeletionTimestamp.IsZero() || (r.APIReader == nil && r.Client == nil) {
+		return nil
 	}
 	tunnelName, _, supported := referencedTunnelName(gw)
 	if !supported {
-		return
+		return nil
 	}
 	if tunnelName == "" {
 		tunnelName = gw.Name
 	}
 	var tunnel v1alpha1.CloudflareTunnel
 	if err := r.directReader().Get(ctx, types.NamespacedName{Namespace: gw.Namespace, Name: tunnelName}, &tunnel); err != nil {
-		return
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("read CloudflareTunnel %s/%s to demote after dataplane retraction: %w", gw.Namespace, tunnelName, err)
 	}
 	if tunnelConfigurationMode(&tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway ||
-		!tunnelGatewayStatusIdentityMatches(&tunnel, gw) {
-		return
+		!tunnelGatewayStatusIdentityMatches(&tunnel, gw) ||
+		tunnel.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly ||
+		tunnel.Status.DeletedAt != nil ||
+		!tunnel.Status.OwnershipVerified ||
+		tunnel.Status.TunnelID == "" ||
+		tunnel.Status.ConnectorTokenSecretRef == nil {
+		return nil
 	}
-	_ = r.demoteTunnelConfigApplied(ctx, &ir.Gateway{Key: client.ObjectKeyFromObject(gw), UID: gw.UID}, &tunnel, r.gatewayNow(), reason, message)
+	if err := r.demoteTunnelConfigApplied(ctx, &ir.Gateway{Key: client.ObjectKeyFromObject(gw), UID: gw.UID}, &tunnel, r.gatewayNow(), reason, message); err != nil {
+		if apierrors.IsNotFound(err) || errors.Is(err, errGatewayTunnelOwnershipLost) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 // retractCloudflareListenerService deletes the conformance listener Service

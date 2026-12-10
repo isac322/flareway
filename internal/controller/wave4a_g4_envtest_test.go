@@ -176,7 +176,7 @@ var _ = ginkgo.Describe("Wave 4A G4 writer-fence and standalone Access index har
 			[]v1alpha1.CloudflareTunnelListenerStatus{{Name: "http", Exposure: v1alpha1.ExposurePublic}},
 			gatewayTunnelCondition(observed, v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionTrue, "Applied", "applied", now),
 		)).To(gomega.Succeed())
-		gwWriter.demoteRetractedGatewayTunnel(testContext, gw, "Pending", "Gateway admission rejected")
+		gomega.Expect(gwWriter.demoteRetractedGatewayTunnel(testContext, gw, "Pending", "Gateway admission rejected")).To(gomega.Succeed())
 		gomega.Expect(gwFixture.requireCondition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionFalse))
 		gomega.Expect(gwFixture.requireCondition(v1alpha1.CloudflareTunnelConditionReady).Status).To(gomega.Equal(metav1.ConditionFalse))
 	})

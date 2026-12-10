@@ -71,11 +71,16 @@ remains set whenever any active private listener falls back to Pod IP.
 
 - **Gateway** (default): the `GatewayReconciler` is the sole writer of the
   remote cloudflared configuration and of `status.configVersion`,
-  `status.hostnames`, `status.listeners`, `ConfigApplied`, and
-  `PrivateListenerDegraded`. The tunnel controller never writes those fields
-  in Gateway mode. Ownership is UID-bound via `status.gatewayRef` +
-  `status.gatewayUid`; every Gateway-side write revalidates the live Gateway
-  UID and `ownershipVerified` first.
+  `status.hostnames`, `status.listeners`, `status.observedDeviceSettings`,
+  `ConfigApplied`, and `PrivateListenerDegraded`. The tunnel controller never
+  overwrites steady-state Gateway fields in Gateway mode; during a drained
+  Gateway unbind or replacement Gateway UID handoff on an already-bound tunnel,
+  `CloudflareTunnelReconciler` demotes `ConfigApplied=False` and clears stale
+  Gateway-owned fields (`hostnames`, `listeners`, `observedDeviceSettings`,
+  `PrivateListenerDegraded`, `DriftDetected`) while preserving G3
+  `audRevocations`. Ownership is UID-bound via `status.gatewayRef` +
+  `status.gatewayUid`; every Gateway-side write revalidates the live Gateway UID
+  and `ownershipVerified` first.
 - **Direct**: the `CloudflareTunnelReconciler` writes the whole-object config
   compiled from `configuration.direct` and owns `ConfigApplied` itself. A
   Gateway referencing a Direct tunnel is rejected.

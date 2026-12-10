@@ -72,9 +72,14 @@ pass across a spec generation bump carries an earlier-generation `Ready=True`
 verbatim while every input stays `True` and none moves ahead of `Ready`),
 reading `ConfigApplied` from the *stored* status in Gateway mode because the
 gateway controller owns it. On a `Gateway` → `Direct` switch after the prior
-Gateway dataplane drains, the tunnel reconciler clears stale Gateway-only
-conditions (`PrivateListenerDegraded`, `DriftDetected`) and `hostnames`/`listeners`
-via UID-guarded JSON Patch while leaving `audRevocations`/`audRevocationSequence` untouched.
+Gateway dataplane drains—and during a drained Gateway unbind or replacement
+Gateway UID handoff on an already-bound tunnel—the tunnel reconciler clears
+stale Gateway-only conditions (`PrivateListenerDegraded`, `DriftDetected`) and
+Gateway-owned fields (`hostnames`, `listeners`, `observedDeviceSettings`) via
+`uid`- and `resourceVersion`-guarded JSON Patch (demoting `ConfigApplied=False`
+on unbind or UID handoff) while leaving `audRevocations`/`audRevocationSequence`
+untouched. Phase-2 tunnel-owned data applies similarly use a `uid`/generation/mode
+and `resourceVersion`-pinned CAS retry loop.
 
 ## Ownership: selectLiveTunnelGateway
 
