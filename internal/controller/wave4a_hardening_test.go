@@ -26,6 +26,7 @@ import (
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -550,6 +551,14 @@ func TestWave4DemoteRetractedGatewayTunnelRespectsLKGAndOwnership(t *testing.T) 
 	if updatedDeploy.Spec.Replicas == nil || *updatedDeploy.Spec.Replicas != 0 {
 		t.Fatalf("expected dataplane Deployment scaled to 0, got %v", updatedDeploy.Spec.Replicas)
 	}
+	var demotedTunnel v1alpha1.CloudflareTunnel
+	_ = kube.Get(ctx, client.ObjectKeyFromObject(tunnel), &demotedTunnel)
+	if cond := meta.FindStatusCondition(demotedTunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied); cond == nil || cond.Status != metav1.ConditionFalse {
+		t.Fatalf("expected ConfigApplied=False after dataplane retraction, got %#v", cond)
+	}
+	if cond := meta.FindStatusCondition(demotedTunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionReady); cond == nil || cond.Status != metav1.ConditionFalse {
+		t.Fatalf("expected Ready=False after dataplane retraction, got %#v", cond)
+	}
 
 	// Transient CloudflareTunnel read errors during demotion must propagate so
 	// controller-runtime requeues instead of leaving ConfigApplied=True.
@@ -579,5 +588,31 @@ func TestWave4DemoteRetractedGatewayTunnelRespectsLKGAndOwnership(t *testing.T) 
 	rNoTunnel := &GatewayReconciler{Client: noTunnelClient, APIReader: noTunnelClient, Scheme: scheme, Snapshots: newFakeSnapshotPublisher()}
 	if err := rNoTunnel.demoteRetractedGatewayTunnel(ctx, gw, "Pending", "missing"); err != nil {
 		t.Fatalf("expected nil when CloudflareTunnel is NotFound, got %v", err)
+	}
+
+	// Concurrent ownership handoff between initial Tunnel read and gatewayTunnelConditionGuard
+	// inside demoteTunnelConfigApplied must return nil (not a spurious error requeue).
+	tunnelReads := 0
+	racyClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if tun, ok := obj.(*v1alpha1.CloudflareTunnel); ok {
+					tunnelReads++
+					if tunnelReads >= 2 {
+						tun.Status.GatewayUID = "other-gw-uid"
+					}
+				}
+				return nil
+			},
+		}).
+		WithStatusSubresource(gw, tunnel).
+		WithObjects(gw, tunnel).
+		Build()
+	rRacy := &GatewayReconciler{Client: racyClient, APIReader: racyClient, Scheme: scheme, Snapshots: newFakeSnapshotPublisher()}
+	if err := rRacy.demoteRetractedGatewayTunnel(ctx, gw, "Pending", "concurrent handoff"); err != nil {
+		t.Fatalf("expected nil when concurrent ownership loss occurs inside demoteTunnelConfigApplied, got %v", err)
 	}
 }

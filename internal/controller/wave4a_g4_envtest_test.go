@@ -163,7 +163,7 @@ var _ = ginkgo.Describe("Wave 4A G4 writer-fence and standalone Access index har
 		gomega.Expect(err).To(gomega.HaveOccurred())
 		gomega.Expect(strings.Contains(err.Error(), "generation changed") || strings.Contains(err.Error(), "configuration mode changed")).To(gomega.BeTrue())
 
-		// Live admission rejection demotes ConfigApplied=False best-effort when dataplane is retracted.
+		// Live admission rejection demotes ConfigApplied=False when dataplane is retracted (transient errors requeue).
 		gwFixture := newTunnelConditionsFixture(direct, managedTunnelSpec())
 		gw, irGW := gwFixture.createGateway()
 		gwWriter := &GatewayReconciler{Client: direct, APIReader: direct, Scheme: direct.Scheme()}

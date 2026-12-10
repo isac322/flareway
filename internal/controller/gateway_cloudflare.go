@@ -1766,7 +1766,7 @@ func (r *GatewayReconciler) patchTunnelGatewayConditionsValidated(
 	conditions ...metav1.Condition,
 ) error {
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
-		return errors.New("the Gateway reconciler cannot own Direct-mode CloudflareTunnel status")
+		return fmt.Errorf("%w: the Gateway reconciler cannot own Direct-mode CloudflareTunnel status", errGatewayTunnelOwnershipLost)
 	}
 	for _, condition := range conditions {
 		if condition.Type == v1alpha1.CloudflareTunnelConditionConfigApplied && condition.Status != metav1.ConditionTrue {
@@ -1802,36 +1802,39 @@ func (r *GatewayReconciler) patchTunnelGatewayConditionsValidated(
 func (r *GatewayReconciler) gatewayTunnelConditionGuard(ctx context.Context, gateway *ir.Gateway, observed *v1alpha1.CloudflareTunnel) func(*v1alpha1.CloudflareTunnel) error {
 	return func(live *v1alpha1.CloudflareTunnel) error {
 		if gateway == nil || gateway.UID == "" || live == nil {
-			return errors.New("gateway Tunnel writer requires non-empty Gateway UID and Tunnel")
+			return fmt.Errorf("%w: gateway Tunnel writer requires non-empty Gateway UID and Tunnel", errGatewayTunnelOwnershipLost)
 		}
 		reader := r.directReader()
 		var currentGateway gatewayv1.Gateway
 		if err := reader.Get(ctx, gateway.Key, &currentGateway); err != nil {
+			if apierrors.IsNotFound(err) {
+				return fmt.Errorf("%w: revalidate Gateway %s before Tunnel conditions write: %w", errGatewayTunnelOwnershipLost, gateway.Key, err)
+			}
 			return fmt.Errorf("revalidate Gateway %s before Tunnel conditions write: %w", gateway.Key, err)
 		}
 		if currentGateway.UID != gateway.UID || !currentGateway.DeletionTimestamp.IsZero() {
-			return fmt.Errorf("gateway %s UID %s is no longer the live writer", gateway.Key, gateway.UID)
+			return fmt.Errorf("%w: gateway %s UID %s is no longer the live writer", errGatewayTunnelOwnershipLost, gateway.Key, gateway.UID)
 		}
 		if observed != nil &&
 			(live.Status.TunnelID != observed.Status.TunnelID ||
 				live.Status.AccountID != observed.Status.AccountID ||
 				live.Status.GatewayUID != observed.Status.GatewayUID ||
 				localRefName(live.Status.GatewayRef) != localRefName(observed.Status.GatewayRef)) {
-			return fmt.Errorf("CloudflareTunnel %s/%s remote or owner identity changed since this pass observed it", live.Namespace, live.Name)
+			return fmt.Errorf("%w: CloudflareTunnel %s/%s remote or owner identity changed since this pass observed it", errGatewayTunnelOwnershipLost, live.Namespace, live.Name)
 		}
 		selected, _, waitingForDrain, err := selectLiveTunnelGateway(ctx, reader, live)
 		if err != nil {
 			return err
 		}
 		if waitingForDrain || !sameGatewayIdentity(&currentGateway, selected) || !tunnelGatewayStatusIdentityMatches(live, &currentGateway) {
-			return fmt.Errorf("gateway %s UID %s does not hold the current UID-bound Tunnel ownership", gateway.Key, gateway.UID)
+			return fmt.Errorf("%w: gateway %s UID %s does not hold the current UID-bound Tunnel ownership", errGatewayTunnelOwnershipLost, gateway.Key, gateway.UID)
 		}
 		if live.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly ||
 			live.Status.DeletedAt != nil ||
 			!live.Status.OwnershipVerified ||
 			live.Status.TunnelID == "" ||
 			live.Status.ConnectorTokenSecretRef == nil {
-			return fmt.Errorf("CloudflareTunnel %s/%s is not verified for managed Gateway writes", live.Namespace, live.Name)
+			return fmt.Errorf("%w: CloudflareTunnel %s/%s is not verified for managed Gateway writes", errGatewayTunnelOwnershipLost, live.Namespace, live.Name)
 		}
 		return nil
 	}
@@ -1941,7 +1944,7 @@ func (r *GatewayReconciler) patchTunnelGatewayData(
 	listeners []v1alpha1.CloudflareTunnelListenerStatus,
 ) error {
 	if tunnelConfigurationMode(tunnel) != v1alpha1.CloudflareTunnelConfigurationModeGateway {
-		return errors.New("the Gateway reconciler cannot own Direct-mode CloudflareTunnel status")
+		return fmt.Errorf("%w: the Gateway reconciler cannot own Direct-mode CloudflareTunnel status", errGatewayTunnelOwnershipLost)
 	}
 	key := client.ObjectKeyFromObject(tunnel)
 	validate := r.gatewayTunnelConditionGuard(ctx, gateway, tunnel)

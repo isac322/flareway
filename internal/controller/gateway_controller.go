@@ -1812,7 +1812,7 @@ func (r *GatewayReconciler) demoteRetractedGatewayTunnel(ctx context.Context, gw
 		return nil
 	}
 	if err := r.demoteTunnelConfigApplied(ctx, &ir.Gateway{Key: client.ObjectKeyFromObject(gw), UID: gw.UID}, &tunnel, r.gatewayNow(), reason, message); err != nil {
-		if apierrors.IsNotFound(err) || errors.Is(err, errGatewayTunnelOwnershipLost) {
+		if apierrors.IsNotFound(err) || errors.Is(err, errGatewayTunnelOwnershipLost) || errors.Is(err, errTunnelIdentityOrModeChanged) {
 			return nil
 		}
 		return err
