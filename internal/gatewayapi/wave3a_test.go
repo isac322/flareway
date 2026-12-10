@@ -361,4 +361,88 @@ func TestWave3A_InjectBlockedPathGuardsMirrorsPostTranslationBlocks(t *testing.T
 			t.Fatalf("parent routes = %#v, want [health, AccessDenied /admin, root]", parentRoutes)
 		}
 	})
+
+	t.Run("parent / and scoped child /admin sharing RegularExpression route keeps child accessible", func(t *testing.T) {
+		in := accessInputs(false)
+		regexType := gatewayv1.PathMatchRegularExpression
+		regexRule := namedRouteRule("regex-all", "/unused", "backend")
+		regexRule.Matches[0].Path = &gatewayv1.HTTPPathMatch{Type: &regexType, Value: new("^/.*$")}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{{
+			ObjectMeta: metav1.ObjectMeta{Name: "routes", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+				Rules:           []gatewayv1.HTTPRouteRule{regexRule},
+			},
+		}}
+		parent := accessApplication("parent", "Gateway", "gateway", "http")
+		parent.CreationTimestamp = metav1.NewTime(time.Unix(1, 0))
+		child := accessApplication("child", "HTTPRoute", "routes", "regex-all")
+		child.CreationTimestamp = metav1.NewTime(time.Unix(2, 0))
+		child.Spec.PathScope = &v1alpha1.AccessTargetPath{Type: gatewayv1.PathMatchPathPrefix, Value: "/admin"}
+		in.AccessApplications = []v1alpha1.AccessApplication{parent, child}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+			{Namespace: "default", Name: "parent"}: {AUD: "aud-parent", ApplicationID: "app-parent", Ready: true},
+			{Namespace: "default", Name: "child"}:  {AUD: "aud-child", ApplicationID: "app-child", Ready: true},
+		}
+
+		gw, statuses := Translate(in)
+		if !statuses.AccessApplications[types.NamespacedName{Namespace: "default", Name: "parent"}].Accepted ||
+			!statuses.AccessApplications[types.NamespacedName{Namespace: "default", Name: "child"}].Accepted {
+			t.Fatalf("unexpected rejection: %#v", statuses.AccessApplications)
+		}
+		parentDomain := findAccessDomain(gw.Domains, "default/parent")
+		childDomain := findAccessDomain(gw.Domains, "default/child")
+		if parentDomain == nil || childDomain == nil {
+			t.Fatalf("missing parent/child domains: %#v", gw.Domains)
+		}
+		pRoutes := parentDomain.VirtualHosts[0].Routes
+		if len(pRoutes) != 2 || !pRoutes[0].AccessDenied || pRoutes[0].Match.Value != "/admin" || pRoutes[1].Match.Type != ir.PathMatchRegularExpression {
+			t.Fatalf("parent routes = %#v, want [AccessDenied /admin, regex]", pRoutes)
+		}
+		cRoutes := childDomain.VirtualHosts[0].Routes
+		if len(cRoutes) != 1 || cRoutes[0].AccessDenied || cRoutes[0].Match.Type != ir.PathMatchRegularExpression {
+			t.Fatalf("child routes should forward regex without AccessDenied /: %#v", cRoutes)
+		}
+	})
+
+	t.Run("InjectBlockedPathGuards still guards non-enclosing sibling protected domains sharing regex route", func(t *testing.T) {
+		sharedRegex := ir.PathMatch{Type: ir.PathMatchRegularExpression, Value: "^/.*$"}
+		nested := &ir.Gateway{
+			Domains: []ir.ProtectionDomain{
+				{
+					Name:         "child-api",
+					ListenerName: "https",
+					Protected:    true,
+					Guard:        ir.GuardForwarding,
+					IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/api"}},
+					VirtualHosts: []ir.VirtualHost{{
+						Name:     "app-api",
+						Hostname: "app.example.com",
+						Routes:   []ir.Route{{Name: "regex", Match: sharedRegex}},
+					}},
+				},
+				{
+					Name:         "child-admin",
+					ListenerName: "https",
+					Protected:    true,
+					Guard:        ir.GuardForwarding,
+					IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/admin"}},
+					VirtualHosts: []ir.VirtualHost{{
+						Name:     "app-admin",
+						Hostname: "app.example.com",
+						Routes:   []ir.Route{{Name: "regex", Match: sharedRegex}},
+					}},
+				},
+			},
+		}
+		InjectBlockedPathGuards(nested)
+		apiRoutes := nested.Domains[0].VirtualHosts[0].Routes
+		adminRoutes := nested.Domains[1].VirtualHosts[0].Routes
+		if len(apiRoutes) != 2 || !apiRoutes[0].AccessDenied || apiRoutes[0].Match.Value != "/admin" || apiRoutes[1].Name != "regex" {
+			t.Fatalf("child-api routes = %#v, want [AccessDenied /admin, regex]", apiRoutes)
+		}
+		if len(adminRoutes) != 2 || !adminRoutes[0].AccessDenied || adminRoutes[0].Match.Value != "/api" || adminRoutes[1].Name != "regex" {
+			t.Fatalf("child-admin routes = %#v, want [AccessDenied /api, regex]", adminRoutes)
+		}
+	})
 }

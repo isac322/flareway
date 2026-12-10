@@ -94,6 +94,9 @@ func InjectBlockedPathGuards(gw *ir.Gateway) {
 					continue
 				}
 				for _, srcPath := range src.paths {
+					if allPathsContainedBy(srcPath, baseScopes) {
+						continue
+					}
 					needsGuard := false
 					for _, targetPath := range targetScopes {
 						if targetPath.Overlaps(srcPath) && !srcPath.Contains(targetPath) {
@@ -111,4 +114,16 @@ func InjectBlockedPathGuards(gw *ir.Gateway) {
 			}
 		}
 	}
+}
+
+func allPathsContainedBy(src ir.PathMatch, targets []ir.PathMatch) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	for _, target := range targets {
+		if !src.Contains(target) {
+			return false
+		}
+	}
+	return true
 }
