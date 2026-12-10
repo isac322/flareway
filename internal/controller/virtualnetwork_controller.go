@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -48,6 +49,8 @@ type VirtualNetworkReconciler struct {
 	Scheme              *runtime.Scheme
 	NewCloudflareClient NewPrivateNetworkCloudflareClient
 	Now                 func() time.Time
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -127,7 +130,7 @@ func (r *VirtualNetworkReconciler) Reconcile(ctx context.Context, request ctrl.R
 	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
-	remote, err := r.ensureManaged(ctx, api, object, input)
+	remote, driftHeld, err := r.ensureManaged(ctx, api, account.Spec.AccountID, object, input)
 	if err != nil {
 		if privateIsValidationError(err) && remote.ID != "" {
 			owned := object.Status.OwnershipVerified || privateCommentOwnedBy(remote.Comment, input.Comment)
@@ -137,6 +140,9 @@ func (r *VirtualNetworkReconciler) Reconcile(ctx context.Context, request ctrl.R
 			return r.finishError(ctx, object, err)
 		}
 		return r.finishRemoteError(ctx, object, err)
+	}
+	if driftHeld {
+		return ctrl.Result{}, nil
 	}
 	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, true, metav1.ConditionTrue, "Ready", "Virtual network is synchronized"); err != nil {
 		return ctrl.Result{}, err
@@ -157,37 +163,38 @@ func (r *VirtualNetworkReconciler) Reconcile(ctx context.Context, request ctrl.R
 	return ctrl.Result{RequeueAfter: r.Freshness.TTL(freshness.GradeTraffic)}, nil
 }
 
-func (r *VirtualNetworkReconciler) ensureManaged(ctx context.Context, api flarecloudflare.VirtualNetworkAPI, object *v1alpha1.VirtualNetwork, input flarecloudflare.VirtualNetworkInput) (flarecloudflare.VirtualNetwork, error) {
-	id := object.Status.VirtualNetworkID
+func (r *VirtualNetworkReconciler) ensureManaged(ctx context.Context, api flarecloudflare.VirtualNetworkAPI, accountID string, object *v1alpha1.VirtualNetwork, input flarecloudflare.VirtualNetworkInput) (flarecloudflare.VirtualNetwork, bool, error) {
+	priorID := object.Status.VirtualNetworkID
+	id := priorID
 	var remote flarecloudflare.VirtualNetwork
 	if id == "" {
 		switch {
 		case object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID:
 			if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.VirtualNetworkID == "" {
-				return flarecloudflare.VirtualNetwork{}, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.virtualNetworkId")
+				return flarecloudflare.VirtualNetwork{}, false, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.virtualNetworkId")
 			}
 			id = object.Spec.ExternalRef.VirtualNetworkID
 			observed, err := api.GetVirtualNetwork(ctx, id)
 			if err != nil {
-				return flarecloudflare.VirtualNetwork{}, err
+				return flarecloudflare.VirtualNetwork{}, false, err
 			}
 			if observed.Deleted {
-				return observed, privateInvalid("Conflict", "remote virtual network %q is deleted", id)
+				return observed, false, privateInvalid("Conflict", "remote virtual network %q is deleted", id)
 			}
 			expectedName := object.Spec.Adoption.Expect.Name
 			if expectedName == "" {
 				expectedName = object.Spec.Name
 			}
 			if observed.Name != expectedName {
-				return observed, privateInvalid("Conflict", "remote virtual network name %q does not match adoption expectation %q", observed.Name, expectedName)
+				return observed, false, privateInvalid("Conflict", "remote virtual network name %q does not match adoption expectation %q", observed.Name, expectedName)
 			}
 			remote = observed
 		case object.Spec.ExternalRef != nil:
-			return flarecloudflare.VirtualNetwork{}, privateInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
+			return flarecloudflare.VirtualNetwork{}, false, privateInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
 		default:
 			recovered, found, err := findOwnedVirtualNetwork(ctx, api, input.Comment)
 			if err != nil {
-				return flarecloudflare.VirtualNetwork{}, err
+				return flarecloudflare.VirtualNetwork{}, false, err
 			}
 			if found {
 				id, remote = recovered.ID, recovered
@@ -195,33 +202,55 @@ func (r *VirtualNetworkReconciler) ensureManaged(ctx context.Context, api flarec
 			}
 			created, createErr := api.CreateVirtualNetwork(ctx, input)
 			if createErr != nil {
-				return flarecloudflare.VirtualNetwork{}, createErr
+				return flarecloudflare.VirtualNetwork{}, false, createErr
 			}
 			id, remote = created.ID, created
 		}
 	} else {
 		if !object.Status.OwnershipVerified {
-			return flarecloudflare.VirtualNetwork{}, privateInvalid("Conflict", "remote virtual network ID is not verified as owned or adopted")
+			return flarecloudflare.VirtualNetwork{}, false, privateInvalid("Conflict", "remote virtual network ID is not verified as owned or adopted")
 		}
 		observed, err := api.GetVirtualNetwork(ctx, id)
 		if err != nil {
-			return flarecloudflare.VirtualNetwork{}, err
+			return flarecloudflare.VirtualNetwork{}, false, err
 		}
 		if !privateCommentOwnedBy(observed.Comment, input.Comment) {
-			return observed, privateInvalid("Conflict", "remote virtual network %q no longer carries this object's ownership comment", id)
+			return observed, false, privateInvalid("Conflict", "remote virtual network %q no longer carries this object's ownership comment", id)
 		}
 		remote = observed
 	}
 	if id == "" || remote.ID == "" {
-		return remote, privateInvalid("Conflict", "the Cloudflare service returned a virtual network without an ID")
+		return remote, false, privateInvalid("Conflict", "the Cloudflare service returned a virtual network without an ID")
 	}
 	if remote.Deleted {
-		return remote, privateInvalid("Conflict", "remote virtual network %q is deleted", id)
+		return remote, false, privateInvalid("Conflict", "remote virtual network %q is deleted", id)
 	}
 	if !virtualNetworkNeedsUpdate(input, remote) {
-		return remote, nil
+		return remote, false, nil
 	}
-	return api.UpdateVirtualNetwork(ctx, id, input)
+	if priorID != "" {
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "VirtualNetwork", object, "ReconcileVirtualNetwork",
+			fmt.Sprintf("Virtual network changed out of band: remote virtual network %s", id),
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, accountID,
+			object.Status.Conditions, v1alpha1.PrivateNetworkConditionReady,
+		)
+		if shouldHold {
+			if !alreadyHeld {
+				base := client.MergeFrom(object.DeepCopy())
+				object.Status.ObservedGeneration = object.Generation
+				object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.PrivateNetworkConditionAccepted, v1alpha1.PrivateNetworkConditionReady, "DriftHold", holdMessage, nil, r.now())
+				if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+					return remote, false, patchErr
+				}
+			}
+			return remote, true, nil
+		}
+	} else if patchErr := r.patchStatus(ctx, object, accountID, remote, true, metav1.ConditionFalse, "Updating", "Checkpointing recovered virtual network before update"); patchErr != nil {
+		return remote, false, patchErr
+	}
+	updated, err := api.UpdateVirtualNetwork(ctx, id, input)
+	return updated, false, err
 }
 
 func findOwnedVirtualNetwork(ctx context.Context, api flarecloudflare.VirtualNetworkAPI, comment string) (flarecloudflare.VirtualNetwork, bool, error) {
@@ -315,6 +344,9 @@ func (r *VirtualNetworkReconciler) reconcileDelete(ctx context.Context, object *
 		object.Status.VirtualNetworkID != "" && object.Status.OwnershipVerified {
 		account, err := loadPrivateAccount(ctx, r.Client, object.Spec.AccountRef.Name)
 		if err != nil {
+			return err
+		}
+		if err = checkDeleteAccountMatch("VirtualNetwork", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
 			return err
 		}
 		ownerComment, err := privateOwnerComment(ctx, r.Client, object, object.Spec.Comment)
@@ -412,6 +444,8 @@ func (r *VirtualNetworkReconciler) patchStatus(ctx context.Context, object *v1al
 		if accountID != "" {
 			object.Status.AppliedAccountID = accountID
 		}
+	} else if reason == "Updating" && accountID != "" && object.Status.AppliedAccountID == "" {
+		object.Status.AppliedAccountID = accountID
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = privateConditions(object.Status.Conditions, object.Generation, status, reason, message, r.now())
@@ -443,6 +477,9 @@ func (r *VirtualNetworkReconciler) now() time.Time {
 
 // SetupWithManager registers the VirtualNetwork controller and dependency watches.
 func (r *VirtualNetworkReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("virtual-network")
+	}
 	if err := manager.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.VirtualNetwork{}, virtualNetworkAccountIndex, func(object client.Object) []string {
 		return []string{object.(*v1alpha1.VirtualNetwork).Spec.AccountRef.Name}
 	}); err != nil {

@@ -58,15 +58,18 @@ const (
 	serviceTokenJournalKeySpecName     = "specName"
 	serviceTokenJournalKeyDestination  = "destination"
 	serviceTokenJournalKeyNonce        = "nonce"
-	serviceTokenJournalKeyAttemptName  = "attemptName"
-	serviceTokenJournalKeyIssuedID     = "issuedID"
-	serviceTokenJournalKeyRetiringID   = "retiringID"
-	serviceTokenJournalKeyRetiringName = "retiringName"
+	serviceTokenJournalKeyAttemptName         = "attemptName"
+	serviceTokenJournalKeyIssuedID            = "issuedID"
+	serviceTokenJournalKeyRetiringID          = "retiringID"
+	serviceTokenJournalKeyRetiringName        = "retiringName"
+	serviceTokenJournalKeyTokenID             = "tokenID"
+	serviceTokenJournalKeyRotationRequestedAt = "rotationRequestedAt"
 
 	serviceTokenJournalPhasePrepared   = "prepared"
 	serviceTokenJournalPhaseDispatched = "dispatched"
 	serviceTokenJournalPhaseRetiring   = "retiring"
 	serviceTokenJournalPhaseRejected   = "rejected"
+	serviceTokenJournalPhaseRotating   = "rotating"
 
 	serviceTokenCreateBackoffBase = createRetryBackoffBase
 	serviceTokenCreateBackoffMax  = createRetryBackoffMax
@@ -93,23 +96,25 @@ var (
 	errServiceTokenDestinationForeign = errors.New("service token destination Secret is not controlled by this ServiceToken")
 )
 
-// serviceTokenJournal is the decoded durable record of one create attempt.
+// serviceTokenJournal is the decoded durable record of one create or rotate attempt.
 type serviceTokenJournal struct {
-	phase        string
-	crUID        string
-	clusterUID   string
-	accountName  string
-	accountUID   string
-	accountID    string
-	specZone     string
-	zoneID       string
-	specName     string
-	destination  string
-	nonce        string
-	attemptName  string
-	issuedID     string
-	retiringID   string
-	retiringName string
+	phase               string
+	crUID               string
+	clusterUID          string
+	accountName         string
+	accountUID          string
+	accountID           string
+	specZone            string
+	zoneID              string
+	specName            string
+	destination         string
+	nonce               string
+	attemptName         string
+	issuedID            string
+	retiringID          string
+	retiringName        string
+	tokenID             string
+	rotationRequestedAt string
 }
 
 func serviceTokenJournalName(object *v1alpha1.ServiceToken) string {
@@ -256,28 +261,32 @@ func decodeServiceTokenJournal(secret *corev1.Secret) *serviceTokenJournal {
 		nonce:        string(data[serviceTokenJournalKeyNonce]),
 		attemptName:  string(data[serviceTokenJournalKeyAttemptName]),
 		issuedID:     string(data[serviceTokenJournalKeyIssuedID]),
-		retiringID:   string(data[serviceTokenJournalKeyRetiringID]),
-		retiringName: string(data[serviceTokenJournalKeyRetiringName]),
+		retiringID:          string(data[serviceTokenJournalKeyRetiringID]),
+		retiringName:        string(data[serviceTokenJournalKeyRetiringName]),
+		tokenID:             string(data[serviceTokenJournalKeyTokenID]),
+		rotationRequestedAt: string(data[serviceTokenJournalKeyRotationRequestedAt]),
 	}
 }
 
 func (journal *serviceTokenJournal) data() map[string][]byte {
 	return map[string][]byte{
-		serviceTokenJournalKeyPhase:        []byte(journal.phase),
-		serviceTokenJournalKeyCRUID:        []byte(journal.crUID),
-		serviceTokenJournalKeyClusterUID:   []byte(journal.clusterUID),
-		serviceTokenJournalKeyAccountName:  []byte(journal.accountName),
-		serviceTokenJournalKeyAccountUID:   []byte(journal.accountUID),
-		serviceTokenJournalKeyAccountID:    []byte(journal.accountID),
-		serviceTokenJournalKeySpecZone:     []byte(journal.specZone),
-		serviceTokenJournalKeyZoneID:       []byte(journal.zoneID),
-		serviceTokenJournalKeySpecName:     []byte(journal.specName),
-		serviceTokenJournalKeyDestination:  []byte(journal.destination),
-		serviceTokenJournalKeyNonce:        []byte(journal.nonce),
-		serviceTokenJournalKeyAttemptName:  []byte(journal.attemptName),
-		serviceTokenJournalKeyIssuedID:     []byte(journal.issuedID),
-		serviceTokenJournalKeyRetiringID:   []byte(journal.retiringID),
-		serviceTokenJournalKeyRetiringName: []byte(journal.retiringName),
+		serviceTokenJournalKeyPhase:               []byte(journal.phase),
+		serviceTokenJournalKeyCRUID:               []byte(journal.crUID),
+		serviceTokenJournalKeyClusterUID:          []byte(journal.clusterUID),
+		serviceTokenJournalKeyAccountName:         []byte(journal.accountName),
+		serviceTokenJournalKeyAccountUID:          []byte(journal.accountUID),
+		serviceTokenJournalKeyAccountID:           []byte(journal.accountID),
+		serviceTokenJournalKeySpecZone:            []byte(journal.specZone),
+		serviceTokenJournalKeyZoneID:              []byte(journal.zoneID),
+		serviceTokenJournalKeySpecName:            []byte(journal.specName),
+		serviceTokenJournalKeyDestination:         []byte(journal.destination),
+		serviceTokenJournalKeyNonce:               []byte(journal.nonce),
+		serviceTokenJournalKeyAttemptName:         []byte(journal.attemptName),
+		serviceTokenJournalKeyIssuedID:            []byte(journal.issuedID),
+		serviceTokenJournalKeyRetiringID:          []byte(journal.retiringID),
+		serviceTokenJournalKeyRetiringName:        []byte(journal.retiringName),
+		serviceTokenJournalKeyTokenID:             []byte(journal.tokenID),
+		serviceTokenJournalKeyRotationRequestedAt: []byte(journal.rotationRequestedAt),
 	}
 }
 
@@ -299,6 +308,58 @@ func (journal *serviceTokenJournal) matchesSpecIdentity(object *v1alpha1.Service
 // recovery mutation.
 func (journal *serviceTokenJournal) matchesIdentity(object *v1alpha1.ServiceToken, account *v1alpha1.CloudflareAccount, clusterID string) bool {
 	return journal.matchesSpecIdentity(object, account) && journal.clusterUID == clusterID
+}
+
+func (journal *serviceTokenJournal) matchesRotationIdentity(object *v1alpha1.ServiceToken, account *v1alpha1.CloudflareAccount, clusterID string) bool {
+	return journal.crUID == string(object.UID) &&
+		journal.clusterUID == clusterID &&
+		journal.accountName == object.Spec.AccountRef.Name &&
+		journal.accountUID == string(account.UID) &&
+		journal.accountID == account.Spec.AccountID &&
+		journal.destination == object.Spec.SecretRef.Name &&
+		journal.tokenID == object.Status.TokenID
+}
+
+func (r *ServiceTokenReconciler) createOrUpdateRotatingServiceTokenJournal(ctx context.Context, object *v1alpha1.ServiceToken, account *v1alpha1.CloudflareAccount, clusterID, tokenID, requestedAt string) (*corev1.Secret, error) {
+	journal := &serviceTokenJournal{
+		phase:               serviceTokenJournalPhaseRotating,
+		crUID:               string(object.UID),
+		clusterUID:          clusterID,
+		accountName:         object.Spec.AccountRef.Name,
+		accountUID:          string(account.UID),
+		accountID:           account.Spec.AccountID,
+		specZone:            object.Spec.Zone,
+		specName:            object.Spec.Name,
+		destination:         object.Spec.SecretRef.Name,
+		tokenID:             tokenID,
+		rotationRequestedAt: requestedAt,
+	}
+	key := types.NamespacedName{Namespace: object.Namespace, Name: serviceTokenJournalName(object)}
+	existing := new(corev1.Secret)
+	err := r.apiReader().Get(ctx, key, existing)
+	if apierrors.IsNotFound(err) {
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+		if err := controllerutil.SetControllerReference(object, secret, r.Scheme); err != nil {
+			return nil, err
+		}
+		secret.Type = corev1.SecretTypeOpaque
+		secret.Data = journal.data()
+		if err := r.Create(ctx, secret); err != nil {
+			return nil, err
+		}
+		return secret, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !metav1.IsControlledBy(existing, object) {
+		return nil, errServiceTokenJournalForeign
+	}
+	existing.Data = journal.data()
+	if err := r.Update(ctx, existing); err != nil {
+		return nil, err
+	}
+	return existing, nil
 }
 
 // createServiceTokenJournal persists a fresh prepared journal. AlreadyExists is
@@ -823,15 +884,10 @@ func (r *ServiceTokenReconciler) resumeDispatchedServiceToken(ctx context.Contex
 		}
 		return r.resumeRetiringServiceToken(ctx, object, api, account, scope, input, journal.clusterUID, journalSecret, journal)
 	}
-	grace, parseErr := time.ParseDuration(object.Spec.Rotation.GraceDuration)
-	if parseErr != nil || grace < 0 {
-		if parseErr == nil {
-			parseErr = fmt.Errorf("duration must not be negative")
-		}
-		return ctrl.Result{}, r.patchStatus(ctx, object, scope, candidate, metav1.ConditionFalse, "Invalid", fmt.Sprintf("parse rotation graceDuration: %v", parseErr), serviceTokenStatusUpdate{})
-	}
-	previousExpiryAt := r.now().Add(grace)
-	issued, rotateErr := api.RotateServiceToken(ctx, candidate.ID, previousExpiryAt)
+	// Initial secret was never captured: pass zero expiry so Cloudflare
+	// immediately expires the uncaptured/potentially leaked secret instead of
+	// keeping a grace window open (P3-1).
+	issued, rotateErr := api.RotateServiceToken(ctx, candidate.ID, time.Time{})
 	if rotateErr != nil {
 		// No account delete fallback: the journaled attempt stays for retry.
 		return ctrl.Result{}, r.finishRemoteError(ctx, object, rotateErr)
@@ -974,7 +1030,7 @@ func (r *ServiceTokenReconciler) createServiceToken(ctx context.Context, object 
 // pending journal during teardown. It uses the journaled account and scope
 // binding so pending cleanup works even when status.tokenId is empty.
 func (r *ServiceTokenReconciler) cleanupPendingServiceTokenJournal(ctx context.Context, object *v1alpha1.ServiceToken, journal *serviceTokenJournal) error {
-	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, journal.accountName, authzRequestForJournal(journal), r.NewCloudflareClient)
+	api, account, err := accessClientForAccount(ctx, r.apiReader(), object.Namespace, journal.accountName, authzRequestForJournal(journal), r.NewCloudflareClient)
 	if err != nil {
 		return err
 	}

@@ -572,7 +572,7 @@ func authorizeCrossNamespaceServiceTokenCredentialRef(ctx context.Context, kube 
 
 func resolveSCIMServiceTokenCredentials(
 	ctx context.Context,
-	kube client.Client,
+	kube client.Reader,
 	fromKind string,
 	fromNamespace string,
 	account *v1alpha1.CloudflareAccount,
@@ -637,6 +637,13 @@ func resolveSCIMServiceTokenCredentials(
 		}
 		return flarecloudflare.AccessSCIMAuthenticationInput{}, fmt.Errorf("get ServiceToken Secret %s/%s: %w", targetNamespace, token.Spec.SecretRef.Name, err)
 	}
+	if (len(secret.OwnerReferences) > 0 && !metav1.IsControlledBy(&secret, &token)) ||
+		(secret.Annotations[v1alpha1.ServiceTokenIDAnnotation] != "" && secret.Annotations[v1alpha1.ServiceTokenIDAnnotation] != token.Status.TokenID) {
+		return flarecloudflare.AccessSCIMAuthenticationInput{}, faults.New(
+			faults.ClassOwnershipConflict, "Conflict",
+			fmt.Sprintf("the ServiceToken Secret %s/%s is not owned by ServiceToken %s/%s", targetNamespace, token.Spec.SecretRef.Name, targetNamespace, token.Name),
+		)
+	}
 	clientID := string(secret.Data[v1alpha1.ServiceTokenClientIDKey])
 	clientSecret := string(secret.Data[v1alpha1.ServiceTokenClientSecretKey])
 	if clientID == "" || clientSecret == "" || clientID != token.Status.ClientID {
@@ -690,7 +697,7 @@ func hasSameNamespaceAccessNameCollision(current accessNamedCandidate, candidate
 	return accessNamedCandidate{}, false
 }
 
-func authorizeAccessReference(ctx context.Context, kube client.Client, sourceNamespace, targetNamespace string, account *v1alpha1.CloudflareAccount, kind string) error {
+func authorizeAccessReference(ctx context.Context, kube client.Reader, sourceNamespace, targetNamespace string, account *v1alpha1.CloudflareAccount, kind string) error {
 	if targetNamespace == sourceNamespace {
 		return nil
 	}

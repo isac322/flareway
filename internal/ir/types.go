@@ -227,6 +227,9 @@ type ProtectionDomain struct {
 	OriginJWTDisabled bool         `json:"originJWTDisabled,omitempty"`
 	Access            *AccessGuard `json:"access,omitempty"`
 	AccessApplication string       `json:"accessApplication,omitempty"`
+	// AccessApplicationGeneration carries the compiled AccessApplication generation
+	// without perturbing DesiredVersion hashes on metadata-only edits.
+	AccessApplicationGeneration int64 `json:"-"`
 	// AccessBinding retains the desired binding digest while its guard is blocked.
 	AccessBinding      string        `json:"accessBinding,omitempty"`
 	Guard              string        `json:"guard,omitempty"`

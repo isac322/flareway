@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -51,6 +52,8 @@ type HostnameRouteReconciler struct {
 	NewCloudflareClient NewPrivateNetworkCloudflareClient
 	OperatorNamespace   string
 	Now                 func() time.Time
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -145,7 +148,7 @@ func (r *HostnameRouteReconciler) Reconcile(ctx context.Context, request ctrl.Re
 	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.Applied.ObservedGeneration, object.Status.Applied.AccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
-	remote, err := r.ensureManaged(ctx, api, object, input)
+	remote, driftHeld, err := r.ensureManaged(ctx, api, account.Spec.AccountID, object, input)
 	if err != nil {
 		if privateIsValidationError(err) && remote.ID != "" {
 			owned := object.Status.OwnershipVerified || privateCommentOwnedBy(remote.Comment, input.Comment)
@@ -155,6 +158,9 @@ func (r *HostnameRouteReconciler) Reconcile(ctx context.Context, request ctrl.Re
 			return r.finishError(ctx, object, err)
 		}
 		return r.finishRemoteError(ctx, object, err)
+	}
+	if driftHeld {
+		return ctrl.Result{}, nil
 	}
 	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, hostname, true, true, metav1.ConditionTrue, "Ready", "Hostname route is synchronized"); err != nil {
 		return ctrl.Result{}, err
@@ -292,30 +298,31 @@ func matchingPrivateListenerName(gateway *gatewayv1.Gateway, tunnel *v1alpha1.Cl
 	return ""
 }
 
-func (r *HostnameRouteReconciler) ensureManaged(ctx context.Context, api flarecloudflare.HostnameRouteAPI, object *v1alpha1.HostnameRoute, input flarecloudflare.HostnameRouteInput) (flarecloudflare.HostnameRoute, error) {
-	id := object.Status.RouteID
+func (r *HostnameRouteReconciler) ensureManaged(ctx context.Context, api flarecloudflare.HostnameRouteAPI, accountID string, object *v1alpha1.HostnameRoute, input flarecloudflare.HostnameRouteInput) (flarecloudflare.HostnameRoute, bool, error) {
+	priorID := object.Status.RouteID
+	id := priorID
 	var remote flarecloudflare.HostnameRoute
 	if id == "" {
 		switch {
 		case object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID:
 			if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.RouteID == "" {
-				return flarecloudflare.HostnameRoute{}, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.routeId")
+				return flarecloudflare.HostnameRoute{}, false, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.routeId")
 			}
 			id = object.Spec.ExternalRef.RouteID
 			observed, err := api.GetHostnameRoute(ctx, id)
 			if err != nil {
-				return flarecloudflare.HostnameRoute{}, err
+				return flarecloudflare.HostnameRoute{}, false, err
 			}
 			if conflict := validateObservedHostnameRoute(input, observed); conflict != "" {
-				return observed, privateInvalid("Conflict", "%s", conflict)
+				return observed, false, privateInvalid("Conflict", "%s", conflict)
 			}
 			remote = observed
 		case object.Spec.ExternalRef != nil:
-			return flarecloudflare.HostnameRoute{}, privateInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
+			return flarecloudflare.HostnameRoute{}, false, privateInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
 		default:
 			recovered, found, err := findOwnedHostnameRoute(ctx, api, input.Comment)
 			if err != nil {
-				return flarecloudflare.HostnameRoute{}, err
+				return flarecloudflare.HostnameRoute{}, false, err
 			}
 			if found {
 				id, remote = recovered.ID, recovered
@@ -323,46 +330,67 @@ func (r *HostnameRouteReconciler) ensureManaged(ctx context.Context, api flarecl
 			}
 			created, createErr := api.CreateHostnameRoute(ctx, input)
 			if createErr != nil {
-				return flarecloudflare.HostnameRoute{}, createErr
+				return flarecloudflare.HostnameRoute{}, false, createErr
 			}
 			id, remote = created.ID, created
 		}
 	} else {
 		if !object.Status.OwnershipVerified {
-			return flarecloudflare.HostnameRoute{}, privateInvalid("Conflict", "remote hostname route ID is not verified as owned or adopted")
+			return flarecloudflare.HostnameRoute{}, false, privateInvalid("Conflict", "remote hostname route ID is not verified as owned or adopted")
 		}
 		observed, err := api.GetHostnameRoute(ctx, id)
 		if err != nil {
-			return flarecloudflare.HostnameRoute{}, err
+			return flarecloudflare.HostnameRoute{}, false, err
 		}
 		if !privateCommentOwnedBy(observed.Comment, input.Comment) {
-			return observed, privateInvalid("Conflict", "remote hostname route %q no longer carries this object's ownership comment", id)
+			return observed, false, privateInvalid("Conflict", "remote hostname route %q no longer carries this object's ownership comment", id)
 		}
 		remote = observed
 	}
 	if id == "" || remote.ID == "" {
-		return remote, privateInvalid("Conflict", "the Cloudflare service returned a hostname route without an ID")
+		return remote, false, privateInvalid("Conflict", "the Cloudflare service returned a hostname route without an ID")
 	}
 	if remote.Deleted {
-		return remote, privateInvalid("Conflict", "remote hostname route %q is deleted", id)
+		return remote, false, privateInvalid("Conflict", "remote hostname route %q is deleted", id)
 	}
 	if conflict := validatePrivateTunnelType(input.TunnelType, remote.TunnelType, "hostname route", remote.ID); conflict != "" {
-		return remote, privateInvalid("Conflict", "%s", conflict)
+		return remote, false, privateInvalid("Conflict", "%s", conflict)
 	}
 	if !hostnameRouteNeedsUpdate(input, remote) {
-		return remote, nil
+		return remote, false, nil
+	}
+	if priorID != "" {
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "HostnameRoute", object, "ReconcileHostnameRoute",
+			fmt.Sprintf("Hostname route changed out of band: remote route %s", id),
+			object.Generation, object.Status.Applied.ObservedGeneration, object.Status.Applied.AccountID, accountID,
+			object.Status.Conditions, v1alpha1.PrivateNetworkConditionReady,
+		)
+		if shouldHold {
+			if !alreadyHeld {
+				base := client.MergeFrom(object.DeepCopy())
+				object.Status.ObservedGeneration = object.Generation
+				object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.PrivateNetworkConditionAccepted, v1alpha1.PrivateNetworkConditionReady, "DriftHold", holdMessage, nil, r.now())
+				if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+					return remote, false, patchErr
+				}
+			}
+			return remote, true, nil
+		}
+	} else if patchErr := r.patchStatus(ctx, object, accountID, remote, object.Status.Applied.Hostname, true, false, metav1.ConditionFalse, "Updating", "Checkpointing recovered hostname route before update"); patchErr != nil {
+		return remote, false, patchErr
 	}
 	updated, err := api.UpdateHostnameRoute(ctx, id, input)
 	if err != nil {
-		return flarecloudflare.HostnameRoute{}, err
+		return flarecloudflare.HostnameRoute{}, false, err
 	}
 	// A result that differs from what was written means another writer
 	// changed the route concurrently; recording it would claim a target this
 	// pass never applied.
 	if hostnameRouteNeedsUpdate(input, updated) {
-		return flarecloudflare.HostnameRoute{}, fmt.Errorf("remote hostname route %q changed while it was being updated; retrying", id)
+		return flarecloudflare.HostnameRoute{}, false, fmt.Errorf("remote hostname route %q changed while it was being updated; retrying", id)
 	}
-	return updated, nil
+	return updated, false, nil
 }
 
 func findOwnedHostnameRoute(ctx context.Context, api flarecloudflare.HostnameRouteAPI, comment string) (flarecloudflare.HostnameRoute, bool, error) {
@@ -460,6 +488,9 @@ func (r *HostnameRouteReconciler) reconcileDelete(ctx context.Context, object *v
 		object.Status.RouteID != "" && object.Status.OwnershipVerified {
 		account, err := loadPrivateAccount(ctx, r.Client, object.Spec.AccountRef.Name)
 		if err != nil {
+			return err
+		}
+		if err = checkDeleteAccountMatch("HostnameRoute", object.Status.Applied.AccountID, account.Spec.AccountID); err != nil {
 			return err
 		}
 		if _, namespaceErr := r.deletionManagementNamespace(object); namespaceErr != nil {
@@ -598,6 +629,8 @@ func (r *HostnameRouteReconciler) patchStatus(ctx context.Context, object *v1alp
 			Hostname: hostname, TunnelID: remote.TunnelID,
 			TunnelType: privateTunnelRemoteType(remote.TunnelType), AccountID: accountID, ObservedGeneration: object.Generation,
 		}
+	} else if reason == "Updating" && accountID != "" && object.Status.Applied.AccountID == "" {
+		object.Status.Applied.AccountID = accountID
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = privateConditions(object.Status.Conditions, object.Generation, status, reason, message, r.now())
@@ -631,6 +664,9 @@ func (r *HostnameRouteReconciler) now() time.Time {
 
 // SetupWithManager registers the HostnameRoute controller and dependency watches.
 func (r *HostnameRouteReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("hostname-route")
+	}
 	if r.OperatorNamespace == "" {
 		r.OperatorNamespace = dataplane.DefaultOperatorNamespace
 	}

@@ -161,6 +161,12 @@ type ZeroTrustGatewayPolicyStatus struct {
 	// +listMapKey=type
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
 	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
+	// AppliedGeneration is the spec generation that last converged with Cloudflare.
+	// +optional
+	AppliedGeneration int64 `json:"appliedGeneration,omitempty"`
+	// AppliedAccountID is the Cloudflare account ID that last converged this ZeroTrustGatewayPolicy.
+	// +optional
+	AppliedAccountID string `json:"appliedAccountId,omitempty"`
 	// AppliedHash is the desired-state hash recorded after the last successful remote convergence.
 	// +optional
 	AppliedHash string `json:"appliedHash,omitempty"`

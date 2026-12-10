@@ -422,6 +422,15 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		}, application.Status.AppliedHash, application.Status.AppliedAt, r.now())
 		gateOpen := decision.Open
 		if gateOpen {
+			if !appliedCheckpointCurrent(application.Generation, application.Status.AppliedGeneration, application.Status.AppliedAccountID, resolved.account.Spec.AccountID) {
+				gateOpen = false
+			} else if committed, err := r.audHandoffsCommittedAtGeneration(ctx, application, resolved.gateways); err != nil {
+				return ctrl.Result{}, err
+			} else if !committed {
+				gateOpen = false
+			}
+		}
+		if gateOpen {
 			if accessApplicationZoneRecorded(application) && application.Status.ZoneID != resolved.scope.ZoneID {
 				gateOpen = false
 			} else {
@@ -570,7 +579,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err := r.deleteBypassOrphanLedger(ctx, application); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.ensureAUDSecretsForAccount(ctx, application, observed, resolved.account.Spec.AccountID, resolved.gateways); err != nil {
+	if err := r.ensureAUDSecretsForAccount(ctx, application, observed, resolved.account.Spec.AccountID, resolved.gateways, false); err != nil {
 		if !faults.ClassOf(err).IsSecurity() && r.canPreserveAccessApplicationLKG(ctx, application, resolved, false) {
 			return ctrl.Result{}, err
 		}
@@ -580,6 +589,14 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if programmed {
+		if err := r.ensureAUDSecretsForAccount(ctx, application, observed, resolved.account.Spec.AccountID, resolved.gateways, true); err != nil {
+			if !faults.ClassOf(err).IsSecurity() && r.canPreserveAccessApplicationLKG(ctx, application, resolved, false) {
+				return ctrl.Result{}, err
+			}
+			return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Access handoff promotion failed: "+err.Error()))
+		}
+	}
 	_, ownerTags, _, err := r.accessOwnerTags(ctx, application, ownerTag)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -587,14 +604,19 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	status := r.desiredStatus(application, resolved.compilation, observed.ID, children, programmed)
 	applyObservedApplicationStatus(&status, application, resolved.scope, observed, ownerTags)
 	if programmed {
-		// appliedAt moves only with appliedHash; an unchanged re-verify is
-		// recorded in the latch below. ObserveOnly applies nothing, so it
-		// records no stamp at all.
+		// AppliedHash/AppliedAt advance only when converged in Managed mode;
+		// ObserveOnly skips freshness gate hashing while still recording
+		// AppliedGeneration and AppliedAccountID once programmed.
 		status.AppliedHash, status.AppliedAt = "", nil
+		status.AppliedGeneration = application.Generation
+		status.AppliedAccountID = resolved.account.Spec.AccountID
 		if desiredHash != "" {
 			status.AppliedHash, status.AppliedAt, _ = nextGateStamp(application.Status.AppliedHash, application.Status.AppliedAt, newGateStamp(desiredHash, r.now()))
 		}
 		clearGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+	} else {
+		status.AppliedGeneration = application.Status.AppliedGeneration
+		status.AppliedAccountID = application.Status.AppliedAccountID
 	}
 	if err := r.patchStatus(ctx, application, status); err != nil {
 		return ctrl.Result{}, err
@@ -2739,10 +2761,10 @@ func (r *AccessApplicationReconciler) cloudflareClientForVerifiedCleanup(
 }
 
 func (r *AccessApplicationReconciler) ensureAUDSecrets(ctx context.Context, application *v1alpha1.AccessApplication, remote flarecloudflare.AccessApplication, gatewayKeys []types.NamespacedName) error {
-	return r.ensureAUDSecretsForAccount(ctx, application, remote, "", gatewayKeys)
+	return r.ensureAUDSecretsForAccount(ctx, application, remote, "", gatewayKeys, true)
 }
 
-func (r *AccessApplicationReconciler) ensureAUDSecretsForAccount(ctx context.Context, application *v1alpha1.AccessApplication, remote flarecloudflare.AccessApplication, accountID string, gatewayKeys []types.NamespacedName) error {
+func (r *AccessApplicationReconciler) ensureAUDSecretsForAccount(ctx context.Context, application *v1alpha1.AccessApplication, remote flarecloudflare.AccessApplication, accountID string, gatewayKeys []types.NamespacedName, promoteCommitted bool) error {
 	if len(gatewayKeys) > 0 && application.Spec.OriginJWT.Mode != v1alpha1.AccessOriginJWTModeDisabled && remote.AUD == "" {
 		return errors.New("cloudflare Access application response did not include an AUD")
 	}
@@ -2777,6 +2799,18 @@ func (r *AccessApplicationReconciler) ensureAUDSecretsForAccount(ctx context.Con
 		}
 	}
 	applicationKey := client.ObjectKeyFromObject(application)
+	candidateBytes, err := json.Marshal(gatewayapi.CommittedAccessHandoff{
+		Generation:             application.Generation,
+		AccountRefName:         application.Spec.AccountRef.Name,
+		TargetRefs:             slices.Clone(application.Spec.TargetRefs),
+		Destinations:           slices.Clone(application.Spec.Destinations),
+		PathScope:              application.Spec.PathScope.DeepCopy(),
+		OriginJWT:              application.Spec.OriginJWT,
+		OptionsPreflightBypass: application.Spec.Application.OptionsPreflightBypass,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal candidate Access handoff: %w", err)
+	}
 	for index := range gateways {
 		gateway := &gateways[index]
 		gatewayKey := client.ObjectKeyFromObject(gateway)
@@ -2793,6 +2827,10 @@ func (r *AccessApplicationReconciler) ensureAUDSecretsForAccount(ctx context.Con
 			v1alpha1.AccessApplicationGatewayNamespacedNameSecretKey: []byte(gatewayKey.String()),
 			v1alpha1.AccessApplicationGatewayUIDSecretKey:            []byte(gateway.UID),
 			accessApplicationAUDReadyKey:                             []byte("true"),
+			v1alpha1.AccessApplicationCandidateHandoffSecretKey:      candidateBytes,
+		}
+		if promoteCommitted {
+			data[v1alpha1.AccessApplicationCommittedHandoffSecretKey] = candidateBytes
 		}
 		if accountID != "" {
 			data[v1alpha1.AccessApplicationAccountIDSecretKey] = []byte(accountID)
@@ -2816,15 +2854,48 @@ func (r *AccessApplicationReconciler) ensureAUDSecretsForAccount(ctx context.Con
 		if !audSecretOwnedByApplication(&current, application) {
 			return faults.New(faults.ClassOwnershipConflict, "Pending", fmt.Sprintf("access AUD Secret %s is not owned by AccessApplication %s", key, applicationKey))
 		}
+		if !promoteCommitted {
+			if prev := current.Data[v1alpha1.AccessApplicationCommittedHandoffSecretKey]; len(prev) > 0 {
+				data[v1alpha1.AccessApplicationCommittedHandoffSecretKey] = slices.Clone(prev)
+			}
+		}
+		if stringMapsEqual(current.Labels, labels) && current.Type == secret.Type && audSecretDataEqual(current.Data, data) {
+			continue
+		}
 		before := current.DeepCopy()
 		current.Labels = labels
 		current.Type = secret.Type
-		current.Data = secret.Data
+		current.Data = data
 		if err := r.Patch(ctx, &current, client.MergeFrom(before)); err != nil {
 			return fmt.Errorf("update Access AUD Secret for Gateway %s: %w", gatewayKey, err)
 		}
 	}
 	return nil
+}
+
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		if bv, ok := b[k]; !ok || av != bv {
+			return false
+		}
+	}
+	return true
+}
+
+func audSecretDataEqual(a, b map[string][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || string(av) != string(bv) {
+			return false
+		}
+	}
+	return true
 }
 
 func accessAUDSecretName(application *v1alpha1.AccessApplication, gateway types.NamespacedName) string {
@@ -2888,6 +2959,35 @@ func audSecretOwnedByApplication(secret *corev1.Secret, application *v1alpha1.Ac
 
 func (r *AccessApplicationReconciler) audHandoffsPresent(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName) (bool, error) {
 	return r.audHandoffsPresentForAccount(ctx, application, gatewayKeys, "", false)
+}
+
+func (r *AccessApplicationReconciler) audHandoffsCommittedAtGeneration(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName) (bool, error) {
+	for _, gatewayKey := range gatewayKeys {
+		var gateway gatewayv1.Gateway
+		if err := r.Get(ctx, gatewayKey, &gateway); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("get Gateway %s for Access committed handoff: %w", gatewayKey, err)
+		}
+		var secret corev1.Secret
+		key := accessAUDSecretKey(r.operatorNamespace(), application, gatewayKey)
+		if err := r.Get(ctx, key, &secret); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("get Access AUD handoff %s: %w", key, err)
+		}
+		raw := secret.Data[v1alpha1.AccessApplicationCommittedHandoffSecretKey]
+		if len(raw) == 0 {
+			return false, nil
+		}
+		var committed gatewayapi.CommittedAccessHandoff
+		if err := json.Unmarshal(raw, &committed); err != nil || committed.Generation != application.Generation {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (r *AccessApplicationReconciler) audHandoffsPresentForAccount(ctx context.Context, application *v1alpha1.AccessApplication, gatewayKeys []types.NamespacedName, expectedAccountID string, requireAccountID bool) (bool, error) {
@@ -5296,7 +5396,8 @@ func (r *AccessApplicationReconciler) forwardingApplied(ctx context.Context, app
 				status.AccessApplication == applicationKey &&
 				status.Guard == v1alpha1.HostnameGuardForwarding &&
 				status.AppliedVersion > 0 &&
-				status.AppliedVersion == tunnel.Status.ConfigVersion.Applied {
+				status.AppliedVersion == tunnel.Status.ConfigVersion.Applied &&
+				status.AccessApplicationGeneration >= application.Generation {
 				acknowledged = true
 				break
 			}

@@ -1308,12 +1308,13 @@ func desiredTunnelHostnames(gateway *ir.Gateway, appliedVersion int64) []v1alpha
 				guard = v1alpha1.HostnameGuardBlocked
 			}
 			result = append(result, v1alpha1.CloudflareTunnelHostnameStatus{
-				Hostname:          host.Hostname,
-				ProtectionDomain:  domain.Name,
-				AccessApplication: domain.AccessApplication,
-				Guard:             guard,
-				AppliedVersion:    appliedVersion,
-				AccessBinding:     accessBindingDigest(domain),
+				Hostname:                    host.Hostname,
+				ProtectionDomain:            domain.Name,
+				AccessApplication:           domain.AccessApplication,
+				Guard:                       guard,
+				AppliedVersion:              appliedVersion,
+				AccessBinding:               accessBindingDigest(domain),
+				AccessApplicationGeneration: domain.AccessApplicationGeneration,
 			})
 		}
 	}

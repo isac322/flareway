@@ -223,6 +223,9 @@ type WARPConnectorStatus struct {
 	CreateAttemptName       string                             `json:"createAttemptName,omitempty"`
 	CreateAttemptGeneration int64                              `json:"createAttemptGeneration,omitempty"`
 	ObservedGeneration      int64                              `json:"observedGeneration,omitempty"`
+	// AppliedGeneration is the spec generation that last converged with Cloudflare.
+	// +optional
+	AppliedGeneration int64 `json:"appliedGeneration,omitempty"`
 	TokenSecretRef          *corev1.LocalObjectReference       `json:"tokenSecretRef,omitempty"`
 	Configuration           WARPConnectorHAConfigurationStatus `json:"configuration,omitempty"`
 	Failover                *WARPConnectorFailoverStatus       `json:"failover,omitempty"`

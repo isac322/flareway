@@ -38,6 +38,20 @@ import (
 
 const allowOriginJWTDisableLabel = "flareway.bhyoo.com/allow-origin-jwt-disable"
 
+// CommittedAccessHandoff stores the subset of AccessApplication.Spec
+// committed upon Cloudflare convergence inside the controller-owned AUD handoff
+// Secret. GatewayReconciler overlays it onto post-convergence AccessApplications
+// so uncommitted Spec edits never leak into cloudflared/Envoy while preserving LKG.
+type CommittedAccessHandoff struct {
+	Generation             int64                                              `json:"generation"`
+	AccountRefName         string                                             `json:"accountRefName,omitempty"`
+	TargetRefs             []gatewayv1.LocalPolicyTargetReferenceWithSectionName `json:"targetRefs,omitempty"`
+	Destinations           []v1alpha1.AccessApplicationDestinationSpec        `json:"destinations,omitempty"`
+	PathScope              *v1alpha1.AccessTargetPath                         `json:"pathScope,omitempty"`
+	OriginJWT              v1alpha1.AccessOriginJWTSpec                       `json:"originJWT,omitempty"`
+	OptionsPreflightBypass *bool                                              `json:"optionsPreflightBypass,omitempty"`
+}
+
 // AUDSecret is the non-public handoff from the AccessApplication controller to
 // the Gateway translator. Its values must never be copied to status or events.
 type AUDSecret struct {
@@ -45,6 +59,8 @@ type AUDSecret struct {
 	ApplicationID string
 	AccountID     string
 	Ready         bool
+	Committed     *CommittedAccessHandoff
+	Candidate     *CommittedAccessHandoff
 }
 
 // AccessDestination is a Cloudflare Access destination compiled from a target.
@@ -1026,6 +1042,7 @@ func partitionAccessVirtualHost(
 		application := accessApplicationByKey(in.AccessApplications, key)
 		mode := v1alpha1.AccessOriginJWTModeRequired
 		if application != nil {
+			protected.AccessApplicationGeneration = application.Generation
 			mode = effectiveOriginJWTMode(application)
 		}
 		switch mode {

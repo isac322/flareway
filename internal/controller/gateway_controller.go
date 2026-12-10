@@ -1170,7 +1170,44 @@ func (r *GatewayReconciler) collectAccessInputs(ctx context.Context, gateway *ga
 	if err := migrateLegacyAUDSecrets(ctx, r.Client, secrets, applications.Items, gateway); err != nil {
 		return nil, nil, fmt.Errorf("migrate AccessApplication AUD Secrets: %w", err)
 	}
-	return applications.Items, verifiedAUDSecrets(secrets, applications.Items, gateway), nil
+	audSecrets := verifiedAUDSecrets(secrets, applications.Items, gateway)
+	return effectiveAccessApplicationsForDataPlane(applications.Items, audSecrets), audSecrets, nil
+}
+
+func effectiveAccessApplicationsForDataPlane(
+	applications []v1alpha1.AccessApplication,
+	audSecrets map[types.NamespacedName]gatewayapi.AUDSecret,
+) []v1alpha1.AccessApplication {
+	effective := make([]v1alpha1.AccessApplication, len(applications))
+	for i := range applications {
+		app := applications[i]
+		key := client.ObjectKeyFromObject(&app)
+		if handoff, ok := audSecrets[key]; ok && handoff.Ready && handoff.Committed != nil {
+			acceptedCond := meta.FindStatusCondition(app.Status.Conditions, "Accepted")
+			currentRejected := acceptedCond != nil &&
+				acceptedCond.ObservedGeneration == app.Generation &&
+				acceptedCond.Status == metav1.ConditionFalse
+			admittedCandidate := !currentRejected &&
+				handoff.Candidate != nil &&
+				handoff.Candidate.Generation == app.Generation
+			if !admittedCandidate {
+				app = *app.DeepCopy()
+				app.Generation = handoff.Committed.Generation
+				app.Spec.AccountRef.Name = handoff.Committed.AccountRefName
+				app.Spec.TargetRefs = slices.Clone(handoff.Committed.TargetRefs)
+				app.Spec.Destinations = slices.Clone(handoff.Committed.Destinations)
+				if handoff.Committed.PathScope != nil {
+					app.Spec.PathScope = handoff.Committed.PathScope.DeepCopy()
+				} else {
+					app.Spec.PathScope = nil
+				}
+				app.Spec.OriginJWT = handoff.Committed.OriginJWT
+				app.Spec.Application.OptionsPreflightBypass = handoff.Committed.OptionsPreflightBypass
+			}
+		}
+		effective[i] = app
+	}
+	return effective
 }
 
 func audIdentityLabel(key types.NamespacedName, uid types.UID) string {
@@ -1300,11 +1337,34 @@ func verifiedAUDSecrets(
 		if _, rejected := conflicted[key]; rejected {
 			continue
 		}
+		ready := string(secret.Data[accessApplicationAUDReadyKey]) == "true"
+		var committed *gatewayapi.CommittedAccessHandoff
+		if raw := secret.Data[v1alpha1.AccessApplicationCommittedHandoffSecretKey]; len(raw) > 0 {
+			var parsed gatewayapi.CommittedAccessHandoff
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				// Fail closed if the committed handoff payload is corrupted.
+				ready = false
+			} else {
+				committed = &parsed
+			}
+		}
+		var candidate *gatewayapi.CommittedAccessHandoff
+		if raw := secret.Data[v1alpha1.AccessApplicationCandidateHandoffSecretKey]; len(raw) > 0 {
+			var parsed gatewayapi.CommittedAccessHandoff
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				// Fail closed if the candidate handoff payload is corrupted.
+				ready = false
+			} else {
+				candidate = &parsed
+			}
+		}
 		result[key] = gatewayapi.AUDSecret{
 			AUD:           string(secret.Data[v1alpha1.AccessApplicationAUDSecretKey]),
 			ApplicationID: string(secret.Data[v1alpha1.AccessApplicationIDSecretKey]),
 			AccountID:     string(secret.Data[v1alpha1.AccessApplicationAccountIDSecretKey]),
-			Ready:         string(secret.Data[accessApplicationAUDReadyKey]) == "true",
+			Ready:         ready,
+			Committed:     committed,
+			Candidate:     candidate,
 		}
 	}
 	return result

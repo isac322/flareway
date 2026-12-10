@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -49,6 +50,8 @@ type ZeroTrustGatewayPolicyReconciler struct {
 	APIReader           client.Reader
 	NewCloudflareClient NewGatewayCloudflareClient
 	Now                 func() time.Time
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -105,7 +108,7 @@ func (r *ZeroTrustGatewayPolicyReconciler) Reconcile(ctx context.Context, reques
 		observed := gatewayRuleObserved(remote)
 		wouldApply := gatewayPolicyWouldApply(resolved, observed)
 		owned := object.Status.OwnershipVerified && object.Status.RuleID != "" && object.Status.RuleID == remote.ID
-		return ctrl.Result{}, r.patchStatus(ctx, object, remote, owned, wouldApply, metav1.ConditionTrue, "Observed", "Zero Trust Gateway policy is observed without mutation")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, owned, wouldApply, metav1.ConditionTrue, "Observed", "Zero Trust Gateway policy is observed without mutation")
 	}
 
 	ownerDescription, err := globalOwnerDescription(ctx, r.Client, object, valueOrEmpty(resolved.Description))
@@ -126,15 +129,18 @@ func (r *ZeroTrustGatewayPolicyReconciler) Reconcile(ctx context.Context, reques
 		ObservedGeneration: object.Status.ObservedGeneration,
 		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
-	if decision.Open {
+	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
-	remote, err := r.ensureManaged(ctx, api, object, input, ownerDescription)
+	remote, driftHeld, err := r.ensureManaged(ctx, api, account.Spec.AccountID, object, input, ownerDescription)
 	if err != nil {
 		return r.finishRemoteOrValidationError(ctx, object, err)
 	}
+	if driftHeld {
+		return ctrl.Result{}, nil
+	}
 	clearGate(r.Invalidator, "ZeroTrustGatewayPolicy", request.NamespacedName)
-	if err := r.patchStatus(ctx, object, remote, true, nil, metav1.ConditionTrue, "Ready", "Zero Trust Gateway policy is synchronized"); err != nil {
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, true, nil, metav1.ConditionTrue, "Ready", "Zero Trust Gateway policy is synchronized"); err != nil {
 		return ctrl.Result{}, err
 	}
 	stamp := newGateStamp(decision.DesiredHash, r.now())
@@ -268,21 +274,24 @@ func observeGatewayRule(ctx context.Context, api flarecloudflare.GatewayRuleAPI,
 	return matches[0], nil
 }
 
-func (r *ZeroTrustGatewayPolicyReconciler) ensureManaged(ctx context.Context, api flarecloudflare.GatewayRuleAPI, object *v1alpha1.ZeroTrustGatewayPolicy, input flarecloudflare.GatewayRuleInput, ownerDescription string) (flarecloudflare.GatewayRule, error) {
-	id := object.Status.RuleID
+func (r *ZeroTrustGatewayPolicyReconciler) ensureManaged(ctx context.Context, api flarecloudflare.GatewayRuleAPI, accountID string, object *v1alpha1.ZeroTrustGatewayPolicy, input flarecloudflare.GatewayRuleInput, ownerDescription string) (flarecloudflare.GatewayRule, bool, error) {
+	priorID := object.Status.RuleID
+	id := priorID
 	adopting := object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID
 	acquiring := adopting && !object.Status.OwnershipVerified
+	var remote flarecloudflare.GatewayRule
+	var err error
 	if adopting {
 		if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.RuleID == "" {
-			return flarecloudflare.GatewayRule{}, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.ruleId")
+			return flarecloudflare.GatewayRule{}, false, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.ruleId")
 		}
 		if id != "" && id != object.Spec.ExternalRef.RuleID {
-			return flarecloudflare.GatewayRule{}, privateInvalid("Conflict", "status rule ID %q does not match adoption target %q", id, object.Spec.ExternalRef.RuleID)
+			return flarecloudflare.GatewayRule{}, false, privateInvalid("Conflict", "status rule ID %q does not match adoption target %q", id, object.Spec.ExternalRef.RuleID)
 		}
 		id = object.Spec.ExternalRef.RuleID
-		remote, err := api.GetGatewayRule(ctx, id)
+		remote, err = api.GetGatewayRule(ctx, id)
 		if err != nil {
-			return flarecloudflare.GatewayRule{}, err
+			return flarecloudflare.GatewayRule{}, false, err
 		}
 		if acquiring {
 			expected := object.Spec.Adoption.Expect.Name
@@ -290,19 +299,16 @@ func (r *ZeroTrustGatewayPolicyReconciler) ensureManaged(ctx context.Context, ap
 				expected = object.Spec.Name
 			}
 			if remote.Name != expected {
-				return flarecloudflare.GatewayRule{}, privateInvalid("Conflict", "remote Gateway rule name %q does not match adoption expectation %q", remote.Name, expected)
+				return flarecloudflare.GatewayRule{}, false, privateInvalid("Conflict", "remote Gateway rule name %q does not match adoption expectation %q", remote.Name, expected)
 			}
 		}
-		if remote.ReadOnly {
-			return flarecloudflare.GatewayRule{}, privateInvalid("Conflict", "remote Gateway rule %q is read-only", id)
-		}
 	} else if object.Spec.ExternalRef != nil {
-		return flarecloudflare.GatewayRule{}, privateInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
+		return flarecloudflare.GatewayRule{}, false, privateInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
 	}
 	if id == "" {
 		rules, err := api.ListGatewayRules(ctx)
 		if err != nil {
-			return flarecloudflare.GatewayRule{}, err
+			return flarecloudflare.GatewayRule{}, false, err
 		}
 		for _, rule := range rules {
 			if rule.Name != object.Spec.Name {
@@ -310,34 +316,56 @@ func (r *ZeroTrustGatewayPolicyReconciler) ensureManaged(ctx context.Context, ap
 			}
 			if globalOwnedDescription(rule.Description, ownerDescription) {
 				id = rule.ID
+				remote = rule
 				break
 			}
-			return flarecloudflare.GatewayRule{}, privateInvalid("Conflict", "the Cloudflare Gateway rule %q exists without this object's ownership marker", object.Spec.Name)
+			return flarecloudflare.GatewayRule{}, false, privateInvalid("Conflict", "the Cloudflare Gateway rule %q exists without this object's ownership marker", object.Spec.Name)
 		}
 		if id == "" {
-			return api.CreateGatewayRule(ctx, input)
+			created, err := api.CreateGatewayRule(ctx, input)
+			return created, false, err
+		}
+	} else if !adopting {
+		if !object.Status.OwnershipVerified && object.Status.RuleID != "" {
+			return flarecloudflare.GatewayRule{}, false, privateInvalid("Conflict", "remote Gateway rule ID is not verified as owned")
+		}
+		remote, err = api.GetGatewayRule(ctx, id)
+		if err != nil {
+			return flarecloudflare.GatewayRule{}, false, err
 		}
 	}
-	if !adopting && !object.Status.OwnershipVerified && object.Status.RuleID != "" {
-		return flarecloudflare.GatewayRule{}, privateInvalid("Conflict", "remote Gateway rule ID is not verified as owned")
-	}
-	remote, err := api.GetGatewayRule(ctx, id)
-	if err != nil {
-		return flarecloudflare.GatewayRule{}, err
-	}
 	if remote.ReadOnly {
-		return flarecloudflare.GatewayRule{}, privateInvalid("Conflict", "remote Gateway rule %q is read-only", id)
+		return flarecloudflare.GatewayRule{}, false, privateInvalid("Conflict", "remote Gateway rule %q is read-only", id)
 	}
 	if gatewayRuleMatchesInput(remote, input) {
-		return remote, nil
+		return remote, false, nil
 	}
 	if !acquiring && !globalOwnedDescription(remote.Description, ownerDescription) {
-		return flarecloudflare.GatewayRule{}, privateInvalid("Conflict", "remote Gateway rule %q lost its ownership marker", id)
+		return flarecloudflare.GatewayRule{}, false, privateInvalid("Conflict", "remote Gateway rule %q lost its ownership marker", id)
 	}
-	if gatewayRuleMatchesInput(remote, input) {
-		return remote, nil
+	if priorID != "" {
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "ZeroTrustGatewayPolicy", object, "ReconcileZeroTrustGatewayPolicy",
+			fmt.Sprintf("Zero Trust Gateway policy changed out of band: remote rule %s", id),
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, accountID,
+			object.Status.Conditions, v1alpha1.ZeroTrustGatewayPolicyConditionReady,
+		)
+		if shouldHold {
+			if !alreadyHeld {
+				base := client.MergeFrom(object.DeepCopy())
+				object.Status.ObservedGeneration = object.Generation
+				object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.ZeroTrustGatewayPolicyConditionAccepted, v1alpha1.ZeroTrustGatewayPolicyConditionReady, "DriftHold", holdMessage, nil, r.now())
+				if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+					return remote, false, patchErr
+				}
+			}
+			return remote, true, nil
+		}
+	} else if patchErr := r.patchStatus(ctx, object, accountID, remote, true, nil, metav1.ConditionFalse, "Updating", "Checkpointing Gateway rule before update"); patchErr != nil {
+		return remote, false, patchErr
 	}
-	return api.UpdateGatewayRule(ctx, id, input)
+	updated, err := api.UpdateGatewayRule(ctx, id, input)
+	return updated, false, err
 }
 
 func gatewayRuleMatchesInput(remote flarecloudflare.GatewayRule, input flarecloudflare.GatewayRuleInput) bool {
@@ -515,6 +543,12 @@ func (r *ZeroTrustGatewayPolicyReconciler) reconcileDelete(ctx context.Context, 
 		if err != nil {
 			return ctrl.Result{}, err
 		}
+		if err := checkDeleteAccountMatch("ZeroTrustGatewayPolicy", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
+			if patchErr := r.patchCleanupBlocked(ctx, object, "AccountMismatch", err.Error()); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+			return ctrl.Result{}, err
+		}
 		if r.NewCloudflareClient == nil {
 			return ctrl.Result{}, fmt.Errorf("cloudflare Gateway client factory is required")
 		}
@@ -570,7 +604,7 @@ func (r *ZeroTrustGatewayPolicyReconciler) patchCleanupBlocked(ctx context.Conte
 }
 
 func (r *ZeroTrustGatewayPolicyReconciler) finishError(ctx context.Context, object *v1alpha1.ZeroTrustGatewayPolicy, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, flarecloudflare.GatewayRule{ID: object.Status.RuleID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.GatewayRule{ID: object.Status.RuleID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	if privateIsValidationError(err) {
@@ -596,13 +630,13 @@ func (r *ZeroTrustGatewayPolicyReconciler) finishRemoteOrValidationError(ctx con
 		}
 		return ctrl.Result{}, err
 	}
-	if patchErr := r.patchStatus(ctx, object, flarecloudflare.GatewayRule{ID: object.Status.RuleID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.GatewayRule{ID: object.Status.RuleID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "CloudflareError", err.Error()); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
 }
 
-func (r *ZeroTrustGatewayPolicyReconciler) patchStatus(ctx context.Context, object *v1alpha1.ZeroTrustGatewayPolicy, remote flarecloudflare.GatewayRule, owned bool, wouldApply *v1alpha1.ZeroTrustGatewayPolicyDesiredState, status metav1.ConditionStatus, reason, message string) error {
+func (r *ZeroTrustGatewayPolicyReconciler) patchStatus(ctx context.Context, object *v1alpha1.ZeroTrustGatewayPolicy, accountID string, remote flarecloudflare.GatewayRule, owned bool, wouldApply *v1alpha1.ZeroTrustGatewayPolicyDesiredState, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "ZeroTrustGatewayPolicy", client.ObjectKeyFromObject(object))
 	}
@@ -610,11 +644,23 @@ func (r *ZeroTrustGatewayPolicyReconciler) patchStatus(ctx context.Context, obje
 	if remote.ID != "" {
 		object.Status.RuleID = remote.ID
 	}
+	observeOnly := effectiveGlobalManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly
 	if status == metav1.ConditionTrue {
 		observed := gatewayRuleObserved(remote)
 		object.Status.Observed = &observed
 		object.Status.OwnershipVerified = owned
 		object.Status.WouldApply = wouldApply
+		if !observeOnly {
+			object.Status.AppliedGeneration = object.Generation
+			if accountID != "" {
+				object.Status.AppliedAccountID = accountID
+			}
+		}
+	} else if reason == "Updating" && owned && !observeOnly {
+		object.Status.OwnershipVerified = owned
+		if accountID != "" && object.Status.AppliedAccountID == "" {
+			object.Status.AppliedAccountID = accountID
+		}
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = globalConditions(object.Status.Conditions, object.Generation, status, reason, message, r.now())
@@ -630,6 +676,9 @@ func (r *ZeroTrustGatewayPolicyReconciler) now() time.Time {
 
 // SetupWithManager registers the ZeroTrustGatewayPolicy controller and dependency watches.
 func (r *ZeroTrustGatewayPolicyReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("zero-trust-gateway-policy")
+	}
 	if err := manager.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.ZeroTrustGatewayPolicy{}, gatewayPolicyAccountIndex, func(object client.Object) []string {
 		return []string{object.(*v1alpha1.ZeroTrustGatewayPolicy).Spec.AccountRef.Name}
 	}); err != nil {

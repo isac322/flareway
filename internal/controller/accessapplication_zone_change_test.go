@@ -760,12 +760,18 @@ func (w *zoneChangeFullWorld) setTunnelGuard(t *testing.T, guard v1alpha1.Hostna
 		t.Fatalf("get tunnel: %v", err)
 	}
 	tunnel.Status.ConfigVersion = v1alpha1.CloudflareTunnelConfigVersion{Desired: version, Applied: version}
+	var appGeneration int64
+	var app v1alpha1.AccessApplication
+	if err := w.kube.Get(ctx, w.request.NamespacedName, &app); err == nil {
+		appGeneration = app.Generation
+	}
 	tunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{{
-		Hostname:          "app.example.test",
-		ProtectionDomain:  protectionDomain,
-		AccessApplication: w.request.Namespace + "/" + w.request.Name,
-		Guard:             guard,
-		AppliedVersion:    version,
+		Hostname:                    "app.example.test",
+		ProtectionDomain:            protectionDomain,
+		AccessApplication:           w.request.Namespace + "/" + w.request.Name,
+		Guard:                       guard,
+		AppliedVersion:              version,
+		AccessApplicationGeneration: appGeneration,
 	}}
 	if err := w.kube.Status().Update(ctx, &tunnel); err != nil {
 		t.Fatalf("update tunnel status: %v", err)

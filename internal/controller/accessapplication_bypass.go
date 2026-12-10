@@ -81,6 +81,14 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 			}
 			child, err := remote.GetAccessApplication(ctx, scope, declared.ExternalRef.ApplicationID)
 			if err != nil {
+				if isRemoteNotFound(err) {
+					class := faults.ClassInvalid
+					if isCurrentGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+						class = faults.ClassBoundDepDeleted
+					}
+					return nil, nil, faults.WrapMessage(class, "TargetNotFound",
+						fmt.Sprintf("observe bypass Access application %s%s: %v", bypass.Hostname, bypass.Path, err), err)
+				}
 				return nil, nil, fmt.Errorf("observe bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err)
 			}
 			if err := verifyAccessApplicationExpectation(child, declared.Adoption.Expect); err != nil {

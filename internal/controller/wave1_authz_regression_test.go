@@ -164,7 +164,7 @@ func TestWave1AuthzRegressions(t *testing.T) {
 				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "platform", Labels: map[string]string{"ns": "platform"}}},
 			).Build()
 		r := &AccessStandaloneApplicationReconciler{Client: kube, Scheme: scheme, Now: func() time.Time { return epoch.Time }}
-		_, err := r.resolveStandaloneCustomPages(ctx, standalone.Namespace, acct, nil, standalone.Spec.Application.CustomPageRefs)
+		_, _, err := r.resolveStandaloneCustomPages(ctx, standalone.Namespace, acct, standalone.Spec.Application.CustomPageRefs)
 		if err == nil || accessValidationReason(err) != "RefNotPermitted" {
 			t.Fatalf("resolveStandaloneCustomPages without AccessCustomPageRefs grant err = %v, want RefNotPermitted", err)
 		}

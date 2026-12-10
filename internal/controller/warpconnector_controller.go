@@ -136,6 +136,9 @@ func (r *WARPConnectorReconciler) Reconcile(ctx context.Context, request ctrl.Re
 			ObservedGeneration: object.Status.ObservedGeneration,
 			Conditions:         object.Status.Conditions,
 		}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
+		if decision.Open && !appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AccountID, account.Spec.AccountID) {
+			decision.Open = false
+		}
 		if decision.Open {
 			return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 		}
@@ -900,6 +903,7 @@ func (r *WARPConnectorReconciler) patchReadyStatus(ctx context.Context, object *
 			warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionReady, metav1.ConditionFalse, "DriftDetected", message),
 		)
 	} else {
+		object.Status.AppliedGeneration = object.Generation
 		conditions = append(conditions,
 			warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionConflict, metav1.ConditionFalse, "NoConflict", "No ownership or configuration conflict was detected"),
 			warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionReady, metav1.ConditionTrue, "Ready", "WARP Connector is synchronized"),

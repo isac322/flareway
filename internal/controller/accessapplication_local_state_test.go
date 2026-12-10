@@ -167,8 +167,10 @@ func setForwarding(t *testing.T, world *accessFreshnessWorld, tunnelKey types.Na
 	if forwarding {
 		tunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{{
 			Hostname: "app.example.test", ProtectionDomain: protectionDomain,
-			AccessApplication: world.request.Namespace + "/" + world.request.Name,
-			Guard:             v1alpha1.HostnameGuardForwarding, AppliedVersion: tunnel.Status.ConfigVersion.Applied,
+			AccessApplication:           world.request.Namespace + "/" + world.request.Name,
+			Guard:                       v1alpha1.HostnameGuardForwarding,
+			AppliedVersion:              tunnel.Status.ConfigVersion.Applied,
+			AccessApplicationGeneration: world.stored(t).Generation,
 		}}
 	}
 	if err := world.kube.Status().Update(context.Background(), &tunnel); err != nil {

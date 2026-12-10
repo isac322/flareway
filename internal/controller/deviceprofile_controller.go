@@ -155,7 +155,7 @@ func (r *DeviceProfileReconciler) Reconcile(ctx context.Context, request ctrl.Re
 			ObservedGeneration: object.Status.ObservedGeneration,
 			Conditions:         object.Status.Conditions,
 		}, object.Status.AppliedHash, object.Status.AppliedAt, time.Now())
-		if decision.Open {
+		if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 			return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 		}
 	}
@@ -210,6 +210,8 @@ func (r *DeviceProfileReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return r.finishRemoteError(ctx, object, err)
 	}
 	status := deviceProfileStatus(object, profileID, true, desired, nil, nil, metav1.ConditionTrue, "Ready", "Device profile fields and whole lists are synchronized")
+	status.AppliedGeneration = object.Generation
+	status.AppliedAccountID = account.Spec.AccountID
 	verifiedAt := time.Now()
 	if decision.DesiredHash != "" {
 		// appliedAt moves only with appliedHash; an unchanged re-verify is
@@ -1301,6 +1303,8 @@ func deviceProfileStatus(object *v1alpha1.DeviceProfile, profileID string, owner
 			metav1.Condition{Type: v1alpha1.DeviceProfileConditionReady, Status: conditionStatus, Reason: reason, Message: message, ObservedGeneration: object.Generation},
 		),
 		ObservedGeneration: object.Generation,
+		AppliedGeneration:  object.Status.AppliedGeneration,
+		AppliedAccountID:   object.Status.AppliedAccountID,
 		AppliedHash:        object.Status.AppliedHash,
 		AppliedAt:          object.Status.AppliedAt,
 	}

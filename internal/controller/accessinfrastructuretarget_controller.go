@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -54,6 +55,8 @@ type AccessInfrastructureTargetReconciler struct {
 	Scheme              *runtime.Scheme
 	NewCloudflareClient NewAccessCloudflareClient
 	Now                 func() time.Time
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -130,18 +133,21 @@ func (r *AccessInfrastructureTargetReconciler) Reconcile(ctx context.Context, re
 		ObservedGeneration: object.Status.ObservedGeneration,
 		Conditions:         object.Status.Conditions,
 	}, object.Status.AppliedHash, object.Status.AppliedAt, r.now())
-	if decision.Open {
+	if decision.Open && appliedCheckpointCurrent(object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID) {
 		return ctrl.Result{RequeueAfter: decision.Requeue}, nil
 	}
 
-	remote, err := r.ensureManaged(ctx, api, object, input)
+	remote, driftHeld, err := r.ensureManaged(ctx, api, account.Spec.AccountID, object, input)
 	if err != nil {
 		if infrastructureTargetIsValidationError(err) {
 			return r.finishError(ctx, object, infrastructureTargetErrorReason(err), err)
 		}
 		return r.finishRemoteError(ctx, object, err)
 	}
-	if err := r.patchStatus(ctx, object, remote, true, nil, metav1.ConditionTrue, metav1.ConditionTrue, "Ready", "Infrastructure target is synchronized", object.Status.AppliedHash, object.Status.AppliedAt); err != nil {
+	if driftHeld {
+		return ctrl.Result{}, nil
+	}
+	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, true, nil, metav1.ConditionTrue, metav1.ConditionTrue, "Ready", "Infrastructure target is synchronized", object.Status.AppliedHash, object.Status.AppliedAt); err != nil {
 		return ctrl.Result{}, err
 	}
 	// The sweep's target listing carries the hostname and both addresses
@@ -158,43 +164,69 @@ func (r *AccessInfrastructureTargetReconciler) Reconcile(ctx context.Context, re
 	return ctrl.Result{RequeueAfter: r.Freshness.TTL(freshness.GradeAuthz)}, nil
 }
 
-func (r *AccessInfrastructureTargetReconciler) ensureManaged(ctx context.Context, api flarecloudflare.AccessInfrastructureTargetAPI, object *v1alpha1.AccessInfrastructureTarget, input flarecloudflare.AccessInfrastructureTargetInput) (flarecloudflare.AccessInfrastructureTarget, error) {
+func (r *AccessInfrastructureTargetReconciler) ensureManaged(ctx context.Context, api flarecloudflare.AccessInfrastructureTargetAPI, accountID string, object *v1alpha1.AccessInfrastructureTarget, input flarecloudflare.AccessInfrastructureTargetInput) (flarecloudflare.AccessInfrastructureTarget, bool, error) {
 	id := object.Status.TargetID
 	var remote flarecloudflare.AccessInfrastructureTarget
 	if id == "" {
 		switch {
 		case object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID:
 			if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.TargetID == "" {
-				return remote, infrastructureTargetInvalid("Invalid", "adoption mode AdoptById requires externalRef.targetId")
+				return remote, false, infrastructureTargetInvalid("Invalid", "adoption mode AdoptById requires externalRef.targetId")
 			}
 			id = object.Spec.ExternalRef.TargetID
 			observed, err := api.GetAccessInfrastructureTarget(ctx, id)
 			if err != nil {
-				return remote, err
+				return remote, false, err
 			}
 			if expected := object.Spec.Adoption.Expect.Hostname; expected != "" && !strings.EqualFold(observed.Hostname, expected) {
-				return remote, infrastructureTargetInvalid("Conflict", "remote target hostname %q does not match adoption expectation %q", observed.Hostname, expected)
+				return remote, false, infrastructureTargetInvalid("Conflict", "remote target hostname %q does not match adoption expectation %q", observed.Hostname, expected)
 			}
 			remote = observed
+			if !infrastructureTargetMatches(input, remote) {
+				if patchErr := r.patchStatus(ctx, object, accountID, remote, true, nil, metav1.ConditionFalse, metav1.ConditionFalse, "Updating", "Checkpointing adopted infrastructure target before update", object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+					return remote, false, patchErr
+				}
+			}
 		case object.Spec.ExternalRef != nil:
-			return remote, infrastructureTargetInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
+			return remote, false, infrastructureTargetInvalid("Conflict", "managed externalRef requires adoption.mode AdoptById")
 		default:
-			return api.CreateAccessInfrastructureTarget(ctx, input)
+			created, err := api.CreateAccessInfrastructureTarget(ctx, input)
+			return created, false, err
 		}
 	} else {
 		if !object.Status.OwnershipVerified {
-			return remote, infrastructureTargetInvalid("Conflict", "remote infrastructure target ID is not verified as owned or adopted")
+			return remote, false, infrastructureTargetInvalid("Conflict", "remote infrastructure target ID is not verified as owned or adopted")
 		}
 		observed, err := api.GetAccessInfrastructureTarget(ctx, id)
 		if err != nil {
-			return remote, err
+			return remote, false, err
 		}
 		remote = observed
+		if !infrastructureTargetMatches(input, remote) {
+			shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+				r.DriftPolicy, r.Recorder, r.Invalidator, "AccessInfrastructureTarget", object, "ReconcileAccessInfrastructureTarget",
+				fmt.Sprintf("Infrastructure target changed out of band: remote target %s", id),
+				object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, accountID,
+				object.Status.Conditions, "Ready",
+			)
+			if shouldHold {
+				if !alreadyHeld {
+					base := client.MergeFrom(object.DeepCopy())
+					object.Status.ObservedGeneration = object.Generation
+					object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", "DriftHold", holdMessage, nil, r.now())
+					if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+						return remote, false, patchErr
+					}
+				}
+				return remote, true, nil
+			}
+		}
 	}
 	if infrastructureTargetMatches(input, remote) {
-		return remote, nil
+		return remote, false, nil
 	}
-	return api.UpdateAccessInfrastructureTarget(ctx, id, input)
+	updated, err := api.UpdateAccessInfrastructureTarget(ctx, id, input)
+	return updated, false, err
 }
 
 func (r *AccessInfrastructureTargetReconciler) resolveInput(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, account *v1alpha1.CloudflareAccount) (flarecloudflare.AccessInfrastructureTargetInput, error) {
@@ -272,8 +304,11 @@ func (r *AccessInfrastructureTargetReconciler) reconcileDelete(ctx context.Conte
 		return nil
 	}
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly && effectiveInfrastructureTargetDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.TargetID != "" && object.Status.OwnershipVerified {
-		api, _, err := accessClientForAccount(ctx, r.readClient(), object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
+		api, account, err := accessClientForAccount(ctx, r.readClient(), object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
+			return err
+		}
+		if err = checkDeleteAccountMatch("AccessInfrastructureTarget", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
 			return err
 		}
 		if err = ignoreRemoteNotFound(api.BulkDeleteAccessInfrastructureTargets(ctx, []string{object.Status.TargetID})); err != nil {
@@ -287,7 +322,7 @@ func (r *AccessInfrastructureTargetReconciler) reconcileDelete(ctx context.Conte
 
 func (r *AccessInfrastructureTargetReconciler) finishError(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, reason string, err error) (ctrl.Result, error) {
 	remote := infrastructureTargetFromStatus(object.Status)
-	if patchErr := r.patchStatus(ctx, object, remote, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, metav1.ConditionFalse, reason, err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", remote, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, metav1.ConditionFalse, reason, err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	if infrastructureTargetIsValidationError(err) {
@@ -297,7 +332,7 @@ func (r *AccessInfrastructureTargetReconciler) finishError(ctx context.Context, 
 }
 
 func (r *AccessInfrastructureTargetReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, infrastructureTargetFromStatus(object.Status), object.Status.OwnershipVerified, nil, metav1.ConditionFalse, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, "", infrastructureTargetFromStatus(object.Status), object.Status.OwnershipVerified, nil, metav1.ConditionFalse, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
@@ -305,16 +340,22 @@ func (r *AccessInfrastructureTargetReconciler) finishRemoteError(ctx context.Con
 
 func (r *AccessInfrastructureTargetReconciler) finishObserved(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, remote flarecloudflare.AccessInfrastructureTarget, wouldApply *v1alpha1.AccessInfrastructureTargetObservedState, ready metav1.ConditionStatus, reason, message string) (ctrl.Result, error) {
 	owned := object.Status.OwnershipVerified && object.Status.TargetID == remote.ID
-	return ctrl.Result{}, r.patchStatus(ctx, object, remote, owned, wouldApply, metav1.ConditionTrue, ready, reason, message, object.Status.AppliedHash, object.Status.AppliedAt)
+	return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, owned, wouldApply, metav1.ConditionTrue, ready, reason, message, object.Status.AppliedHash, object.Status.AppliedAt)
 }
 
-func (r *AccessInfrastructureTargetReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, remote flarecloudflare.AccessInfrastructureTarget, owned bool, wouldApply *v1alpha1.AccessInfrastructureTargetObservedState, accepted, ready metav1.ConditionStatus, reason, message, appliedHash string, appliedAt *metav1.Time) error {
+func (r *AccessInfrastructureTargetReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, appliedAccountID string, remote flarecloudflare.AccessInfrastructureTarget, owned bool, wouldApply *v1alpha1.AccessInfrastructureTargetObservedState, accepted, ready metav1.ConditionStatus, reason, message, appliedHash string, appliedAt *metav1.Time) error {
 	if accepted != metav1.ConditionTrue || ready != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "AccessInfrastructureTarget", client.ObjectKeyFromObject(object))
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	object.Status.AppliedHash = appliedHash
 	object.Status.AppliedAt = appliedAt
+	if accepted == metav1.ConditionTrue && ready == metav1.ConditionTrue && effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly {
+		object.Status.AppliedGeneration = object.Generation
+	}
+	if appliedAccountID != "" && ((accepted == metav1.ConditionTrue && ready == metav1.ConditionTrue && effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly) || (owned && remote.ID != "" && object.Status.AppliedAccountID == "")) {
+		object.Status.AppliedAccountID = appliedAccountID
+	}
 	if remote.ID != "" {
 		object.Status.TargetID = remote.ID
 		object.Status.OwnershipVerified = owned
@@ -416,6 +457,9 @@ func (c infrastructureTargetReadClient) Get(ctx context.Context, key client.Obje
 
 // SetupWithManager registers target indexes and dependency watches.
 func (r *AccessInfrastructureTargetReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("access-infrastructure-target")
+	}
 	if r.APIReader == nil {
 		r.APIReader = manager.GetAPIReader()
 	}
