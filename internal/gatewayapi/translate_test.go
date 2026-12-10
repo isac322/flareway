@@ -853,16 +853,19 @@ func TestTranslateListenerIsolationAndStatusEdges(t *testing.T) {
 }
 
 func TestCompileCORSDefaultAndFilterOnlyRule(t *testing.T) {
-	cors := compileCORS(gatewayv1.HTTPCORSFilter{})
-	if cors.MaxAge == nil || *cors.MaxAge != 5 {
-		t.Fatalf("default CORS max age = %#v, want 5", cors.MaxAge)
+	cors, corsErr := compileCORS(gatewayv1.HTTPCORSFilter{})
+	if corsErr != nil || cors.MaxAge == nil || *cors.MaxAge != 5 {
+		t.Fatalf("default CORS max age = %#v (%v), want 5", cors, corsErr)
 	}
-	wildcard := compileCORS(gatewayv1.HTTPCORSFilter{
+	wildcard, wildcardErr := compileCORS(gatewayv1.HTTPCORSFilter{
 		AllowOrigins:     []gatewayv1.CORSOrigin{"*"},
 		AllowMethods:     []gatewayv1.HTTPMethodWithWildcard{"*"},
 		AllowHeaders:     []gatewayv1.HTTPHeaderName{"*"},
 		AllowCredentials: new(true),
 	})
+	if wildcardErr != nil {
+		t.Fatalf("compileCORS wildcard failed: %v", wildcardErr)
+	}
 	if len(wildcard.AllowOrigins) != 1 || wildcard.AllowOrigins[0] != "*" ||
 		len(wildcard.AllowMethods) != 1 || wildcard.AllowMethods[0] != "*" ||
 		len(wildcard.AllowHeaders) != 1 || wildcard.AllowHeaders[0] != "*" ||

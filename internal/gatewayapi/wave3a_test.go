@@ -1,0 +1,205 @@
+/*
+Copyright 2026 The Flareway Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package gatewayapi
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/ir"
+)
+
+func TestWave3A_Stage1RouteAndListenerHardening(t *testing.T) {
+	t.Run("invalid RFC9110 header name, CTL value, invalid method, bad regex, ReplacePrefixMatch non-prefix, bad timeout", func(t *testing.T) {
+		in := accessInputs(true)
+		in.Services = []corev1.Service{service("default", "backend", 8080, nil)}
+		exact := gatewayv1.PathMatchExact
+		regex := gatewayv1.PathMatchRegularExpression
+		headerRegex := gatewayv1.HeaderMatchRegularExpression
+		badHeaderRule := namedRouteRule("bad-hdr", "/h", "backend")
+		badHeaderRule.Matches[0].Headers = []gatewayv1.HTTPHeaderMatch{{Name: "Bad Header", Value: "v"}}
+		badRegexRule := namedRouteRule("bad-re", "/r", "backend")
+		badRegexRule.Matches[0].Path = &gatewayv1.HTTPPathMatch{Type: &regex, Value: new("[unclosed")}
+		badHeaderRegexRule := namedRouteRule("bad-hre", "/hr", "backend")
+		badHeaderRegexRule.Matches[0].Headers = []gatewayv1.HTTPHeaderMatch{{Name: "X-Test", Type: &headerRegex, Value: "("}}
+		badMethodRule := namedRouteRule("bad-method", "/m", "backend")
+		badMethod := gatewayv1.HTTPMethod("BAD\r\nGET")
+		badMethodRule.Matches[0].Method = &badMethod
+		badPrefixRewrite := namedRouteRule("bad-rw", "/exact", "backend")
+		badPrefixRewrite.Matches[0].Path = &gatewayv1.HTTPPathMatch{Type: &exact, Value: new("/exact")}
+		badPrefixRewrite.Filters = []gatewayv1.HTTPRouteFilter{{
+			Type: gatewayv1.HTTPRouteFilterURLRewrite,
+			URLRewrite: &gatewayv1.HTTPURLRewriteFilter{
+				Path: &gatewayv1.HTTPPathModifier{Type: gatewayv1.PrefixMatchHTTPPathModifier, ReplacePrefixMatch: new("/new")},
+			},
+		}}
+		badTimeoutRule := namedRouteRule("bad-to", "/t", "backend")
+		reqTO := gatewayv1.Duration("1s")
+		beTO := gatewayv1.Duration("2s")
+		badTimeoutRule.Timeouts = &gatewayv1.HTTPRouteTimeouts{Request: &reqTO, BackendRequest: &beTO}
+
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{{
+			ObjectMeta: metav1.ObjectMeta{Name: "invalid-rules", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+				Rules: []gatewayv1.HTTPRouteRule{
+					badHeaderRule, badRegexRule, badHeaderRegexRule, badMethodRule, badPrefixRewrite, badTimeoutRule,
+					namedRouteRule("valid", "/ok/", "backend"),
+				},
+			},
+		}}
+
+		gw, statuses := Translate(in)
+		rtStatus := statuses.HTTPRoutes[types.NamespacedName{Namespace: "default", Name: "invalid-rules"}]
+		accepted := meta.FindStatusCondition(rtStatus.Parents[0].Conditions, string(gatewayv1.RouteConditionAccepted))
+		partiallyInvalid := meta.FindStatusCondition(rtStatus.Parents[0].Conditions, string(gatewayv1.RouteConditionPartiallyInvalid))
+		if accepted == nil || accepted.Status != metav1.ConditionTrue ||
+			partiallyInvalid == nil || partiallyInvalid.Status != metav1.ConditionTrue {
+			t.Fatalf("expected Accepted=True and PartiallyInvalid=True, got %#v", rtStatus)
+		}
+		routes := gw.Domains[0].VirtualHosts[0].Routes
+		if len(routes) != 1 || routes[0].Match.Value != "/ok/" {
+			t.Fatalf("expected only preserved trailing-slash valid route /ok/, got %#v", routes)
+		}
+	})
+
+	t.Run("non-conformance public HTTP and HTTPS sharing same normalized hostname conflict", func(t *testing.T) {
+		in := accessInputs(true)
+		in.Gateway.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "http", Hostname: new(gatewayv1.Hostname("API.example.com.")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: "https", Hostname: new(gatewayv1.Hostname("api.example.com")), Port: 443, Protocol: gatewayv1.HTTPSProtocolType},
+		}
+		_, statuses := Translate(in)
+		for i, l := range statuses.Gateway.Listeners {
+			conflicted := meta.FindStatusCondition(l.Conditions, string(gatewayv1.ListenerConditionConflicted))
+			if conflicted == nil || conflicted.Status != metav1.ConditionTrue || conflicted.Reason != string(gatewayv1.ListenerReasonHostnameConflict) {
+				t.Fatalf("listener[%d] conflicted = %#v, want HostnameConflict", i, l.Conditions)
+			}
+		}
+	})
+}
+
+func TestWave3A_PathScopeConsumesContainedRoutesAndNormalizesDots(t *testing.T) {
+	t.Run("normalizeAccessPath decodes %2e without decoding %20", func(t *testing.T) {
+		p1, err := normalizeAccessPath("/public/%2e%2e/admin", false)
+		if err != nil || p1 != "/admin" {
+			t.Fatalf("normalizeAccessPath %q, %v", p1, err)
+		}
+		p2, err := normalizeAccessPath("/a%20b/sub/", true)
+		if err != nil || p2 != "/a%20b/sub/" {
+			t.Fatalf("normalizeAccessPath %q, %v (must preserve %%20 and trailing slash)", p2, err)
+		}
+	})
+
+	t.Run("scoped pathScope consumes strictly contained routes instead of leaving in unclaimed", func(t *testing.T) {
+		in := accessInputs(true)
+		in.Services = []corev1.Service{service("default", "backend", 8080, nil)}
+		exact := gatewayv1.PathMatchExact
+		secretRule := namedRouteRule("secret", "/admin/secret", "backend")
+		secretRule.Matches[0].Path = &gatewayv1.HTTPPathMatch{Type: &exact, Value: new("/admin/secret")}
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{{
+			ObjectMeta: metav1.ObjectMeta{Name: "routes", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec: gatewayv1.HTTPRouteSpec{
+				CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+				Rules: []gatewayv1.HTTPRouteRule{
+					namedRouteRule("open", "/open", "backend"),
+					secretRule,
+				},
+			},
+		}}
+		app := accessApplication("admin-scope", "Gateway", "gateway", "http")
+		app.Spec.PathScope = &v1alpha1.AccessTargetPath{Type: gatewayv1.PathMatchPathPrefix, Value: "/admin"}
+		in.AccessApplications = []v1alpha1.AccessApplication{app}
+		in.AUDSecrets = map[types.NamespacedName]AUDSecret{
+			{Namespace: "default", Name: "admin-scope"}: {AUD: "aud-admin", ApplicationID: "app-admin", Ready: true},
+		}
+
+		gw, _ := Translate(in)
+		scopedDomain := findAccessDomain(gw.Domains, "default/admin-scope")
+		if scopedDomain == nil {
+			t.Fatalf("missing admin-scope domain: %#v", gw.Domains)
+		}
+		var publicDomain *ir.ProtectionDomain
+		for i := range gw.Domains {
+			if !gw.Domains[i].Protected {
+				publicDomain = &gw.Domains[i]
+				break
+			}
+		}
+		if publicDomain == nil {
+			t.Fatalf("missing public domain for unclaimed /open route: %#v", gw.Domains)
+		}
+		for _, r := range publicDomain.VirtualHosts[0].Routes {
+			if r.Match.Value == "/admin/secret" && !r.AccessDenied {
+				t.Fatalf("contained route /admin/secret leaked into public domain: %#v", publicDomain.VirtualHosts[0].Routes)
+			}
+		}
+		if !slices.ContainsFunc(scopedDomain.VirtualHosts[0].Routes, func(r ir.Route) bool { return r.Match.Value == "/admin/secret" }) {
+			t.Fatalf("contained route /admin/secret missing from scoped domain: %#v", scopedDomain.VirtualHosts[0].Routes)
+		}
+	})
+}
+
+func TestWave3A_InjectBlockedPathGuardsMirrorsPostTranslationBlocks(t *testing.T) {
+	gw := &ir.Gateway{
+		Domains: []ir.ProtectionDomain{
+			{
+				Name:         "public",
+				ListenerName: "https",
+				Guard:        ir.GuardUnprotected,
+				VirtualHosts: []ir.VirtualHost{{
+					Name:     "app",
+					Hostname: "App.Example.COM.",
+					Routes: []ir.Route{{
+						Name:  "root",
+						Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"},
+					}},
+				}},
+			},
+			{
+				Name:         "transition-blocked",
+				ListenerName: "https",
+				Protected:    true,
+				Guard:        ir.GuardBlocked,
+				BlockReason:  ir.BlockReasonAccessTransition,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/admin"}},
+				VirtualHosts: []ir.VirtualHost{{Name: "admin", Hostname: "app.example.com"}},
+			},
+		},
+	}
+
+	InjectBlockedPathGuards(gw)
+	// Calling twice must be idempotent.
+	InjectBlockedPathGuards(gw)
+
+	routes := gw.Domains[0].VirtualHosts[0].Routes
+	if len(routes) != 2 || !routes[0].AccessDenied || routes[0].Match.Value != "/admin" || routes[1].Name != "root" {
+		t.Fatalf("routes after InjectBlockedPathGuards = %#v", routes)
+	}
+	if !strings.HasPrefix(routes[0].Name, "public-access-denied-") {
+		t.Fatalf("unexpected guard route name %q", routes[0].Name)
+	}
+}

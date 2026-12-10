@@ -29,6 +29,7 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/dataplane"
 	"github.com/isac322/flareway/internal/ir"
 )
 
@@ -195,8 +196,11 @@ func tunnelProtectionDomainForwarding(tunnel *v1alpha1.CloudflareTunnel, protect
 // translation: the Envoy ports they stay bound to and the hostnames they keep
 // blocked. A nil *accessRevocationHolds holds nothing.
 type accessRevocationHolds struct {
-	// ports are the Envoy ports no live listener or Access host may bind.
+	// ports are the Envoy ports no live public listener or Access host may bind.
 	ports map[int32]struct{}
+	// publicTombstonePorts are cleartext public ports held by active
+	// revocation tombstones so private listeners cannot also bind them.
+	publicTombstonePorts map[int32]struct{}
 	// private hosts are held per listener: a private data plane only serves a
 	// host inside that listener's virtual network.
 	private map[accessRevocationListenerHost][]string
@@ -238,13 +242,19 @@ func newAccessRevocationHolds(in Inputs, live []ir.ProtectionDomain) *accessRevo
 	if len(tombstones) == 0 {
 		return nil
 	}
-	holds := &accessRevocationHolds{ports: make(map[int32]struct{}, len(tombstones))}
+	holds := &accessRevocationHolds{
+		ports:                make(map[int32]struct{}, len(tombstones)),
+		publicTombstonePorts: make(map[int32]struct{}, len(tombstones)),
+	}
 	for _, tombstone := range tombstones {
-		if tombstone.DataPlane.EnvoyPort > 0 {
-			holds.ports[tombstone.DataPlane.EnvoyPort] = struct{}{}
-		}
 		exposure, _ := TombstoneListenerInfo(in.CloudflareTunnel, tombstone.DataPlane.Listener)
 		private := exposure == v1alpha1.ExposurePrivate
+		if tombstone.DataPlane.EnvoyPort > 0 {
+			holds.ports[tombstone.DataPlane.EnvoyPort] = struct{}{}
+			if !private {
+				holds.publicTombstonePorts[tombstone.DataPlane.EnvoyPort] = struct{}{}
+			}
+		}
 		for _, hostname := range tombstone.Hostnames {
 			if private {
 				if holds.private == nil {
@@ -275,6 +285,14 @@ func (holds *accessRevocationHolds) reservedPorts() map[int32]struct{} {
 		return nil
 	}
 	return holds.ports
+}
+
+func (holds *accessRevocationHolds) hasPublicTombstonePort(port int32) bool {
+	if holds == nil {
+		return false
+	}
+	_, ok := holds.publicTombstonePorts[port]
+	return ok
 }
 
 // holders returns the revoked AccessApplications whose tombstones keep
@@ -430,9 +448,6 @@ func newPublicEnvoyPorts(in Inputs, reserved map[int32]struct{}, conformance boo
 	for port := range reserved {
 		ports.reserved[port] = struct{}{}
 	}
-	for _, internalPort := range []int32{18000, 19000, 19001} {
-		ports.reserved[internalPort] = struct{}{}
-	}
 	if conformance || in.Gateway == nil {
 		return ports
 	}
@@ -493,6 +508,9 @@ func disambiguateListenerHash(listenerName string) string {
 }
 
 func (ports *publicEnvoyPorts) isBlocked(port int32) bool {
+	if dataplane.IsReservedPodInternalPort(port) {
+		return true
+	}
 	if _, r := ports.reserved[port]; r {
 		return true
 	}
@@ -531,7 +549,7 @@ func (ports *publicEnvoyPorts) takeDomain(listenerName, domainName string) int32
 
 func (ports *publicEnvoyPorts) takeFresh(listenerName, domainName string) int32 {
 	if !ports.hasPersistedListeners {
-		for {
+		for ports.next <= publicPortMax {
 			port := ports.next
 			ports.next++
 			if !ports.isBlocked(port) {
@@ -550,15 +568,13 @@ func (ports *publicEnvoyPorts) takeFresh(listenerName, domainName string) int32 
 			return port
 		}
 	}
-	// Fallback beyond span is unreachable for bounded Gateway listeners.
-	for {
-		port := ports.next
-		ports.next++
+	for port := publicPortMin; port <= publicPortMax; port++ {
 		if !ports.isBlocked(port) {
 			ports.used[port] = struct{}{}
 			return port
 		}
 	}
+	return 0
 }
 
 // retainedAccessHostnames returns the hostnames a revoked application's data

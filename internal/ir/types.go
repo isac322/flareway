@@ -37,7 +37,6 @@ const (
 
 	BlockReasonAccessTransition    = "AccessTransition"
 	BlockReasonAccessNotReady      = "AccessNotReady"
-	BlockReasonDNSNotReady         = "DNSNotReady"
 	BlockReasonPrivatePrerequisite = "PrivatePrerequisite"
 	BlockReasonRevocation          = "Revocation"
 	BlockReasonTeardown            = "Teardown"

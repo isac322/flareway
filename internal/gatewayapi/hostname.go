@@ -26,6 +26,8 @@ import (
 	"strings"
 
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	"github.com/isac322/flareway/internal/ir"
 )
 
 // ComputeHosts returns the intersection of routeHostnames and listenerHostname.
@@ -40,45 +42,46 @@ func ComputeHosts(
 	listenerHostname *gatewayv1.Hostname,
 	claimedByOtherListeners []gatewayv1.Hostname,
 ) []gatewayv1.Hostname {
-	var listenerHostnameValue gatewayv1.Hostname
+	var listenerHostnameValue string
 	if listenerHostname != nil {
-		listenerHostnameValue = *listenerHostname
+		listenerHostnameValue = ir.NormalizeHostname(string(*listenerHostname))
 	}
 
 	if len(routeHostnames) == 0 {
 		if listenerHostnameValue != "" {
-			return []gatewayv1.Hostname{listenerHostnameValue}
+			return []gatewayv1.Hostname{gatewayv1.Hostname(listenerHostnameValue)}
 		}
 		return []gatewayv1.Hostname{"*"}
 	}
 
 	hostnames := make(map[gatewayv1.Hostname]struct{}, len(routeHostnames))
-	for _, routeHostname := range routeHostnames {
+	for _, rawRouteHostname := range routeHostnames {
+		routeHostname := ir.NormalizeHostname(string(rawRouteHostname))
 		switch {
 		case listenerHostnameValue == "":
-			hostnames[routeHostname] = struct{}{}
+			hostnames[gatewayv1.Hostname(routeHostname)] = struct{}{}
 		case listenerHostnameValue == routeHostname:
-			hostnames[routeHostname] = struct{}{}
-		case strings.HasPrefix(string(listenerHostnameValue), "*") && strings.HasPrefix(string(routeHostname), "*"):
-			if WildcardHostnameMatchesHostname(routeHostname, listenerHostnameValue) {
-				hostnames[listenerHostnameValue] = struct{}{}
+			hostnames[gatewayv1.Hostname(routeHostname)] = struct{}{}
+		case strings.HasPrefix(listenerHostnameValue, "*") && strings.HasPrefix(routeHostname, "*"):
+			if ir.WildcardMatches(routeHostname, listenerHostnameValue) {
+				hostnames[gatewayv1.Hostname(listenerHostnameValue)] = struct{}{}
 			}
-			if WildcardHostnameMatchesHostname(listenerHostnameValue, routeHostname) {
-				hostnames[routeHostname] = struct{}{}
+			if ir.WildcardMatches(listenerHostnameValue, routeHostname) {
+				hostnames[gatewayv1.Hostname(routeHostname)] = struct{}{}
 			}
-		case strings.HasPrefix(string(listenerHostnameValue), "*"):
-			if WildcardHostnameMatchesHostname(listenerHostnameValue, routeHostname) {
-				hostnames[routeHostname] = struct{}{}
+		case strings.HasPrefix(listenerHostnameValue, "*"):
+			if ir.WildcardMatches(listenerHostnameValue, routeHostname) {
+				hostnames[gatewayv1.Hostname(routeHostname)] = struct{}{}
 			}
-		case strings.HasPrefix(string(routeHostname), "*"):
-			if WildcardHostnameMatchesHostname(routeHostname, listenerHostnameValue) {
-				hostnames[listenerHostnameValue] = struct{}{}
+		case strings.HasPrefix(routeHostname, "*"):
+			if ir.WildcardMatches(routeHostname, listenerHostnameValue) {
+				hostnames[gatewayv1.Hostname(listenerHostnameValue)] = struct{}{}
 			}
 		}
 	}
 
-	for _, hostname := range claimedByOtherListeners {
-		delete(hostnames, hostname)
+	for _, claimed := range claimedByOtherListeners {
+		delete(hostnames, gatewayv1.Hostname(ir.NormalizeHostname(string(claimed))))
 	}
 
 	result := make([]gatewayv1.Hostname, 0, len(hostnames))
@@ -94,21 +97,5 @@ func ComputeHosts(
 // wildcard may cover more than one label: *.example.com matches both
 // foo.example.com and bar.foo.example.com, but does not match example.com.
 func WildcardHostnameMatchesHostname(wildcardHostname, hostname gatewayv1.Hostname) bool {
-	wildcardSuffix := strings.TrimPrefix(string(wildcardHostname), "*")
-	hostnameValue := string(hostname)
-
-	if !strings.HasPrefix(hostnameValue, "*") {
-		if !strings.HasSuffix(hostnameValue, wildcardSuffix) {
-			return false
-		}
-		return strings.TrimSuffix(hostnameValue, wildcardSuffix) != ""
-	}
-
-	hostnameSuffix := strings.TrimPrefix(hostnameValue, "*")
-	if !strings.HasSuffix(hostnameSuffix, wildcardSuffix) {
-		return false
-	}
-
-	remaining := strings.TrimSuffix(hostnameSuffix, wildcardSuffix)
-	return remaining != "" && strings.HasPrefix(remaining, ".")
+	return ir.WildcardMatches(string(wildcardHostname), string(hostname))
 }

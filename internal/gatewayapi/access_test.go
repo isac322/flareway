@@ -386,10 +386,10 @@ func TestAccessPathProofTreatsV1AndV10AsDisjoint(t *testing.T) {
 	if accessRegionsOverlap(protected, public) {
 		t.Fatal("/v1 and /v10 must be prefix-disjoint")
 	}
-	if normalized, err := normalizeAccessPath("/public//x/../v1/"); err != nil || normalized != "/public/v1" {
+	if normalized, err := normalizeAccessPath("/public//x/../v1/", false); err != nil || normalized != "/public/v1" {
 		t.Fatalf("normalized path = %q, %v", normalized, err)
 	}
-	if normalized, err := normalizeAccessPath("/public/%2e%2e/admin"); err != nil || normalized != "/admin" {
+	if normalized, err := normalizeAccessPath("/public/%2e%2e/admin", false); err != nil || normalized != "/admin" {
 		t.Fatalf("percent-decoded traversal normalization = %q, %v", normalized, err)
 	}
 }

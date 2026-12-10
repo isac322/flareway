@@ -492,17 +492,17 @@ func TestRoutePrecedesUsesStableGatewaySourceOrdering(t *testing.T) {
 	right := left
 	right.Name = "right"
 	right.Source.RouteHostname = "*.example.com"
-	if !routePrecedes(left, right) {
+	if ir.CompareRoutes(left, right) >= 0 {
 		t.Fatal("exact route hostname should precede wildcard")
 	}
 	right.Source.RouteHostname = left.Source.RouteHostname
 	right.Source.CreationTimestamp = 11
-	if !routePrecedes(left, right) {
+	if ir.CompareRoutes(left, right) >= 0 {
 		t.Fatal("older route should precede newer route")
 	}
 	right.Source.CreationTimestamp = left.Source.CreationTimestamp
 	right.Source.RuleIndex = 12
-	if !routePrecedes(left, right) {
+	if ir.CompareRoutes(left, right) >= 0 {
 		t.Fatal("lower rule index should precede higher rule index")
 	}
 }
@@ -603,7 +603,7 @@ func TestBuildAccessIsolationJWTAndPublicHeaderStripping(t *testing.T) {
 	publicListener := snapshot.GetResources(resourcev3.ListenerType)["127.0.0.1-18080"].(*listenerv3.Listener)
 	publicRoutes := routeConfigForChain(t, snapshot, publicListener.FilterChains[0])
 	removed := publicRoutes.VirtualHosts[0].RequestHeadersToRemove
-	for _, header := range accessIdentityHeaders {
+	for _, header := range ir.ReservedAccessHeaders {
 		found := false
 		for _, candidate := range removed {
 			if candidate == header {
@@ -658,7 +658,7 @@ func TestBuildAccessIsolationJWTAndPublicHeaderStripping(t *testing.T) {
 	if len(protectedRoutes) < 2 || !strings.HasSuffix(protectedRoutes[0].Name, "-options-preflight") {
 		t.Fatalf("single-group protected routes missing CORS preflight twin: %#v", protectedRoutes)
 	}
-	for _, h := range accessIdentityHeaders {
+	for _, h := range ir.ReservedAccessHeaders {
 		if !slices.Contains(protectedRoutes[0].RequestHeadersToRemove, h) {
 			t.Fatalf("single-group CORS preflight twin did not strip %q: %v", h, protectedRoutes[0].RequestHeadersToRemove)
 		}
@@ -714,8 +714,8 @@ func TestBuildJWKSClusterPinsIPv4TLSAndTimeouts(t *testing.T) {
 	if cluster.GetType() != clusterv3.Cluster_LOGICAL_DNS {
 		t.Fatalf("JWKS cluster type = %v, want LOGICAL_DNS", cluster.GetType())
 	}
-	if cluster.GetDnsLookupFamily() != clusterv3.Cluster_V4_ONLY {
-		t.Fatalf("JWKS cluster DNS lookup family = %v, want V4_ONLY", cluster.GetDnsLookupFamily())
+	if cluster.GetDnsLookupFamily() != clusterv3.Cluster_ALL {
+		t.Fatalf("JWKS cluster DNS lookup family = %v, want ALL", cluster.GetDnsLookupFamily())
 	}
 	if got := cluster.ConnectTimeout.AsDuration(); got != 10*time.Second {
 		t.Fatalf("JWKS cluster connect timeout = %v, want 10s", got)
@@ -1152,7 +1152,7 @@ func TestBuildSharedPrivateChainEnforcesEachHostGuard(t *testing.T) {
 			!jwtPerRoute(t, preflight.TypedPerFilterConfig).GetDisabled() {
 			t.Fatalf("c.example.com route %d = %#v, want an OPTIONS+Origin+ACRM preflight bypass", index, preflight)
 		}
-		for _, idHeader := range accessIdentityHeaders {
+		for _, idHeader := range ir.ReservedAccessHeaders {
 			if !slices.Contains(preflight.RequestHeadersToRemove, idHeader) {
 				t.Fatalf("shared-chain CORS preflight route missing RequestHeadersToRemove %q: %v", idHeader, preflight.RequestHeadersToRemove)
 			}

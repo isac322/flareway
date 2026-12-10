@@ -144,7 +144,7 @@ Some configuration falls outside the feature list:
 
 Public traffic passes through Cloudflare's edge before it reaches `cloudflared`, so Cloudflare's own limits apply on top of your `HTTPRoute`. Cloudflare waits 100 seconds for response headers (up to 6,000 seconds on Enterprise plans), caps request bodies by plan (100 MB on Free and Pro), and closes WebSocket connections after 100 seconds idle. Server-sent events need responses that the edge does not buffer.
 
-`HTTPRoutePortRedirect` and `HTTPRouteSchemeRedirect` work in Envoy, but Cloudflare's edge serves Flareway hostnames only on ports 80 and 443. A redirect to another port on a public hostname leads to a destination the edge does not serve. Flareway accepts the route anyway.
+`HTTPRoutePortRedirect` and `HTTPRouteSchemeRedirect` work in Envoy, but Cloudflare's edge serves Flareway hostnames only on ports 80 and 443. On edge-terminated public `HTTPS` listeners (`certificateRefs` omitted) in standard mode, an `HTTPRouteRequestRedirect` filter that omits `scheme` defaults to `https` so clients are not redirected back to `http://`. A redirect to another port on a public hostname leads to a destination the edge does not serve. Flareway accepts the route anyway.
 
 See [Limits](limits.md) for the rest of Flareway's boundaries.
 

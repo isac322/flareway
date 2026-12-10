@@ -116,7 +116,7 @@ func accessBlockFirstGateway(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTun
 	}
 	currentGuards := make(map[string]v1alpha1.CloudflareTunnelHostnameStatus, len(tunnel.Status.Hostnames))
 	for _, hostname := range tunnel.Status.Hostnames {
-		host := strings.ToLower(hostname.Hostname)
+		host := ir.NormalizeHostname(hostname.Hostname)
 		currentGuards[strings.Join([]string{host, hostname.ProtectionDomain, hostname.AccessApplication}, "\x00")] = hostname
 	}
 	// Non-Private-TLS listeners share one Envoy route table and guard per (listener, protectionDomain),
@@ -131,7 +131,7 @@ func accessBlockFirstGateway(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTun
 		}
 		binding := accessBindingDigest(domain)
 		for _, virtualHost := range domain.VirtualHosts {
-			host := strings.ToLower(virtualHost.Hostname)
+			host := ir.NormalizeHostname(virtualHost.Hostname)
 			status, found := currentGuards[strings.Join([]string{host, domain.Name, domain.AccessApplication}, "\x00")]
 			if needsAccessBlockFirst(found, status.Guard, status.AccessBinding, binding) {
 				changedSharedDomains[domain.ListenerName+"\x00"+domain.Name] = true
@@ -158,7 +158,7 @@ func accessBlockFirstGateway(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTun
 		unchangedHosts := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
 		changedHosts := make([]ir.VirtualHost, 0, len(domain.VirtualHosts))
 		for _, virtualHost := range domain.VirtualHosts {
-			host := strings.ToLower(virtualHost.Hostname)
+			host := ir.NormalizeHostname(virtualHost.Hostname)
 			status, found := currentGuards[strings.Join([]string{host, domain.Name, domain.AccessApplication}, "\x00")]
 			if needsAccessBlockFirst(found, status.Guard, status.AccessBinding, binding) {
 				changedHosts = append(changedHosts, virtualHost)
@@ -1257,14 +1257,6 @@ func managedDNSReadiness(records []v1alpha1.CloudflareTunnelDNSRecordStatus) map
 	return ready
 }
 
-// blockDomainsForUnreadyDNS previously injected HTTP 403 into ingress and xDS
-// while DNS records were still converging or conflicted. Under the security-only
-// blacklist model, DNS readiness or DNS conflicts are surfaced solely through G5
-// status conditions (DNSReady / Listener Programmed) without blocking traffic.
-func blockDomainsForUnreadyDNS(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) {
-	_, _ = gateway, tunnel
-}
-
 func blockDomainsForTeardown(gateway *ir.Gateway) {
 	if gateway == nil || gateway.Cloudflare == nil || !gateway.Cloudflare.Teardown {
 		return
@@ -1297,6 +1289,7 @@ func cloudflareListenerReadiness(gateway *ir.Gateway, tunnel *v1alpha1.Cloudflar
 
 func desiredTunnelHostnames(gateway *ir.Gateway, appliedVersion int64) []v1alpha1.CloudflareTunnelHostnameStatus {
 	result := make([]v1alpha1.CloudflareTunnelHostnameStatus, 0)
+	byKey := make(map[string]int)
 	teardown := gateway.Cloudflare != nil && gateway.Cloudflare.Teardown
 	for _, domain := range gateway.Domains {
 		for _, host := range domain.VirtualHosts {
@@ -1307,15 +1300,25 @@ func desiredTunnelHostnames(gateway *ir.Gateway, appliedVersion int64) []v1alpha
 			if teardown {
 				guard = v1alpha1.HostnameGuardBlocked
 			}
-			result = append(result, v1alpha1.CloudflareTunnelHostnameStatus{
-				Hostname:                    host.Hostname,
+			normalizedHost := ir.NormalizeHostname(host.Hostname)
+			key := normalizedHost + "\x00" + domain.Name + "\x00" + domain.AccessApplication
+			entry := v1alpha1.CloudflareTunnelHostnameStatus{
+				Hostname:                    normalizedHost,
 				ProtectionDomain:            domain.Name,
 				AccessApplication:           domain.AccessApplication,
 				Guard:                       guard,
 				AppliedVersion:              appliedVersion,
 				AccessBinding:               accessBindingDigest(domain),
 				AccessApplicationGeneration: domain.AccessApplicationGeneration,
-			})
+			}
+			if idx, exists := byKey[key]; exists {
+				if entry.Guard == v1alpha1.HostnameGuardBlocked && result[idx].Guard != v1alpha1.HostnameGuardBlocked {
+					result[idx] = entry
+				}
+				continue
+			}
+			byKey[key] = len(result)
+			result = append(result, entry)
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {

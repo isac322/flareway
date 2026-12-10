@@ -55,7 +55,11 @@ func Compile(gateway *ir.Gateway) (zero_trust.TunnelCloudflaredConfigurationUpda
 	if err := validateGatewayOriginRequest(gateway.Cloudflare.OriginRequest); err != nil {
 		return zero_trust.TunnelCloudflaredConfigurationUpdateParams{}, "", err
 	}
-	return compileRequest(gateway.Cloudflare.AccountID, compileConfig(gateway))
+	config, err := compileConfig(gateway)
+	if err != nil {
+		return zero_trust.TunnelCloudflaredConfigurationUpdateParams{}, "", err
+	}
+	return compileRequest(gateway.Cloudflare.AccountID, config)
 }
 
 // CompileDirect returns the whole-object cloudflared configuration for a
@@ -95,7 +99,7 @@ func compileRequest(accountID string, config configBody) (zero_trust.TunnelCloud
 	}, hex.EncodeToString(digest[:]), nil
 }
 
-func compileConfig(gateway *ir.Gateway) configBody {
+func compileConfig(gateway *ir.Gateway) (configBody, error) {
 	baseOrigin := gatewayOrigin(gateway.Cloudflare.OriginRequest)
 
 	listenerExposure := make(map[string]string, len(gateway.Listeners))
@@ -113,14 +117,18 @@ func compileConfig(gateway *ir.Gateway) configBody {
 		}
 		audiences := domain.Access.CanonicalAUDs()
 		for _, virtualHost := range domain.VirtualHosts {
-			hostname := virtualHost.Hostname
+			hostname := ir.NormalizeHostname(virtualHost.Hostname)
 			if hostname == "" || hostname == "*" {
 				continue
 			}
 			if gateway.Cloudflare.Teardown || domain.Guard == ir.GuardBlocked ||
 				(domain.Protected && !domain.OriginJWTDisabled && len(audiences) == 0) {
 				if !gateway.Cloudflare.Teardown && len(domain.IngressPaths) > 0 {
-					for _, p := range forwardingMatchPaths(domain.IngressPaths) {
+					paths, err := forwardingMatchPaths(domain.IngressPaths)
+					if err != nil {
+						return configBody{}, err
+					}
+					for _, p := range paths {
 						category := -1
 						if p.pattern == "" {
 							category = 2
@@ -147,7 +155,11 @@ func compileConfig(gateway *ir.Gateway) configBody {
 			category := 0
 			paths := []compiledPath{{}}
 			if len(domain.IngressPaths) > 0 {
-				paths = forwardingMatchPaths(domain.IngressPaths)
+				var err error
+				paths, err = forwardingMatchPaths(domain.IngressPaths)
+				if err != nil {
+					return configBody{}, err
+				}
 			}
 			if domain.Protected {
 				category = 1
@@ -160,7 +172,11 @@ func compileConfig(gateway *ir.Gateway) configBody {
 					}
 				}
 				if len(domain.IngressPaths) == 0 {
-					paths = forwardingPaths(virtualHost.Routes)
+					var err error
+					paths, err = forwardingPaths(virtualHost.Routes)
+					if err != nil {
+						return configBody{}, err
+					}
 				}
 			}
 			for _, p := range paths {
@@ -204,7 +220,7 @@ func compileConfig(gateway *ir.Gateway) configBody {
 	ingress := make([]ingressRule, 0, len(rules)+1)
 	seen := make(map[string]struct{}, len(rules))
 	for _, rule := range rules {
-		key := strings.Join([]string{rule.hostname, rule.path, rule.service}, "\x00")
+		key := rule.hostname + "\x00" + rule.path
 		if _, exists := seen[key]; exists {
 			continue
 		}
@@ -223,22 +239,11 @@ func compileConfig(gateway *ir.Gateway) configBody {
 		Ingress:       ingress,
 		OriginRequest: baseOrigin,
 		WARPRouting:   &warpRouting{Enabled: &warpEnabledValue},
-	}
+	}, nil
 }
 
 func compareIngressHostnames(left, right string) int {
-	leftWildcard := strings.HasPrefix(left, "*.")
-	rightWildcard := strings.HasPrefix(right, "*.")
-	if leftWildcard != rightWildcard {
-		if leftWildcard {
-			return 1
-		}
-		return -1
-	}
-	if len(left) != len(right) {
-		return len(right) - len(left)
-	}
-	return strings.Compare(left, right)
+	return ir.CompareHostnames(left, right)
 }
 
 type compiledPath struct {
@@ -247,7 +252,7 @@ type compiledPath struct {
 	pathRank int
 }
 
-func forwardingMatchPaths(matches []ir.PathMatch) []compiledPath {
+func forwardingMatchPaths(matches []ir.PathMatch) ([]compiledPath, error) {
 	routes := make([]ir.Route, 0, len(matches))
 	for _, match := range matches {
 		routes = append(routes, ir.Route{Match: match})
@@ -255,46 +260,55 @@ func forwardingMatchPaths(matches []ir.PathMatch) []compiledPath {
 	return forwardingPaths(routes)
 }
 
-func forwardingPaths(routes []ir.Route) []compiledPath {
+func forwardingPaths(routes []ir.Route) ([]compiledPath, error) {
 	if len(routes) == 0 {
-		return []compiledPath{{}}
+		return []compiledPath{{}}, nil
 	}
 	paths := make([]compiledPath, 0, len(routes))
 	for _, route := range routes {
 		length, rank := route.Match.Specificity()
+		var pattern string
 		switch route.Match.Type {
 		case ir.PathMatchExact:
-			paths = append(paths, compiledPath{
-				pattern:  "^" + regexp.QuoteMeta(route.Match.Value) + "$",
-				pathLen:  length,
-				pathRank: rank,
-			})
+			pattern = "^" + regexp.QuoteMeta(route.Match.Value) + "$"
 		case ir.PathMatchRegularExpression:
-			paths = append(paths, compiledPath{
-				pattern:  anchorCloudflaredRegex(route.Match.Value),
-				pathLen:  length,
-				pathRank: rank,
-			})
-		case ir.PathMatchPathPrefix:
-			if length == 0 {
+			if route.Match.Value == "" {
+				return nil, errors.New("compile cloudflared configuration: regular expression path must not be empty")
+			}
+			pattern = anchorCloudflaredRegex(route.Match.Value)
+		case ir.PathMatchPathPrefix, "":
+			val := route.Match.Value
+			if length == 0 || val == "" || val == "/" {
 				paths = append(paths, compiledPath{
 					pathLen:  0,
 					pathRank: rank,
 				})
 				continue
 			}
-			trimmed := strings.TrimRight(route.Match.Value, "/")
-			paths = append(paths, compiledPath{
-				pattern:  "^" + regexp.QuoteMeta(trimmed) + "(/|$)",
-				pathLen:  length,
-				pathRank: rank,
-			})
+			if strings.HasSuffix(val, "/") {
+				pattern = "^" + regexp.QuoteMeta(val)
+			} else {
+				trimmed := strings.TrimRight(val, "/")
+				pattern = "^" + regexp.QuoteMeta(trimmed) + "(/|$)"
+			}
+		default:
+			continue
 		}
+		if pattern != "" {
+			if _, err := regexp.Compile(pattern); err != nil {
+				return nil, fmt.Errorf("compile cloudflared configuration: invalid ingress path regex %q: %w", pattern, err)
+			}
+		}
+		paths = append(paths, compiledPath{
+			pattern:  pattern,
+			pathLen:  length,
+			pathRank: rank,
+		})
 	}
 	if len(paths) == 0 {
-		return []compiledPath{{}}
+		return []compiledPath{{}}, nil
 	}
-	return uniqueCompiledPaths(paths)
+	return uniqueCompiledPaths(paths), nil
 }
 
 func isFedRAMPAuthDomain(authDomain string) bool {
@@ -305,9 +319,6 @@ func isFedRAMPAuthDomain(authDomain string) bool {
 func anchorCloudflaredRegex(expr string) string {
 	if expr == "" {
 		return ""
-	}
-	if strings.HasPrefix(expr, "^(?:") && strings.HasSuffix(expr, ")$") {
-		return expr
 	}
 	return "^(?:" + expr + ")$"
 }
@@ -361,6 +372,10 @@ func compileDirectConfig(configuration ir.TunnelConfiguration) (configBody, erro
 	if err := validateOriginRequest("originRequest", configuration.OriginRequest); err != nil {
 		return configBody{}, err
 	}
+	if configuration.OriginRequest != nil && len(configuration.OriginRequest.IPRules) > 0 &&
+		(configuration.OriginRequest.ProxyType == nil || *configuration.OriginRequest.ProxyType != ir.OriginProxyTypeSOCKS5) {
+		return configBody{}, fmt.Errorf("compile direct cloudflared configuration: originRequest.ipRules requires originRequest.proxyType %q", ir.OriginProxyTypeSOCKS5)
+	}
 	if err := validateWARPRouting(configuration.WARPRouting); err != nil {
 		return configBody{}, err
 	}
@@ -375,6 +390,8 @@ func compileDirectConfig(configuration ir.TunnelConfiguration) (configBody, erro
 			return configBody{}, fmt.Errorf("compile direct cloudflared configuration: %s must be the catch-all rule with hostname and path omitted", location)
 		case !isLast && catchAll:
 			return configBody{}, fmt.Errorf("compile direct cloudflared configuration: %s is a catch-all rule before the final rule", location)
+		case !isLast && rule.Hostname == "*" && rule.Path == "":
+			return configBody{}, fmt.Errorf("compile direct cloudflared configuration: %s is a wildcard catch-all before the final rule", location)
 		}
 		if err := validateHostname(location+".hostname", rule.Hostname); err != nil {
 			return configBody{}, err
@@ -423,6 +440,9 @@ func compileDirectConfig(configuration ir.TunnelConfiguration) (configBody, erro
 func validateHostname(location, hostname string) error {
 	if hostname == "" {
 		return nil
+	}
+	if len(strings.TrimSuffix(hostname, ".")) > 253 {
+		return fmt.Errorf("compile direct cloudflared configuration: %s %q exceeds 253 characters", location, hostname)
 	}
 	if strings.TrimSpace(hostname) != hostname || strings.ContainsAny(hostname, "/:@") {
 		return fmt.Errorf("compile direct cloudflared configuration: %s %q is invalid", location, hostname)
@@ -488,8 +508,8 @@ func compileService(location string, service ir.TunnelIngressService) (string, s
 			continue
 		}
 		selected++
-		if choice.service.Path == "" || !filepath.IsAbs(choice.service.Path) {
-			return "", "", fmt.Errorf("compile direct cloudflared configuration: %s.%s.path %q must be absolute", location, choice.name, choice.service.Path)
+		if choice.service.Path == "" || choice.service.Path == "/" || !filepath.IsAbs(choice.service.Path) || hasUnsafeControlOrSpace(choice.service.Path) {
+			return "", "", fmt.Errorf("compile direct cloudflared configuration: %s.%s.path %q must be a valid non-root absolute path", location, choice.name, choice.service.Path)
 		}
 		wire = choice.scheme + choice.service.Path
 		kind = choice.name
@@ -520,9 +540,30 @@ func validateAddress(location, address string) error {
 	if err != nil || host == "" || portText == "" {
 		return fmt.Errorf("compile direct cloudflared configuration: %s %q must be a host:port pair", location, address)
 	}
+	if net.ParseIP(host) == nil {
+		if err := validateAddressHost(location, host); err != nil {
+			return err
+		}
+	}
 	port, err := strconv.ParseUint(portText, 10, 16)
 	if err != nil || port == 0 {
 		return fmt.Errorf("compile direct cloudflared configuration: %s %q contains an invalid port", location, address)
+	}
+	return nil
+}
+
+func hasUnsafeControlOrSpace(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] <= 0x20 || value[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAddressHost(location, host string) error {
+	if host == "" || hasUnsafeControlOrSpace(host) || strings.ContainsAny(host, "/@?#\\*") {
+		return fmt.Errorf("compile direct cloudflared configuration: %s host %q is invalid", location, host)
 	}
 	return nil
 }
@@ -547,6 +588,23 @@ func validateOriginRequest(location string, origin *ir.OriginRequest) error {
 	}
 	if origin.ProxyType != nil && *origin.ProxyType != ir.OriginProxyTypeRegular && *origin.ProxyType != ir.OriginProxyTypeSOCKS5 {
 		return fmt.Errorf("compile direct cloudflared configuration: %s.proxyType %q is invalid", location, *origin.ProxyType)
+	}
+	if origin.HTTPHostHeader != nil {
+		val := *origin.HTTPHostHeader
+		if val == "" || hasUnsafeControlOrSpace(val) || strings.ContainsAny(val, "/@?#\\") {
+			return fmt.Errorf("compile direct cloudflared configuration: %s.httpHostHeader %q is invalid", location, val)
+		}
+		if strings.Contains(val, ":") {
+			if err := validateAddress(location+".httpHostHeader", val); err != nil {
+				return err
+			}
+		}
+	}
+	if origin.OriginServerName != nil {
+		val := *origin.OriginServerName
+		if val == "" || hasUnsafeControlOrSpace(val) || strings.ContainsAny(val, "/@?#\\*:") {
+			return fmt.Errorf("compile direct cloudflared configuration: %s.originServerName %q is invalid", location, val)
+		}
 	}
 	for index, rule := range origin.IPRules {
 		if _, _, err := net.ParseCIDR(rule.Prefix); err != nil {

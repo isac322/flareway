@@ -66,7 +66,7 @@ func TestCompileGoldenAndDeterministicHash(t *testing.T) {
 		t.Fatalf("compiled configuration differs from golden\ngot:\n%s\nwant:\n%s", payload, want)
 	}
 
-	configPayload, err := json.Marshal(compileConfig(gateway))
+	configPayload, err := json.Marshal(mustCompileConfig(t, gateway))
 	if err != nil {
 		t.Fatalf("marshal config for hash: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestCompileNestedPublicCarveOutBeforeProtected(t *testing.T) {
 			},
 		},
 	}
-	payload, err := json.Marshal(compileConfig(gateway))
+	payload, err := json.Marshal(mustCompileConfig(t, gateway))
 	if err != nil {
 		t.Fatalf("marshal compiled config: %v", err)
 	}
@@ -200,7 +200,7 @@ func TestCompileCanonicalizesMultipleAUDsForHost(t *testing.T) {
 		}},
 	}
 
-	config := compileConfig(gateway)
+	config := mustCompileConfig(t, gateway)
 	if len(config.Ingress) != 2 || config.Ingress[0].OriginRequest == nil || config.Ingress[0].OriginRequest.Access == nil {
 		t.Fatalf("Reports ingress = %#v", config.Ingress)
 	}
@@ -239,7 +239,7 @@ func TestCompileEmptyAUDSetBlocksProtectedRemainderAfterCarveOut(t *testing.T) {
 			},
 		},
 	}
-	config := compileConfig(gateway)
+	config := mustCompileConfig(t, gateway)
 	if len(config.Ingress) != 3 || config.Ingress[0].Path != "^/v1(/|$)" || config.Ingress[1].Service != "http_status:403" {
 		t.Fatalf("empty AUD set fail-closed order = %#v", config.Ingress)
 	}
@@ -264,7 +264,7 @@ func TestCompileHostnameSpecificityPrecedesProtectionCategory(t *testing.T) {
 			},
 		},
 	}
-	config := compileConfig(gateway)
+	config := mustCompileConfig(t, gateway)
 	if len(config.Ingress) != 3 || config.Ingress[0].Hostname != "admin.example.com" ||
 		config.Ingress[0].OriginRequest == nil || config.Ingress[0].OriginRequest.Access == nil ||
 		config.Ingress[1].Hostname != "*.example.com" {
@@ -291,7 +291,7 @@ func TestCompileMoreSpecificProtectedApplicationPathFirst(t *testing.T) {
 			},
 		},
 	}
-	config := compileConfig(gateway)
+	config := mustCompileConfig(t, gateway)
 	if len(config.Ingress) != 3 || config.Ingress[0].Path != "^/admin(/|$)" ||
 		config.Ingress[0].OriginRequest.Access.AUDTag[0] != "aud-child" ||
 		config.Ingress[1].OriginRequest.Access.AUDTag[0] != "aud-parent" {
@@ -318,7 +318,7 @@ func TestCompileGatewayUsesEffectiveReachableOriginSettings(t *testing.T) {
 		HTTP2Origin:            &http2Origin,
 	}
 
-	config := compileConfig(gateway)
+	config := mustCompileConfig(t, gateway)
 	assertGatewayOrigin := func(origin *originRequest) {
 		t.Helper()
 		if origin == nil ||
@@ -740,7 +740,7 @@ func TestCompileBlockedPathScopedRuleEvaluatesBeforePublicForwarding(t *testing.
 		},
 	}
 
-	config := compileConfig(gateway)
+	config := mustCompileConfig(t, gateway)
 	if len(config.Ingress) != 4 {
 		t.Fatalf("ingress = %#v, want 4 rules", config.Ingress)
 	}
@@ -758,7 +758,7 @@ func TestCompileBlockedPathScopedRuleEvaluatesBeforePublicForwarding(t *testing.
 	}
 
 	gateway.Cloudflare.Teardown = true
-	teardownConfig := compileConfig(gateway)
+	teardownConfig := mustCompileConfig(t, gateway)
 	if len(teardownConfig.Ingress) != 2 || teardownConfig.Ingress[0].Path != "" || teardownConfig.Ingress[0].Service != "http_status:403" {
 		t.Fatalf("teardown ingress = %#v, want whole-host http_status:403", teardownConfig.Ingress)
 	}
@@ -813,7 +813,7 @@ func TestCompileWaitingAUDAccessPreservesMoreSpecificPublicCarveOut(t *testing.T
 		},
 	}
 
-	config := compileConfig(gateway)
+	config := mustCompileConfig(t, gateway)
 	var appRules, tieRules []ingressRule
 	for _, r := range config.Ingress {
 		switch r.Hostname {
@@ -836,14 +836,41 @@ func TestCompileWaitingAUDAccessPreservesMoreSpecificPublicCarveOut(t *testing.T
 		t.Fatalf("appRules[2] = %#v, want catch-all / -> http://127.0.0.1:18080 third", appRules[2])
 	}
 
-	if len(tieRules) != 4 {
-		t.Fatalf("tie.example.com rules = %#v, want 4 rules", tieRules)
+	if len(tieRules) != 2 {
+		t.Fatalf("tie.example.com rules = %#v, want 2 deduplicated rules", tieRules)
 	}
 	if tieRules[0].Path != "^/same(/|$)" || tieRules[0].Service != "http_status:403" ||
-		tieRules[1].Path != "^/same(/|$)" || tieRules[1].Service != "http://127.0.0.1:18084" ||
-		tieRules[2].Path != "^/same(/|$)" || tieRules[2].Service != "http://127.0.0.1:18083" ||
-		tieRules[3].Path != "" || tieRules[3].Service != "http_status:403" {
+		tieRules[1].Path != "" || tieRules[1].Service != "http_status:403" {
 		t.Fatalf("tie.example.com category tie-break order = %#v", tieRules)
+	}
+
+	// Without the blocked rule, the public carve-out (0) precedes protected (1)
+	// and deduplicates the unreachable protected rule for the same path.
+	unblockedCfg := mustCompileConfig(t, &ir.Gateway{
+		Cloudflare: &ir.Cloudflare{AccountID: "account-id"},
+		Listeners:  []ir.Listener{{Name: "public", Exposure: ir.ExposurePublic}},
+		Domains: []ir.ProtectionDomain{
+			{
+				Name: "tie-forwarding-same", ListenerName: "public", EnvoyPort: 18083, Protected: true, Guard: ir.GuardForwarding,
+				Access:       &ir.AccessGuard{AUDs: []string{"aud-tie"}, TeamName: "team"},
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/same"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "tie.example.com"}},
+			},
+			{
+				Name: "tie-public-same", ListenerName: "public", EnvoyPort: 18084, Guard: ir.GuardUnprotected,
+				IngressPaths: []ir.PathMatch{{Type: ir.PathMatchPathPrefix, Value: "/same"}},
+				VirtualHosts: []ir.VirtualHost{{Hostname: "tie.example.com"}},
+			},
+		},
+	})
+	var unblockedTie []ingressRule
+	for _, r := range unblockedCfg.Ingress {
+		if r.Hostname == "tie.example.com" {
+			unblockedTie = append(unblockedTie, r)
+		}
+	}
+	if len(unblockedTie) != 1 || unblockedTie[0].Path != "^/same(/|$)" || unblockedTie[0].Service != "http://127.0.0.1:18084" {
+		t.Fatalf("unblocked tie.example.com rules = %#v, want single public rule on 18084", unblockedTie)
 	}
 }
 
@@ -912,7 +939,7 @@ func TestCompileExactPathOrderingAcrossPublicAndBlockedRules(t *testing.T) {
 		return out
 	}
 
-	cfg := compileConfig(gateway)
+	cfg := mustCompileConfig(t, gateway)
 
 	denyExact := rulesByHost(cfg, "deny-exact.example.com")
 	if len(denyExact) != 2 || denyExact[0].Path != "^/admin/x$" || denyExact[0].Service != "http_status:403" ||
@@ -975,7 +1002,7 @@ func TestCompileCloudflareAccessOfficialSpecs(t *testing.T) {
 		},
 	}
 
-	cfg := compileConfig(gateway)
+	cfg := mustCompileConfig(t, gateway)
 	byHost := make(map[string][]ingressRule)
 	for _, r := range cfg.Ingress {
 		if r.Hostname != "" {
@@ -1053,4 +1080,13 @@ func TestCompileDirectMaterializesGlobalOriginAccessOnlyForHTTP(t *testing.T) {
 	if cfg.Ingress[4].OriginRequest != nil && cfg.Ingress[4].OriginRequest.Access != nil {
 		t.Fatalf("http_status catch-all wrongly inherited Access: %#v", cfg.Ingress[4])
 	}
+}
+
+func mustCompileConfig(t *testing.T, gateway *ir.Gateway) configBody {
+	t.Helper()
+	cfg, err := compileConfig(gateway)
+	if err != nil {
+		t.Fatalf("compileConfig() error = %v", err)
+	}
+	return cfg
 }
