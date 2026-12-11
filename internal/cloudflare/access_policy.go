@@ -179,7 +179,7 @@ func (client *Client) ListAccessPolicies(ctx context.Context) ([]AccessPolicy, e
 		func(item zero_trust.AccessPolicyListResponse) (AccessPolicy, bool, error) {
 			policy, err := accessPolicyFromListResponse(item)
 			if err != nil {
-				if item.ID != "" || item.Name != "" {
+				if item.ID != "" && item.Name != "" {
 					client.logger.Info("preserving undecodable Cloudflare Access policy identity", "id", item.ID, "name", item.Name, "error", err.Error())
 					decision := string(item.Decision)
 					if parsed, decErr := accessReusablePolicyDecisionFromWire(item.Decision); decErr == nil {

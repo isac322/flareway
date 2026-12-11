@@ -123,7 +123,7 @@ func (client *Client) ListAccessInfrastructureTargets(ctx context.Context) ([]Ac
 		func(item zero_trust.AccessInfrastructureTargetListResponse) (AccessInfrastructureTarget, bool, error) {
 			target, err := validateInfrastructureTargetResponse(infrastructureTargetFromList(item))
 			if err != nil {
-				if item.ID != "" || item.Hostname != "" {
+				if item.ID != "" && item.Hostname != "" {
 					client.logger.Info("preserving undecodable Cloudflare Access infrastructure target identity", "id", item.ID, "hostname", item.Hostname, "error", err.Error())
 					return AccessInfrastructureTarget{ID: item.ID, Hostname: item.Hostname, Undecodable: true}, true, nil
 				}

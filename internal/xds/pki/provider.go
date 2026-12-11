@@ -81,7 +81,7 @@ func WithLogger(logger logr.Logger) ServerTLSProviderOption {
 // xDS server certificate SANs. Empty uses "cluster.local".
 func WithClusterDomain(domain string) ServerTLSProviderOption {
 	return func(p *ServerTLSProvider) {
-		if trimmed := strings.TrimSuffix(domain, "."); trimmed != "" {
+		if trimmed := strings.TrimSuffix(strings.TrimSpace(domain), "."); trimmed != "" {
 			p.clusterDomain = trimmed
 		}
 	}

@@ -155,7 +155,7 @@ func (client *Client) ListAccessCustomPages(ctx context.Context) ([]AccessCustom
 		func(item zero_trust.CustomPageWithoutHTML) (AccessCustomPageSummary, bool, error) {
 			summary, err := accessCustomPageSummaryFromSDK(&item)
 			if err != nil {
-				if item.UID != "" || item.Name != "" {
+				if item.UID != "" && item.Name != "" {
 					client.logger.Info("preserving undecodable Cloudflare Access custom page identity", "id", item.UID, "name", item.Name, "error", err.Error())
 					return AccessCustomPageSummary{ID: item.UID, Name: item.Name, Undecodable: true}, true, nil
 				}

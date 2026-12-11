@@ -150,7 +150,7 @@ func (client *Client) ListAccessGroups(ctx context.Context, options AccessGroupL
 		func(result zero_trust.AccessGroupListResponse) (AccessGroup, bool, error) {
 			group, err := accessGroupFromSDK(result.ID, result.Name, result.Include, result.Require, result.Exclude, result.IsDefault, result.JSON.RawJSON())
 			if err != nil {
-				if result.ID != "" || result.Name != "" {
+				if result.ID != "" && result.Name != "" {
 					client.logger.Info("preserving undecodable Cloudflare Access group identity", "id", result.ID, "name", result.Name, "error", err.Error())
 					return AccessGroup{ID: result.ID, Name: result.Name, Undecodable: true}, true, nil
 				}

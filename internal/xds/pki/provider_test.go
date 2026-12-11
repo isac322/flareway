@@ -232,7 +232,7 @@ func TestServerTLSProviderWithClusterDomainSAN(t *testing.T) {
 		t.Fatal(err)
 	}
 	kube := fake.NewClientBuilder().WithScheme(scheme).Build()
-	provider := NewServerTLSProvider(kube, "flareway-ops", WithNow(time.Now), WithClusterDomain("corp.internal."))
+	provider := NewServerTLSProvider(kube, "flareway-ops", WithNow(time.Now), WithClusterDomain(" corp.internal. "))
 	if err := provider.Refresh(context.Background()); err != nil {
 		t.Fatalf("Refresh() error = %v", err)
 	}

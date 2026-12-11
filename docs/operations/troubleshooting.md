@@ -58,8 +58,8 @@ prerequisites are ready. A missing private VirtualNetwork or HostnameRoute
 blocks its listener, while a missing `:443` / `assumeGatewayTLSDecryption`
 origin-JWT contract on a private HTTPS listener (`originJWT.mode: Required`)
 blocks only the offending domain (private listeners are HTTPS-only on Flareway,
-and non-`80`/`443` ports must set `originJWT.mode: Disabled` because Cloudflare
-Access only injects Access JWTs over WARP on standard ports `80`/`443`).
+and any private `HTTPS` port other than `443`, including `:80`, must set
+`originJWT.mode: Disabled`).
 Healthy listeners can still converge. Shared account and DeviceSettings failures
 deny unprovisioned and uncached private listeners; during a transient
 CloudflareAccount outage, already-converged private listeners keep
