@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -56,6 +57,10 @@ import (
 const (
 	accessStandaloneApplicationAccountIndex            = accessAccountIndex + ".standaloneApplication"
 	accessStandaloneApplicationPolicyIndex             = ".spec.policies.standaloneApplication"
+	accessStandaloneApplicationDependencyIndex         = ".spec.dependencies.standaloneApplication"
+	accessStandaloneApplicationSecretIndex             = ".spec.scimSecrets.standaloneApplication"
+	accessStandaloneApplicationNamespaceIndex          = ".metadata.refNamespaces.standaloneApplication"
+	accessStandaloneServiceTokenSecretIndex            = ".spec.secretRef.standaloneApplication"
 	accessStandaloneApplicationSecretID                = "flareway.bhyoo.com/access-standalone-application-id"
 	accessStandaloneApplicationDeleteAccountAnnotation = "flareway.bhyoo.com/delete-account-binding"
 	accessStandaloneDeleteBindingDomain                = "flareway.bhyoo.com/access-standalone-delete-binding/v1"
@@ -1521,7 +1526,45 @@ func (r *AccessStandaloneApplicationReconciler) SetupWithManager(manager ctrl.Ma
 	}); err != nil {
 		return fmt.Errorf("index AccessStandaloneApplication policy refs: %w", err)
 	}
-	appBuilder := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessStandaloneApplication{}).Owns(&corev1.Secret{}).Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForSecret)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForAccount)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForPolicy)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications)).Watches(&gatewayv1.ReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(r.allStandaloneApplications))
+	if err := indexer.IndexField(context.Background(), &v1alpha1.AccessStandaloneApplication{}, accessStandaloneApplicationDependencyIndex, func(object client.Object) []string {
+		return accessStandaloneDependencyKeys(object.(*v1alpha1.AccessStandaloneApplication))
+	}); err != nil {
+		return fmt.Errorf("index AccessStandaloneApplication dependencies: %w", err)
+	}
+	if err := indexer.IndexField(context.Background(), &v1alpha1.AccessStandaloneApplication{}, accessStandaloneApplicationSecretIndex, func(object client.Object) []string {
+		return accessStandaloneSCIMSecretKeys(object.(*v1alpha1.AccessStandaloneApplication))
+	}); err != nil {
+		return fmt.Errorf("index AccessStandaloneApplication secrets: %w", err)
+	}
+	if err := indexer.IndexField(context.Background(), &v1alpha1.AccessStandaloneApplication{}, accessStandaloneApplicationNamespaceIndex, func(object client.Object) []string {
+		return accessStandaloneNamespaceKeys(object.(*v1alpha1.AccessStandaloneApplication))
+	}); err != nil {
+		return fmt.Errorf("index AccessStandaloneApplication namespaces: %w", err)
+	}
+	if err := indexer.IndexField(context.Background(), &v1alpha1.ServiceToken{}, accessStandaloneServiceTokenSecretIndex, func(object client.Object) []string {
+		tok := object.(*v1alpha1.ServiceToken)
+		if tok.Spec.SecretRef.Name == "" {
+			return nil
+		}
+		return []string{types.NamespacedName{Namespace: tok.Namespace, Name: tok.Spec.SecretRef.Name}.String()}
+	}); err != nil {
+		return fmt.Errorf("index ServiceToken secrets for AccessStandaloneApplication: %w", err)
+	}
+	depOpts := builder.WithPredicates(accessDependencyWatchPredicate)
+	appBuilder := ctrl.NewControllerManagedBy(manager).
+		For(&v1alpha1.AccessStandaloneApplication{}, builder.WithPredicates(desiredStateChangedPredicate)).
+		Owns(&corev1.Secret{}).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForSecret), builder.WithPredicates(secretDataChangedPredicate)).
+		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForAccount)).
+		Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForPolicy), depOpts).
+		Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForDependency), depOpts).
+		Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForDependency), depOpts).
+		Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForDependency), depOpts).
+		Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForDependency), depOpts).
+		Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForDependency), depOpts).
+		Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForDependency), depOpts).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForNamespace), builder.WithPredicates(namespaceLabelsChangedPredicate)).
+		Watches(&gatewayv1.ReferenceGrant{}, handler.EnqueueRequestsFromMapFunc(r.standaloneApplicationsForReferenceGrant))
 	if r.SweepEvents != nil {
 		appBuilder = appBuilder.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
@@ -1534,8 +1577,26 @@ func (r *AccessStandaloneApplicationReconciler) standaloneApplicationsForAccount
 func (r *AccessStandaloneApplicationReconciler) standaloneApplicationsForPolicy(ctx context.Context, object client.Object) []reconcile.Request {
 	return r.listStandaloneApplicationRequests(ctx, client.MatchingFields{accessStandaloneApplicationPolicyIndex: client.ObjectKeyFromObject(object).String()})
 }
-func (r *AccessStandaloneApplicationReconciler) allStandaloneApplications(ctx context.Context, _ client.Object) []reconcile.Request {
-	return r.listStandaloneApplicationRequests(ctx)
+func (r *AccessStandaloneApplicationReconciler) standaloneApplicationsForDependency(ctx context.Context, object client.Object) []reconcile.Request {
+	key, ok := accessDependencyObjectKey(object)
+	if !ok {
+		return nil
+	}
+	return r.listStandaloneApplicationRequests(ctx, client.MatchingFields{accessStandaloneApplicationDependencyIndex: key})
+}
+func (r *AccessStandaloneApplicationReconciler) standaloneApplicationsForNamespace(ctx context.Context, object client.Object) []reconcile.Request {
+	name := object.GetName()
+	if name == "" {
+		return nil
+	}
+	return r.listStandaloneApplicationRequests(ctx, client.MatchingFields{accessStandaloneApplicationNamespaceIndex: name})
+}
+func (r *AccessStandaloneApplicationReconciler) standaloneApplicationsForReferenceGrant(ctx context.Context, object client.Object) []reconcile.Request {
+	ns := object.GetNamespace()
+	if ns == "" {
+		return nil
+	}
+	return r.listStandaloneApplicationRequests(ctx, client.MatchingFields{accessStandaloneApplicationNamespaceIndex: ns})
 }
 func (r *AccessStandaloneApplicationReconciler) listStandaloneApplicationRequests(ctx context.Context, options ...client.ListOption) []reconcile.Request {
 	var list v1alpha1.AccessStandaloneApplicationList
@@ -1550,47 +1611,14 @@ func (r *AccessStandaloneApplicationReconciler) listStandaloneApplicationRequest
 }
 
 func (r *AccessStandaloneApplicationReconciler) standaloneApplicationsForSecret(ctx context.Context, object client.Object) []reconcile.Request {
-	secretKey := client.ObjectKeyFromObject(object)
-	var list v1alpha1.AccessStandaloneApplicationList
-	if err := r.List(ctx, &list); err != nil {
-		return nil
-	}
-	var result []reconcile.Request
-	for i := range list.Items {
-		app := &list.Items[i]
-		if standaloneAppReferencesSecret(ctx, r.Client, app, secretKey) {
-			result = append(result, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(app)})
+	secretKey := client.ObjectKeyFromObject(object).String()
+	requests := r.listStandaloneApplicationRequests(ctx, client.MatchingFields{accessStandaloneApplicationSecretIndex: secretKey})
+	var tokens v1alpha1.ServiceTokenList
+	if err := r.List(ctx, &tokens, client.MatchingFields{accessStandaloneServiceTokenSecretIndex: secretKey}); err == nil {
+		for i := range tokens.Items {
+			depKey := "ServiceToken/" + client.ObjectKeyFromObject(&tokens.Items[i]).String()
+			requests = append(requests, r.listStandaloneApplicationRequests(ctx, client.MatchingFields{accessStandaloneApplicationDependencyIndex: depKey})...)
 		}
 	}
-	return result
-}
-
-func standaloneAppReferencesSecret(ctx context.Context, reader client.Reader, app *v1alpha1.AccessStandaloneApplication, secretKey types.NamespacedName) bool {
-	scim := app.Spec.Application.SCIMConfig
-	if scim == nil || scim.Authentication == nil {
-		return false
-	}
-	for _, method := range standaloneSCIMMethods(scim.Authentication) {
-		switch {
-		case method.HTTPBasic != nil && app.Namespace == secretKey.Namespace && method.HTTPBasic.PasswordSecretRef.Name == secretKey.Name:
-			return true
-		case method.OAuthBearerToken != nil && app.Namespace == secretKey.Namespace && method.OAuthBearerToken.TokenSecretRef.Name == secretKey.Name:
-			return true
-		case method.OAuth2 != nil && app.Namespace == secretKey.Namespace && method.OAuth2.ClientSecretRef.Name == secretKey.Name:
-			return true
-		case method.AccessServiceToken != nil:
-			ns := method.AccessServiceToken.ServiceTokenRef.Namespace
-			if ns == "" {
-				ns = app.Namespace
-			}
-			if ns != secretKey.Namespace || reader == nil {
-				continue
-			}
-			var tok v1alpha1.ServiceToken
-			if err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: method.AccessServiceToken.ServiceTokenRef.Name}, &tok); err == nil && tok.Spec.SecretRef.Name == secretKey.Name {
-				return true
-			}
-		}
-	}
-	return false
+	return deduplicateRequests(requests)
 }
