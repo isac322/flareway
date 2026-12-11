@@ -565,6 +565,7 @@ func canonicalAccessPolicyRefs(defaultNamespace string, refs []v1alpha1.AccessAp
 		seen[key] = struct{}{}
 		keys = append(keys, key)
 	}
+	slices.Sort(keys)
 	return keys
 }
 
@@ -705,7 +706,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 		}
 		ids = append(ids, policyID)
 	}
-	if !bound {
+	if !bound && application.Status.ApplicationID != "" {
 		for _, appliedKey := range application.Status.AppliedPolicies {
 			if _, stillInSpec := specPolicyKeys[appliedKey]; stillInSpec {
 				continue

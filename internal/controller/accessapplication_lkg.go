@@ -169,6 +169,7 @@ func (r *AccessApplicationReconciler) recordedAncestorsLost(ctx context.Context,
 	if application == nil || r.Client == nil || len(application.Status.Ancestors) == 0 {
 		return false, nil
 	}
+	checkedAny := false
 	for _, ancestor := range application.Status.Ancestors {
 		kind := ""
 		if ancestor.AncestorRef.Kind != nil {
@@ -181,112 +182,102 @@ func (r *AccessApplicationReconciler) recordedAncestorsLost(ctx context.Context,
 		key := types.NamespacedName{Namespace: ns, Name: string(ancestor.AncestorRef.Name)}
 		switch kind {
 		case "", "Gateway":
-			var gateway gatewayv1.Gateway
-			if err := r.Get(ctx, key, &gateway); err != nil {
-				if apierrors.IsNotFound(err) {
-					return true, nil
-				}
-				return false, fmt.Errorf("get recorded ancestor Gateway %s: %w", key, err)
-			}
-			if !gateway.DeletionTimestamp.IsZero() {
-				return true, nil
-			}
-			var gatewayClass gatewayv1.GatewayClass
-			if err := r.Get(ctx, types.NamespacedName{Name: string(gateway.Spec.GatewayClassName)}, &gatewayClass); err != nil {
-				if apierrors.IsNotFound(err) {
-					return true, nil
-				}
-				return false, fmt.Errorf("get recorded ancestor GatewayClass %q: %w", gateway.Spec.GatewayClassName, err)
-			}
-			if gatewayClass.Spec.ControllerName != gatewayapi.ControllerName {
-				return true, nil
-			}
-			tunnel, err := r.gatewayTunnel(ctx, &gateway)
+			checkedAny = true
+			viable, err := r.isGatewayAncestorViable(ctx, key)
 			if err != nil {
 				return false, err
 			}
-			if tunnel == nil || !tunnel.DeletionTimestamp.IsZero() {
-				return true, nil
+			if viable {
+				return false, nil
 			}
 		case "HTTPRoute":
+			checkedAny = true
 			var route gatewayv1.HTTPRoute
 			if err := r.Get(ctx, key, &route); err != nil {
 				if apierrors.IsNotFound(err) {
-					return true, nil
+					continue
 				}
 				return false, fmt.Errorf("get recorded ancestor HTTPRoute %s: %w", key, err)
 			}
 			if !route.DeletionTimestamp.IsZero() {
-				return true, nil
+				continue
 			}
-			hasGatewayParent := false
 			for _, parent := range route.Spec.ParentRefs {
 				if (parent.Group != nil && string(*parent.Group) != gatewayv1.GroupName) ||
 					(parent.Kind != nil && string(*parent.Kind) != "Gateway") {
 					continue
 				}
-				hasGatewayParent = true
 				gwNS := route.Namespace
 				if parent.Namespace != nil && *parent.Namespace != "" {
 					gwNS = string(*parent.Namespace)
 				}
 				gwKey := types.NamespacedName{Namespace: gwNS, Name: string(parent.Name)}
-				var gateway gatewayv1.Gateway
-				if err := r.Get(ctx, gwKey, &gateway); err != nil {
-					if apierrors.IsNotFound(err) {
-						return true, nil
-					}
-					return false, fmt.Errorf("get HTTPRoute ancestor Gateway %s: %w", gwKey, err)
-				}
-				if !gateway.DeletionTimestamp.IsZero() {
-					return true, nil
-				}
-				var gatewayClass gatewayv1.GatewayClass
-				if err := r.Get(ctx, types.NamespacedName{Name: string(gateway.Spec.GatewayClassName)}, &gatewayClass); err != nil {
-					if apierrors.IsNotFound(err) {
-						return true, nil
-					}
-					return false, fmt.Errorf("get HTTPRoute ancestor GatewayClass %q: %w", gateway.Spec.GatewayClassName, err)
-				}
-				if gatewayClass.Spec.ControllerName != gatewayapi.ControllerName {
-					return true, nil
-				}
-				tunnel, err := r.gatewayTunnel(ctx, &gateway)
+				viable, err := r.isGatewayAncestorViable(ctx, gwKey)
 				if err != nil {
 					return false, err
 				}
-				if tunnel == nil || !tunnel.DeletionTimestamp.IsZero() {
-					return true, nil
+				if viable {
+					return false, nil
 				}
 			}
-			if !hasGatewayParent {
-				return true, nil
-			}
 		case "NetworkRoute":
+			checkedAny = true
 			var route v1alpha1.NetworkRoute
 			if err := r.Get(ctx, key, &route); err != nil {
 				if apierrors.IsNotFound(err) {
-					return true, nil
+					continue
 				}
 				return false, fmt.Errorf("get recorded ancestor NetworkRoute %s: %w", key, err)
 			}
-			if !route.DeletionTimestamp.IsZero() {
-				return true, nil
+			if route.DeletionTimestamp.IsZero() {
+				return false, nil
 			}
 		case "HostnameRoute":
+			checkedAny = true
 			var route v1alpha1.HostnameRoute
 			if err := r.Get(ctx, key, &route); err != nil {
 				if apierrors.IsNotFound(err) {
-					return true, nil
+					continue
 				}
 				return false, fmt.Errorf("get recorded ancestor HostnameRoute %s: %w", key, err)
 			}
-			if !route.DeletionTimestamp.IsZero() {
-				return true, nil
+			if route.DeletionTimestamp.IsZero() {
+				return false, nil
 			}
 		}
 	}
-	return false, nil
+	return checkedAny, nil
+}
+
+func (r *AccessApplicationReconciler) isGatewayAncestorViable(ctx context.Context, key types.NamespacedName) (bool, error) {
+	var gateway gatewayv1.Gateway
+	if err := r.Get(ctx, key, &gateway); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get recorded ancestor Gateway %s: %w", key, err)
+	}
+	if !gateway.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+	var gatewayClass gatewayv1.GatewayClass
+	if err := r.Get(ctx, types.NamespacedName{Name: string(gateway.Spec.GatewayClassName)}, &gatewayClass); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get recorded ancestor GatewayClass %q: %w", gateway.Spec.GatewayClassName, err)
+	}
+	if gatewayClass.Spec.ControllerName != gatewayapi.ControllerName {
+		return false, nil
+	}
+	tunnel, err := r.gatewayTunnel(ctx, &gateway)
+	if err != nil {
+		return false, err
+	}
+	if tunnel == nil || !tunnel.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+	return true, nil
 }
 
 func (r *AccessApplicationReconciler) evaluateAccessApplicationLKG(

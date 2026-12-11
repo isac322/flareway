@@ -190,8 +190,19 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		var audit faults.Audit
 		audit.RecordFault(compFault)
 		if !compFault.Class.IsSecurity() && resolved.account != nil {
-			if _, _, _, _, _, depErr := r.auditAccessDependencies(ctx, application, resolved, nil, &preflightChecks, true, &audit); depErr != nil {
+			var preflightRemote AccessApplicationCloudflareClient
+			if resolved.accountReady {
+				if client, clientErr := r.cloudflareClient(ctx, application.Namespace, resolved.account); clientErr == nil {
+					preflightRemote = client
+				}
+			}
+			if _, _, _, _, _, depErr := r.auditAccessDependencies(ctx, application, resolved, preflightRemote, &preflightChecks, true, &audit); depErr != nil {
 				return ctrl.Result{}, depErr
+			}
+			if preflightRemote != nil {
+				if refErr := preflightChecks.runAudit(ctx); refErr != nil {
+					audit.RecordError(refErr, faults.ClassInvalid, accessValidationReason(refErr))
+				}
 			}
 		}
 		dominant, hasFault := audit.Dominant()
@@ -242,6 +253,14 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		return ctrl.Result{}, err
 	}
 	if dominant != nil {
+		if !dominant.Class.IsSecurity() {
+			if refErr := referenceChecks.runAudit(ctx); refErr != nil {
+				depAudit.RecordError(refErr, faults.ClassInvalid, accessValidationReason(refErr))
+				if d, ok := depAudit.Dominant(); ok {
+					dominant = d
+				}
+			}
+		}
 		return r.handleDependencyFault(ctx, application, resolved, dominant)
 	}
 
@@ -838,6 +857,7 @@ func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context,
 		status.Domain = ""
 		status.ZoneID = ""
 		status.Tags = nil
+		status.AppliedPolicies = nil
 		status.DataPlanes = nil
 		status.Destinations = nil
 		status.Revocation = nil

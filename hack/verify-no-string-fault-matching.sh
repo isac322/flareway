@@ -14,7 +14,41 @@ search_dirs = [
     "internal/cloudflared",
     "internal/xds",
 ]
-pattern = re.compile(r'strings\.(Contains|HasPrefix|HasSuffix|EqualFold|Index)\s*\([^)]*"not granted"', re.IGNORECASE | re.DOTALL)
+pattern = re.compile(r'\bstrings\.(Contains|HasPrefix|HasSuffix|EqualFold|Index)\s*\(')
+
+
+def extract_call_expr(text: str, open_paren_idx: int) -> str:
+    depth = 0
+    in_double = False
+    in_raw = False
+    escaped = False
+    i = open_paren_idx
+    while i < len(text):
+        ch = text[i]
+        if in_raw:
+            if ch == "`":
+                in_raw = False
+        elif in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        else:
+            if ch == "`":
+                in_raw = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[open_paren_idx : i + 1]
+        i += 1
+    return text[open_paren_idx:]
+
 
 violations = []
 for root in search_dirs:
@@ -23,8 +57,11 @@ for root in search_dirs:
             continue
         text = path.read_text()
         for match in pattern.finditer(text):
-            line = text.count("\n", 0, match.start()) + 1
-            violations.append(f"{path}:{line}: {match.group(0).strip()}")
+            call_expr = extract_call_expr(text, match.end() - 1)
+            if '"not granted"' in call_expr.lower():
+                line = text.count("\n", 0, match.start()) + 1
+                snippet = (match.group(0) + call_expr[1:]).splitlines()[0].strip()
+                violations.append(f"{path}:{line}: {snippet}")
 
 if violations:
     sys.stderr.write('ERROR: untyped "not granted" string matching found in production code:\n')
