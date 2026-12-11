@@ -696,7 +696,7 @@ func (r *DeviceProfileReconciler) resolveRemoteProfile(ctx context.Context, api 
 		}
 		if managementPolicy == v1alpha1.ManagementPolicyObserveOnly && externalID != "" {
 			remote, err := api.GetCustomDeviceProfile(ctx, externalID)
-			return validateResolvedCustomProfile(remote, false, object, err)
+			return validateResolvedCustomProfile(remote, false, object, classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare custom device profile"))
 		}
 		if object.Status.ProfileID != "" {
 			if managementPolicy == v1alpha1.ManagementPolicyManaged && !object.Status.OwnershipVerified {

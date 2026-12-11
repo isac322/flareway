@@ -240,7 +240,10 @@ func observeGatewayRule(ctx context.Context, api flarecloudflare.GatewayRuleAPI,
 	if id != "" {
 		remote, err := api.GetGatewayRule(ctx, id)
 		if err != nil {
-			if authoritative || ignoreRemoteNotFound(err) != nil {
+			if authoritative {
+				return flarecloudflare.GatewayRule{}, classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare Gateway rule")
+			}
+			if ignoreRemoteNotFound(err) != nil {
 				return flarecloudflare.GatewayRule{}, err
 			}
 			// The cached remote ID no longer resolves; fall through to

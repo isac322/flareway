@@ -126,7 +126,7 @@ func (r *HostnameRouteReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		}
 		remote, getErr := api.GetHostnameRoute(ctx, object.Spec.ExternalRef.RouteID)
 		if getErr != nil {
-			return r.finishRemoteError(ctx, object, getErr)
+			return r.finishRemoteError(ctx, object, classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare hostname route"))
 		}
 		owned := object.Status.OwnershipVerified && object.Status.RouteID == remote.ID
 		if conflict := validateObservedHostnameRoute(input, remote); conflict != "" {
@@ -620,6 +620,9 @@ func (r *HostnameRouteReconciler) finishError(ctx context.Context, object *v1alp
 }
 
 func (r *HostnameRouteReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.HostnameRoute, err error) (ctrl.Result, error) {
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+		return r.finishError(ctx, object, err)
+	}
 	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted) {
 		forgetGate(r.Invalidator, "HostnameRoute", client.ObjectKeyFromObject(object))
 		base := client.MergeFrom(object.DeepCopy())

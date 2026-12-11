@@ -175,7 +175,14 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		id = object.Spec.ExternalRef.TokenID
 		remote, getErr := api.GetServiceToken(ctx, scope, id)
 		if getErr != nil {
-			return ctrl.Result{}, r.finishRemoteError(ctx, object, getErr)
+			classified := classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare service token")
+			if _, disp, _ := classifyReconcileError(classified, ""); disp != dispositionRetry {
+				forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
+				return finishClassifiedError(classified, "Pending", func(reason, message string) error {
+					return r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, reason, message, serviceTokenStatusUpdate{OwnershipVerified: object.Status.OwnershipVerified})
+				})
+			}
+			return ctrl.Result{}, r.finishRemoteError(ctx, object, classified)
 		}
 		if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
 			return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", "remote service token name does not match expectation", serviceTokenStatusUpdate{})

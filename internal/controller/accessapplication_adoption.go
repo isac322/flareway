@@ -80,6 +80,25 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	return r.reconcileRemoteApplicationWithDrift(ctx, remote, accountID, scope, application, input, ownerTag, "")
 }
 
+func accessApplicationTargetNotFoundClass(application *v1alpha1.AccessApplication) faults.Class {
+	if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+		return faults.ClassBoundDepDeleted
+	}
+	return faults.ClassInvalid
+}
+
+func newAccessApplicationTargetNotFoundFault(application *v1alpha1.AccessApplication, err error) error {
+	return newPollWaitFault(
+		accessApplicationTargetNotFoundClass(application),
+		"TargetNotFound",
+		externalRefNotFoundRequeue,
+		err,
+		"remote Access application %q could not be resolved: %v",
+		application.Spec.ExternalRef.ApplicationID,
+		err,
+	)
+}
+
 func (r *AccessApplicationReconciler) reconcileRemoteApplicationWithDrift(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
@@ -107,11 +126,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplicationWithDrift(
 		observed, err := remote.GetAccessApplication(ctx, scope, application.Spec.ExternalRef.ApplicationID)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				class := faults.ClassInvalid
-				if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
-					class = faults.ClassBoundDepDeleted
-				}
-				return flarecloudflare.AccessApplication{}, faults.Wrap(class, "TargetNotFound", err)
+				return flarecloudflare.AccessApplication{}, newAccessApplicationTargetNotFoundFault(application, err)
 			}
 			return flarecloudflare.AccessApplication{}, err
 		}
@@ -165,11 +180,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplicationWithDrift(
 		observed, err := remote.GetAccessApplication(ctx, scope, application.Spec.ExternalRef.ApplicationID)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				class := faults.ClassInvalid
-				if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
-					class = faults.ClassBoundDepDeleted
-				}
-				return flarecloudflare.AccessApplication{}, faults.Wrap(class, "TargetNotFound", err)
+				return flarecloudflare.AccessApplication{}, newAccessApplicationTargetNotFoundFault(application, err)
 			}
 			return flarecloudflare.AccessApplication{}, err
 		}
@@ -1147,11 +1158,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplicationWithDrift
 		observed, err := remote.GetAccessApplication(ctx, scope, id)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				class := faults.ClassInvalid
-				if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
-					class = faults.ClassBoundDepDeleted
-				}
-				return flarecloudflare.AccessApplication{}, faults.Wrap(class, "TargetNotFound", err)
+				return flarecloudflare.AccessApplication{}, newAccessApplicationTargetNotFoundFault(application, err)
 			}
 			return flarecloudflare.AccessApplication{}, err
 		}

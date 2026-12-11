@@ -179,6 +179,10 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		}
 		remote, getErr := api.GetAccessGroup(ctx, scope, object.Spec.ExternalRef.GroupID)
 		if getErr != nil {
+			classified := classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare Access group")
+			if _, disp, _ := classifyReconcileError(classified, ""); disp != dispositionRetry {
+				return r.finishError(ctx, object, recordedScope, "Pending", classified)
+			}
 			reason := accessGroupErrorReason(getErr)
 			if reason == "CloudflareError" && metaConditionTrue(object.Status.Conditions, "Accepted") && !flarecloudflare.IsNotFound(getErr) {
 				if patchErr := r.patchReadyError(ctx, object, reason, getErr.Error()); patchErr != nil {

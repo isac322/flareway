@@ -132,7 +132,7 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		}
 		remote, getErr := api.GetNetworkRoute(ctx, object.Spec.ExternalRef.RouteID)
 		if getErr != nil {
-			return r.finishRemoteError(ctx, object, getErr)
+			return r.finishRemoteError(ctx, object, classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare network route"))
 		}
 		owned := object.Status.OwnershipVerified && object.Status.RouteID == remote.ID
 		if conflict := validateObservedNetworkRoute(input, remote); conflict != "" {
@@ -605,6 +605,9 @@ func (r *NetworkRouteReconciler) finishError(ctx context.Context, object *v1alph
 }
 
 func (r *NetworkRouteReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.NetworkRoute, err error) (ctrl.Result, error) {
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+		return r.finishError(ctx, object, err)
+	}
 	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted) {
 		forgetGate(r.Invalidator, "NetworkRoute", client.ObjectKeyFromObject(object))
 		base := client.MergeFrom(object.DeepCopy())

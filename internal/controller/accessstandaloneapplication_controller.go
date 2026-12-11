@@ -154,7 +154,7 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 		}
 		remote, getErr := api.GetAccessApplication(ctx, scope, object.Spec.ExternalRef.ApplicationID)
 		if getErr != nil {
-			return r.finishRemoteError(ctx, object, getErr)
+			return r.finishRemoteError(ctx, object, classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare standalone Access application"))
 		}
 		if expectationErr := verifyAccessApplicationExpectation(remote, object.Spec.Adoption.Expect); expectationErr != nil {
 			return r.finishObserved(ctx, object, remote, scope, metav1.ConditionFalse, "Conflict", expectationErr.Error())

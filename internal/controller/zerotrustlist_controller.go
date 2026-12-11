@@ -144,7 +144,10 @@ func observeGatewayList(ctx context.Context, api flarecloudflare.GatewayListAPI,
 	if id != "" {
 		remote, err := api.GetGatewayList(ctx, id)
 		if err != nil {
-			if authoritative || ignoreRemoteNotFound(err) != nil {
+			if authoritative {
+				return flarecloudflare.GatewayList{}, classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare Zero Trust list")
+			}
+			if ignoreRemoteNotFound(err) != nil {
 				return flarecloudflare.GatewayList{}, err
 			}
 			// The cached remote ID no longer resolves; fall through to

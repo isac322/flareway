@@ -109,7 +109,7 @@ func (r *VirtualNetworkReconciler) Reconcile(ctx context.Context, request ctrl.R
 		}
 		remote, getErr := api.GetVirtualNetwork(ctx, object.Spec.ExternalRef.VirtualNetworkID)
 		if getErr != nil {
-			return r.finishRemoteError(ctx, object, getErr)
+			return r.finishRemoteError(ctx, object, classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare virtual network"))
 		}
 		owned := object.Status.OwnershipVerified && object.Status.VirtualNetworkID == remote.ID
 		if conflict := validateObservedVirtualNetwork(object, remote); conflict != "" {
@@ -411,6 +411,9 @@ func (r *VirtualNetworkReconciler) finishError(ctx context.Context, object *v1al
 }
 
 func (r *VirtualNetworkReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.VirtualNetwork, err error) (ctrl.Result, error) {
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+		return r.finishError(ctx, object, err)
+	}
 	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted) {
 		forgetGate(r.Invalidator, "VirtualNetwork", client.ObjectKeyFromObject(object))
 		base := client.MergeFrom(object.DeepCopy())

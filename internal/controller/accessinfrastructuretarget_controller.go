@@ -104,7 +104,7 @@ func (r *AccessInfrastructureTargetReconciler) Reconcile(ctx context.Context, re
 		}
 		remote, getErr := api.GetAccessInfrastructureTarget(ctx, object.Spec.ExternalRef.TargetID)
 		if getErr != nil {
-			return r.finishRemoteError(ctx, object, getErr)
+			return r.finishRemoteError(ctx, object, classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare Access infrastructure target"))
 		}
 		if expected := object.Spec.Adoption.Expect.Hostname; expected != "" && !strings.EqualFold(remote.Hostname, expected) {
 			return r.finishObserved(ctx, object, remote, nil, metav1.ConditionFalse, "Conflict", fmt.Sprintf("remote target hostname %q does not match expected %q", remote.Hostname, expected))
