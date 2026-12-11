@@ -140,7 +140,11 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		journal != nil &&
 		journal.phase == serviceTokenJournalPhaseRejected &&
 		journal.validateRejected() == nil
-	scope, err := serviceTokenScope(object.Spec.Zone, account.Status.Verified.Zones)
+	zones := account.Status.Verified.Zones
+	if object.Spec.Zone != "" && !cloudflareAccountZonesReady(account) {
+		zones = nil
+	}
+	scope, err := serviceTokenScope(object.Spec.Zone, zones)
 	if err != nil {
 		if journal != nil && !validRejectedForObserve && !journal.matchesSpecIdentity(object, account) {
 			return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Conflict", "service token journal identity does not match the live spec; refusing to resume", serviceTokenStatusUpdate{})

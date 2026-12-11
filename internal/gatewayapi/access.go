@@ -1303,7 +1303,8 @@ func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
 		return false
 	}
 	accountOutage := conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
-		conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+		conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) ||
+		organizationObservationOutage(in.CloudflareAccount.Status.Conditions)
 	if accountOutage {
 		if accountID == "" || handoff.AccountID != accountID {
 			return false
@@ -2048,4 +2049,18 @@ func partitionCrossNamespaceUnprotectedRoutes(
 		})
 	}
 	return partitioned, allowedCount, drops
+}
+
+// organizationObservationOutage reports whether the CloudflareAccount's
+// independent Zero Trust organization probe marks the organization unusable.
+// An absent condition and ControllersDisabled are not outages.
+func organizationObservationOutage(conditions []metav1.Condition) bool {
+	for _, condition := range conditions {
+		if condition.Type != v1alpha1.CloudflareAccountConditionOrganizationObserved {
+			continue
+		}
+		return condition.Status == metav1.ConditionFalse ||
+			(condition.Status == metav1.ConditionUnknown && condition.Reason != "ControllersDisabled")
+	}
+	return false
 }

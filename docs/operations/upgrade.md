@@ -61,6 +61,8 @@ After upgrading from `v0.7.1` or earlier, wait for every `CloudflareAccount`, `A
 
 > **Scheduled removal in `v0.9.0`:** The temporary `status.appliedGeneration == 0` dependency bridge and the pre-`committed` (`<= v0.7.1`) AUD handoff Secret compatibility path remain active throughout `v0.8.x` for zero-downtime upgrades and are scheduled for removal in **`v0.9.0`**. Before upgrading to `v0.9.0`, complete at least one healthy reconciliation on `v0.8.x` so every converged resource records `status.appliedGeneration` and every active AUD Secret stores `committed`/`candidate` (newly created `AccessApplication` resources still use `candidate`-only handoffs until first forwarding convergence).
 
+> **`CloudflareAccount` capability probes in `v0.8`:** `ZonesObserved` and `OrganizationObserved` now report zone and Zero Trust organization reads separately from `Accepted` and `Ready`, which reflect token verification. Gateway-only accounts with a valid token that `v0.7.1` held at `Accepted=False` (for example, after an organization read `403`) move to `Accepted=True` on their first reconcile and start provisioning tunnels that were waiting on them. Review those accounts' grants before upgrading. Rolling back to `v0.7.1` reverts them to `Accepted=False` on an organization read `403`.
+
 ## Changing controller groups
 
 Controller groups are an ownership boundary and also select the sweep targets and remote list calls. Before disabling a group:

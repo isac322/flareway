@@ -715,6 +715,10 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 			break
 		}
 		setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionTrue, "NotApplicable", "The Tunnel configuration has no public hostnames", tunnel.Generation, now), now)
+	case !cloudflareAccountZonesReady(&account):
+		// Retained status.verified.zones may be stale; refuse managed DNS
+		// writes until the zone probe is current again.
+		setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "ZonesUnavailable", fmt.Sprintf("Zones for CloudflareAccount %q are not currently observed; managed DNS records are not changed", account.Name), tunnel.Generation, now), now)
 	default:
 		dnsRecords, dnsConflict, dnsErr := r.ensureDNSForAccount(ctx, cf, tunnel, account.Spec.AccountID, dnsOwnerName, clusterID, remote.ID, publicHosts)
 		if dnsErr != nil {

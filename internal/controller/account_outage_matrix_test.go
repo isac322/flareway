@@ -54,7 +54,8 @@ func TestV060UpgradeAndAccountVerifiedFailureModes(t *testing.T) {
 		t.Fatalf("expected Status.Verified.AccountID = %q, got %q", acct.Spec.AccountID, acct.Status.Verified.AccountID)
 	}
 
-	// InvalidOrganization (empty AuthDomain) retains Verified for the verified AccountID.
+	// InvalidOrganization (empty AuthDomain) keeps the account accepted but clears the
+	// contradicted organization identity while retaining account-scoped facts.
 	h.acctCF.mu.Lock()
 	h.acctCF.organization = flarecloudflare.Organization{Name: "Example", AuthDomain: ""}
 	h.acctCF.mu.Unlock()
@@ -62,8 +63,23 @@ func TestV060UpgradeAndAccountVerifiedFailureModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = h.kube.Get(ctx, types.NamespacedName{Name: "acct"}, &acct)
-	if acct.Status.Verified.TeamName != "team" || acct.Status.Verified.AuthDomain != "team.cloudflareaccess.com" {
-		t.Fatalf("expected Verified retained on InvalidOrganization, got %+v", acct.Status.Verified)
+	if !meta.IsStatusConditionTrue(acct.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) {
+		t.Fatalf("expected Accepted=True on InvalidOrganization, got %+v", acct.Status.Conditions)
+	}
+	if org := meta.FindStatusCondition(acct.Status.Conditions, v1alpha1.CloudflareAccountConditionOrganizationObserved); org == nil || org.Status != metav1.ConditionFalse || org.Reason != "InvalidOrganization" {
+		t.Fatalf("expected OrganizationObserved=False/InvalidOrganization, got %+v", org)
+	}
+	if acct.Status.Verified.AuthDomain != "" || acct.Status.Verified.TeamName != "" {
+		t.Fatalf("expected contradicted organization identity cleared, got %+v", acct.Status.Verified)
+	}
+	if acct.Status.Verified.AccountID != acct.Spec.AccountID || acct.Status.Verified.SecretResourceVersion == "" || len(acct.Status.Verified.Zones) != 1 {
+		t.Fatalf("expected AccountID, SecretResourceVersion, and Zones retained on InvalidOrganization, got %+v", acct.Status.Verified)
+	}
+	h.acctCF.mu.Lock()
+	h.acctCF.organization = flarecloudflare.Organization{Name: "Example", AuthDomain: "team.cloudflareaccess.com"}
+	h.acctCF.mu.Unlock()
+	if _, err := h.acctR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "acct"}}); err != nil {
+		t.Fatal(err)
 	}
 
 	// SecretKeyNotFound retains Verified for the already-verified AccountID.

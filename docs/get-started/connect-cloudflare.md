@@ -8,7 +8,9 @@ Use a scoped user API token or an [account-owned API token](https://developers.c
 
 | Feature | Required Cloudflare capability |
 |---|---|
-| Account verification | Read account, zones, token verification, and Zero Trust organization metadata |
+| Account verification (`Accepted`, `CredentialsValid`) | Token verification only |
+| Zone metadata (`ZonesObserved`) | `Zone: Read`; required for managed public DNS and zone-scoped Access resources |
+| Organization metadata (`OrganizationObserved`) | `Access: Organizations, Identity Providers, and Groups: Read`; required for Access-protected routes (`AccessApplication`, Origin JWT) |
 | Managed tunnels | Read/write Cloudflare Tunnels, tunnel tokens, and tunnel configurations |
 | Managed public DNS | Read zones and read/write DNS records for the granted zones |
 | Access | Read/write Access applications, reusable policies, groups, identity providers, posture rules, and service tokens used by the installation |
@@ -142,7 +144,9 @@ The account is ready when `ACCEPTED`, `CREDENTIALS`, and `READY` show `True` (an
 - `GrantsValid=False` (`InvalidGrants`) means a label selector inside `spec.grants[]` failed to parse; `Ready` turns `False` while valid grants for other namespaces keep working.
 
 - `CredentialsValid=False` means the token cannot be used at all. The reason is `SecretNotFound`, `SecretKeyNotFound`, or `CredentialsInvalid` (Cloudflare rejected the token or reports it inactive). Fix the Secret reference or the token.
-- `CredentialsValid=True` with `Accepted=False` means the token is active but a verification read failed. Reason `CloudflareAPIError` with the message "Cloudflare zones could not be listed" or "Cloudflare Zero Trust organization could not be read" names the call. Check the controller log for that call's error: add the read permission only if Cloudflare reports an authorization failure; for connectivity, rate-limit, or server errors, keep the token scope and let the controller retry. Reason `InvalidOrganization` means the Zero Trust organization returned an unusable auth domain.
+- `Accepted` and `CredentialsValid` reflect token verification only. A Gateway-only token with `Cloudflare Tunnel: Edit`, `Zone: Read`, and `DNS: Edit` reaches `Accepted=True` and `Ready=True` (when grants are valid) without `Access: Organizations, Identity Providers, and Groups: Read`.
+- `ZonesObserved` reports the zone listing. `False` with reason `PermissionDenied`, `NotFound`, or `CloudflareAPIError` blocks managed public DNS and zone-scoped Access resources; add `Zone: Read` only for `PermissionDenied`. `Unknown` (`TransientError`) means the first read hit a connectivity, rate-limit, or server error and the controller retries.
+- `OrganizationObserved` reports the Zero Trust organization read. `False` (`PermissionDenied`, `NotFound`, `CloudflareAPIError`, or `InvalidOrganization` for an unusable auth domain) blocks Access-protected routes (`AccessApplication`, Origin JWT); add the organization read permission only for `PermissionDenied`. When both `--enable-access-controllers=false` and `--enable-organization-controllers=false`, the controller skips this read and reports `OrganizationObserved=Unknown` (`ControllersDisabled`).
 
 Once the account is accepted, `status.verified.accountId` records the verified account ID and `status.verified.zones` lists the zones the token can see. Check that the zones in your grant appear there. If token or control-plane verification later fails for that same `accountId`, Flareway retains `status.verified` and freezes already-converged Access applications and Gateway snapshots in last-known-good state until the account recovers, while blocking new provisioning and revocations fail closed. [Troubleshooting](../operations/troubleshooting.md) covers the other conditions.
 

@@ -241,7 +241,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 
 	var referenceChecks remoteReferenceChecks
-	if !resolved.accountReady {
+	if !resolved.accountReady || cloudflareAccountOrganizationOutage(resolved.account) {
 		return r.reconcileAccountOutage(ctx, application, resolved, &referenceChecks, false)
 	}
 	remote, err := r.cloudflareClient(ctx, application.Namespace, resolved.account)
@@ -1657,6 +1657,9 @@ func accessApplicationScope(application *v1alpha1.AccessApplication, account *v1
 	if application.Spec.Zone == "" {
 		return flarecloudflare.AccessScope{}, nil
 	}
+	if !cloudflareAccountZonesReady(account) {
+		return flarecloudflare.AccessScope{}, fmt.Errorf("zones for CloudflareAccount %q are not currently observed; zone %q cannot be resolved", account.Name, application.Spec.Zone)
+	}
 	zoneName := strings.ToLower(strings.TrimSuffix(application.Spec.Zone, "."))
 	for _, zone := range account.Status.Verified.Zones {
 		if strings.ToLower(strings.TrimSuffix(zone.Name, ".")) == zoneName {
@@ -2799,12 +2802,17 @@ func (r *AccessApplicationReconciler) reconcileAccountOutage(
 			return ctrl.Result{}, handoffErr
 		}
 	}
+	outageMessage := fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", resolved.account.Name)
+	organizationOutage := resolved.accountReady && cloudflareAccountOrganizationOutage(resolved.account)
+	if organizationOutage {
+		outageMessage = fmt.Sprintf("CloudflareAccount %q has no usable Zero Trust organization observation", resolved.account.Name)
+	}
 	if canFreezeAccessApplicationOnAccountOutage(application, resolved, handoffReady) {
 		forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
 		frozen := resolved.compilation
 		frozen.Accepted = false
 		frozen.Reason = "AccountUnavailable"
-		frozen.Message = fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials; preserving last-known-good Access enforcement", resolved.account.Name)
+		frozen.Message = outageMessage + "; preserving last-known-good Access enforcement"
 		status := r.desiredStatus(application, frozen, application.Status.ApplicationID, application.Status.BypassApplications, false)
 		if err := r.patchStatus(ctx, application, status); err != nil {
 			return ctrl.Result{}, err
@@ -2827,11 +2835,23 @@ func (r *AccessApplicationReconciler) reconcileAccountOutage(
 		}
 		if lkgEligible {
 			return r.preserveAccessApplicationLKG(ctx, application, "AccountUnavailable",
-				fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", resolved.account.Name),
-				resolved.compilation, accessApplicationRequeue)
+				outageMessage, resolved.compilation, accessApplicationRequeue)
 		}
 	}
-	return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "AccountUnavailable", fmt.Sprintf("CloudflareAccount %q is not accepted with valid credentials", resolved.account.Name)))
+	if organizationOutage {
+		// Credentials are valid; only the organization probe is unusable.
+		// Block new mutations and report not-ready without revoking tokens or
+		// deleting AUD handoffs. Accepted=False keeps Gateway translation
+		// fail-closed until the organization is observed again.
+		forgetGate(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application))
+		blocked := rejectedFrom(resolved.compilation, "AccountUnavailable", outageMessage)
+		status := r.desiredStatus(application, blocked, application.Status.ApplicationID, application.Status.BypassApplications, false)
+		if err := r.patchStatus(ctx, application, status); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+	}
+	return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "AccountUnavailable", outageMessage))
 }
 
 func (r *AccessApplicationReconciler) cloudflareClient(ctx context.Context, namespace string, account *v1alpha1.CloudflareAccount) (AccessApplicationCloudflareClient, error) {

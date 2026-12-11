@@ -26,6 +26,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -373,6 +374,43 @@ func cloudflareAccountReady(account *v1alpha1.CloudflareAccount) bool {
 	return account != nil &&
 		cloudflareAccountConditionCurrentTrue(account, v1alpha1.CloudflareAccountConditionAccepted) &&
 		cloudflareAccountConditionCurrentTrue(account, v1alpha1.CloudflareAccountConditionCredentialsValid)
+}
+
+// cloudflareAccountOrganizationOutage reports whether the independent
+// Zero Trust organization probe says the Access organization is unusable.
+// An absent condition (legacy status) is not an outage, and
+// ControllersDisabled means observation was intentionally skipped.
+func cloudflareAccountOrganizationOutage(account *v1alpha1.CloudflareAccount) bool {
+	if account == nil {
+		return false
+	}
+	cond := meta.FindStatusCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionOrganizationObserved)
+	if cond == nil {
+		return false
+	}
+	switch cond.Status {
+	case metav1.ConditionFalse:
+		return true
+	case metav1.ConditionUnknown:
+		return cond.Reason != "ControllersDisabled"
+	case metav1.ConditionTrue:
+		return cond.ObservedGeneration != account.Generation
+	}
+	return false
+}
+
+// cloudflareAccountZonesReady reports whether status.verified.zones is
+// current enough to authorize new zone-scoped writes. An absent condition
+// (legacy status) falls back to the existing zone presence checks.
+func cloudflareAccountZonesReady(account *v1alpha1.CloudflareAccount) bool {
+	if account == nil {
+		return false
+	}
+	cond := meta.FindStatusCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionZonesObserved)
+	if cond == nil {
+		return true
+	}
+	return cond.Status == metav1.ConditionTrue && cond.ObservedGeneration == account.Generation
 }
 
 func cloudflareAccountConditionCurrentTrue(account *v1alpha1.CloudflareAccount, conditionType string) bool {

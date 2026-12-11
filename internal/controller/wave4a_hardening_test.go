@@ -197,7 +197,7 @@ func TestWave4CloudflareAccountDeleteRecoversFromAcceptedFalseAndCredentialsInva
 		Build()
 
 	api := &fakeAccountDeleteAPI{
-		zonesErr: &cloudflaresdk.Error{StatusCode: http.StatusForbidden},
+		verifyErr: &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable},
 		org:      flarecloudflare.Organization{Name: "Org", AuthDomain: "team.cloudflareaccess.com"},
 	}
 	r := &CloudflareAccountReconciler{
@@ -224,7 +224,7 @@ func TestWave4CloudflareAccountDeleteRecoversFromAcceptedFalseAndCredentialsInva
 
 	// After 30s with Cloudflare recovered, re-verification succeeds and unblocks Accepted=True.
 	now = now.Add(30 * time.Second)
-	api.zonesErr = nil
+	api.verifyErr = nil
 	if _, err := r.reconcileDelete(ctx, account); err != nil {
 		t.Fatalf("reconcileDelete recovery: %v", err)
 	}

@@ -19,6 +19,7 @@ package sweep
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -32,22 +33,57 @@ import (
 
 // accessScopesAndZones returns the account scope followed by permitted/referenced
 // zone scopes and the full zone-name -> zone-ID map from a single zones(ctx) call.
-func (as *AccountSweeper) accessScopesAndZones(ctx context.Context, specZones, checkpointZones map[string]bool) ([]flarecloudflare.AccessScope, map[string]string, error) {
+//
+// A definitive 403/404 on the zone inventory (token lacks zone-list
+// permission) does not abort the account-scoped Access sweep: it returns only
+// the account scope, an empty zone map (so resolveScope skips every
+// zone-scoped ref instead of judging it missing), and the cause as
+// inventoryErr, which callers fold into the pass's scoped partial via
+// withInventoryFailure. Every other inventory error, including transient
+// 5xx/429/transport failures, still aborts the pass via err.
+func (as *AccountSweeper) accessScopesAndZones(ctx context.Context, specZones, checkpointZones map[string]bool) (scopes []flarecloudflare.AccessScope, byName map[string]string, inventoryErr, err error) {
 	var account v1alpha1.CloudflareAccount
 	if err := as.client.Get(ctx, types.NamespacedName{Name: as.accountName}, &account); err != nil {
-		return nil, nil, fmt.Errorf("get CloudflareAccount %s: %w", as.accountName, err)
+		return nil, nil, nil, fmt.Errorf("get CloudflareAccount %s: %w", as.accountName, err)
 	}
 	zones, err := as.zones(ctx)
 	if err != nil {
-		return nil, nil, err
+		if zoneInventoryUnavailable(err) {
+			return []flarecloudflare.AccessScope{{}}, map[string]string{}, err, nil
+		}
+		return nil, nil, nil, err
 	}
 	scanZones := accessScanZones(zones, account.Spec.Grants, specZones, checkpointZones)
-	scopes := make([]flarecloudflare.AccessScope, 0, 1+len(scanZones))
+	scopes = make([]flarecloudflare.AccessScope, 0, 1+len(scanZones))
 	scopes = append(scopes, flarecloudflare.AccessScope{})
 	for _, zone := range scanZones {
 		scopes = append(scopes, flarecloudflare.AccessScope{ZoneID: zone.ID})
 	}
-	return scopes, zoneIDByName(zones), nil
+	return scopes, zoneIDByName(zones), nil, nil
+}
+
+// zoneInventoryUnavailable reports a definitive 403/404 from ListZones: the
+// zone inventory cannot be observed, but account-scoped listings may still be.
+func zoneInventoryUnavailable(err error) bool {
+	status, ok := flarecloudflare.StatusCode(err)
+	return ok && (status == http.StatusForbidden || status == http.StatusNotFound)
+}
+
+// withInventoryFailure folds an unavailable zone inventory into the pass's
+// scoped partial so zone-scoped refs stay unjudged and the pass is reported
+// partial. A fatal (non-scoped) listing error is returned unchanged.
+func withInventoryFailure(scopedErr, inventoryErr error) error {
+	if inventoryErr == nil {
+		return scopedErr
+	}
+	failure := &zoneFailure{zoneID: "<inventory>", err: inventoryErr}
+	if scopedErr == nil {
+		return scopedListingErr([]error{failure})
+	}
+	if scoped, ok := scopedErr.(*scopedListingError); ok {
+		return &scopedListingError{failures: append([]error{failure}, scoped.failures...)}
+	}
+	return scopedErr
 }
 
 // accessScanZones filters the account's zone inventory to zones covered by
@@ -206,7 +242,7 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 	}
 
 	api, wait := as.remote()
-	scopes, byName, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
+	scopes, byName, inventoryErr, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
 	if err != nil {
 		return nil, err
 	}
@@ -223,6 +259,7 @@ func sweepAccessApplications(ctx context.Context, as *AccountSweeper) ([]DriftIt
 			}
 			return wrapped, nil
 		})
+	scopedErr = withInventoryFailure(scopedErr, inventoryErr)
 	if listed == nil {
 		return nil, scopedErr
 	}
@@ -395,13 +432,14 @@ func sweepAccessStandaloneApplications(ctx context.Context, as *AccountSweeper) 
 	}
 
 	api, wait := as.remote()
-	scopes, byName, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
+	scopes, byName, inventoryErr, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
 	if err != nil {
 		return nil, err
 	}
 	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait,
 		func(a flarecloudflare.AccessApplication) string { return a.ID },
 		api.ListAccessApplications)
+	scopedErr = withInventoryFailure(scopedErr, inventoryErr)
 	if listed == nil {
 		return nil, scopedErr
 	}
@@ -568,7 +606,7 @@ func sweepAccessGroups(ctx context.Context, as *AccountSweeper) ([]DriftItem, er
 	}
 
 	api, wait := as.remote()
-	scopes, byName, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
+	scopes, byName, inventoryErr, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
 	if err != nil {
 		return nil, err
 	}
@@ -577,6 +615,7 @@ func sweepAccessGroups(ctx context.Context, as *AccountSweeper) ([]DriftItem, er
 		func(ctx context.Context, scope flarecloudflare.AccessScope) ([]flarecloudflare.AccessGroup, error) {
 			return api.ListAccessGroups(ctx, flarecloudflare.AccessGroupListOptions{Scope: scope})
 		})
+	scopedErr = withInventoryFailure(scopedErr, inventoryErr)
 	if listed == nil {
 		return nil, scopedErr
 	}
@@ -649,13 +688,14 @@ func sweepServiceTokens(ctx context.Context, as *AccountSweeper) ([]DriftItem, e
 	}
 
 	api, wait := as.remote()
-	scopes, byName, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
+	scopes, byName, inventoryErr, err := as.accessScopesAndZones(ctx, specZones, checkpointZones)
 	if err != nil {
 		return nil, err
 	}
 	remotes, listed, scopedErr := listAccessScoped(ctx, scopes, wait,
 		func(t flarecloudflare.ServiceToken) string { return t.ID },
 		api.ListServiceTokens)
+	scopedErr = withInventoryFailure(scopedErr, inventoryErr)
 	if listed == nil {
 		return nil, scopedErr
 	}

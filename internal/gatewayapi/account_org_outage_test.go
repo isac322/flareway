@@ -1,0 +1,151 @@
+/*
+Copyright 2026 Byeonghoon Yoo.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package gatewayapi
+
+import (
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/ir"
+)
+
+const orgOutageAccountID = "acct-new"
+
+// orgOutageAccount returns an Accepted, credential-valid account. org is the
+// OrganizationObserved condition (nil = legacy status without the condition).
+func orgOutageAccount(org *metav1.Condition, retainVerified bool) *v1alpha1.CloudflareAccount {
+	acct := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: orgOutageAccountID,
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector:    metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "apps"}},
+				Hostnames:            []string{"*.example.com"},
+				Zones:                []string{"example.com"},
+				Exposures:            []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+				UnprotectedHostnames: []string{"*.example.com"},
+			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{AccountID: orgOutageAccountID},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 1},
+			},
+		},
+	}
+	if retainVerified {
+		acct.Status.Verified.TeamName = "team"
+		acct.Status.Verified.AuthDomain = "team.cloudflareaccess.com"
+	}
+	if org != nil {
+		c := *org
+		c.Type = v1alpha1.CloudflareAccountConditionOrganizationObserved
+		c.ObservedGeneration = 1
+		acct.Status.Conditions = append(acct.Status.Conditions, c)
+	}
+	return acct
+}
+
+func orgOutageApp() v1alpha1.AccessApplication {
+	sec := gatewayv1.SectionName("web")
+	return v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "apps"},
+		Spec: v1alpha1.AccessApplicationSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "acct"},
+			Type:       v1alpha1.AccessApplicationTypeSelfHosted,
+			SelfHosted: &v1alpha1.AccessSelfHostedApplicationSpec{},
+			TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{Group: "gateway.networking.k8s.io", Kind: "Gateway", Name: "edge", SectionName: &sec}},
+		},
+	}
+}
+
+func TestAccessHandoffOrganizationObservationOutage(t *testing.T) {
+	appKey := types.NamespacedName{Namespace: "apps", Name: "app"}
+	matching := AUDSecret{AUD: "aud-1", ApplicationID: "cf-app-1", AccountID: orgOutageAccountID, Ready: true}
+	legacy := AUDSecret{AUD: "aud-1", ApplicationID: "cf-app-1", Ready: true}
+
+	for _, tc := range []struct {
+		name          string
+		org           *metav1.Condition
+		legacyMatches bool
+	}{
+		{name: "false-permission-denied-is-outage", org: &metav1.Condition{Status: metav1.ConditionFalse, Reason: "PermissionDenied"}, legacyMatches: false},
+		{name: "unknown-controllers-disabled-is-not-outage", org: &metav1.Condition{Status: metav1.ConditionUnknown, Reason: "ControllersDisabled"}, legacyMatches: true},
+		{name: "absent-legacy-status-is-not-outage", org: nil, legacyMatches: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acct := orgOutageAccount(tc.org, true)
+			in := testOutageGatewayInputs(acct, []v1alpha1.AccessApplication{orgOutageApp()}, nil)
+			if !accessHandoffMatchesAccount(in, matching) {
+				t.Fatal("handoff carrying the current accountId must match")
+			}
+			if got := accessHandoffMatchesAccount(in, legacy); got != tc.legacyMatches {
+				t.Fatalf("legacy empty-accountId handoff match = %v, want %v", got, tc.legacyMatches)
+			}
+
+			for _, h := range []struct {
+				name    string
+				handoff AUDSecret
+				forward bool
+			}{
+				{name: "matching", handoff: matching, forward: true},
+				{name: "legacy", handoff: legacy, forward: tc.legacyMatches},
+			} {
+				in := testOutageGatewayInputs(acct, []v1alpha1.AccessApplication{orgOutageApp()},
+					map[types.NamespacedName]AUDSecret{appKey: h.handoff})
+				gw, _ := Translate(in)
+				if len(gw.Domains) == 0 {
+					t.Fatalf("%s: expected a compiled domain", h.name)
+				}
+				d := gw.Domains[0]
+				if h.forward {
+					if d.Guard != ir.GuardForwarding || d.Access == nil || d.Access.AuthDomain != "team.cloudflareaccess.com" {
+						t.Fatalf("%s: expected LKG GuardForwarding with retained AuthDomain, got %#v", h.name, d)
+					}
+				} else if d.Guard != ir.GuardBlocked {
+					t.Fatalf("%s: expected GuardBlocked, got %#v", h.name, d)
+				}
+			}
+		})
+	}
+}
+
+// A fresh Gateway-only token never observed an organization: unprotected
+// routes still compile, Access-protected routes fail closed (G3).
+func TestTranslateFreshGatewayOnlyTokenFailsClosedForAccess(t *testing.T) {
+	org := &metav1.Condition{Status: metav1.ConditionFalse, Reason: "PermissionDenied"}
+
+	gw, _ := Translate(testOutageGatewayInputs(orgOutageAccount(org, false), nil, nil))
+	if len(gw.Domains) == 0 || gw.Domains[0].Guard != ir.GuardUnprotected || gw.Domains[0].Access != nil {
+		t.Fatalf("expected unprotected route to forward without Access, got %#v", gw.Domains)
+	}
+
+	appKey := types.NamespacedName{Namespace: "apps", Name: "app"}
+	auds := map[types.NamespacedName]AUDSecret{appKey: {AUD: "aud-1", ApplicationID: "cf-app-1", AccountID: orgOutageAccountID, Ready: true}}
+	for name, handoffs := range map[string]map[types.NamespacedName]AUDSecret{"no-handoff": nil, "with-handoff": auds} {
+		gw, _ = Translate(testOutageGatewayInputs(orgOutageAccount(org, false), []v1alpha1.AccessApplication{orgOutageApp()}, handoffs))
+		if len(gw.Domains) == 0 || gw.Domains[0].Guard != ir.GuardBlocked || gw.Domains[0].BlockReason != ir.BlockReasonAccessNotReady {
+			t.Fatalf("%s: expected protected route GuardBlocked/AccessNotReady, got %#v", name, gw.Domains)
+		}
+	}
+}
