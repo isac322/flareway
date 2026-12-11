@@ -388,6 +388,14 @@ func (r *NetworkRouteReconciler) checkOverlap(ctx context.Context, account *v1al
 				}
 				return authErr
 			}
+			if _, _, authErr := authorizePrivateTunnelTarget(ctx, r.Client, account, other.Namespace, other.Spec.TunnelRef, other.Spec.AllowedNamespaces, authz.PrivateRouteNetwork, other.Labels, ""); authErr != nil {
+				if reason := privateErrorReason(authErr); reason == authz.ReasonRefNotPermitted || reason == authz.ReasonUnsupportedValue {
+					continue
+				}
+				if !privateIsValidationError(authErr) {
+					return authErr
+				}
+			}
 		}
 		if privateVirtualNetworkReferenceName(other.Spec.VirtualNetworkRef) != privateVirtualNetworkReferenceName(object.Spec.VirtualNetworkRef) {
 			continue

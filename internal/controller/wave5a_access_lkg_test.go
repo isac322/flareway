@@ -390,6 +390,61 @@ func TestWave5AAccessLKGAndTypedAuthz(t *testing.T) {
 		}
 	})
 
+	t.Run("R6 NetworkRoute and HostnameRoute checkOverlap skip earlier label-denied peers via authorizePrivateTunnelTarget", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = v1alpha1.AddToScheme(scheme)
+		_ = gatewayv1.Install(scheme)
+
+		account := &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: "acct"},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID: "0123456789abcdef0123456789abcdef",
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"ns": "allowed"}},
+					Hostnames:         []string{"svc.internal"},
+					Exposures:         []v1alpha1.Exposure{v1alpha1.ExposurePrivate},
+					PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+					PrivateRoutes: &v1alpha1.CloudflarePrivateRouteGrant{
+						NetworkRouteSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{"route": "allowed"}},
+						HostnameRouteSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"route": "allowed"}},
+					},
+				}},
+			},
+		}
+		allowedNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "allowed", Labels: map[string]string{"ns": "allowed"}}}
+
+		unpermNet := &v1alpha1.NetworkRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "unperm-net", Namespace: "allowed", UID: "unperm-net-uid", CreationTimestamp: metav1.Unix(1000, 0)},
+			Spec:       v1alpha1.NetworkRouteSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, Network: "10.96.0.0/12", TunnelRef: v1alpha1.TunnelReference{Name: "tun"}},
+		}
+		allowedNet := &v1alpha1.NetworkRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "allowed-net", Namespace: "allowed", UID: "allowed-net-uid", Labels: map[string]string{"route": "allowed"}, CreationTimestamp: metav1.Unix(2000, 0)},
+			Spec:       v1alpha1.NetworkRouteSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, Network: "10.96.0.0/16", TunnelRef: v1alpha1.TunnelReference{Name: "tun"}},
+		}
+		unpermHost := &v1alpha1.HostnameRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "unperm-host", Namespace: "allowed", UID: "unperm-host-uid", CreationTimestamp: metav1.Unix(1000, 0)},
+			Spec:       v1alpha1.HostnameRouteSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, Hostname: "svc.internal", TunnelRef: v1alpha1.TunnelReference{Name: "tun"}},
+		}
+		allowedHost := &v1alpha1.HostnameRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "allowed-host", Namespace: "allowed", UID: "allowed-host-uid", Labels: map[string]string{"route": "allowed"}, CreationTimestamp: metav1.Unix(2000, 0)},
+			Spec:       v1alpha1.HostnameRouteSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}, Hostname: "svc.internal", TunnelRef: v1alpha1.TunnelReference{Name: "tun"}},
+		}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(account, allowedNS, unpermNet, allowedNet, unpermHost, allowedHost).Build()
+		netR := &NetworkRouteReconciler{Client: kube, Scheme: scheme}
+		prefix, err := parseMaskedPrefix("10.96.0.0/16")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := netR.checkOverlap(ctx, account, allowedNet, prefix, ""); err != nil {
+			t.Fatalf("expected earlier label-denied NetworkRoute peer to be skipped, got %v", err)
+		}
+		hostR := &HostnameRouteReconciler{Client: kube, Scheme: scheme}
+		if err := hostR.checkOverlap(ctx, account, allowedHost, "svc.internal"); err != nil {
+			t.Fatalf("expected earlier label-denied HostnameRoute peer to be skipped, got %v", err)
+		}
+	})
+
 	t.Run("Reviewer B6 empty resolved gateways with deleted AUD Secret fails closed for HTTPRoute apps", func(t *testing.T) {
 		world := newBlacklistWorld(t)
 		app := world.converge(t)

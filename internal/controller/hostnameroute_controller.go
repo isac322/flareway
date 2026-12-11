@@ -478,6 +478,14 @@ func (r *HostnameRouteReconciler) checkOverlap(ctx context.Context, account *v1a
 				}
 				return authErr
 			}
+			if _, _, authErr := authorizePrivateTunnelTarget(ctx, r.Client, account, other.Namespace, other.Spec.TunnelRef, other.Spec.AllowedNamespaces, authz.PrivateRouteHostname, other.Labels, otherHostname); authErr != nil {
+				if reason := privateErrorReason(authErr); reason == authz.ReasonRefNotPermitted || reason == authz.ReasonUnsupportedValue {
+					continue
+				}
+				if !privateIsValidationError(authErr) {
+					return authErr
+				}
+			}
 		}
 		if privateObjectPrecedes(other.CreationTimestamp, otherKey, object.CreationTimestamp, thisKey) {
 			return privateInvalid("Invalid", "hostname %s overlaps earlier unprogrammed HostnameRoute %s hostname %s", hostname, otherKey, otherHostname)
