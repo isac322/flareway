@@ -1073,9 +1073,9 @@ func (r *WARPConnectorReconciler) SetupWithManager(manager ctrl.Manager) error {
 		For(&flarewayv1alpha1.WARPConnector{}, builder.WithPredicates(desiredStateChangedPredicate)).
 		Owns(&corev1.Secret{}).
 		Watches(&flarewayv1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.warpConnectorsForAccount)).
-		Watches(&flarewayv1alpha1.NetworkRoute{}, handler.EnqueueRequestsFromMapFunc(r.warpConnectorForNetworkRoute)).
-		Watches(&flarewayv1alpha1.HostnameRoute{}, handler.EnqueueRequestsFromMapFunc(r.warpConnectorForHostnameRoute)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.warpConnectorsForNamespace)).
+		Watches(&flarewayv1alpha1.NetworkRoute{}, enqueueRequestsFromOldAndNew(r.warpConnectorForNetworkRoute), builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&flarewayv1alpha1.HostnameRoute{}, enqueueRequestsFromOldAndNew(r.warpConnectorForHostnameRoute), builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.warpConnectorsForNamespace), builder.WithPredicates(namespaceLabelsChangedPredicate)).
 		Named("warpconnector")
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))

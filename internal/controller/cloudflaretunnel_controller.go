@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -3646,14 +3647,14 @@ func (r *CloudflareTunnelReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.CloudflareTunnel{}).
 		Owns(&corev1.Secret{}).
-		Watches(&gatewayv1.Gateway{}, handler.EnqueueRequestsFromMapFunc(r.mapGatewayToTunnel)).
+		Watches(&gatewayv1.Gateway{}, enqueueRequestsFromOldAndNew(r.mapGatewayToTunnel)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.mapAccountToTunnels)).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapSecretToTunnels)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToTunnels)).
+		Watches(&corev1.Secret{}, enqueueRequestsFromOldAndNew(r.mapSecretToTunnels)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToTunnels), builder.WithPredicates(namespaceLabelsChangedPredicate)).
 		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(r.mapDataplaneToTunnel)).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.mapDataplaneToTunnel)).
-		Watches(&v1alpha1.HostnameRoute{}, handler.EnqueueRequestsFromMapFunc(r.mapPrivateRouteToTunnel)).
-		Watches(&v1alpha1.NetworkRoute{}, handler.EnqueueRequestsFromMapFunc(r.mapPrivateRouteToTunnel)).
+		Watches(&v1alpha1.HostnameRoute{}, enqueueRequestsFromOldAndNew(r.mapPrivateRouteToTunnel), builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&v1alpha1.NetworkRoute{}, enqueueRequestsFromOldAndNew(r.mapPrivateRouteToTunnel), builder.WithPredicates(desiredStateChangedPredicate)).
 		Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.mapAccessApplicationToTunnels)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1})
 	if r.SweepEvents != nil {
@@ -3716,7 +3717,7 @@ func (r *CloudflareTunnelReconciler) mapAccessApplicationToTunnels(ctx context.C
 		return nil
 	}
 	var tunnels v1alpha1.CloudflareTunnelList
-	if err := r.List(ctx, &tunnels, client.InNamespace(object.GetNamespace())); err != nil {
+	if err := r.List(ctx, &tunnels); err != nil {
 		return nil
 	}
 	var requests []reconcile.Request

@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -746,20 +747,24 @@ func (r *ZeroTrustOrganizationReconciler) SetupWithManager(manager ctrl.Manager)
 		return fmt.Errorf("index ZeroTrustOrganization accountRef: %w", err)
 	}
 	b := ctrl.NewControllerManagedBy(manager).
-		For(&v1alpha1.ZeroTrustOrganization{}).
-		Watches(&v1alpha1.ZeroTrustOrganization{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange)).
+		For(&v1alpha1.ZeroTrustOrganization{}, builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&v1alpha1.ZeroTrustOrganization{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange), builder.WithPredicates(desiredStateChangedPredicate)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.forAccount)).
 		Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.forOrganizationDependency)).
 		Watches(&v1alpha1.AccessCustomPage{}, handler.EnqueueRequestsFromMapFunc(r.forOrganizationDependency)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange))
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange), builder.WithPredicates(namespaceLabelsChangedPredicate))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
 	return b.Complete(observedReconciler("zero-trust-organization", r))
 }
 
-func (r *ZeroTrustOrganizationReconciler) forWriterChange(ctx context.Context, _ client.Object) []reconcile.Request {
-	return r.allOrganizationRequests(ctx)
+func (r *ZeroTrustOrganizationReconciler) forWriterChange(ctx context.Context, object client.Object) []reconcile.Request {
+	requests := r.allOrganizationRequests(ctx)
+	if _, sameKind := object.(*v1alpha1.ZeroTrustOrganization); sameKind {
+		return excludeSelfRequest(requests, object)
+	}
+	return requests
 }
 
 func (r *ZeroTrustOrganizationReconciler) forOrganizationDependency(ctx context.Context, _ client.Object) []reconcile.Request {

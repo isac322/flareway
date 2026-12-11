@@ -492,9 +492,9 @@ func (r *VirtualNetworkReconciler) SetupWithManager(manager ctrl.Manager) error 
 	b := ctrl.NewControllerManagedBy(manager).
 		For(&v1alpha1.VirtualNetwork{}, builder.WithPredicates(desiredStateChangedPredicate)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.virtualNetworksForAccount)).
-		Watches(&v1alpha1.VirtualNetwork{}, handler.EnqueueRequestsFromMapFunc(r.virtualNetworkPeers), builder.WithPredicates(desiredStateChangedPredicate)).
-		Watches(&v1alpha1.NetworkRoute{}, handler.EnqueueRequestsFromMapFunc(r.virtualNetworkForNetworkRoute)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.virtualNetworksForNamespace)).
+		Watches(&v1alpha1.VirtualNetwork{}, enqueueRequestsFromOldAndNew(r.virtualNetworkPeers), builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&v1alpha1.NetworkRoute{}, enqueueRequestsFromOldAndNew(r.virtualNetworkForNetworkRoute), builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.virtualNetworksForNamespace), builder.WithPredicates(namespaceLabelsChangedPredicate)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1})
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
@@ -515,7 +515,8 @@ func (r *VirtualNetworkReconciler) virtualNetworkPeers(ctx context.Context, obje
 	if !ok {
 		return nil
 	}
-	return r.virtualNetworksForAccount(ctx, &v1alpha1.CloudflareAccount{ObjectMeta: metav1.ObjectMeta{Name: virtualNetwork.Spec.AccountRef.Name}})
+	requests := r.virtualNetworksForAccount(ctx, &v1alpha1.CloudflareAccount{ObjectMeta: metav1.ObjectMeta{Name: virtualNetwork.Spec.AccountRef.Name}})
+	return excludeSelfRequest(requests, virtualNetwork)
 }
 
 func (r *VirtualNetworkReconciler) virtualNetworkForNetworkRoute(_ context.Context, object client.Object) []reconcile.Request {
@@ -541,7 +542,20 @@ func (r *VirtualNetworkReconciler) virtualNetworksForNamespace(ctx context.Conte
 	if err := r.List(ctx, &list, client.InNamespace(object.GetName())); err != nil {
 		return nil
 	}
-	return virtualNetworkRequests(list.Items)
+	requests := virtualNetworkRequests(list.Items)
+	seenAccounts := make(map[string]struct{}, len(list.Items))
+	for i := range list.Items {
+		accountName := list.Items[i].Spec.AccountRef.Name
+		if accountName == "" {
+			continue
+		}
+		if _, seen := seenAccounts[accountName]; seen {
+			continue
+		}
+		seenAccounts[accountName] = struct{}{}
+		requests = append(requests, r.virtualNetworksForAccount(ctx, &v1alpha1.CloudflareAccount{ObjectMeta: metav1.ObjectMeta{Name: accountName}})...)
+	}
+	return deduplicateRequests(requests)
 }
 
 func (r *VirtualNetworkReconciler) networkRouteReferences(ctx context.Context, object *v1alpha1.VirtualNetwork) (string, error) {

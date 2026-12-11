@@ -65,10 +65,13 @@ const (
 	// which already requeues dependents the moment the account recovers.
 	accessApplicationAccountWaitRequeue = time.Minute
 
-	accessApplicationTargetIndex          = "flareway.accessApplication.target"
-	accessApplicationPolicyIndex          = "flareway.accessApplication.policy"
-	accessApplicationAccountIndex         = "flareway.accessApplication.account"
-	accessApplicationHandoffOwnerIndex    = "flareway.accessApplication.handoffOwner"
+	accessApplicationTargetIndex                      = "flareway.accessApplication.target"
+	accessApplicationPolicyIndex                      = "flareway.accessApplication.policy"
+	accessApplicationAccountIndex                     = "flareway.accessApplication.account"
+	accessApplicationNamespaceIndex                   = "flareway.accessApplication.namespace"
+	accessApplicationNetworkRouteTunnelNamespaceIndex = "flareway.accessApplication.networkRouteTunnelNamespace"
+	accessApplicationHostnameRouteNamespaceIndex      = "flareway.accessApplication.hostnameRouteNamespace"
+	accessApplicationHandoffOwnerIndex                = "flareway.accessApplication.handoffOwner"
 	accessApplicationAUDNamespace         = "flareway-system"
 	accessApplicationRevocationAnnotation = gatewayapi.AccessRevocationAnnotation
 	// accessApplicationCheckpointCleanupAnnotation durably marks a verified
@@ -5768,6 +5771,21 @@ func (r *AccessApplicationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index AccessApplication accountRef: %w", err)
 	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.AccessApplication{}, accessApplicationNamespaceIndex, func(object client.Object) []string {
+		return accessApplicationNamespaceKeys(object.(*v1alpha1.AccessApplication))
+	}); err != nil {
+		return fmt.Errorf("index AccessApplication referenced namespaces: %w", err)
+	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.NetworkRoute{}, accessApplicationNetworkRouteTunnelNamespaceIndex, func(object client.Object) []string {
+		return accessApplicationNetworkRouteNamespaceKeys(object.(*v1alpha1.NetworkRoute))
+	}); err != nil {
+		return fmt.Errorf("index NetworkRoute tunnel namespaces: %w", err)
+	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.HostnameRoute{}, accessApplicationHostnameRouteNamespaceIndex, func(object client.Object) []string {
+		return accessApplicationHostnameRouteNamespaceKeys(object.(*v1alpha1.HostnameRoute))
+	}); err != nil {
+		return fmt.Errorf("index HostnameRoute namespaces: %w", err)
+	}
 	if err := ensureGatewayClassIndexes(context.Background(), mgr); err != nil {
 		return err
 	}
@@ -5794,7 +5812,7 @@ func (r *AccessApplicationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&v1alpha1.CloudflareTunnel{}, handler.EnqueueRequestsFromMapFunc(r.mapTunnelToApplications)).
 		Watches(&v1alpha1.WARPConnector{}, handler.EnqueueRequestsFromMapFunc(r.mapWARPConnectorToApplications)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.mapAccountToApplications)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToApplications)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToApplications), builder.WithPredicates(namespaceLabelsChangedPredicate)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.mapHandoffSecretToApplications)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1})
 	if r.SweepEvents != nil {
@@ -6335,12 +6353,88 @@ func (r *AccessApplicationReconciler) mapAccountToApplications(ctx context.Conte
 	return accessApplicationRequests(applications.Items)
 }
 
-func (r *AccessApplicationReconciler) mapNamespaceToApplications(ctx context.Context, object client.Object) []reconcile.Request {
-	var applications v1alpha1.AccessApplicationList
-	if err := r.List(ctx, &applications, client.InNamespace(object.GetName())); err != nil {
+func accessApplicationNamespaceKeys(application *v1alpha1.AccessApplication) []string {
+	if application == nil || application.Namespace == "" {
 		return nil
 	}
-	return accessApplicationRequests(applications.Items)
+	keys := []string{application.Namespace}
+	for _, ref := range application.Spec.Policies {
+		if ref.PolicyRef != nil && ref.PolicyRef.Namespace != "" {
+			keys = append(keys, ref.PolicyRef.Namespace)
+		}
+	}
+	for _, child := range application.Spec.Bypass.Children {
+		if child.PolicyRef != nil && child.PolicyRef.PolicyRef != nil && child.PolicyRef.PolicyRef.Namespace != "" {
+			keys = append(keys, child.PolicyRef.PolicyRef.Namespace)
+		}
+	}
+	for _, page := range application.Spec.Application.CustomPageRefs {
+		if page.ObjectRef != nil && page.ObjectRef.Namespace != "" {
+			keys = append(keys, page.ObjectRef.Namespace)
+		}
+	}
+	if scim := application.Spec.Application.SCIMConfig; scim != nil && scim.Authentication != nil {
+		if scim.Authentication.AccessServiceToken != nil && scim.Authentication.AccessServiceToken.ServiceTokenRef.Namespace != "" {
+			keys = append(keys, scim.Authentication.AccessServiceToken.ServiceTokenRef.Namespace)
+		}
+		for _, extra := range scim.Authentication.Multiple {
+			if extra.AccessServiceToken != nil && extra.AccessServiceToken.ServiceTokenRef.Namespace != "" {
+				keys = append(keys, extra.AccessServiceToken.ServiceTokenRef.Namespace)
+			}
+		}
+	}
+	return compactSortedKeys(keys)
+}
+
+func accessApplicationNetworkRouteNamespaceKeys(route *v1alpha1.NetworkRoute) []string {
+	if route == nil || route.Namespace == "" {
+		return nil
+	}
+	ns := route.Spec.TunnelRef.Namespace
+	if ns == "" {
+		ns = route.Namespace
+	}
+	return []string{ns}
+}
+
+func accessApplicationHostnameRouteNamespaceKeys(route *v1alpha1.HostnameRoute) []string {
+	if route == nil || route.Namespace == "" {
+		return nil
+	}
+	ns := route.Spec.TunnelRef.Namespace
+	if ns == "" {
+		ns = route.Namespace
+	}
+	keys := []string{ns}
+	if srcNS := route.Labels[generatedSourceNamespaceLabel]; srcNS != "" {
+		keys = append(keys, srcNS)
+	}
+	return compactSortedKeys(keys)
+}
+
+func (r *AccessApplicationReconciler) mapNamespaceToApplications(ctx context.Context, object client.Object) []reconcile.Request {
+	ns := object.GetName()
+	if ns == "" {
+		return nil
+	}
+	var requests []reconcile.Request
+	var applications v1alpha1.AccessApplicationList
+	if err := r.List(ctx, &applications, client.MatchingFields{accessApplicationNamespaceIndex: ns}); err == nil {
+		requests = append(requests, accessApplicationRequests(applications.Items)...)
+	}
+	var networkRoutes v1alpha1.NetworkRouteList
+	if err := r.List(ctx, &networkRoutes, client.MatchingFields{accessApplicationNetworkRouteTunnelNamespaceIndex: ns}); err == nil {
+		for index := range networkRoutes.Items {
+			requests = append(requests, r.mapTargetToApplications(ctx, &networkRoutes.Items[index])...)
+		}
+	}
+	var hostnameRoutes v1alpha1.HostnameRouteList
+	if err := r.List(ctx, &hostnameRoutes, client.MatchingFields{accessApplicationHostnameRouteNamespaceIndex: ns}); err == nil {
+		for index := range hostnameRoutes.Items {
+			requests = append(requests, r.mapTargetToApplications(ctx, &hostnameRoutes.Items[index])...)
+		}
+	}
+	return compactReconcileRequests(requests)
 }
 
 // mapHandoffSecretToApplications enqueues every AccessApplication key a

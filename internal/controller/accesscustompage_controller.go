@@ -539,10 +539,10 @@ func (r *AccessCustomPageReconciler) SetupWithManager(manager ctrl.Manager) erro
 	b := ctrl.NewControllerManagedBy(manager).
 		For(&v1alpha1.AccessCustomPage{}, builder.WithPredicates(desiredStateChangedPredicate)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.pagesForAccount)).
-		Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.pagesForApplication)).
-		Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.pagesForStandaloneApplication)).
-		Watches(&v1alpha1.ZeroTrustOrganization{}, handler.EnqueueRequestsFromMapFunc(r.pagesForOrganization)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.pagesForNamespace))
+		Watches(&v1alpha1.AccessApplication{}, enqueueRequestsFromOldAndNew(r.pagesForApplication), builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&v1alpha1.AccessStandaloneApplication{}, enqueueRequestsFromOldAndNew(r.pagesForStandaloneApplication), builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&v1alpha1.ZeroTrustOrganization{}, enqueueRequestsFromOldAndNew(r.pagesForOrganization), builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.pagesForNamespace), builder.WithPredicates(namespaceLabelsChangedPredicate))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
@@ -557,14 +557,20 @@ func (r *AccessCustomPageReconciler) pagesForAccount(ctx context.Context, object
 	return accessCustomPageRequests(list.Items)
 }
 
-func (r *AccessCustomPageReconciler) pagesForApplication(_ context.Context, object client.Object) []reconcile.Request {
-	application := object.(*v1alpha1.AccessApplication)
-	return pagesForCustomPageRefs(application.Namespace, application.Spec.Application.CustomPageRefs)
+func (r *AccessCustomPageReconciler) pagesForApplication(ctx context.Context, object client.Object) []reconcile.Request {
+	application, ok := object.(*v1alpha1.AccessApplication)
+	if !ok {
+		return nil
+	}
+	return r.pagesForCustomPageRefs(ctx, application.Namespace, application.Spec.Application.CustomPageRefs)
 }
 
-func (r *AccessCustomPageReconciler) pagesForStandaloneApplication(_ context.Context, object client.Object) []reconcile.Request {
-	application := object.(*v1alpha1.AccessStandaloneApplication)
-	return pagesForCustomPageRefs(application.Namespace, application.Spec.Application.CustomPageRefs)
+func (r *AccessCustomPageReconciler) pagesForStandaloneApplication(ctx context.Context, object client.Object) []reconcile.Request {
+	application, ok := object.(*v1alpha1.AccessStandaloneApplication)
+	if !ok {
+		return nil
+	}
+	return r.pagesForCustomPageRefs(ctx, application.Namespace, application.Spec.Application.CustomPageRefs)
 }
 
 func (r *AccessCustomPageReconciler) pagesForOrganization(ctx context.Context, object client.Object) []reconcile.Request {
@@ -593,37 +599,44 @@ func (r *AccessCustomPageReconciler) pagesForOrganization(ctx context.Context, o
 			externalIDs = append(externalIDs, ref.ExternalID)
 		}
 	}
-	if len(externalIDs) > 0 {
-		var list v1alpha1.AccessCustomPageList
-		if err := r.List(ctx, &list); err == nil {
-			for i := range list.Items {
-				page := &list.Items[i]
-				if page.DeletionTimestamp.IsZero() || page.Status.CustomPageID == "" {
-					continue
-				}
-				for _, id := range externalIDs {
-					if page.Status.CustomPageID == id {
-						requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: page.Namespace, Name: page.Name}})
-						break
-					}
-				}
-			}
-		}
-	}
-	return requests
+	return deduplicateRequests(append(requests, r.deletingPagesByExternalIDs(ctx, externalIDs)...))
 }
 
-func pagesForCustomPageRefs(defaultNamespace string, refs []v1alpha1.AccessCustomPageReference) []reconcile.Request {
+func (r *AccessCustomPageReconciler) pagesForCustomPageRefs(ctx context.Context, defaultNamespace string, refs []v1alpha1.AccessCustomPageReference) []reconcile.Request {
 	requests := make([]reconcile.Request, 0, len(refs))
+	var externalIDs []string
 	for _, ref := range refs {
-		if ref.ObjectRef == nil {
+		if ref.ObjectRef != nil && ref.ObjectRef.Name != "" {
+			namespace := ref.ObjectRef.Namespace
+			if namespace == "" {
+				namespace = defaultNamespace
+			}
+			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: namespace, Name: ref.ObjectRef.Name}})
+		}
+		if ref.ExternalID != "" {
+			externalIDs = append(externalIDs, ref.ExternalID)
+		}
+	}
+	return deduplicateRequests(append(requests, r.deletingPagesByExternalIDs(ctx, externalIDs)...))
+}
+
+func (r *AccessCustomPageReconciler) deletingPagesByExternalIDs(ctx context.Context, externalIDs []string) []reconcile.Request {
+	if len(externalIDs) == 0 || r.Client == nil {
+		return nil
+	}
+	var list v1alpha1.AccessCustomPageList
+	if err := r.List(ctx, &list); err != nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range list.Items {
+		page := &list.Items[i]
+		if page.DeletionTimestamp.IsZero() || page.Status.CustomPageID == "" {
 			continue
 		}
-		namespace := ref.ObjectRef.Namespace
-		if namespace == "" {
-			namespace = defaultNamespace
+		if slices.Contains(externalIDs, page.Status.CustomPageID) {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(page)})
 		}
-		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: namespace, Name: ref.ObjectRef.Name}})
 	}
 	return requests
 }

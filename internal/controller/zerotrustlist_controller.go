@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -504,14 +505,14 @@ func (r *ZeroTrustListReconciler) SetupWithManager(manager ctrl.Manager) error {
 		return fmt.Errorf("index ZeroTrustList accountRef: %w", err)
 	}
 	b := ctrl.NewControllerManagedBy(manager).
-		For(&v1alpha1.ZeroTrustList{}).
+		For(&v1alpha1.ZeroTrustList{}, builder.WithPredicates(desiredStateChangedPredicate)).
 		Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange)).
 		Watches(&v1alpha1.ZeroTrustGatewayPolicy{}, handler.EnqueueRequestsFromMapFunc(r.listsForConsumer)).
 		Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.listsForConsumer)).
 		Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.listsForConsumer)).
 		Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.listsForConsumer)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.forAccount)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange))
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange), builder.WithPredicates(namespaceLabelsChangedPredicate))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
@@ -633,7 +634,7 @@ func accessRulesContainList(rules []v1alpha1.AccessRule, ruleNS, listNS, listNam
 	return false
 }
 
-func (r *ZeroTrustListReconciler) forWriterChange(ctx context.Context, _ client.Object) []reconcile.Request {
+func (r *ZeroTrustListReconciler) forWriterChange(ctx context.Context, object client.Object) []reconcile.Request {
 	var list v1alpha1.ZeroTrustListList
 	if err := r.List(ctx, &list); err != nil {
 		return nil
@@ -641,6 +642,9 @@ func (r *ZeroTrustListReconciler) forWriterChange(ctx context.Context, _ client.
 	requests := make([]reconcile.Request, len(list.Items))
 	for i := range list.Items {
 		requests[i] = reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])}
+	}
+	if _, sameKind := object.(*v1alpha1.ZeroTrustList); sameKind {
+		return excludeSelfRequest(requests, object)
 	}
 	return requests
 }
