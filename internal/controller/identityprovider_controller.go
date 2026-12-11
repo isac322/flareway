@@ -118,7 +118,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		r.scimCreateBackoff.clear(request.NamespacedName)
 		remote, getErr := api.GetIdentityProvider(ctx, object.Spec.ExternalRef.IDPID)
 		if getErr != nil {
-			return r.finishRemoteError(ctx, object, getErr)
+			return r.finishRemoteError(ctx, object, classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare identity provider"))
 		}
 		if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
 			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "Conflict", "remote identity provider name does not match expectation")

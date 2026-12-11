@@ -533,39 +533,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 	observed, err := r.reconcileRemoteApplicationWithDrift(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application, input, ownerTag, desiredHash)
 	if err != nil {
-		var heldErr *accessApplicationDriftHeldError
-		if errors.As(err, &heldErr) {
-			requeueAfter := r.Freshness.TTL(freshness.GradeAuthz)
-			if heldErr.alreadyHeld {
-				return ctrl.Result{RequeueAfter: requeueAfter}, nil
-			}
-			status := *application.Status.DeepCopy()
-			status.ObservedGeneration = application.Generation
-			setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "DriftHold", heldErr.message, r.now())
-			return ctrl.Result{RequeueAfter: requeueAfter}, r.patchStatus(ctx, application, status)
-		}
-		if !faults.ClassOf(err).IsSecurity() {
-			lkgEligible, lkgErr := r.evaluateAccessApplicationLKG(ctx, application, resolved, lkgEvaluationOptions{})
-			if lkgErr != nil {
-				return ctrl.Result{}, lkgErr
-			}
-			if lkgEligible {
-				reason := "CloudflareError"
-				var requeue time.Duration
-				if flarecloudflare.IsDefiniteNonCreationClientError(err) {
-					reason = "Invalid"
-				} else if faults.IsTransient(err) {
-					requeue = accessApplicationRequeue
-				}
-				var requeueErr error
-				requeue, requeueErr = r.lkgAuditRequeue(ctx, application, resolved, requeue)
-				if requeueErr != nil {
-					return ctrl.Result{}, requeueErr
-				}
-				return r.preserveAccessApplicationLKG(ctx, application, reason, "Remote Access application reconciliation failed: "+err.Error(), resolved.compilation, requeue)
-			}
-		}
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote Access application reconciliation failed: "+err.Error()))
+		return r.finishAccessApplicationRemoteFailure(ctx, application, resolved, err, "Remote Access application reconciliation failed: ")
 	}
 	observedType := v1alpha1.AccessApplicationType(observed.Type)
 	if observedType == "" {
@@ -617,63 +585,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 	children, bypassState, err := r.reconcileBypassApplicationsForAccountWithDrift(ctx, remote, resolved.scope, resolved.account, application, resolved.compilation.Bypass, ownerTag, clusterID, desiredHash)
 	if err != nil {
-		var heldErr *accessApplicationDriftHeldError
-		if errors.As(err, &heldErr) {
-			requeueAfter := r.Freshness.TTL(freshness.GradeAuthz)
-			if heldErr.alreadyHeld {
-				return ctrl.Result{RequeueAfter: requeueAfter}, nil
-			}
-			status := *application.Status.DeepCopy()
-			status.ObservedGeneration = application.Generation
-			setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "DriftHold", heldErr.message, r.now())
-			return ctrl.Result{RequeueAfter: requeueAfter}, r.patchStatus(ctx, application, status)
-		}
-		if errors.Is(err, errAccessApplicationStaleGeneration) {
-			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
-		}
-		_, disp, pollInterval := classifyReconcileError(err, "")
-		if !faults.ClassOf(err).IsSecurity() {
-			lkgEligible, lkgErr := r.evaluateAccessApplicationLKG(ctx, application, resolved, lkgEvaluationOptions{})
-			if lkgErr != nil {
-				return ctrl.Result{}, lkgErr
-			}
-			if lkgEligible {
-				reason := "CloudflareError"
-				var requeue time.Duration
-				switch {
-				case flarecloudflare.IsDefiniteNonCreationClientError(err):
-					reason = "Invalid"
-				case disp == dispositionWaitPoll && pollInterval > 0:
-					reason = accessValidationReason(err)
-					requeue = pollInterval
-				case faults.IsTransient(err):
-					requeue = accessApplicationRequeue
-				}
-				var requeueErr error
-				requeue, requeueErr = r.lkgAuditRequeue(ctx, application, resolved, requeue)
-				if requeueErr != nil {
-					return ctrl.Result{}, requeueErr
-				}
-				return r.preserveAccessApplicationLKG(ctx, application, reason, "Remote bypass application reconciliation failed: "+err.Error(), resolved.compilation, requeue)
-			}
-		}
-		invalidReason := "Pending"
-		if disp == dispositionWaitPoll && pollInterval > 0 {
-			invalidReason = accessValidationReason(err)
-		}
-		res, invErr := r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, invalidReason, "Remote bypass application reconciliation failed: "+err.Error()))
-		if invErr != nil {
-			return res, invErr
-		}
-		if disp == dispositionWaitPoll && pollInterval > 0 {
-			noActiveRevocation := application.Status.ApplicationID == "" &&
-				len(application.Status.BypassApplications) == 0 &&
-				!applicationProgrammed(application)
-			if res.RequeueAfter == 0 || noActiveRevocation {
-				res.RequeueAfter = pollInterval
-			}
-		}
-		return res, nil
+		return r.finishAccessApplicationRemoteFailure(ctx, application, resolved, err, "Remote bypass application reconciliation failed: ")
 	}
 	if err := r.commitPrivateTunnelLedger(ctx, application, desiredPrivateTunnels); err != nil {
 		return ctrl.Result{}, err
@@ -779,6 +691,73 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 	recordGateVerification(r.Invalidator, "AccessApplication", client.ObjectKeyFromObject(application), stamp)
 	return ctrl.Result{RequeueAfter: r.Freshness.TTL(freshness.GradeAuthz)}, nil
+}
+
+func (r *AccessApplicationReconciler) finishAccessApplicationRemoteFailure(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	resolved accessApplicationContext,
+	err error,
+	messagePrefix string,
+) (ctrl.Result, error) {
+	var heldErr *accessApplicationDriftHeldError
+	if errors.As(err, &heldErr) {
+		requeueAfter := r.Freshness.TTL(freshness.GradeAuthz)
+		if heldErr.alreadyHeld {
+			return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		}
+		status := *application.Status.DeepCopy()
+		status.ObservedGeneration = application.Generation
+		setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "DriftHold", heldErr.message, r.now())
+		return ctrl.Result{RequeueAfter: requeueAfter}, r.patchStatus(ctx, application, status)
+	}
+	if errors.Is(err, errAccessApplicationStaleGeneration) {
+		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+	}
+	_, disp, pollInterval := classifyReconcileError(err, "")
+	if !faults.ClassOf(err).IsSecurity() {
+		lkgEligible, lkgErr := r.evaluateAccessApplicationLKG(ctx, application, resolved, lkgEvaluationOptions{})
+		if lkgErr != nil {
+			return ctrl.Result{}, lkgErr
+		}
+		if lkgEligible {
+			reason := "CloudflareError"
+			var requeue time.Duration
+			// Check poll-wait before IsDefiniteNonCreationClientError because 404 is both.
+			switch {
+			case disp == dispositionWaitPoll && pollInterval > 0:
+				reason = accessValidationReason(err)
+				requeue = pollInterval
+			case flarecloudflare.IsDefiniteNonCreationClientError(err):
+				reason = "Invalid"
+			case faults.IsTransient(err):
+				requeue = accessApplicationRequeue
+			}
+			var requeueErr error
+			requeue, requeueErr = r.lkgAuditRequeue(ctx, application, resolved, requeue)
+			if requeueErr != nil {
+				return ctrl.Result{}, requeueErr
+			}
+			return r.preserveAccessApplicationLKG(ctx, application, reason, messagePrefix+err.Error(), resolved.compilation, requeue)
+		}
+	}
+	invalidReason := "Pending"
+	if disp == dispositionWaitPoll && pollInterval > 0 {
+		invalidReason = accessValidationReason(err)
+	}
+	res, invErr := r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, invalidReason, messagePrefix+err.Error()))
+	if invErr != nil {
+		return res, invErr
+	}
+	if disp == dispositionWaitPoll && pollInterval > 0 {
+		noActiveRevocation := application.Status.ApplicationID == "" &&
+			len(application.Status.BypassApplications) == 0 &&
+			!applicationProgrammed(application)
+		if res.RequeueAfter == 0 || noActiveRevocation {
+			res.RequeueAfter = pollInterval
+		}
+	}
+	return res, nil
 }
 
 func (r *AccessApplicationReconciler) reconcileInvalidation(ctx context.Context, application *v1alpha1.AccessApplication, invalid gatewayapi.AccessApplicationCompilation) (ctrl.Result, error) {

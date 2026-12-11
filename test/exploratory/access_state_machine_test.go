@@ -82,8 +82,9 @@ type accessMachine struct {
 	token     string
 	tokenCred string
 
-	accountExists bool
-	credSecret    bool
+	accountExists   bool
+	accountDeleting bool
+	credSecret      bool
 	granted       bool
 	platformOK    bool
 	policyRefsOK  bool
@@ -225,6 +226,7 @@ func (m *accessMachine) purgeLeftovers() {
 		w.tb.Fatalf("list leftover CloudflareAccounts: %v", err)
 	}
 	for index := range accounts.Items {
+		strip(&accounts.Items[index])
 		remove(&accounts.Items[index])
 	}
 
@@ -379,9 +381,15 @@ func (m *accessMachine) CreateAccount(rt *rapid.T) {
 	}
 	w := m.world
 	ctx := context.Background()
-	if err := w.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, &v1alpha1.CloudflareAccount{}); err == nil {
-		rt.Skip("account still exists or is terminating")
+	existing := new(v1alpha1.CloudflareAccount)
+	if err := w.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, existing); err == nil {
+		m.accountExists = true
+		m.accountDeleting = !existing.DeletionTimestamp.IsZero()
+		rt.Skip("account already exists")
+	} else if !apierrors.IsNotFound(err) {
+		rt.Fatalf("get CloudflareAccount before create: %v", err)
 	}
+	m.accountDeleting = false
 	m.granted = rapid.Bool().Draw(rt, "granted")
 	m.platformOK = rapid.Bool().Draw(rt, "platformObjects")
 	m.policyRefsOK = rapid.Bool().Draw(rt, "accessPolicyRefs")
@@ -440,6 +448,7 @@ func (m *accessMachine) CreateAccount(rt *rapid.T) {
 		},
 	}), "create CloudflareAccount")
 	m.accountExists = true
+	m.accountDeleting = false
 	m.refreshDenyMarks()
 	w.rec.Record("CreateAccount",
 		fmt.Sprintf("granted=%t platform=%t policyRefs=%t credentials=%t", m.granted, m.platformOK, m.policyRefsOK, m.credSecret),
@@ -450,12 +459,24 @@ func (m *accessMachine) CreateAccount(rt *rapid.T) {
 // changes the grant object itself; this family never revokes by editing
 // namespace labels alone.
 func (m *accessMachine) MutateAccountGrants(rt *rapid.T) {
-	if !m.accountExists {
+	if !m.accountExists || m.accountDeleting {
 		rt.Skip("no account")
 	}
 	m.drain(rt)
-	wasAccessDenied, wasTokenDenied := m.accessDenied(), m.tokenDenied()
 	ctx := context.Background()
+	var liveAccount v1alpha1.CloudflareAccount
+	if err := m.world.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, &liveAccount); apierrors.IsNotFound(err) {
+		m.accountExists = false
+		m.accountDeleting = false
+		rt.Skip("account no longer exists")
+	} else if err != nil {
+		rt.Fatalf("get CloudflareAccount before grant mutation: %v", err)
+	}
+	m.accountDeleting = !liveAccount.DeletionTimestamp.IsZero()
+	if m.accountDeleting {
+		rt.Skip("account is deleting")
+	}
+	wasAccessDenied, wasTokenDenied := m.accessDenied(), m.tokenDenied()
 	choice := rapid.IntRange(0, 2).Draw(rt, "grantMutation")
 	must(rt, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		account := new(v1alpha1.CloudflareAccount)
@@ -533,20 +554,37 @@ func (m *accessMachine) createCredentialSecret(rt *rapid.T) {
 // the object disappears synchronously and every tenant resource loses its
 // authorization basis at once.
 func (m *accessMachine) DeleteAccount(rt *rapid.T) {
-	if !m.accountExists {
+	if !m.accountExists || m.accountDeleting {
 		rt.Skip("no account")
 	}
 	m.drain(rt)
 	wasAccessDenied, wasTokenDenied := m.accessDenied(), m.tokenDenied()
-	err := m.world.h.client.Delete(context.Background(), &v1alpha1.CloudflareAccount{
+	ctx := context.Background()
+	err := m.world.h.client.Delete(ctx, &v1alpha1.CloudflareAccount{
 		ObjectMeta: metav1.ObjectMeta{Name: m.account},
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
 		rt.Fatalf("delete CloudflareAccount: %v", err)
 	}
-	m.accountExists = false
+	if err := m.world.h.waitStable(ctx); err != nil {
+		rt.Fatalf("wait for CloudflareAccount delete settle: %v", err)
+	}
+	account := new(v1alpha1.CloudflareAccount)
+	if getErr := m.world.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, account); getErr == nil {
+		m.accountExists = true
+		m.accountDeleting = !account.DeletionTimestamp.IsZero()
+	} else if apierrors.IsNotFound(getErr) {
+		m.accountExists = false
+		m.accountDeleting = false
+	} else {
+		rt.Fatalf("get CloudflareAccount after delete: %v", getErr)
+	}
 	m.settleDenyEdge(rt, wasAccessDenied, wasTokenDenied)
-	m.world.rec.Record("DeleteAccount", "deleted", len(m.world.h.stub.PublicJournal()))
+	state := "deleted"
+	if m.accountExists {
+		state = "deleting"
+	}
+	m.world.rec.Record("DeleteAccount", state, len(m.world.h.stub.PublicJournal()))
 }
 
 // UpsertAccessPolicy creates the reusable AccessPolicy in the operator
@@ -899,11 +937,13 @@ func (m *accessMachine) syncModel(rt *rapid.T, ctx context.Context) {
 	account := new(v1alpha1.CloudflareAccount)
 	if err := w.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, account); err == nil {
 		m.accountExists = true
+		m.accountDeleting = !account.DeletionTimestamp.IsZero()
 		for _, condition := range account.Status.Conditions {
 			w.rec.RecordCondition("CloudflareAccount", condition.Type, string(condition.Status), condition.Reason)
 		}
 	} else if apierrors.IsNotFound(err) {
 		m.accountExists = false
+		m.accountDeleting = false
 	} else {
 		rt.Fatalf("get CloudflareAccount: %v", err)
 	}

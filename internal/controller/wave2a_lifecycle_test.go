@@ -1337,8 +1337,9 @@ func TestWave2A_LeafCRUDLifecycleMatrix(t *testing.T) {
 			},
 			Now: func() time.Time { return now },
 		}
-		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "grp"}}); err == nil {
-			t.Fatal("expected 404 error from ObserveOnly missing group")
+		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ns", Name: "grp"}})
+		if err != nil || res.RequeueAfter != externalRefNotFoundRequeue {
+			t.Fatalf("ObserveOnly 404 got res=%+v err=%v, want RequeueAfter=%v nil", res, err, externalRefNotFoundRequeue)
 		}
 		var got v1alpha1.AccessGroup
 		if err := kube.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "grp"}, &got); err != nil {

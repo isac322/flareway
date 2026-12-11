@@ -1814,28 +1814,60 @@ func programAccessFixture(fixture *accessFixture, application *v1alpha1.AccessAp
 // fail-closed data-plane handshake.
 func awaitRevocationLatchAndBlock(fixture *accessFixture, application *v1alpha1.AccessApplication) {
 	gomega.Eventually(func(g gomega.Gomega) {
-		g.Expect(testClient.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
+		g.Expect(testAPIReader.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
 		g.Expect(application.Annotations[accessApplicationRevocationAnnotation]).NotTo(gomega.BeEmpty())
 	}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
-	applyBlockedAfterLatch(fixture, application)
+	ensureBlockedAfterLatch(fixture, application)
 }
 
 func applyBlockedAfterLatch(fixture *accessFixture, application *v1alpha1.AccessApplication) {
-	gomega.Expect(testClient.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
-	var latch accessRevocationLatch
-	gomega.Expect(json.Unmarshal([]byte(application.Annotations[accessApplicationRevocationAnnotation]), &latch)).To(gomega.Succeed())
-	version := int64(1)
-	for _, claim := range latch.Claims {
-		if claim.BaselineVersion >= version {
-			version = claim.BaselineVersion + 1
+	ensureBlockedAfterLatch(fixture, application)
+}
+
+func ensureBlockedAfterLatch(fixture *accessFixture, application *v1alpha1.AccessApplication) {
+	gomega.Eventually(func(g gomega.Gomega) {
+		g.Expect(testAPIReader.Get(testContext, fixture.applicationKey, application)).To(gomega.Succeed())
+		var latch accessRevocationLatch
+		g.Expect(json.Unmarshal([]byte(application.Annotations[accessApplicationRevocationAnnotation]), &latch)).To(gomega.Succeed())
+		version := int64(1)
+		for _, claim := range latch.Claims {
+			if claim.BaselineVersion >= version {
+				version = claim.BaselineVersion + 1
+			}
+		}
+		g.Expect(application.Status.DataPlanes).NotTo(gomega.BeEmpty())
+		expectedEntry := v1alpha1.CloudflareTunnelHostnameStatus{
+			Hostname:          fixture.hostname,
+			ProtectionDomain:  application.Status.DataPlanes[0].ProtectionDomain,
+			AccessApplication: fixture.namespace + "/access",
+			Guard:             v1alpha1.HostnameGuardBlocked,
+			AppliedVersion:    version,
+		}
+		var tunnel v1alpha1.CloudflareTunnel
+		g.Expect(testAPIReader.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
+		if accessTunnelHandshakeBlocked(&tunnel, expectedEntry, version) {
+			return
+		}
+		g.Expect(applyAccessTunnelHandshake(&tunnel, expectedEntry, version)).To(gomega.Succeed())
+		g.Expect(testAPIReader.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
+		g.Expect(accessTunnelHandshakeBlocked(&tunnel, expectedEntry, version)).To(gomega.BeTrue())
+	}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+}
+
+func accessTunnelHandshakeBlocked(tunnel *v1alpha1.CloudflareTunnel, expected v1alpha1.CloudflareTunnelHostnameStatus, version int64) bool {
+	if tunnel.Status.ConfigVersion.Applied != version {
+		return false
+	}
+	for _, entry := range tunnel.Status.Hostnames {
+		if entry.Hostname == expected.Hostname &&
+			entry.ProtectionDomain == expected.ProtectionDomain &&
+			entry.AccessApplication == expected.AccessApplication &&
+			entry.Guard == v1alpha1.HostnameGuardBlocked &&
+			entry.AppliedVersion == version {
+			return true
 		}
 	}
-	var tunnel v1alpha1.CloudflareTunnel
-	gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
-	gomega.Expect(applyAccessTunnelHandshake(&tunnel, v1alpha1.CloudflareTunnelHostnameStatus{
-		Hostname: fixture.hostname, ProtectionDomain: application.Status.DataPlanes[0].ProtectionDomain,
-		AccessApplication: fixture.namespace + "/access", Guard: v1alpha1.HostnameGuardBlocked, AppliedVersion: version,
-	}, version)).To(gomega.Succeed())
+	return false
 }
 
 func applyAccessTunnelHandshake(tunnel *v1alpha1.CloudflareTunnel, hostname v1alpha1.CloudflareTunnelHostnameStatus, version int64) error {

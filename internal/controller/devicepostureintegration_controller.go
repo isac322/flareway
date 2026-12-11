@@ -110,7 +110,7 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 		id := object.Spec.ExternalRef.IntegrationID
 		remote, getErr := api.GetDevicePostureIntegration(ctx, id)
 		if getErr != nil {
-			return r.finishRemoteError(ctx, object, getErr)
+			return r.finishRemoteError(ctx, object, classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare device posture integration"))
 		}
 		if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
 			return ctrl.Result{}, r.patchStatus(ctx, object, "", &remote, id, metav1.ConditionFalse, "Conflict", "remote device posture integration name does not match expectation")

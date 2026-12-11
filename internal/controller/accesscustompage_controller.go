@@ -103,7 +103,7 @@ func (r *AccessCustomPageReconciler) Reconcile(ctx context.Context, request ctrl
 		}
 		remote, getErr := api.GetAccessCustomPage(ctx, object.Spec.ExternalRef.CustomPageID)
 		if getErr != nil {
-			return r.finishRemoteError(ctx, object, getErr)
+			return r.finishRemoteError(ctx, object, classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare Access custom page"))
 		}
 		drift := accessCustomPageDrift(input, remote)
 		message := "Access custom page is observed without mutation"

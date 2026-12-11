@@ -96,12 +96,13 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccountWithD
 			child, err := remote.GetAccessApplication(ctx, scope, declared.ExternalRef.ApplicationID)
 			if err != nil {
 				if isRemoteNotFound(err) {
-					class := faults.ClassInvalid
-					if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
-						class = faults.ClassBoundDepDeleted
-					}
-					return nil, nil, newPollWaitFault(class, "TargetNotFound", externalRefNotFoundRequeue, err,
-						"observe bypass Access application %s%s: %v", bypass.Hostname, bypass.Path, err)
+					return nil, nil, newPollWaitFault(
+						accessApplicationTargetNotFoundClass(application, bypassApplicationIDApplied(application, declared.ExternalRef.ApplicationID)),
+						"TargetNotFound",
+						externalRefNotFoundRequeue,
+						err,
+						"observe bypass Access application %s%s: %v", bypass.Hostname, bypass.Path, err,
+					)
 				}
 				return nil, nil, fmt.Errorf("observe bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err)
 			}
@@ -750,9 +751,14 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		observed, err := remote.GetAccessPolicy(ctx, policyID)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				return "", faults.WrapMessage(faults.ClassBoundDepDeleted, "TargetNotFound",
-					fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err),
-					accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err)})
+				msg := fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", namespace, policy.Name, err)
+				return "", newPollWaitFault(
+					accessApplicationTargetNotFoundClass(application, bypassPolicyIDApplied(application, policyID)),
+					"TargetNotFound",
+					externalRefNotFoundRequeue,
+					accessValidationError{reason: "TargetNotFound", message: msg},
+					"%s", msg,
+				)
 			}
 			return "", fmt.Errorf("resolve AccessPolicy %s/%s remote policy: %w", namespace, policy.Name, err)
 		}
@@ -761,6 +767,30 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		}
 	}
 	return policyID, nil
+}
+
+func bypassApplicationIDApplied(application *v1alpha1.AccessApplication, applicationID string) bool {
+	if application == nil || applicationID == "" {
+		return false
+	}
+	for _, child := range application.Status.BypassApplications {
+		if child.ApplicationID == applicationID {
+			return true
+		}
+	}
+	return false
+}
+
+func bypassPolicyIDApplied(application *v1alpha1.AccessApplication, policyID string) bool {
+	if application == nil || policyID == "" {
+		return false
+	}
+	for _, child := range application.Status.BypassApplications {
+		if child.PolicyID == policyID {
+			return true
+		}
+	}
+	return false
 }
 
 func ownedBypassApplication(application flarecloudflare.AccessApplication, ownerTags, bypassTags []string, expectedName string) bool {

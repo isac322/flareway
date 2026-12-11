@@ -173,7 +173,7 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		}
 		remote, getErr := api.GetAccessPolicy(ctx, object.Spec.ExternalRef.PolicyID)
 		if getErr != nil {
-			return r.finishAccessPolicyError(ctx, object, "CloudflareError", getErr)
+			return r.finishAccessPolicyError(ctx, object, "CloudflareError", classifyRemoteRefError(getErr, "TargetNotFound", externalRefNotFoundRequeue, "get Cloudflare Access policy"))
 		}
 		var wouldApply *v1alpha1.AccessPolicyObservedState
 		message := "Access policy is observed without mutation"

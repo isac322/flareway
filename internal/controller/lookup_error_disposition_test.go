@@ -1042,3 +1042,820 @@ func TestDeviceSettingsAndWARPConnectorDispositionConsistency(t *testing.T) {
 		}
 	})
 }
+
+type observeErrAccessAPI struct {
+	flarecloudflare.AccessAPI
+	getErr error
+}
+
+func (f *observeErrAccessAPI) GetIdentityProvider(context.Context, string) (flarecloudflare.IdentityProvider, error) {
+	return flarecloudflare.IdentityProvider{}, f.getErr
+}
+
+func (f *observeErrAccessAPI) GetDevicePostureRule(context.Context, string) (flarecloudflare.DevicePostureRule, error) {
+	return flarecloudflare.DevicePostureRule{}, f.getErr
+}
+
+func (f *observeErrAccessAPI) GetServiceToken(context.Context, flarecloudflare.AccessScope, string) (flarecloudflare.ServiceToken, error) {
+	return flarecloudflare.ServiceToken{}, f.getErr
+}
+
+func (f *observeErrAccessAPI) GetDevicePostureIntegration(context.Context, string) (flarecloudflare.DevicePostureIntegration, error) {
+	return flarecloudflare.DevicePostureIntegration{}, f.getErr
+}
+
+func (f *observeErrAccessAPI) GetAccessCustomPage(context.Context, string) (flarecloudflare.AccessCustomPage, error) {
+	return flarecloudflare.AccessCustomPage{}, f.getErr
+}
+
+func (f *observeErrAccessAPI) GetAccessPolicy(context.Context, string) (flarecloudflare.AccessPolicy, error) {
+	return flarecloudflare.AccessPolicy{}, f.getErr
+}
+
+func (f *observeErrAccessAPI) GetAccessGroup(context.Context, flarecloudflare.AccessScope, string) (flarecloudflare.AccessGroup, error) {
+	return flarecloudflare.AccessGroup{}, f.getErr
+}
+
+func (f *observeErrAccessAPI) GetAccessApplication(context.Context, flarecloudflare.AccessScope, string) (flarecloudflare.AccessApplication, error) {
+	return flarecloudflare.AccessApplication{}, f.getErr
+}
+
+func (f *observeErrAccessAPI) GetAccessInfrastructureTarget(context.Context, string) (flarecloudflare.AccessInfrastructureTarget, error) {
+	return flarecloudflare.AccessInfrastructureTarget{}, f.getErr
+}
+
+type observeErrPrivateNetworkAPI struct {
+	flarecloudflare.NetworkAPI
+	getErr error
+}
+
+func (f *observeErrPrivateNetworkAPI) GetVirtualNetwork(context.Context, string) (flarecloudflare.VirtualNetwork, error) {
+	return flarecloudflare.VirtualNetwork{}, f.getErr
+}
+
+func (f *observeErrPrivateNetworkAPI) GetNetworkRoute(context.Context, string) (flarecloudflare.NetworkRoute, error) {
+	return flarecloudflare.NetworkRoute{}, f.getErr
+}
+
+func (f *observeErrPrivateNetworkAPI) GetHostnameRoute(context.Context, string) (flarecloudflare.HostnameRoute, error) {
+	return flarecloudflare.HostnameRoute{}, f.getErr
+}
+
+type observeErrGatewayAPI struct {
+	flarecloudflare.GatewayAPI
+	getErr error
+}
+
+func (f *observeErrGatewayAPI) GetGatewayList(context.Context, string) (flarecloudflare.GatewayList, error) {
+	return flarecloudflare.GatewayList{}, f.getErr
+}
+
+func (f *observeErrGatewayAPI) GetGatewayRule(context.Context, string) (flarecloudflare.GatewayRule, error) {
+	return flarecloudflare.GatewayRule{}, f.getErr
+}
+
+type observeErrDeviceProfileAPI struct {
+	flarecloudflare.DeviceProfileAPI
+	getErr error
+}
+
+func (f *observeErrDeviceProfileAPI) GetCustomDeviceProfile(context.Context, string) (flarecloudflare.DeviceProfile, error) {
+	return flarecloudflare.DeviceProfile{}, f.getErr
+}
+
+func TestAccessApplicationRemoteFailureAnd404PollWait(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := dispositionScheme(t)
+	now := time.Date(2026, time.December, 11, 10, 0, 0, 0, time.UTC)
+	account := dispositionAccount("account", "10", true, v1alpha1.GrantPermissionAllowed)
+
+	for _, tc := range []struct {
+		name string
+		app  *v1alpha1.AccessApplication
+		run  func(*AccessApplicationReconciler, *v1alpha1.AccessApplication, AccessApplicationCloudflareClient) error
+	}{
+		{
+			name: "ObserveOnly_404_unbound",
+			app: &v1alpha1.AccessApplication{
+				ObjectMeta: metav1.ObjectMeta{Name: "obs-unbound", Namespace: "tenant-a", Generation: 2},
+				Spec: v1alpha1.AccessApplicationSpec{
+					ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+					ExternalRef:      &v1alpha1.AccessApplicationExternalReference{ApplicationID: "missing-app"},
+				},
+				Status: v1alpha1.AccessApplicationStatus{ObservedGeneration: 1},
+			},
+			run: func(r *AccessApplicationReconciler, app *v1alpha1.AccessApplication, remote AccessApplicationCloudflareClient) error {
+				_, err := r.reconcileRemoteApplication(ctx, remote, account.Spec.AccountID, flarecloudflare.AccessScope{}, app, flarecloudflare.AccessApplicationInput{}, "owner")
+				return err
+			},
+		},
+		{
+			name: "AdoptById_404_bound_revokes_active_app",
+			app: &v1alpha1.AccessApplication{
+				ObjectMeta: metav1.ObjectMeta{Name: "adopt-bound", Namespace: "tenant-a", Generation: 1},
+				Spec: v1alpha1.AccessApplicationSpec{
+					Adoption:    v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID, Expect: v1alpha1.AdoptionExpect{Name: "legacy"}},
+					ExternalRef: &v1alpha1.AccessApplicationExternalReference{ApplicationID: "missing-adopted"},
+				},
+				Status: v1alpha1.AccessApplicationStatus{AppliedGeneration: 1, AppliedAccountID: account.Spec.AccountID},
+			},
+			run: func(r *AccessApplicationReconciler, app *v1alpha1.AccessApplication, remote AccessApplicationCloudflareClient) error {
+				_, err := r.reconcileRemoteApplication(ctx, remote, account.Spec.AccountID, flarecloudflare.AccessScope{}, app, flarecloudflare.AccessApplicationInput{}, "owner")
+				return err
+			},
+		},
+		{
+			name: "AdoptById_404_unbound_preserves_LKG_at_30s",
+			app: &v1alpha1.AccessApplication{
+				ObjectMeta: metav1.ObjectMeta{Name: "adopt-unbound", Namespace: "tenant-a", Generation: 2},
+				Spec: v1alpha1.AccessApplicationSpec{
+					Adoption:    v1alpha1.AdoptionSpec{Mode: v1alpha1.AdoptionModeAdoptByID, Expect: v1alpha1.AdoptionExpect{Name: "legacy"}},
+					ExternalRef: &v1alpha1.AccessApplicationExternalReference{ApplicationID: "missing-adopted"},
+				},
+				Status: v1alpha1.AccessApplicationStatus{ObservedGeneration: 1, OwnershipVerified: true},
+			},
+			run: func(r *AccessApplicationReconciler, app *v1alpha1.AccessApplication, remote AccessApplicationCloudflareClient) error {
+				_, err := r.reconcileRemoteApplication(ctx, remote, account.Spec.AccountID, flarecloudflare.AccessScope{}, app, flarecloudflare.AccessApplicationInput{}, "owner")
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			remote := &observeErrAccessAPI{getErr: testCloudflareStatusError(http.StatusNotFound)}
+			appCopy := tc.app.DeepCopy()
+			r := &AccessApplicationReconciler{Now: func() time.Time { return now }}
+			err := tc.run(r, appCopy, remote)
+			reason, disp, poll := classifyReconcileError(err, "")
+			if reason != "TargetNotFound" || disp != dispositionWaitPoll || poll != externalRefNotFoundRequeue {
+				t.Fatalf("got (%q, %v, %v), err=%v", reason, disp, poll, err)
+			}
+
+			// Verify both non-LKG and LKG remote-failure paths honor poll-wait before IsDefiniteNonCreationClientError(404).
+			for _, withLKG := range []bool{false, true} {
+				caseApp := tc.app.DeepCopy()
+				if withLKG {
+					caseApp.Status.ApplicationID = "app-lkg"
+					caseApp.Status.OwnershipVerified = true
+					caseApp.Status.ObservedGeneration = caseApp.Generation
+					caseApp.Status.AppliedGeneration = caseApp.Generation
+					caseApp.Status.AppliedAccountID = account.Spec.AccountID
+					caseApp.Status.Conditions = []metav1.Condition{
+						{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"},
+						{Type: accessApplicationConditionProgrammed, Status: metav1.ConditionTrue, Reason: "Programmed"},
+					}
+				}
+				kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AccessApplication{}).WithObjects(caseApp).Build()
+				rec := &AccessApplicationReconciler{Client: kube, Scheme: scheme, Now: func() time.Time { return now }}
+				resolved := accessApplicationContext{
+					account: account,
+					compilation: gatewayapi.AccessApplicationCompilation{
+						Accepted: true,
+						Reason:   "Accepted",
+					},
+				}
+				res, finishErr := rec.finishAccessApplicationRemoteFailure(ctx, caseApp, resolved, err, "Remote Access application reconciliation failed: ")
+				wantRequeue := externalRefNotFoundRequeue
+				if faults.ClassOf(err).IsSecurity() && caseApp.Status.ApplicationID != "" {
+					// Security-bound deletion faults start active revocation instead of LKG 30s polling.
+					wantRequeue = accessApplicationRequeue
+				}
+				if finishErr != nil || res.RequeueAfter != wantRequeue {
+					t.Fatalf("withLKG=%t got res=%+v err=%v, want RequeueAfter=%v nil", withLKG, res, finishErr, wantRequeue)
+				}
+				var latest v1alpha1.AccessApplication
+				if getErr := kube.Get(ctx, client.ObjectKeyFromObject(caseApp), &latest); getErr != nil {
+					t.Fatal(getErr)
+				}
+				prog := meta.FindStatusCondition(latest.Status.Conditions, accessApplicationConditionProgrammed)
+				if prog == nil || prog.Status != metav1.ConditionFalse || prog.Reason != "TargetNotFound" {
+					t.Fatalf("withLKG=%t Programmed=%#v, want False/TargetNotFound", withLKG, prog)
+				}
+			}
+		})
+	}
+
+	t.Run("ObserveOnly bypass PolicyRef 404 respects bound vs unbound and polls 30s", func(t *testing.T) {
+		t.Parallel()
+		pol := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "obs-pol", Namespace: "tenant-a", Generation: 1},
+			Spec: v1alpha1.AccessPolicySpec{
+				AccountRef:       corev1.LocalObjectReference{Name: "account"},
+				Decision:         v1alpha1.AccessPolicyDecisionBypass,
+				Include:          []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+				ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+				ExternalRef:      &v1alpha1.AccessPolicyExternalReference{PolicyID: "pol-remote"},
+			},
+			Status: v1alpha1.AccessPolicyStatus{
+				PolicyID:           "pol-remote",
+				ObservedGeneration: 1,
+				AppliedGeneration:  1,
+				AppliedAccountID:   account.Spec.AccountID,
+				Conditions:         []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Observed", ObservedGeneration: 1}},
+			},
+		}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-a", Labels: map[string]string{"tenant": "true"}}},
+			pol,
+		).Build()
+		r := &AccessApplicationReconciler{Client: kube, Scheme: scheme}
+		remote := &observeErrAccessAPI{getErr: testCloudflareStatusError(http.StatusNotFound)}
+
+		unboundApp := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-unbound", Namespace: "tenant-a", Generation: 2},
+			Status:     v1alpha1.AccessApplicationStatus{ObservedGeneration: 1},
+		}
+		_, err := r.resolveBypassPolicyReference(ctx, unboundApp, account, true, remote, v1alpha1.AccessApplicationPolicyReference{
+			PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "obs-pol"},
+		})
+		reason, disp, poll := classifyReconcileError(err, "")
+		if reason != "TargetNotFound" || disp != dispositionWaitPoll || poll != externalRefNotFoundRequeue || faults.ClassOf(err) != faults.ClassInvalid {
+			t.Fatalf("unbound PolicyRef 404 got (%q, %v, %v, class=%v), err=%v", reason, disp, poll, faults.ClassOf(err), err)
+		}
+
+		boundApp := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-initial", Namespace: "tenant-a", Generation: 1},
+		}
+		_, err = r.resolveBypassPolicyReference(ctx, boundApp, account, true, remote, v1alpha1.AccessApplicationPolicyReference{
+			PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "obs-pol"},
+		})
+		if cls := faults.ClassOf(err); cls != faults.ClassBoundDepDeleted {
+			t.Fatalf("initial/bound PolicyRef 404 class = %v, want %v", cls, faults.ClassBoundDepDeleted)
+		}
+
+		// Previously active bypass policy disappearing during a pending spec edit must remain fail-closed.
+		pendingEditActivePolicyApp := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-pending-edit", Namespace: "tenant-a", Generation: 2},
+			Status: v1alpha1.AccessApplicationStatus{
+				ObservedGeneration: 1,
+				BypassApplications: []v1alpha1.AccessBypassApplicationStatus{{
+					Hostname:      "api.example.test",
+					Path:          "/public",
+					ApplicationID: "bypass-child-1",
+					PolicyID:      "pol-remote",
+				}},
+			},
+		}
+		_, err = r.resolveBypassPolicyReference(ctx, pendingEditActivePolicyApp, account, true, remote, v1alpha1.AccessApplicationPolicyReference{
+			PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "obs-pol"},
+		})
+		if cls := faults.ClassOf(err); cls != faults.ClassBoundDepDeleted {
+			t.Fatalf("active bypass PolicyRef 404 during pending spec edit class = %v, want %v", cls, faults.ClassBoundDepDeleted)
+		}
+	})
+
+	t.Run("LKG non-404 HTTP 400 preserves LKG with Invalid reason", func(t *testing.T) {
+		t.Parallel()
+		app := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-400", Namespace: "tenant-a", Generation: 1},
+			Status: v1alpha1.AccessApplicationStatus{
+				ApplicationID:      "app-lkg",
+				OwnershipVerified:  true,
+				ObservedGeneration: 1,
+				AppliedGeneration:  1,
+				AppliedAccountID:   account.Spec.AccountID,
+				Conditions: []metav1.Condition{
+					{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"},
+					{Type: accessApplicationConditionProgrammed, Status: metav1.ConditionTrue, Reason: "Programmed"},
+				},
+			},
+		}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AccessApplication{}).WithObjects(app).Build()
+		rec := &AccessApplicationReconciler{Client: kube, Scheme: scheme, Now: func() time.Time { return now }}
+		resolved := accessApplicationContext{
+			account: account,
+			compilation: gatewayapi.AccessApplicationCompilation{
+				Accepted: true,
+				Reason:   "Accepted",
+			},
+		}
+		badReq := testCloudflareStatusError(http.StatusBadRequest)
+		res, err := rec.finishAccessApplicationRemoteFailure(ctx, app, resolved, badReq, "Remote Access application reconciliation failed: ")
+		if err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("got res=%+v err=%v, want zero nil", res, err)
+		}
+		var latest v1alpha1.AccessApplication
+		if getErr := kube.Get(ctx, client.ObjectKeyFromObject(app), &latest); getErr != nil {
+			t.Fatal(getErr)
+		}
+		prog := meta.FindStatusCondition(latest.Status.Conditions, accessApplicationConditionProgrammed)
+		if prog == nil || prog.Status != metav1.ConditionFalse || prog.Reason != "Invalid" {
+			t.Fatalf("Programmed = %#v, want False/Invalid", prog)
+		}
+	})
+}
+
+func TestObserveOnlyExternalRef404And500AcrossAll15Controllers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := dispositionScheme(t)
+	now := time.Date(2026, time.December, 11, 10, 0, 0, 0, time.UTC)
+
+	makeAccount := func() *v1alpha1.CloudflareAccount {
+		account := dispositionAccount("account", "10", true, v1alpha1.GrantPermissionAllowed)
+		account.Spec.Grants[0].PrivateRoutes = &v1alpha1.CloudflarePrivateRouteGrant{
+			NetworkRouteSelector:  &metav1.LabelSelector{},
+			HostnameRouteSelector: &metav1.LabelSelector{},
+		}
+		return account
+	}
+	makeSecret := func() *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "api-token", Namespace: "tenant-a", ResourceVersion: "10"},
+			Data:       map[string][]byte{"token": []byte("api-token")},
+		}
+	}
+	makeTunnel := func() *v1alpha1.CloudflareTunnel {
+		return &v1alpha1.CloudflareTunnel{
+			ObjectMeta: metav1.ObjectMeta{Name: "tun", Namespace: "tenant-a"},
+			Spec:       v1alpha1.CloudflareTunnelSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}},
+			Status: v1alpha1.CloudflareTunnelStatus{
+				TunnelID:          "tun-id",
+				OwnershipVerified: true,
+				Conditions:        []metav1.Condition{{Type: v1alpha1.CloudflareTunnelConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted"}},
+			},
+		}
+	}
+	condReason := func(conditions []metav1.Condition, condType string) string {
+		c := meta.FindStatusCondition(conditions, condType)
+		if c == nil {
+			return ""
+		}
+		return c.Reason
+	}
+
+	type controllerCase struct {
+		name      string
+		object    func() client.Object
+		reconcile func(kube client.Client, stubErr error) (ctrl.Result, error)
+		reason    func(kube client.Client) string
+	}
+
+	cases := []controllerCase{
+		{
+			name: "IdentityProvider",
+			object: func() client.Object {
+				return &v1alpha1.IdentityProvider{
+					ObjectMeta: metav1.ObjectMeta{Name: "idp", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.IdentityProviderFinalizer}},
+					Spec: v1alpha1.IdentityProviderSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Name:             "idp",
+						Type:             v1alpha1.IdentityProviderTypeGoogle,
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.IdentityProviderExternalReference{IDPID: "missing-idp"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &IdentityProviderReconciler{
+					Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+						return &observeErrAccessAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "idp"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.IdentityProvider
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "idp"}, &o)
+				return condReason(o.Status.Conditions, "Ready")
+			},
+		},
+		{
+			name: "DevicePostureRule",
+			object: func() client.Object {
+				return &v1alpha1.DevicePostureRule{
+					ObjectMeta: metav1.ObjectMeta{Name: "dpr", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.DevicePostureRuleFinalizer}},
+					Spec: v1alpha1.DevicePostureRuleSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Name:             "dpr",
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.DevicePostureRuleExternalReference{RuleID: "missing-rule"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &DevicePostureRuleReconciler{
+					Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+						return &observeErrAccessAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "dpr"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.DevicePostureRule
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "dpr"}, &o)
+				return condReason(o.Status.Conditions, "Ready")
+			},
+		},
+		{
+			name: "ServiceToken",
+			object: func() client.Object {
+				return &v1alpha1.ServiceToken{
+					ObjectMeta: metav1.ObjectMeta{Name: "st", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.ServiceTokenFinalizer}},
+					Spec: v1alpha1.ServiceTokenSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Name:             "st",
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.ServiceTokenExternalReference{TokenID: "missing-tok"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &ServiceTokenReconciler{
+					Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+						return &observeErrAccessAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "st"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.ServiceToken
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "st"}, &o)
+				return condReason(o.Status.Conditions, "Ready")
+			},
+		},
+		{
+			name: "DevicePostureIntegration",
+			object: func() client.Object {
+				return &v1alpha1.DevicePostureIntegration{
+					ObjectMeta: metav1.ObjectMeta{Name: "dpi", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.DevicePostureIntegrationFinalizer}},
+					Spec: v1alpha1.DevicePostureIntegrationSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Name:             "dpi",
+						Type:             v1alpha1.DevicePostureIntegrationTypeKolide,
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.DevicePostureIntegrationExternalReference{IntegrationID: "missing-int"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &DevicePostureIntegrationReconciler{
+					Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+						return &observeErrAccessAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "dpi"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.DevicePostureIntegration
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "dpi"}, &o)
+				return condReason(o.Status.Conditions, "Ready")
+			},
+		},
+		{
+			name: "AccessCustomPage",
+			object: func() client.Object {
+				return &v1alpha1.AccessCustomPage{
+					ObjectMeta: metav1.ObjectMeta{Name: "acp", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.AccessCustomPageFinalizer}},
+					Spec: v1alpha1.AccessCustomPageSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Name:             "acp",
+						Type:             v1alpha1.AccessCustomPageTypeForbidden,
+						HTML:             "<html>denied</html>",
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.AccessCustomPageExternalReference{CustomPageID: "missing-page"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &AccessCustomPageReconciler{
+					Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+						return &observeErrAccessAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "acp"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.AccessCustomPage
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "acp"}, &o)
+				return condReason(o.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted)
+			},
+		},
+		{
+			name: "AccessPolicy",
+			object: func() client.Object {
+				return &v1alpha1.AccessPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "ap", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.AccessPolicyFinalizer}},
+					Spec: v1alpha1.AccessPolicySpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Name:             "ap",
+						Decision:         v1alpha1.AccessPolicyDecisionAllow,
+						Include:          []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.AccessPolicyExternalReference{PolicyID: "missing-pol"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &AccessPolicyReconciler{
+					Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+						return &observeErrAccessAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "ap"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.AccessPolicy
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "ap"}, &o)
+				return condReason(o.Status.Conditions, "Accepted")
+			},
+		},
+		{
+			name: "AccessGroup",
+			object: func() client.Object {
+				return &v1alpha1.AccessGroup{
+					ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.AccessGroupFinalizer}},
+					Spec: v1alpha1.AccessGroupSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Name:             "ag",
+						Include:          []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.AccessGroupExternalReference{GroupID: "missing-grp"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &AccessGroupReconciler{
+					Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+						return &observeErrAccessAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "ag"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.AccessGroup
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "ag"}, &o)
+				return condReason(o.Status.Conditions, "Accepted")
+			},
+		},
+		{
+			name: "AccessStandaloneApplication",
+			object: func() client.Object {
+				return &v1alpha1.AccessStandaloneApplication{
+					ObjectMeta: metav1.ObjectMeta{Name: "asa", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.AccessStandaloneApplicationFinalizer}},
+					Spec: v1alpha1.AccessStandaloneApplicationSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Type:             v1alpha1.AccessStandaloneApplicationTypeBookmark,
+						Bookmark:         &v1alpha1.AccessBookmarkApplicationSpec{URL: "https://bookmark.example.com"},
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.AccessApplicationExternalReference{ApplicationID: "missing-asa"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &AccessStandaloneApplicationReconciler{
+					Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+						return &observeErrAccessAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "asa"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.AccessStandaloneApplication
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "asa"}, &o)
+				return condReason(o.Status.Conditions, "Accepted")
+			},
+		},
+		{
+			name: "VirtualNetwork",
+			object: func() client.Object {
+				return &v1alpha1.VirtualNetwork{
+					ObjectMeta: metav1.ObjectMeta{Name: "vn", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.VirtualNetworkFinalizer}},
+					Spec: v1alpha1.VirtualNetworkSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Name:             "vn",
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.VirtualNetworkExternalReference{VirtualNetworkID: "missing-vn"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &VirtualNetworkReconciler{
+					Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.NetworkAPI, error) {
+						return &observeErrPrivateNetworkAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "vn"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.VirtualNetwork
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "vn"}, &o)
+				return condReason(o.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
+			},
+		},
+		{
+			name: "NetworkRoute",
+			object: func() client.Object {
+				return &v1alpha1.NetworkRoute{
+					ObjectMeta: metav1.ObjectMeta{Name: "nr", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.NetworkRouteFinalizer}},
+					Spec: v1alpha1.NetworkRouteSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Network:          "10.0.0.0/24",
+						TunnelRef:        v1alpha1.TunnelReference{Kind: v1alpha1.TunnelReferenceKindCloudflareTunnel, Name: "tun"},
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.NetworkRouteExternalReference{RouteID: "missing-nr"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &NetworkRouteReconciler{
+					Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.NetworkAPI, error) {
+						return &observeErrPrivateNetworkAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "nr"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.NetworkRoute
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "nr"}, &o)
+				return condReason(o.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
+			},
+		},
+		{
+			name: "HostnameRoute",
+			object: func() client.Object {
+				return &v1alpha1.HostnameRoute{
+					ObjectMeta: metav1.ObjectMeta{Name: "hr", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.HostnameRouteFinalizer}},
+					Spec: v1alpha1.HostnameRouteSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Hostname:         "priv.a.example.com",
+						TunnelRef:        v1alpha1.TunnelReference{Kind: v1alpha1.TunnelReferenceKindCloudflareTunnel, Name: "tun"},
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.HostnameRouteExternalReference{RouteID: "missing-hr"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &HostnameRouteReconciler{
+					Client: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.NetworkAPI, error) {
+						return &observeErrPrivateNetworkAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "hr"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.HostnameRoute
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "hr"}, &o)
+				return condReason(o.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
+			},
+		},
+		{
+			name: "AccessInfrastructureTarget",
+			object: func() client.Object {
+				return &v1alpha1.AccessInfrastructureTarget{
+					ObjectMeta: metav1.ObjectMeta{Name: "ait", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.AccessInfrastructureTargetFinalizer}},
+					Spec: v1alpha1.AccessInfrastructureTargetSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Hostname:         "target-host",
+						IP:               v1alpha1.AccessInfrastructureTargetIP{IPV4: &v1alpha1.AccessInfrastructureTargetIPv4Address{IPAddr: "10.0.0.10", VirtualNetworkID: "vn-id"}},
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.AccessInfrastructureTargetExternalReference{TargetID: "missing-ait"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &AccessInfrastructureTargetReconciler{
+					Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) {
+						return &observeErrAccessAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "ait"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.AccessInfrastructureTarget
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "ait"}, &o)
+				return condReason(o.Status.Conditions, "Accepted")
+			},
+		},
+		{
+			name: "ZeroTrustList",
+			object: func() client.Object {
+				return &v1alpha1.ZeroTrustList{
+					ObjectMeta: metav1.ObjectMeta{Name: "ztl", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.ZeroTrustListFinalizer}},
+					Spec: v1alpha1.ZeroTrustListSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Name:             "ztl",
+						Type:             v1alpha1.ZeroTrustListTypeIP,
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.ZeroTrustListExternalReference{ListID: "missing-ztl"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &ZeroTrustListReconciler{
+					Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.GatewayAPI, error) {
+						return &observeErrGatewayAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "ztl"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.ZeroTrustList
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "ztl"}, &o)
+				return condReason(o.Status.Conditions, v1alpha1.ZeroTrustListConditionAccepted)
+			},
+		},
+		{
+			name: "ZeroTrustGatewayPolicy",
+			object: func() client.Object {
+				return &v1alpha1.ZeroTrustGatewayPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "gwp", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.ZeroTrustGatewayPolicyFinalizer}},
+					Spec: v1alpha1.ZeroTrustGatewayPolicySpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						Name:             "gwp",
+						Action:           "block",
+						Filters:          []v1alpha1.ZeroTrustGatewayFilter{v1alpha1.ZeroTrustGatewayFilterDNS},
+						Traffic:          "http.host == \"example.com\"",
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						ExternalRef:      &v1alpha1.ZeroTrustGatewayPolicyExternalReference{RuleID: "missing-gwp"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &ZeroTrustGatewayPolicyReconciler{
+					Client: kube, APIReader: kube, Scheme: scheme, Now: func() time.Time { return now },
+					NewCloudflareClient: func(string, string) (flarecloudflare.GatewayAPI, error) {
+						return &observeErrGatewayAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "gwp"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.ZeroTrustGatewayPolicy
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "gwp"}, &o)
+				return condReason(o.Status.Conditions, v1alpha1.ZeroTrustGatewayPolicyConditionAccepted)
+			},
+		},
+		{
+			name: "DeviceProfile",
+			object: func() client.Object {
+				return &v1alpha1.DeviceProfile{
+					ObjectMeta: metav1.ObjectMeta{Name: "dp", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.DeviceProfileFinalizer}},
+					Spec: v1alpha1.DeviceProfileSpec{
+						AccountRef:       corev1.LocalObjectReference{Name: "account"},
+						SplitTunnel:      v1alpha1.DeviceProfileSplitTunnel{Mode: v1alpha1.DeviceProfileSplitTunnelModeInclude},
+						ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+						Profile:          v1alpha1.DeviceProfileTarget{Kind: v1alpha1.DeviceProfileKindCustom},
+						ExternalRef:      &v1alpha1.DeviceProfileExternalReference{ProfileID: "missing-dp"},
+					},
+				}
+			},
+			reconcile: func(kube client.Client, stubErr error) (ctrl.Result, error) {
+				r := &DeviceProfileReconciler{
+					Client: kube, APIReader: kube, Scheme: scheme,
+					NewCloudflareClient: func(string, string) (flarecloudflare.DeviceProfileAPI, error) {
+						return &observeErrDeviceProfileAPI{getErr: stubErr}, nil
+					},
+				}
+				return r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "tenant-a", Name: "dp"}})
+			},
+			reason: func(kube client.Client) string {
+				var o v1alpha1.DeviceProfile
+				_ = kube.Get(ctx, types.NamespacedName{Namespace: "tenant-a", Name: "dp"}, &o)
+				return condReason(o.Status.Conditions, v1alpha1.DeviceProfileConditionAccepted)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			buildKube := func() client.Client {
+				obj := tc.object()
+				return fakeclient.NewClientBuilder().WithScheme(scheme).
+					WithStatusSubresource(obj, &v1alpha1.CloudflareAccount{}, &v1alpha1.CloudflareTunnel{}).
+					WithObjects(append(dispositionBaseObjects(makeAccount(), makeSecret()), makeTunnel(), obj)...).
+					Build()
+			}
+
+			kube404 := buildKube()
+			res, err := tc.reconcile(kube404, testCloudflareStatusError(http.StatusNotFound))
+			if err != nil || res.RequeueAfter != externalRefNotFoundRequeue {
+				t.Fatalf("%s 404 got res=%+v err=%v, want RequeueAfter=%v nil", tc.name, res, err, externalRefNotFoundRequeue)
+			}
+			if gotReason := tc.reason(kube404); gotReason != "TargetNotFound" {
+				t.Fatalf("%s 404 condition reason = %q, want TargetNotFound", tc.name, gotReason)
+			}
+
+			kube500 := buildKube()
+			res500, err500 := tc.reconcile(kube500, testCloudflareStatusError(http.StatusInternalServerError))
+			if err500 == nil || res500.RequeueAfter != 0 {
+				t.Fatalf("%s 500 got res=%+v err=%v, want non-nil retry error with zero RequeueAfter", tc.name, res500, err500)
+			}
+		})
+	}
+}

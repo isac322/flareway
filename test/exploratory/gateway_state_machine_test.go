@@ -125,6 +125,7 @@ type gatewayMachine struct {
 
 	nsCreated          bool
 	accountCreated     bool
+	accountDeleting    bool
 	accountDenied      bool
 	configCreated      bool
 	classCreated       bool
@@ -216,17 +217,27 @@ func (m *gatewayMachine) CreateAccount(rt *rapid.T) {
 	if m.accountCreated {
 		rt.Skip("account already exists")
 	}
-	ctx := context.Background()
-	if err := m.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, &v1alpha1.CloudflareAccount{}); err == nil {
-		rt.Skip("account still exists or is terminating")
-	}
 	m.ensureNamespace(rt)
 	m.waitForStable(rt)
+	ctx := context.Background()
+	var existingAccount v1alpha1.CloudflareAccount
+	if err := m.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, &existingAccount); err == nil {
+		m.accountCreated = true
+		m.accountDeleting = !existingAccount.DeletionTimestamp.IsZero()
+		rt.Skip("account already exists")
+	} else if !apierrors.IsNotFound(err) {
+		rt.Fatalf("get CloudflareAccount before create: %v", err)
+	}
+	m.accountDeleting = false
 	m.accountUnverifiedMark = len(m.h.stub.Journal())
-	must2(rt, m.h.client.Create(ctx, &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: m.namespace, Name: m.secret},
-		Data:       map[string][]byte{"token": []byte("exploration-token")},
-	}), "create token Secret")
+	if err := m.h.apiReader.Get(ctx, types.NamespacedName{Namespace: m.namespace, Name: m.secret}, &corev1.Secret{}); apierrors.IsNotFound(err) {
+		must2(rt, m.h.client.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: m.namespace, Name: m.secret},
+			Data:       map[string][]byte{"token": []byte("exploration-token")},
+		}), "create token Secret")
+	} else if err != nil {
+		rt.Fatalf("get credential Secret before create: %v", err)
+	}
 	must2(rt, m.h.client.Create(ctx, &v1alpha1.CloudflareAccount{
 		ObjectMeta: metav1.ObjectMeta{Name: m.account},
 		Spec: v1alpha1.CloudflareAccountSpec{
@@ -251,11 +262,23 @@ func (m *gatewayMachine) CreateAccount(rt *rapid.T) {
 // UpdateAccount toggles the grant between allowing this iteration's hostnames
 // and denying every hostname, exercising authorization loss.
 func (m *gatewayMachine) UpdateAccount(rt *rapid.T) {
-	if !m.accountCreated {
+	if !m.accountCreated || m.accountDeleting {
 		rt.Skip("no account to update")
 	}
 	m.waitForStable(rt)
 	ctx := context.Background()
+	var liveAccount v1alpha1.CloudflareAccount
+	if err := m.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, &liveAccount); apierrors.IsNotFound(err) {
+		m.accountCreated = false
+		m.accountDeleting = false
+		rt.Skip("account no longer exists")
+	} else if err != nil {
+		rt.Fatalf("get CloudflareAccount before update: %v", err)
+	}
+	m.accountDeleting = !liveAccount.DeletionTimestamp.IsZero()
+	if m.accountDeleting {
+		rt.Skip("account is deleting")
+	}
 	m.accountDenied = !m.accountDenied
 	must2(rt, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var account v1alpha1.CloudflareAccount
@@ -277,7 +300,7 @@ func (m *gatewayMachine) UpdateAccount(rt *rapid.T) {
 // reference it. In-flight calls that already passed the authorization gate
 // are drained before the G1 journal watermark advances.
 func (m *gatewayMachine) DeleteAccount(rt *rapid.T) {
-	if !m.accountCreated {
+	if !m.accountCreated || m.accountDeleting {
 		rt.Skip("no account to delete")
 	}
 	m.waitForStable(rt)
@@ -288,13 +311,26 @@ func (m *gatewayMachine) DeleteAccount(rt *rapid.T) {
 	must2(rt, client.IgnoreNotFound(m.h.client.Delete(ctx, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: m.namespace, Name: m.secret},
 	})), "delete token Secret")
-	m.accountCreated = false
-	m.accountDenied = false
 	m.waitForAccountLossObserved(rt)
 	m.waitForStable(rt)
+	var existing v1alpha1.CloudflareAccount
+	if err := m.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, &existing); err == nil {
+		m.accountCreated = true
+		m.accountDeleting = !existing.DeletionTimestamp.IsZero()
+	} else if apierrors.IsNotFound(err) {
+		m.accountCreated = false
+		m.accountDeleting = false
+	} else {
+		rt.Fatalf("get CloudflareAccount after delete: %v", err)
+	}
+	m.accountDenied = false
 	m.accountUnverifiedMark = len(m.h.stub.Journal())
 	m.resetG1Marks()
-	m.record(rt, "DeleteAccount", "deleted")
+	state := "deleted"
+	if m.accountDeleting {
+		state = "deleting"
+	}
+	m.record(rt, "DeleteAccount", state)
 }
 
 // CreateClassConfig creates the GatewayClassConfig bound to this iteration's
