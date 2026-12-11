@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -295,17 +296,17 @@ func (r *DeviceSettingsReconciler) SetupWithManager(manager ctrl.Manager) error 
 		return fmt.Errorf("index DeviceSettings accountRef: %w", err)
 	}
 	b := ctrl.NewControllerManagedBy(manager).
-		For(&v1alpha1.DeviceSettings{}).
-		Watches(&v1alpha1.DeviceSettings{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange)).
+		For(&v1alpha1.DeviceSettings{}, builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&v1alpha1.DeviceSettings{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange), builder.WithPredicates(desiredStateChangedPredicate)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.forAccount)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange))
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange), builder.WithPredicates(namespaceLabelsChangedPredicate))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
 	return b.Complete(observedReconciler("device-settings", r))
 }
 
-func (r *DeviceSettingsReconciler) forWriterChange(ctx context.Context, _ client.Object) []reconcile.Request {
+func (r *DeviceSettingsReconciler) forWriterChange(ctx context.Context, object client.Object) []reconcile.Request {
 	var list v1alpha1.DeviceSettingsList
 	if err := r.List(ctx, &list); err != nil {
 		return nil
@@ -313,6 +314,9 @@ func (r *DeviceSettingsReconciler) forWriterChange(ctx context.Context, _ client
 	requests := make([]reconcile.Request, len(list.Items))
 	for i := range list.Items {
 		requests[i] = reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])}
+	}
+	if _, sameKind := object.(*v1alpha1.DeviceSettings); sameKind {
+		return excludeSelfRequest(requests, object)
 	}
 	return requests
 }

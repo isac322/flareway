@@ -1450,13 +1450,13 @@ func (r *DeviceProfileReconciler) SetupWithManager(manager ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(manager).
 		For(&v1alpha1.DeviceProfile{}, builder.WithPredicates(desiredStateChangedPredicate)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.profilesForAccount)).
-		Watches(&v1alpha1.DeviceProfile{}, handler.EnqueueRequestsFromMapFunc(r.profilesForProfilePeer)).
+		Watches(&v1alpha1.DeviceProfile{}, enqueueRequestsFromOldAndNew(r.profilesForProfilePeer)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.profilesForCredentialSecret)).
-		Watches(&v1alpha1.NetworkRoute{}, handler.EnqueueRequestsFromMapFunc(r.profilesForNetworkRoute)).
-		Watches(&v1alpha1.HostnameRoute{}, handler.EnqueueRequestsFromMapFunc(r.profilesForHostnameRoute)).
-		Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.profilesForAccessApplication)).
+		Watches(&v1alpha1.NetworkRoute{}, enqueueRequestsFromOldAndNew(r.profilesForNetworkRoute)).
+		Watches(&v1alpha1.HostnameRoute{}, enqueueRequestsFromOldAndNew(r.profilesForHostnameRoute)).
+		Watches(&v1alpha1.AccessApplication{}, enqueueRequestsFromOldAndNew(r.profilesForAccessApplication)).
 		Watches(&v1alpha1.VirtualNetwork{}, handler.EnqueueRequestsFromMapFunc(r.profilesForVirtualNetwork)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.profilesForNamespace)).
+		Watches(&corev1.Namespace{}, enqueueRequestsFromOldAndNew(r.profilesForNamespace), builder.WithPredicates(namespaceLabelsChangedPredicate)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: 1})
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))

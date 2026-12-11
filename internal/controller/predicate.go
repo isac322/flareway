@@ -18,14 +18,18 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"maps"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 )
@@ -153,3 +157,48 @@ var (
 	_ predicate.Predicate = secretDataChangedPredicate
 	_ predicate.Predicate = accessDependencyWatchPredicate
 )
+
+// enqueueRequestsFromOldAndNew mirrors handler.EnqueueRequestsFromMapFunc for
+// Create/Delete/Generic events while mapping both ObjectOld and ObjectNew on
+// Update events (deduplicating emitted Requests) so label/reference removals
+// and target swaps wake previously affected objects immediately.
+func enqueueRequestsFromOldAndNew(fn handler.MapFunc) handler.EventHandler {
+	enqueue := func(ctx context.Context, obj client.Object, q workqueue.TypedRateLimitingInterface[reconcile.Request], seen map[reconcile.Request]struct{}) {
+		if obj == nil {
+			return
+		}
+		for _, req := range fn(ctx, obj) {
+			if _, ok := seen[req]; ok {
+				continue
+			}
+			seen[req] = struct{}{}
+			q.Add(req)
+		}
+	}
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, e event.CreateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(ctx, e.Object, q, make(map[reconcile.Request]struct{}))
+		},
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			seen := make(map[reconcile.Request]struct{})
+			enqueue(ctx, e.ObjectOld, q, seen)
+			enqueue(ctx, e.ObjectNew, q, seen)
+		},
+		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(ctx, e.Object, q, make(map[reconcile.Request]struct{}))
+		},
+		GenericFunc: func(ctx context.Context, e event.GenericEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			enqueue(ctx, e.Object, q, make(map[reconcile.Request]struct{}))
+		},
+	}
+}
+
+func excludeSelfRequest(requests []reconcile.Request, self client.Object) []reconcile.Request {
+	if self == nil {
+		return requests
+	}
+	selfKey := client.ObjectKeyFromObject(self)
+	return slices.DeleteFunc(requests, func(req reconcile.Request) bool {
+		return req.NamespacedName == selfKey
+	})
+}

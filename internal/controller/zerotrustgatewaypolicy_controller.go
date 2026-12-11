@@ -812,14 +812,14 @@ func (r *ZeroTrustGatewayPolicyReconciler) SetupWithManager(manager ctrl.Manager
 		Watches(&v1alpha1.ZeroTrustGatewayPolicy{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.forAccount)).
 		Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.forList)).
-		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange))
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange), builder.WithPredicates(namespaceLabelsChangedPredicate))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
 	return b.Complete(observedReconciler("zero-trust-gateway-policy", r))
 }
 
-func (r *ZeroTrustGatewayPolicyReconciler) forWriterChange(ctx context.Context, _ client.Object) []reconcile.Request {
+func (r *ZeroTrustGatewayPolicyReconciler) forWriterChange(ctx context.Context, object client.Object) []reconcile.Request {
 	var list v1alpha1.ZeroTrustGatewayPolicyList
 	if err := r.List(ctx, &list); err != nil {
 		return nil
@@ -827,6 +827,9 @@ func (r *ZeroTrustGatewayPolicyReconciler) forWriterChange(ctx context.Context, 
 	requests := make([]reconcile.Request, len(list.Items))
 	for i := range list.Items {
 		requests[i] = reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])}
+	}
+	if _, sameKind := object.(*v1alpha1.ZeroTrustGatewayPolicy); sameKind {
+		return excludeSelfRequest(requests, object)
 	}
 	return requests
 }
