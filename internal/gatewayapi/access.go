@@ -1074,14 +1074,14 @@ func partitionAccessVirtualHost(
 		case v1alpha1.AccessOriginJWTModeDisabled:
 			protected.OriginJWTDisabled = true
 			protected.Access = nil
-			if cloudflareAccountVerifiedForAccess(in.CloudflareAccount) && accessApplicationReady(in, key) {
+			if cloudflareAccountVerifiedForAccess(in.CloudflareAccount) && accessApplicationReadyForDomain(in, key, host.Hostname, protected.Name) {
 				protected.Guard = ir.GuardForwarding
 			} else {
 				protected.Guard = ir.GuardBlocked
 				protected.BlockReason = ir.BlockReasonAccessNotReady
 			}
 		default:
-			audiences, ready := accessAudiencesForDomain(in, statuses, key, base.ListenerName, host.Hostname)
+			audiences, ready := accessAudiencesForDomain(in, statuses, key, base.ListenerName, host.Hostname, protected.Name)
 			if ready && cloudflareAccountVerifiedForAccess(in.CloudflareAccount) {
 				protected.Access = &ir.AccessGuard{
 					AUDs: audiences, TeamName: in.CloudflareAccount.Status.Verified.TeamName, AuthDomain: in.CloudflareAccount.Status.Verified.AuthDomain,
@@ -1291,6 +1291,10 @@ func cloudflareAccountVerifiedForAccess(account *v1alpha1.CloudflareAccount) boo
 }
 
 func accessHandoffMatchesAccount(in Inputs, applicationKey types.NamespacedName, handoff AUDSecret) bool {
+	return accessHandoffMatchesAccountForDomain(in, applicationKey, handoff, "", "")
+}
+
+func accessHandoffMatchesAccountForDomain(in Inputs, applicationKey types.NamespacedName, handoff AUDSecret, hostname, protectionDomain string) bool {
 	if !handoff.Ready || handoff.ApplicationID == "" || in.CloudflareAccount == nil {
 		return false
 	}
@@ -1321,7 +1325,7 @@ func accessHandoffMatchesAccount(in Inputs, applicationKey types.NamespacedName,
 	// already forwarding for this exact generation retain LKG.
 	if (accountOutage || organizationControllersDisabled(in.CloudflareAccount)) &&
 		handoff.Committed == nil && handoff.Candidate != nil &&
-		!tunnelHasAppliedForwardingForCandidate(in, applicationKey, handoff.Candidate) {
+		!tunnelHasAppliedForwardingForCandidate(in, applicationKey, handoff.Candidate, hostname, protectionDomain) {
 		return false
 	}
 	return true
@@ -1329,11 +1333,12 @@ func accessHandoffMatchesAccount(in Inputs, applicationKey types.NamespacedName,
 
 // tunnelHasAppliedForwardingForCandidate reports whether the tunnel status
 // proves that this application's live spec and candidate generation were
-// applied as a forwarding Access binding at the tunnel's current applied
-// config version. Another application's entry, a Blocked entry, an unapplied
-// or stale entry, or a candidate whose generation no longer matches the live
+// applied as a forwarding Access binding for the requested hostname and
+// protection domain at the tunnel's current applied config version. Another
+// application's entry, another hostname, a Blocked entry, an unapplied or
+// stale entry, or a candidate whose generation no longer matches the live
 // AccessApplication proves nothing.
-func tunnelHasAppliedForwardingForCandidate(in Inputs, applicationKey types.NamespacedName, candidate *CommittedAccessHandoff) bool {
+func tunnelHasAppliedForwardingForCandidate(in Inputs, applicationKey types.NamespacedName, candidate *CommittedAccessHandoff, hostname, protectionDomain string) bool {
 	tunnel := in.CloudflareTunnel
 	if tunnel == nil || candidate == nil || tunnel.Status.ConfigVersion.Applied <= 0 {
 		return false
@@ -1343,8 +1348,15 @@ func tunnelHasAppliedForwardingForCandidate(in Inputs, applicationKey types.Name
 		return false
 	}
 	key := applicationKey.String()
+	wantHost := ir.NormalizeHostname(hostname)
 	for i := range tunnel.Status.Hostnames {
 		entry := &tunnel.Status.Hostnames[i]
+		if wantHost != "" && ir.NormalizeHostname(entry.Hostname) != wantHost {
+			continue
+		}
+		if protectionDomain != "" && entry.ProtectionDomain != protectionDomain {
+			continue
+		}
 		if entry.AccessApplication == key &&
 			entry.Guard == v1alpha1.HostnameGuardForwarding &&
 			entry.AppliedVersion == tunnel.Status.ConfigVersion.Applied &&
@@ -1356,21 +1368,21 @@ func tunnelHasAppliedForwardingForCandidate(in Inputs, applicationKey types.Name
 	return false
 }
 
-func accessApplicationReady(in Inputs, applicationKey types.NamespacedName) bool {
-	return accessHandoffMatchesAccount(in, applicationKey, in.AUDSecrets[applicationKey])
+func accessApplicationReadyForDomain(in Inputs, applicationKey types.NamespacedName, hostname, protectionDomain string) bool {
+	return accessHandoffMatchesAccountForDomain(in, applicationKey, in.AUDSecrets[applicationKey], hostname, protectionDomain)
 }
 
-func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey types.NamespacedName, listener, hostname string) ([]string, bool) {
+func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey types.NamespacedName, listener, hostname, protectionDomain string) ([]string, bool) {
 	application := accessApplicationByKey(in.AccessApplications, applicationKey)
 	if application == nil || effectiveOriginJWTAudienceScope(application) == v1alpha1.AccessOriginJWTAudienceScopeApplication {
 		handoff := in.AUDSecrets[applicationKey]
-		if !accessApplicationReady(in, applicationKey) || handoff.AUD == "" {
+		if !accessApplicationReadyForDomain(in, applicationKey, hostname, protectionDomain) || handoff.AUD == "" {
 			return nil, false
 		}
 		return []string{handoff.AUD}, true
 	}
 	ownHandoff := in.AUDSecrets[applicationKey]
-	if !accessApplicationReady(in, applicationKey) || ownHandoff.AUD == "" {
+	if !accessApplicationReadyForDomain(in, applicationKey, hostname, protectionDomain) || ownHandoff.AUD == "" {
 		return nil, false
 	}
 	audiences := []string{ownHandoff.AUD}
@@ -1379,9 +1391,7 @@ func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey type
 			continue
 		}
 		handoff := in.AUDSecrets[key]
-		if !accessApplicationReady(in, key) || handoff.AUD == "" {
-			// Skip unready siblings so an unrelated pending AccessApplication cannot
-			// force a false 403 on already-ready apps sharing this hostname.
+		if !accessApplicationReadyForDomain(in, key, hostname, "") || handoff.AUD == "" {
 			continue
 		}
 		audiences = append(audiences, handoff.AUD)

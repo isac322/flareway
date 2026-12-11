@@ -221,6 +221,43 @@ func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T
 		})
 	}
 
+	// Wildcard / multi-hostname protection: an already-forwarding hostname
+	// checkpoint for app.example.com must not admit a newly added hostname
+	// (new.example.com) for the same candidate-only AccessApplication during an
+	// organization outage.
+	t.Run("wildcard-new-hostname-stays-blocked", func(t *testing.T) {
+		in := testOutageGatewayInputs(outage, []v1alpha1.AccessApplication{liveApp}, map[types.NamespacedName]AUDSecret{appKey: candidateOnly})
+		wild := gatewayv1.Hostname("*.example.com")
+		in.Gateway.Spec.Listeners[0].Hostname = &wild
+		route2 := in.HTTPRoutes[0].DeepCopy()
+		route2.Name = "route-b"
+		route2.Spec.Hostnames = []gatewayv1.Hostname{"new.example.com"}
+		in.HTTPRoutes = append(in.HTTPRoutes, *route2)
+		in.CloudflareTunnel.Status.ConfigVersion.Applied = 2
+		in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{{
+			Hostname:                    "app.example.com",
+			ProtectionDomain:            "web-access-apps-app-" + accessHostSuffix(appKey.String(), "app.example.com"),
+			AccessApplication:           appKey.String(),
+			Guard:                       v1alpha1.HostnameGuardForwarding,
+			AppliedVersion:              2,
+			AccessBinding:               "v2:required:binding-hash",
+			AccessApplicationGeneration: 2,
+		}}
+		gw, _ := Translate(in)
+		guards := make(map[string]string)
+		for _, d := range gw.Domains {
+			for _, vh := range d.VirtualHosts {
+				guards[vh.Hostname] = d.Guard
+			}
+		}
+		if guards["app.example.com"] != ir.GuardForwarding {
+			t.Fatalf("already-forwarding hostname must retain LKG, got guards=%+v", guards)
+		}
+		if guards["new.example.com"] != ir.GuardBlocked {
+			t.Fatalf("newly added hostname during outage must stay blocked, got guards=%+v", guards)
+		}
+	})
+
 	for _, h := range []struct {
 		name    string
 		handoff AUDSecret
