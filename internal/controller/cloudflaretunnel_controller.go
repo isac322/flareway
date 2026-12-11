@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -55,6 +56,7 @@ import (
 	"github.com/isac322/flareway/internal/dataplane"
 	gatewaystatus "github.com/isac322/flareway/internal/gatewayapi/status"
 	"github.com/isac322/flareway/internal/ir"
+	"github.com/isac322/flareway/internal/observability"
 )
 
 const (
@@ -105,6 +107,8 @@ type CloudflareTunnelReconciler struct {
 	client.Client
 	APIReader           client.Reader
 	Scheme              *runtime.Scheme
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	NewCloudflareClient NewTunnelCloudflareClient
 	Now                 func() time.Time
 	// OperatorNamespace hosts the cluster ownership-key Secret. Empty falls
@@ -497,6 +501,22 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	}
 	remote, conflictReason, err := r.ensureRemoteTunnel(ctx, cf, tunnel, clusterID, account.Spec.AccountID)
 	if err != nil {
+		var heldErr *tunnelDriftHeldError
+		if errors.As(err, &heldErr) {
+			requeueAfter := r.Freshness.TTL(freshness.GradeTraffic)
+			if heldErr.alreadyHeld {
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
+			}
+			status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
+			projectRemoteTunnelStatus(&status, remote, tunnel.Generation)
+			setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "DriftHold", heldErr.message, tunnel.Generation, now), now)
+			setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionReady, metav1.ConditionFalse, "DriftHold", heldErr.message, tunnel.Generation, now), now)
+			setTunnelReadyPolicy(&status, tunnel, now)
+			if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+			return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		}
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "CloudflareError", err.Error(), tunnel.Generation, now))
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "Pending", "Waiting for the remote Tunnel", tunnel.Generation, now))
 		status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
@@ -632,6 +652,27 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	clearIntent.DeletedAt = true
 
 	if err := r.reconcileConfiguration(ctx, cf, tunnel, &account, mode, &status, now); err != nil {
+		var heldErr *tunnelDriftHeldError
+		if errors.As(err, &heldErr) {
+			requeueAfter := r.Freshness.TTL(freshness.GradeTraffic)
+			if heldErr.alreadyHeld {
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
+			}
+			if heldErr.configVersion != nil {
+				status.ConfigVersion = *heldErr.configVersion
+			}
+			setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionTrue, "Ready", fmt.Sprintf("Cloudflare Tunnel %s exists", remote.ID), tunnel.Generation, now), now)
+			setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "DriftHold", heldErr.message, tunnel.Generation, now), now)
+			if heldErr.conflict {
+				setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionConflict, metav1.ConditionTrue, "DriftHold", heldErr.message, tunnel.Generation, now), now)
+			}
+			setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionReady, metav1.ConditionFalse, "DriftHold", heldErr.message, tunnel.Generation, now), now)
+			setTunnelReadyPolicy(&status, tunnel, now)
+			if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+			return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		}
 		if mode == v1alpha1.CloudflareTunnelConfigurationModeDirect {
 			setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "ConfigurationError", err.Error(), tunnel.Generation, now), now)
 		}
@@ -674,8 +715,22 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 		}
 		setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionTrue, "NotApplicable", "The Tunnel configuration has no public hostnames", tunnel.Generation, now), now)
 	default:
-		dnsRecords, dnsConflict, dnsErr := r.ensureDNS(ctx, cf, tunnel, dnsOwnerName, clusterID, remote.ID, publicHosts)
+		dnsRecords, dnsConflict, dnsErr := r.ensureDNSForAccount(ctx, cf, tunnel, account.Spec.AccountID, dnsOwnerName, clusterID, remote.ID, publicHosts)
 		if dnsErr != nil {
+			var heldErr *tunnelDriftHeldError
+			if errors.As(dnsErr, &heldErr) {
+				requeueAfter := r.Freshness.TTL(freshness.GradeTraffic)
+				if heldErr.alreadyHeld {
+					return ctrl.Result{RequeueAfter: requeueAfter}, nil
+				}
+				setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "DriftHold", heldErr.message, tunnel.Generation, now), now)
+				setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionReady, metav1.ConditionFalse, "DriftHold", heldErr.message, tunnel.Generation, now), now)
+				setTunnelReadyPolicy(&status, tunnel, now)
+				if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
+			}
 			setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "CloudflareError", dnsErr.Error(), tunnel.Generation, now), now)
 			setTunnelReadyPolicy(&status, tunnel, now)
 			if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
@@ -951,6 +1006,16 @@ func isRemoteNotFound(err error) bool {
 	return flarecloudflare.IsNotFound(err)
 }
 
+type tunnelDriftHeldError struct {
+	conditionType string
+	alreadyHeld   bool
+	message       string
+	conflict      bool
+	configVersion *v1alpha1.CloudflareTunnelConfigVersion
+}
+
+func (e *tunnelDriftHeldError) Error() string { return e.message }
+
 func (r *CloudflareTunnelReconciler) ensureRemoteTunnel(ctx context.Context, cf TunnelCloudflareClient, tunnel *v1alpha1.CloudflareTunnel, clusterID, accountID string) (RemoteTunnel, string, error) {
 	// T0: the remote reads below are fresh reads by contract. The T2 gate in
 	// reconcileActive decides whether this function runs at all; once it
@@ -1006,6 +1071,7 @@ func (r *CloudflareTunnelReconciler) ensureRemoteTunnel(ctx context.Context, cf 
 
 	var remote RemoteTunnel
 	adopting := false
+	createdTunnel := false
 	switch {
 	case tunnel.Status.TunnelID != "" && tunnel.Status.OwnershipVerified:
 		observed, err := cf.GetTunnel(ctx, tunnel.Status.TunnelID)
@@ -1029,6 +1095,7 @@ func (r *CloudflareTunnelReconciler) ensureRemoteTunnel(ctx context.Context, cf 
 			return RemoteTunnel{}, "", fmt.Errorf("create Cloudflare Tunnel: %w", err)
 		}
 		remote = created
+		createdTunnel = true
 	}
 
 	remote, conflict, err := validate(remote)
@@ -1039,6 +1106,21 @@ func (r *CloudflareTunnelReconciler) ensureRemoteTunnel(ctx context.Context, cf 
 		return remote, fmt.Sprintf("remote Tunnel name %q does not match expected name %q", remote.Name, tunnel.Spec.Adoption.Expect.Name), nil
 	}
 	if remote.Name != desiredName {
+		if !createdTunnel && !adopting {
+			shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+				r.DriftPolicy, r.Recorder, r.Invalidator, "CloudflareTunnel", tunnel, "ReconcileTunnel",
+				fmt.Sprintf("Cloudflare Tunnel %s name %q", remote.ID, remote.Name),
+				tunnel.Generation, tunnel.Status.ObservedGeneration, tunnel.Status.AccountID, accountID,
+				tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionTunnelReady,
+			)
+			if shouldHold {
+				return remote, "", &tunnelDriftHeldError{
+					conditionType: v1alpha1.CloudflareTunnelConditionTunnelReady,
+					alreadyHeld:   alreadyHeld,
+					message:       holdMessage,
+				}
+			}
+		}
 		updated, err := cf.UpdateTunnelName(ctx, remote.ID, desiredName)
 		if err != nil {
 			return RemoteTunnel{}, "", fmt.Errorf("reconcile Cloudflare Tunnel name: %w", err)
@@ -1071,6 +1153,8 @@ func validateRemoteTunnel(remote RemoteTunnel, accountID string) error {
 	return nil
 }
 
+const tunnelTokenTunnelIDAnnotation = "flareway.bhyoo.com/tunnel-id"
+
 func (r *CloudflareTunnelReconciler) ensureTokenSecret(ctx context.Context, cf TunnelCloudflareClient, tunnel *v1alpha1.CloudflareTunnel, tunnelID string) (*corev1.LocalObjectReference, error) {
 	name := dataplane.BoundedSecretName("flareway-tunnel-", tunnel.Name, "")
 	key := types.NamespacedName{Namespace: tunnel.Namespace, Name: name}
@@ -1079,7 +1163,7 @@ func (r *CloudflareTunnelReconciler) ensureTokenSecret(ctx context.Context, cf T
 		if !metav1.IsControlledBy(&existing, tunnel) {
 			return nil, fmt.Errorf("the Tunnel token Secret %s is not owned by this CloudflareTunnel", key)
 		}
-		if len(existing.Data[v1alpha1.CloudflareTunnelConnectorTokenSecretKey]) > 0 {
+		if existing.Annotations[tunnelTokenTunnelIDAnnotation] == tunnelID && len(existing.Data[v1alpha1.CloudflareTunnelConnectorTokenSecretKey]) > 0 {
 			return &corev1.LocalObjectReference{Name: name}, nil
 		}
 	} else if !apierrors.IsNotFound(err) {
@@ -1089,7 +1173,7 @@ func (r *CloudflareTunnelReconciler) ensureTokenSecret(ctx context.Context, cf T
 	if err != nil {
 		return nil, fmt.Errorf("get Tunnel token: %w", err)
 	}
-	if err := r.reconcileOwnedTokenSecret(ctx, tunnel, name, v1alpha1.CloudflareTunnelConnectorTokenSecretKey, token); err != nil {
+	if err := r.reconcileOwnedTokenSecret(ctx, tunnel, tunnelID, name, v1alpha1.CloudflareTunnelConnectorTokenSecretKey, token); err != nil {
 		return nil, fmt.Errorf("reconcile Tunnel token Secret %s/%s: %w", tunnel.Namespace, name, err)
 	}
 	return &corev1.LocalObjectReference{Name: name}, nil
@@ -1115,7 +1199,7 @@ func (r *CloudflareTunnelReconciler) ensureManagementTokenSecret(ctx context.Con
 		if !metav1.IsControlledBy(&existing, tunnel) {
 			return nil, fmt.Errorf("the Tunnel management token Secret %s is not owned by this CloudflareTunnel", key)
 		}
-		if len(existing.Data[v1alpha1.CloudflareTunnelManagementTokenSecretKey]) > 0 {
+		if existing.Annotations[tunnelTokenTunnelIDAnnotation] == tunnelID && len(existing.Data[v1alpha1.CloudflareTunnelManagementTokenSecretKey]) > 0 {
 			return &corev1.LocalObjectReference{Name: name}, nil
 		}
 	} else if !apierrors.IsNotFound(err) {
@@ -1135,13 +1219,13 @@ func (r *CloudflareTunnelReconciler) ensureManagementTokenSecret(ctx context.Con
 	if err != nil {
 		return nil, fmt.Errorf("issue Tunnel management token: %w", err)
 	}
-	if err := r.reconcileOwnedTokenSecret(ctx, tunnel, name, v1alpha1.CloudflareTunnelManagementTokenSecretKey, token); err != nil {
+	if err := r.reconcileOwnedTokenSecret(ctx, tunnel, tunnelID, name, v1alpha1.CloudflareTunnelManagementTokenSecretKey, token); err != nil {
 		return nil, fmt.Errorf("reconcile Tunnel management token Secret %s: %w", key, err)
 	}
 	return &corev1.LocalObjectReference{Name: name}, nil
 }
 
-func (r *CloudflareTunnelReconciler) reconcileOwnedTokenSecret(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel, name, dataKey, token string) error {
+func (r *CloudflareTunnelReconciler) reconcileOwnedTokenSecret(ctx context.Context, tunnel *v1alpha1.CloudflareTunnel, tunnelID, name, dataKey, token string) error {
 	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: tunnel.Namespace}}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, secret, func() error {
 		if secret.UID != "" && !metav1.IsControlledBy(secret, tunnel) {
@@ -1150,6 +1234,10 @@ func (r *CloudflareTunnelReconciler) reconcileOwnedTokenSecret(ctx context.Conte
 		if err := controllerutil.SetControllerReference(tunnel, secret, r.Scheme); err != nil {
 			return err
 		}
+		if secret.Annotations == nil {
+			secret.Annotations = map[string]string{}
+		}
+		secret.Annotations[tunnelTokenTunnelIDAnnotation] = tunnelID
 		secret.Type = corev1.SecretTypeOpaque
 		secret.Data = map[string][]byte{dataKey: []byte(token)}
 		return nil
@@ -1158,6 +1246,10 @@ func (r *CloudflareTunnelReconciler) reconcileOwnedTokenSecret(ctx context.Conte
 }
 
 func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelCloudflareClient, tunnel *v1alpha1.CloudflareTunnel, gatewayName, clusterID, tunnelID string, hosts []publicHostname) ([]v1alpha1.CloudflareTunnelDNSRecordStatus, string, error) {
+	return r.ensureDNSForAccount(ctx, cf, tunnel, tunnel.Status.AccountID, gatewayName, clusterID, tunnelID, hosts)
+}
+
+func (r *CloudflareTunnelReconciler) ensureDNSForAccount(ctx context.Context, cf TunnelCloudflareClient, tunnel *v1alpha1.CloudflareTunnel, accountID, gatewayName, clusterID, tunnelID string, hosts []publicHostname) ([]v1alpha1.CloudflareTunnelDNSRecordStatus, string, error) {
 	// T0: every ListDNSRecords below is a fresh read before a destructive
 	// write (create/update/delete of the record for that hostname). The T2
 	// gate in reconcileActive decides whether ensureDNS runs at all; while
@@ -1255,6 +1347,23 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 				continue
 			}
 			if !dnsRecordMatches(record, desired) {
+				if previous, hasPrevious := previousByRecord[dnsRecordKey{ZoneID: host.ZoneID, Hostname: host.Hostname}]; hasPrevious &&
+					previous.RecordID == record.ID &&
+					dnsPreviousMatchesDesired(previous, desired) {
+					shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+						r.DriftPolicy, r.Recorder, r.Invalidator, "CloudflareTunnel", tunnel, "ReconcileTunnelDNS",
+						fmt.Sprintf("DNS record %s (%s)", host.Hostname, record.ID),
+						tunnel.Generation, tunnel.Status.ObservedGeneration, tunnel.Status.AccountID, accountID,
+						tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady,
+					)
+					if shouldHold {
+						return nil, "", &tunnelDriftHeldError{
+							conditionType: v1alpha1.CloudflareTunnelConditionDNSReady,
+							alreadyHeld:   alreadyHeld,
+							message:       holdMessage,
+						}
+					}
+				}
 				record, err = cf.UpdateCNAME(ctx, host.ZoneID, record.ID, desired)
 				if err != nil {
 					return nil, "", fmt.Errorf("update DNS record %s: %w", host.Hostname, err)
@@ -1296,6 +1405,22 @@ func (r *CloudflareTunnelReconciler) ensureDNS(ctx context.Context, cf TunnelClo
 		return strings.Compare(a.ZoneID, b.ZoneID)
 	})
 	return result, strings.Join(conflicts, "; "), nil
+}
+
+func dnsPreviousMatchesDesired(previous v1alpha1.CloudflareTunnelDNSRecordStatus, desired RemoteDNSRecordInput) bool {
+	if previous.RecordID == "" || previous.State != dnsRecordStateReady {
+		return false
+	}
+	if previous.OwnershipComment != desired.Comment {
+		return false
+	}
+	if desired.Proxied == nil || previous.Proxied == nil || *previous.Proxied != *desired.Proxied {
+		return false
+	}
+	if desired.TTL == nil || previous.TTL != *desired.TTL {
+		return false
+	}
+	return dnsSettingsEqual(dnsSettingsInput(previous.Settings), desired.Settings)
 }
 
 func dnsRecordMatches(record RemoteDNSRecord, desired RemoteDNSRecordInput) bool {
@@ -1627,8 +1752,41 @@ func (r *CloudflareTunnelReconciler) reconcileConfiguration(
 				}
 				return nil
 			}
-			if tunnel.Status.ConfigVersion.Applied > 0 && remote.Version != tunnel.Status.ConfigVersion.Applied {
-				setStatusCondition(status, tunnelCondition(v1alpha1.CloudflareTunnelConditionConflict, metav1.ConditionTrue, "ConfigurationChanged", fmt.Sprintf("Cloudflare configuration version is %d, expected applied version %d; restoring Direct configuration", remote.Version, tunnel.Status.ConfigVersion.Applied), tunnel.Generation, now), now)
+			appliedConfigVersion := tunnel.Status.ConfigVersion.Applied
+			desiredConfigVersion := tunnel.Status.ConfigVersion.Desired
+			baseline := max(desiredConfigVersion, appliedConfigVersion)
+			if (appliedConfigVersion > 0 || desiredConfigVersion > 0) &&
+				(appliedConfigVersion == 0 || remote.Version != appliedConfigVersion) &&
+				(desiredConfigVersion == 0 || remote.Version != desiredConfigVersion) {
+				if r.DriftPolicy == DriftPolicyHold &&
+					tunnel.Status.ConfigVersion.DesiredHash == hash &&
+					appliedCheckpointCurrent(tunnel.Generation, tunnel.Status.ObservedGeneration, tunnel.Status.AccountID, account.Spec.AccountID) {
+					alreadyHeldCond := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+					alreadyHeld := alreadyHeldCond != nil &&
+						alreadyHeldCond.Status == metav1.ConditionFalse &&
+						alreadyHeldCond.Reason == "DriftHold" &&
+						alreadyHeldCond.ObservedGeneration == tunnel.Generation &&
+						tunnel.Status.ConfigVersion.Remote == remote.Version
+					message := fmt.Sprintf("Cloudflare Tunnel configuration changed out of band: remote version %d, expected %d; automatic overwrite held by drift policy", remote.Version, baseline)
+					if !alreadyHeld {
+						if r.Recorder != nil {
+							r.Recorder.Eventf(tunnel, nil, corev1.EventTypeWarning, observability.EventReasonOutOfBandChange, "ReconcileTunnelConfiguration", "%s", message)
+						}
+						observability.ObserveDrift("CloudflareTunnel", observability.DriftCaseMismatch)
+						forgetGate(r.Invalidator, "CloudflareTunnel", client.ObjectKeyFromObject(tunnel))
+					}
+					heldCV := tunnel.Status.ConfigVersion
+					heldCV.Remote = remote.Version
+					heldCV.CreatedAt = timeStatus(remote.CreatedAt)
+					return &tunnelDriftHeldError{
+						conditionType: v1alpha1.CloudflareTunnelConditionConfigApplied,
+						alreadyHeld:   alreadyHeld,
+						message:       message,
+						conflict:      true,
+						configVersion: &heldCV,
+					}
+				}
+				setStatusCondition(status, tunnelCondition(v1alpha1.CloudflareTunnelConditionConflict, metav1.ConditionTrue, "ConfigurationChanged", fmt.Sprintf("Cloudflare configuration version is %d, expected applied version %d; restoring Direct configuration", remote.Version, baseline), tunnel.Generation, now), now)
 			}
 		} else if !isRemoteNotFound(getErr) {
 			return getErr

@@ -46,6 +46,28 @@ import (
 	"github.com/isac322/flareway/internal/ownership"
 )
 
+type accessApplicationDriftHeldError struct {
+	alreadyHeld bool
+	message     string
+}
+
+func (e *accessApplicationDriftHeldError) Error() string { return e.message }
+
+func (r *AccessApplicationReconciler) shouldHoldAccessApplicationDrift(application *v1alpha1.AccessApplication, accountID, desiredHash, desc string) (bool, bool, string) {
+	if r.DriftPolicy != DriftPolicyHold || application == nil || desiredHash == "" || application.Status.AppliedHash != desiredHash {
+		return false, false, ""
+	}
+	if application.Annotations[accessApplicationRevocationAnnotation] != "" {
+		return false, false, ""
+	}
+	return evaluateOutOfBandDrift(
+		r.DriftPolicy, r.Recorder, r.Invalidator, "AccessApplication", application, "ReconcileAccessApplication",
+		desc,
+		application.Generation, application.Status.AppliedGeneration, application.Status.AppliedAccountID, accountID,
+		application.Status.Conditions, accessApplicationConditionProgrammed,
+	)
+}
+
 func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
@@ -54,6 +76,19 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	application *v1alpha1.AccessApplication,
 	input flarecloudflare.AccessApplicationInput,
 	ownerTag string,
+) (flarecloudflare.AccessApplication, error) {
+	return r.reconcileRemoteApplicationWithDrift(ctx, remote, accountID, scope, application, input, ownerTag, "")
+}
+
+func (r *AccessApplicationReconciler) reconcileRemoteApplicationWithDrift(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	input flarecloudflare.AccessApplicationInput,
+	ownerTag string,
+	desiredHash string,
 ) (flarecloudflare.AccessApplication, error) {
 	// T0: every remote read in this function is a fresh read by contract.
 	// The desired-hash gate in reconcileActive decides whether this function
@@ -86,7 +121,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 		return observed, nil
 	}
 	if input.Type == flarecloudflare.AccessApplicationTypeProxyEndpoint {
-		return r.reconcileProxyEndpointApplication(ctx, remote, accountID, scope, application, input)
+		return r.reconcileProxyEndpointApplicationWithDrift(ctx, remote, accountID, scope, application, input, desiredHash)
 	}
 	signingKey, ownerTags, _, err := r.accessOwnerTags(ctx, application, ownerTag)
 	if err != nil {
@@ -161,6 +196,9 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 			}
 			if accessApplicationMatchesInput(current, input) {
 				return current, nil
+			}
+			if shouldHold, alreadyHeld, holdMessage := r.shouldHoldAccessApplicationDrift(application, accountID, desiredHash, fmt.Sprintf("Access application %s", current.ID)); shouldHold {
+				return flarecloudflare.AccessApplication{}, &accessApplicationDriftHeldError{alreadyHeld: alreadyHeld, message: holdMessage}
 			}
 			if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
 				return flarecloudflare.AccessApplication{}, err
@@ -993,6 +1031,18 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 	application *v1alpha1.AccessApplication,
 	input flarecloudflare.AccessApplicationInput,
 ) (flarecloudflare.AccessApplication, error) {
+	return r.reconcileProxyEndpointApplicationWithDrift(ctx, remote, accountID, scope, application, input, "")
+}
+
+func (r *AccessApplicationReconciler) reconcileProxyEndpointApplicationWithDrift(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	input flarecloudflare.AccessApplicationInput,
+	desiredHash string,
+) (flarecloudflare.AccessApplication, error) {
 	checkpoint, err := r.proxyEndpointCheckpoint(ctx, application)
 	if err != nil {
 		return flarecloudflare.AccessApplication{}, err
@@ -1167,7 +1217,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 		recovered.secret = written
 		checkpoint = &recovered
 	}
-	return r.reconcileBoundProxyEndpoint(ctx, remote, accountID, scope, application, input, *checkpoint)
+	return r.reconcileBoundProxyEndpointWithDrift(ctx, remote, accountID, scope, application, input, *checkpoint, desiredHash)
 }
 
 // locateProxyEndpointApplication finds the zone the application named by
@@ -1215,7 +1265,7 @@ func locateProxyEndpointApplication(
 // zone change is an ownership conflict, because removing a live application
 // must follow the teardown order (block, acknowledge, revoke, delete) that
 // deleting the AccessApplication runs.
-func (r *AccessApplicationReconciler) reconcileBoundProxyEndpoint(
+func (r *AccessApplicationReconciler) reconcileBoundProxyEndpointWithDrift(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
 	accountID string,
@@ -1223,6 +1273,7 @@ func (r *AccessApplicationReconciler) reconcileBoundProxyEndpoint(
 	application *v1alpha1.AccessApplication,
 	input flarecloudflare.AccessApplicationInput,
 	checkpoint accessApplicationProxyCheckpoint,
+	desiredHash string,
 ) (flarecloudflare.AccessApplication, error) {
 	bound := checkpoint.scope()
 	if checkpoint.ApplicationID == "" {
@@ -1271,7 +1322,7 @@ func (r *AccessApplicationReconciler) reconcileBoundProxyEndpoint(
 		return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint Access application %q lives in zone %q, but spec.zone now resolves zone %q; restore spec.zone, or delete this AccessApplication to remove it and create a new one",
 			checkpoint.ApplicationID, bound.ZoneID, scope.ZoneID))
 	}
-	return r.updateCheckpointedProxyEndpoint(ctx, remote, accountID, scope, application, observed, input, checkpoint)
+	return r.updateCheckpointedProxyEndpointWithDrift(ctx, remote, accountID, scope, application, observed, input, checkpoint, desiredHash)
 }
 
 // replaceProxyEndpoint writes a create intent over the checkpoint that bound
@@ -1347,6 +1398,20 @@ func (r *AccessApplicationReconciler) updateCheckpointedProxyEndpoint(
 	input flarecloudflare.AccessApplicationInput,
 	checkpoint accessApplicationProxyCheckpoint,
 ) (flarecloudflare.AccessApplication, error) {
+	return r.updateCheckpointedProxyEndpointWithDrift(ctx, remote, accountID, scope, application, observed, input, checkpoint, "")
+}
+
+func (r *AccessApplicationReconciler) updateCheckpointedProxyEndpointWithDrift(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	observed flarecloudflare.AccessApplication,
+	input flarecloudflare.AccessApplicationInput,
+	checkpoint accessApplicationProxyCheckpoint,
+	desiredHash string,
+) (flarecloudflare.AccessApplication, error) {
 	if checkpoint.ApplicationID != observed.ID {
 		return flarecloudflare.AccessApplication{}, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: ProxyEndpoint checkpoint identifies Access application %q, not %q", checkpoint.ApplicationID, observed.ID))
 	}
@@ -1367,6 +1432,9 @@ func (r *AccessApplicationReconciler) updateCheckpointedProxyEndpoint(
 			}
 		}
 		return observed, nil
+	}
+	if shouldHold, alreadyHeld, holdMessage := r.shouldHoldAccessApplicationDrift(application, accountID, desiredHash, fmt.Sprintf("Access application %s", observed.ID)); shouldHold {
+		return flarecloudflare.AccessApplication{}, &accessApplicationDriftHeldError{alreadyHeld: alreadyHeld, message: holdMessage}
 	}
 	updated, err := remote.UpdateAccessApplication(ctx, scope, observed.ID, input)
 	if err != nil {

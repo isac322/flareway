@@ -587,8 +587,8 @@ func normalizedPrivateHostname(value string) (string, error) {
 		}
 	}
 	labels := strings.Split(strings.TrimPrefix(hostname, "*."), ".")
-	if len(labels) < 2 {
-		return "", errors.New("hostname must contain at least two DNS labels")
+	if len(labels) < 1 {
+		return "", errors.New("hostname must contain at least one DNS label")
 	}
 	for _, label := range labels {
 		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {

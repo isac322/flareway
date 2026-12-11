@@ -51,9 +51,10 @@ type listenerTranslation struct {
 	resolvedReason  gatewayv1.ListenerConditionReason
 	resolvedMessage string
 	attachedRoutes  map[types.NamespacedName]struct{}
-	exposure        v1alpha1.Exposure
-	guard           string
-	protected       bool
+	exposure         v1alpha1.Exposure
+	guard            string
+	protected        bool
+	securityRejected bool
 }
 
 type routeOutcome struct {
@@ -205,6 +206,9 @@ func translate(in Inputs, holds *accessRevocationHolds) (*ir.Gateway, Statuses) 
 				acceptedListeners++
 			} else {
 				invalidListeners++
+				if listener.securityRejected {
+					outStatuses.HasSecurityListenerRejection = true
+				}
 			}
 		}
 		accepted = acceptedListeners > 0
@@ -477,6 +481,7 @@ func validateListener(in Inputs, translated *listenerTranslation, conformance bo
 				Exposure: translated.exposure,
 			})
 			if !decision.Allowed {
+				translated.securityRejected = true
 				invalidateListener(translated, gatewayv1.ListenerReasonUnsupportedValue, decision.Message)
 				return
 			}

@@ -259,6 +259,128 @@ func TestAggregatePreservesAppliedHostnameRouteWildcard(t *testing.T) {
 	}
 }
 
+func TestAggregateSecurityDenylistPreservesAppliedRoutesAndRejectsRevoked(t *testing.T) {
+	ctx := context.Background()
+	scheme := deviceProfileAggregateScheme(t)
+	account := deviceProfileAggregateAccount()
+	account.Spec.Grants[0].Exposures = []v1alpha1.Exposure{v1alpha1.ExposurePrivate, v1alpha1.ExposurePublic}
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}
+
+	keptNet := &v1alpha1.NetworkRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "kept-net", Namespace: "tenant", Generation: 2},
+		Spec:       v1alpha1.NetworkRouteSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, Network: "10.99.0.0/16"},
+		Status: v1alpha1.NetworkRouteStatus{
+			RouteID: "nr-kept",
+			Applied: v1alpha1.NetworkRouteAppliedStatus{Network: "10.10.0.0/16", ObservedGeneration: 1},
+			Conditions: []metav1.Condition{{
+				Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Invalid", ObservedGeneration: 2,
+			}},
+		},
+	}
+	deniedHost := &v1alpha1.HostnameRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "denied-host", Namespace: "tenant", Generation: 2},
+		Spec:       v1alpha1.HostnameRouteSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, Hostname: "denied.example.com"},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID: "hr-denied",
+			Applied: v1alpha1.HostnameRouteAppliedStatus{Hostname: "denied.example.com", ObservedGeneration: 1},
+			Conditions: []metav1.Condition{{
+				Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "RefNotPermitted", ObservedGeneration: 2,
+			}},
+		},
+	}
+	keptApp := &v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{Name: "kept-app", Namespace: "tenant", Generation: 2},
+		Spec:       v1alpha1.AccessApplicationSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
+		Status: v1alpha1.AccessApplicationStatus{
+			ApplicationID: "app-kept",
+			Destinations:  []v1alpha1.AccessApplicationDestinationStatus{{Type: v1alpha1.AccessApplicationDestinationPublic, URI: "kept.example.com"}},
+			Conditions: []metav1.Condition{{
+				Type: "Accepted", Status: metav1.ConditionFalse, Reason: "Invalid", ObservedGeneration: 2,
+			}},
+		},
+	}
+	latchedApp := &v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "latched-app", Namespace: "tenant", Generation: 1,
+			Annotations: map[string]string{accessApplicationRevocationAnnotation: `{"claims":[]}`},
+		},
+		Spec: v1alpha1.AccessApplicationSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
+		Status: v1alpha1.AccessApplicationStatus{
+			ApplicationID: "app-latched",
+			Destinations:  []v1alpha1.AccessApplicationDestinationStatus{{Type: v1alpha1.AccessApplicationDestinationPublic, URI: "latched.example.com"}},
+			Conditions:    []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+		},
+	}
+	revokedStatusApp := &v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{Name: "revoked-status-app", Namespace: "tenant", Generation: 1},
+		Spec:       v1alpha1.AccessApplicationSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}},
+		Status: v1alpha1.AccessApplicationStatus{
+			ApplicationID: "app-revoked",
+			Destinations:  []v1alpha1.AccessApplicationDestinationStatus{{Type: v1alpha1.AccessApplicationDestinationPublic, URI: "revoked.example.com"}},
+			Revocation:    &v1alpha1.AccessApplicationRevocationStatus{LatchDigest: "digest"},
+			Conditions:    []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+		},
+	}
+
+	missingTargetNet := &v1alpha1.NetworkRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "missing-target-net", Namespace: "tenant", Generation: 2},
+		Spec:       v1alpha1.NetworkRouteSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, Network: "10.88.0.0/16"},
+		Status: v1alpha1.NetworkRouteStatus{
+			RouteID: "nr-missing",
+			Applied: v1alpha1.NetworkRouteAppliedStatus{Network: "10.88.0.0/16", ObservedGeneration: 1},
+			Conditions: []metav1.Condition{{
+				Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "TargetNotFound", ObservedGeneration: 2,
+			}},
+		},
+	}
+	invalidAcctHost := &v1alpha1.HostnameRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "invalid-acct-host", Namespace: "tenant", Generation: 2},
+		Spec:       v1alpha1.HostnameRouteSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, Hostname: "invalid-acct.example.com"},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID: "hr-invalid-acct",
+			Applied: v1alpha1.HostnameRouteAppliedStatus{Hostname: "invalid-acct.example.com", ObservedGeneration: 1},
+			Conditions: []metav1.Condition{{
+				Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "InvalidAccountRef", ObservedGeneration: 2,
+			}},
+		},
+	}
+
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(namespace, account, keptNet, missingTargetNet, deniedHost, invalidAcctHost, keptApp, latchedApp, revokedStatusApp).Build()
+	profile := deviceProfileAggregateProfile(account, v1alpha1.DeviceProfileRouteSources{
+		NetworkRoutes:      &v1alpha1.DeviceProfileRouteSelector{},
+		HostnameRoutes:     &v1alpha1.DeviceProfileRouteSelector{},
+		AccessApplications: &v1alpha1.DeviceProfileAccessApplicationSource{},
+	})
+
+	desired, err := (&DeviceProfileReconciler{Client: kube}).aggregate(ctx, profile, account, namespace)
+	if err != nil {
+		t.Fatalf("aggregate: %v", err)
+	}
+	var addrs, hosts []string
+	for _, entry := range desired.include {
+		if entry.Address != "" {
+			addrs = append(addrs, entry.Address)
+		}
+		if entry.Host != "" {
+			hosts = append(hosts, entry.Host)
+		}
+	}
+	if !slices.Contains(addrs, "10.10.0.0/16") {
+		t.Fatalf("expected Invalid gen-2 NetworkRoute LKG preserved, got %v", addrs)
+	}
+	if slices.Contains(addrs, "10.88.0.0/16") {
+		t.Fatalf("TargetNotFound NetworkRoute leaked into split tunnel: %v", addrs)
+	}
+	if !slices.Contains(hosts, "kept.example.com") {
+		t.Fatalf("expected Invalid gen-2 AccessApplication LKG preserved, got %v", hosts)
+	}
+	for _, forbidden := range []string{"denied.example.com", "invalid-acct.example.com", "latched.example.com", "revoked.example.com"} {
+		if slices.Contains(hosts, forbidden) {
+			t.Fatalf("security-rejected/revoked host %q leaked into split tunnel: %v", forbidden, hosts)
+		}
+	}
+}
+
 func TestNormalizeFallbackDomainsRejectsConflictingDuplicate(t *testing.T) {
 	_, _, err := normalizeFallbackDomains([]v1alpha1.DeviceProfileFallbackDomain{
 		{Suffix: "corp.example", DNSServer: []string{"10.0.0.1"}},

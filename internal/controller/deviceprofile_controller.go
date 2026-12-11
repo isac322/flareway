@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -84,6 +85,8 @@ type DeviceProfileReconciler struct {
 	client.Client
 	APIReader           client.Reader
 	Scheme              *runtime.Scheme
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	NewCloudflareClient NewDeviceProfileCloudflareClient
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
@@ -205,6 +208,27 @@ func (r *DeviceProfileReconciler) Reconcile(ctx context.Context, request ctrl.Re
 	}
 	if object.Spec.Profile.Kind == v1alpha1.DeviceProfileKindCustom && !object.Status.OwnershipVerified {
 		return r.finishError(ctx, object, privateInvalid("Conflict", "custom profile %q is not verified as created by this DeviceProfile", profileID))
+	}
+	if !acquired && deviceProfileHasDrift(wouldApply) && object.Status.AppliedHash != "" && object.Status.AppliedHash == decision.DesiredHash {
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "DeviceProfile", object, "ReconcileDeviceProfile",
+			fmt.Sprintf("Device profile %s", profileID),
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID,
+			object.Status.Conditions, v1alpha1.DeviceProfileConditionReady,
+		)
+		if shouldHold {
+			requeueAfter := r.Freshness.TTL(freshness.GradeIndirect)
+			if alreadyHeld {
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
+			}
+			status := deviceProfileStatus(object, profileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, &wouldApply, metav1.ConditionFalse, "DriftHold", holdMessage)
+			status.AppliedGeneration = object.Status.AppliedGeneration
+			status.AppliedAccountID = object.Status.AppliedAccountID
+			status.AppliedHash = object.Status.AppliedHash
+			status.AppliedAt = object.Status.AppliedAt
+			status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.DeviceProfileConditionAccepted, v1alpha1.DeviceProfileConditionReady, "DriftHold", holdMessage, nil, time.Now())
+			return ctrl.Result{RequeueAfter: requeueAfter}, r.patchStatus(ctx, object, status)
+		}
 	}
 	if err := syncDeviceProfile(ctx, api, ref, object.Spec.SplitTunnel.Mode, input, include, exclude, fallback, desired, wouldApply); err != nil {
 		return r.finishRemoteError(ctx, object, err)
@@ -350,6 +374,7 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 			for j := range applications.Items {
 				application := &applications.Items[j]
 				if application.DeletionTimestamp != nil || application.Spec.AccountRef.Name != account.Name ||
+					application.Annotations[accessApplicationRevocationAnnotation] != "" || application.Status.Revocation != nil ||
 					!privateConditionAdmissibleForSplitTunnel(application.Status.Conditions, "Accepted", application.Status.ApplicationID != "" && len(application.Status.Destinations) > 0) {
 					continue
 				}
@@ -1255,10 +1280,10 @@ func privateConditionAdmissibleForSplitTunnel(conditions []metav1.Condition, con
 		return false
 	}
 	switch cond.Reason {
-	case "Pending", "CloudflareError", "RemoteError", "DriftHold", "AccountUnavailable":
-		return true
-	default:
+	case authz.ReasonRefNotPermitted, authz.ReasonUnsupportedValue, "Conflict", "Conflicted", "RemoteMissing", "TargetLost", "TargetNotFound", "InvalidAccountRef":
 		return false
+	default:
+		return true
 	}
 }
 
@@ -1383,7 +1408,19 @@ func (r *DeviceProfileReconciler) refreshLiveStatus(ctx context.Context, object 
 }
 
 // SetupWithManager registers the DeviceProfile controller and aggregate input watches.
+func deviceProfileHasDrift(diff v1alpha1.DeviceProfileWouldApplyStatus) bool {
+	return len(diff.ProfileFields) > 0 ||
+		len(diff.Include.Add) > 0 || len(diff.Include.Remove) > 0 ||
+		len(diff.Exclude.Add) > 0 || len(diff.Exclude.Remove) > 0 ||
+		len(diff.FallbackDomains.Add) > 0 || len(diff.FallbackDomains.Remove) > 0 ||
+		len(diff.DNSSearchSuffixes.Add) > 0 || len(diff.DNSSearchSuffixes.Remove) > 0
+}
+
+// SetupWithManager registers the DeviceProfile controller and its field indexes.
 func (r *DeviceProfileReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("device-profile")
+	}
 	if r.APIReader == nil {
 		r.APIReader = manager.GetAPIReader()
 	}

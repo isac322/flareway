@@ -1141,7 +1141,71 @@ var _ = ginkgo.Describe("Gateway dependency loss", func() {
 				gomega.Expect(accepted.Reason).To(gomega.Equal(string(gatewayv1.GatewayReasonInvalidParameters)))
 				expectDataplanePreserved(kube, f)
 			}),
-		ginkgo.Entry("keeps a valid Gateway Accepted but unprogrammed and stops polling while its CloudflareAccount is missing",
+		ginkgo.Entry("preserves a live non-conformance dataplane LKG when GatewayClass is temporarily missing and no security block exists",
+			func(f *dependencyFixture) {
+				grantTenant(f)
+				f.class = nil
+			},
+			func(kube client.Client, f *dependencyFixture, snapshots *fakeSnapshotPublisher, result ctrl.Result, err error) {
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(result).To(gomega.Equal(ctrl.Result{}))
+				gomega.Expect(snapshots.Version(client.ObjectKeyFromObject(f.gateway).String())).To(gomega.Equal("stale"))
+				expectDataplanePreserved(kube, f)
+			}),
+		ginkgo.Entry("retracts a live dataplane when GatewayClass is missing and security prerequisites fail",
+			func(f *dependencyFixture) {
+				f.class = nil
+				f.tunnel = nil
+			},
+			func(kube client.Client, f *dependencyFixture, snapshots *fakeSnapshotPublisher, result ctrl.Result, err error) {
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(result).To(gomega.Equal(ctrl.Result{}))
+				gomega.Expect(snapshots.Version(client.ObjectKeyFromObject(f.gateway).String())).To(gomega.BeEmpty())
+				expectDataplaneScaledToZero(kube, f)
+			}),
+		ginkgo.Entry("preserves a live dataplane on non-security ListenersNotValid",
+			func(f *dependencyFixture) {
+				grantTenant(f)
+				f.gateway.Spec.Listeners[0].Protocol = gatewayv1.ProtocolType("TCP")
+			},
+			func(kube client.Client, f *dependencyFixture, snapshots *fakeSnapshotPublisher, result ctrl.Result, err error) {
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(result).To(gomega.Equal(ctrl.Result{}))
+				gomega.Expect(snapshots.Version(client.ObjectKeyFromObject(f.gateway).String())).To(gomega.Equal("stale"))
+
+				var observed gatewayv1.Gateway
+				gomega.Expect(kube.Get(context.Background(), client.ObjectKeyFromObject(f.gateway), &observed)).To(gomega.Succeed())
+				accepted := findCondition(observed.Status.Conditions, string(gatewayv1.GatewayConditionAccepted))
+				gomega.Expect(accepted).NotTo(gomega.BeNil())
+				gomega.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
+				gomega.Expect(accepted.Reason).To(gomega.Equal(string(gatewayv1.GatewayReasonListenersNotValid)))
+				expectDataplanePreserved(kube, f)
+			}),
+		ginkgo.Entry("retracts a live dataplane on grant-denied ListenersNotValid",
+			func(f *dependencyFixture) {
+				grantTenant(f)
+				for _, obj := range f.extra {
+					if acct, ok := obj.(*v1alpha1.CloudflareAccount); ok {
+						acct.Spec.Grants[0].Hostnames = []string{"allowed.example.com"}
+					}
+				}
+				ungranted := gatewayv1.Hostname("ungranted.other.example")
+				f.gateway.Spec.Listeners[0].Hostname = &ungranted
+			},
+			func(kube client.Client, f *dependencyFixture, snapshots *fakeSnapshotPublisher, result ctrl.Result, err error) {
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(result).To(gomega.Equal(ctrl.Result{}))
+				gomega.Expect(snapshots.Version(client.ObjectKeyFromObject(f.gateway).String())).To(gomega.BeEmpty())
+
+				var observed gatewayv1.Gateway
+				gomega.Expect(kube.Get(context.Background(), client.ObjectKeyFromObject(f.gateway), &observed)).To(gomega.Succeed())
+				accepted := findCondition(observed.Status.Conditions, string(gatewayv1.GatewayConditionAccepted))
+				gomega.Expect(accepted).NotTo(gomega.BeNil())
+				gomega.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionFalse))
+				gomega.Expect(accepted.Reason).To(gomega.Equal(string(gatewayv1.GatewayReasonListenersNotValid)))
+				expectDataplaneScaledToZero(kube, f)
+			}),
+		ginkgo.Entry("keeps a valid Gateway Accepted but unprogrammed while its CloudflareAccount is missing",
 			func(_ *dependencyFixture) {},
 			func(kube client.Client, f *dependencyFixture, snapshots *fakeSnapshotPublisher, result ctrl.Result, err error) {
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())

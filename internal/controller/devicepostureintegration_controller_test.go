@@ -165,6 +165,41 @@ var _ = ginkgo.Describe("DevicePostureIntegration Controller", func() {
 			return apierrors.IsNotFound(err)
 		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.BeTrue())
 	})
+
+	ginkgo.It("allows ObserveOnly without interval or config while Managed requires them", func() {
+		namespaceName := fmt.Sprintf("dpi-cel-%d", time.Now().UnixNano())
+		accountName := "account"
+		gomega.Expect(testClient.Create(testContext, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}})).To(gomega.Succeed())
+		ginkgo.DeferCleanup(cleanupDevicePostureIntegrationFixture, namespaceName, accountName)
+
+		observeOnly := &flarewayv1alpha1.DevicePostureIntegration{
+			ObjectMeta: metav1.ObjectMeta{Name: "observe-no-interval", Namespace: namespaceName},
+			Spec: flarewayv1alpha1.DevicePostureIntegrationSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: accountName},
+				Type:             flarewayv1alpha1.DevicePostureIntegrationTypeWorkspaceOne,
+				Name:             "external-ws1",
+				ManagementPolicy: flarewayv1alpha1.ManagementPolicyObserveOnly,
+				ExternalRef:      &flarewayv1alpha1.DevicePostureIntegrationExternalReference{IntegrationID: "ext-ws1-1"},
+			},
+		}
+		gomega.Expect(testClient.Create(testContext, observeOnly)).To(gomega.Succeed())
+
+		managedMissingInterval := &flarewayv1alpha1.DevicePostureIntegration{
+			ObjectMeta: metav1.ObjectMeta{Name: "managed-no-interval", Namespace: namespaceName},
+			Spec: flarewayv1alpha1.DevicePostureIntegrationSpec{
+				AccountRef: corev1.LocalObjectReference{Name: accountName},
+				Type:       flarewayv1alpha1.DevicePostureIntegrationTypeKolide,
+				Name:       "kolide-no-interval",
+				Config: flarewayv1alpha1.DevicePostureIntegrationConfig{
+					ClientID:        "kolide-id",
+					ClientSecretRef: &flarewayv1alpha1.DevicePostureIntegrationSecretReference{Name: "secret", Key: "token"},
+				},
+			},
+		}
+		err := testClient.Create(testContext, managedMissingInterval)
+		gomega.Expect(err).To(gomega.HaveOccurred())
+		gomega.Expect(apierrors.IsInvalid(err)).To(gomega.BeTrue())
+	})
 })
 
 func cleanupDevicePostureIntegrationFixture(namespaceName, accountName string) {

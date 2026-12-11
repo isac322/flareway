@@ -134,14 +134,15 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		if getErr != nil {
 			return r.finishRemoteError(ctx, object, getErr)
 		}
+		owned := object.Status.OwnershipVerified && object.Status.RouteID == remote.ID
 		if conflict := validateObservedNetworkRoute(input, remote); conflict != "" {
-			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, false, false, metav1.ConditionFalse, "Conflict", conflict)
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, owned, false, metav1.ConditionFalse, "Conflict", conflict)
 		}
 		lookup, lookupErr := r.resolveNetworkRouteIPLookup(ctx, api, object, account)
 		if lookupErr != nil {
-			return r.finishIPLookupError(ctx, object, account.Spec.AccountID, remote, false, true, lookupErr)
+			return r.finishIPLookupError(ctx, object, account.Spec.AccountID, remote, owned, true, lookupErr)
 		}
-		return ctrl.Result{}, r.patchStatusWithIPLookup(ctx, object, account.Spec.AccountID, remote, lookup, false, true, metav1.ConditionTrue, "Observed", "Network route is observed without mutation")
+		return ctrl.Result{}, r.patchStatusWithIPLookup(ctx, object, account.Spec.AccountID, remote, lookup, owned, true, metav1.ConditionTrue, "Observed", "Network route is observed without mutation")
 	}
 	clusterID := gateClusterID(ctx, r.Client)
 	decision := evaluateGate(r.Freshness, r.Invalidator, freshness.GradeTraffic, gateInput{

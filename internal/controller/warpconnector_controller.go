@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	flarewayv1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -77,6 +78,8 @@ func WARPConnectorClientFromFactory(factory flarecloudflare.ClientFactory) NewWA
 type WARPConnectorReconciler struct {
 	client.Client
 	Scheme              *runtime.Scheme
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	NewCloudflareClient NewWARPConnectorCloudflareClient
 	Now                 func() time.Time
 	Freshness           freshness.Policy
@@ -160,19 +163,32 @@ func (r *WARPConnectorReconciler) Reconcile(ctx context.Context, request ctrl.Re
 	}
 
 	conflicts := make([]string, 0, 2)
+	driftHeld := false
+	newlyHeld := false
 	desiredName := normalizedWARPConnectorName(object.Spec.Name)
 	if effectivePrivateManagementPolicy(object.Spec.ManagementPolicy) == flarewayv1alpha1.ManagementPolicyObserveOnly {
 		if remote.Name != desiredName {
 			conflicts = append(conflicts, fmt.Sprintf("remote name %q differs from normalized spec.name %q", remote.Name, desiredName))
 		}
-		if err := r.removeTokenSecret(ctx, object); err != nil {
-			return r.finishError(ctx, object, err)
-		}
 	} else {
 		if remote.Name != desiredName {
-			remote, err = api.UpdateWARPConnector(ctx, remote.ID, flarecloudflare.WARPConnectorUpdateInput{Name: new(desiredName)})
-			if err != nil {
-				return r.finishError(ctx, object, err)
+			shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+				r.DriftPolicy, r.Recorder, r.Invalidator, "WARPConnector", object, "ReconcileWARPConnector",
+				fmt.Sprintf("WARP Connector name %q", remote.Name),
+				object.Generation, object.Status.AppliedGeneration, object.Status.AccountID, account.Spec.AccountID,
+				object.Status.Conditions, flarewayv1alpha1.WARPConnectorConditionReady,
+			)
+			if shouldHold {
+				driftHeld = true
+				if !alreadyHeld {
+					newlyHeld = true
+					conflicts = append(conflicts, holdMessage)
+				}
+			} else {
+				remote, err = api.UpdateWARPConnector(ctx, remote.ID, flarecloudflare.WARPConnectorUpdateInput{Name: new(desiredName)})
+				if err != nil {
+					return r.finishError(ctx, object, err)
+				}
 			}
 		}
 		if err := r.ensureTokenSecret(ctx, api, object, remote.ID); err != nil {
@@ -180,11 +196,17 @@ func (r *WARPConnectorReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		}
 	}
 
-	configuration, configurationDrift, err := r.ensureConfiguration(ctx, api, object, remote.ID)
+	configuration, configurationDrift, configHeld, configAlreadyHeld, err := r.ensureConfiguration(ctx, api, account.Spec.AccountID, object, remote.ID)
 	if err != nil {
 		return r.finishError(ctx, object, err)
 	}
-	if configurationDrift != "" {
+	if configHeld {
+		driftHeld = true
+		if !configAlreadyHeld {
+			newlyHeld = true
+		}
+	}
+	if configurationDrift != "" && (!configHeld || !configAlreadyHeld) {
 		conflicts = append(conflicts, configurationDrift)
 	}
 	clients, err := api.ListWARPConnectorClients(ctx, remote.ID)
@@ -196,12 +218,22 @@ func (r *WARPConnectorReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return r.finishError(ctx, object, err)
 	}
 	clients = boundedWARPConnectorClients(clients)
+	if driftHeld {
+		requeueAfter := r.Freshness.TTL(freshness.GradeIndirect)
+		if !newlyHeld && len(conflicts) == 0 {
+			return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		}
+		if err := r.patchReadyStatus(ctx, object, remote, configuration, clients, failover, owned, conflicts, configurationDrift != "", true); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	}
 	clearGate(r.Invalidator, "WARPConnector", request.NamespacedName)
 	requeue := warpConnectorRequeue
 	if effectivePrivateManagementPolicy(object.Spec.ManagementPolicy) == flarewayv1alpha1.ManagementPolicyManaged {
 		requeue = convergedRequeue(r.Freshness, freshness.GradeIndirect, warpConnectorRequeue)
 	}
-	if err := r.patchReadyStatus(ctx, object, remote, configuration, clients, failover, owned, conflicts, configurationDrift != ""); err != nil {
+	if err := r.patchReadyStatus(ctx, object, remote, configuration, clients, failover, owned, conflicts, configurationDrift != "", false); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := persistGateStamp(ctx, r.Client, r.Invalidator, object, newGateStamp(decision.DesiredHash, r.now())); err != nil {
@@ -518,33 +550,30 @@ func (r *WARPConnectorReconciler) ensureTokenSecret(ctx context.Context, api fla
 	return nil
 }
 
-func (r *WARPConnectorReconciler) removeTokenSecret(ctx context.Context, object *flarewayv1alpha1.WARPConnector) error {
-	name := warpConnectorSecretPrefix + object.Name
-	secret := new(corev1.Secret)
-	if err := r.Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: name}, secret); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if !metav1.IsControlledBy(secret, object) {
-		return nil
-	}
-	return client.IgnoreNotFound(r.Delete(ctx, secret))
-}
-
-func (r *WARPConnectorReconciler) ensureConfiguration(ctx context.Context, api flarecloudflare.WARPConnectorAPI, object *flarewayv1alpha1.WARPConnector, tunnelID string) (flarecloudflare.WARPConnectorConfiguration, string, error) {
+func (r *WARPConnectorReconciler) ensureConfiguration(ctx context.Context, api flarecloudflare.WARPConnectorAPI, accountID string, object *flarewayv1alpha1.WARPConnector, tunnelID string) (flarecloudflare.WARPConnectorConfiguration, string, bool, bool, error) {
 	desired, err := desiredWARPConnectorConfiguration(object.Spec.HighAvailability)
 	if err != nil {
-		return flarecloudflare.WARPConnectorConfiguration{}, "", err
+		return flarecloudflare.WARPConnectorConfiguration{}, "", false, false, err
 	}
 	observed, err := api.GetWARPConnectorConfiguration(ctx, tunnelID)
 	if err != nil {
-		return observed, "", err
+		return observed, "", false, false, err
 	}
 	drift := warpConnectorConfigurationDrift(desired, observed)
 	if drift == "" || effectivePrivateManagementPolicy(object.Spec.ManagementPolicy) == flarewayv1alpha1.ManagementPolicyObserveOnly {
-		return observed, drift, nil
+		return observed, drift, false, false, nil
+	}
+	shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+		r.DriftPolicy, r.Recorder, r.Invalidator, "WARPConnector", object, "ReconcileWARPConnector",
+		drift,
+		object.Generation, object.Status.AppliedGeneration, object.Status.AccountID, accountID,
+		object.Status.Conditions, flarewayv1alpha1.WARPConnectorConditionReady,
+	)
+	if shouldHold {
+		return observed, holdMessage, true, alreadyHeld, nil
 	}
 	updated, err := api.UpdateWARPConnectorConfiguration(ctx, tunnelID, desired)
-	return updated, "", err
+	return updated, "", false, false, err
 }
 
 func desiredWARPConnectorConfiguration(input flarewayv1alpha1.WARPConnectorHighAvailability) (flarecloudflare.WARPConnectorConfigurationInput, error) {
@@ -842,7 +871,7 @@ func (r *WARPConnectorReconciler) patchOrphaned(ctx context.Context, object *fla
 	return r.Status().Patch(ctx, object, base)
 }
 
-func (r *WARPConnectorReconciler) patchReadyStatus(ctx context.Context, object *flarewayv1alpha1.WARPConnector, remote flarecloudflare.WARPConnector, configuration flarecloudflare.WARPConnectorConfiguration, clients []flarecloudflare.WARPConnectorClient, failover *flarewayv1alpha1.WARPConnectorFailoverStatus, owned bool, conflicts []string, configurationDrift bool) error {
+func (r *WARPConnectorReconciler) patchReadyStatus(ctx context.Context, object *flarewayv1alpha1.WARPConnector, remote flarecloudflare.WARPConnector, configuration flarecloudflare.WARPConnectorConfiguration, clients []flarecloudflare.WARPConnectorClient, failover *flarewayv1alpha1.WARPConnectorFailoverStatus, owned bool, conflicts []string, configurationDrift, driftHeld bool) error {
 	base := client.MergeFrom(object.DeepCopy())
 	object.Status.TunnelID = remote.ID
 	object.Status.AccountID = remote.AccountTag
@@ -888,9 +917,13 @@ func (r *WARPConnectorReconciler) patchReadyStatus(ctx context.Context, object *
 	if len(conflicts) > 0 {
 		forgetGate(r.Invalidator, "WARPConnector", client.ObjectKeyFromObject(object))
 		message := strings.Join(conflicts, "; ")
+		reason := "DriftDetected"
+		if driftHeld {
+			reason = "DriftHold"
+		}
 		conditions = append(conditions,
-			warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionConflict, metav1.ConditionTrue, "DriftDetected", message),
-			warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionReady, metav1.ConditionFalse, "DriftDetected", message),
+			warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionConflict, metav1.ConditionTrue, reason, message),
+			warpCondition(object.Generation, flarewayv1alpha1.WARPConnectorConditionReady, metav1.ConditionFalse, reason, message),
 		)
 	} else {
 		object.Status.AppliedGeneration = object.Generation
@@ -1028,6 +1061,9 @@ func (r *WARPConnectorReconciler) now() time.Time {
 
 // SetupWithManager registers WARPConnector and its account/token Secret watches.
 func (r *WARPConnectorReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("warp-connector")
+	}
 	if err := manager.GetFieldIndexer().IndexField(context.Background(), &flarewayv1alpha1.WARPConnector{}, warpConnectorAccountIndex, func(object client.Object) []string {
 		return []string{object.(*flarewayv1alpha1.WARPConnector).Spec.AccountRef.Name}
 	}); err != nil {

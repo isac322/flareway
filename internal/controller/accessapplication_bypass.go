@@ -62,6 +62,20 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 	ownerTag string,
 	clusterID string,
 ) ([]v1alpha1.AccessBypassApplicationStatus, *bypassExpectation, error) {
+	return r.reconcileBypassApplicationsForAccountWithDrift(ctx, remote, scope, account, application, bypasses, ownerTag, clusterID, "")
+}
+
+func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccountWithDrift(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	scope flarecloudflare.AccessScope,
+	account *v1alpha1.CloudflareAccount,
+	application *v1alpha1.AccessApplication,
+	bypasses []gatewayapi.AccessBypass,
+	ownerTag string,
+	clusterID string,
+	desiredHash string,
+) ([]v1alpha1.AccessBypassApplicationStatus, *bypassExpectation, error) {
 	declarations, err := declaredBypassChildren(application)
 	if err != nil {
 		return nil, nil, err
@@ -272,6 +286,11 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 		accountID := ""
 		if account != nil {
 			accountID = account.Spec.AccountID
+		}
+		if selected && orphanBypassNeedsUpdate(child, input) && origin != v1alpha1.AccessBypassApplicationOriginAdopted && previous.ApplicationID == child.ID {
+			if shouldHold, alreadyHeld, holdMessage := r.shouldHoldAccessApplicationDrift(application, accountID, desiredHash, fmt.Sprintf("Bypass Access application %s (%s%s)", child.ID, bypass.Hostname, bypass.Path)); shouldHold {
+				return nil, nil, &accessApplicationDriftHeldError{alreadyHeld: alreadyHeld, message: holdMessage}
+			}
 		}
 		candidateStatus := v1alpha1.AccessBypassApplicationStatus{
 			Hostname: bypass.Hostname, Path: bypass.Path, ApplicationID: child.ID,

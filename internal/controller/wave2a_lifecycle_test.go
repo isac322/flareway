@@ -923,8 +923,8 @@ func TestWave2A_StandaloneSecuritySCIMAndCustomPages(t *testing.T) {
 		if err := kube.Get(ctx, req.NamespacedName, &converged); err != nil {
 			t.Fatal(err)
 		}
-		if converged.Annotations[standaloneSCIMDigestAnnotation] == "" {
-			t.Fatal("expected SCIM digest annotation after convergence")
+		if converged.Status.AppliedSCIMCredentialDigest == "" {
+			t.Fatal("expected Status.AppliedSCIMCredentialDigest after convergence")
 		}
 
 		// Rotate SCIM Secret while remote matches non-secret fields -> Update runs even under DriftPolicyHold.
@@ -961,12 +961,12 @@ func TestWave2A_StandaloneSecuritySCIMAndCustomPages(t *testing.T) {
 			t.Fatalf("Ready = %+v, want False/DriftHold", ready)
 		}
 
-		// Simulate pre-Wave2A upgraded object (AppliedHash set, scim-credential-digest annotation absent):
+		// Simulate pre-Wave2A upgraded object (AppliedHash set, AppliedSCIMCredentialDigest absent):
 		// clean remote + SCIM Secret rotation still propagates the first rotation and backfills the digest.
 		remoteApp.Name = "sa"
 		cf.zones[""][converged.Status.ApplicationID] = remoteApp
-		delete(converged.Annotations, standaloneSCIMDigestAnnotation)
-		if err := kube.Update(ctx, &converged); err != nil {
+		converged.Status.AppliedSCIMCredentialDigest = ""
+		if err := kube.Status().Update(ctx, &converged); err != nil {
 			t.Fatal(err)
 		}
 		scimSec.Data[v1alpha1.ServiceTokenClientSecretKey] = []byte("sec-v4")
@@ -982,10 +982,10 @@ func TestWave2A_StandaloneSecuritySCIMAndCustomPages(t *testing.T) {
 		if err := kube.Get(ctx, req.NamespacedName, &converged); err != nil {
 			t.Fatal(err)
 		}
-		if converged.Annotations[standaloneSCIMDigestAnnotation] == "" {
-			t.Fatal("expected SCIM digest annotation to be backfilled after post-upgrade rotation")
+		if converged.Status.AppliedSCIMCredentialDigest == "" {
+			t.Fatal("expected Status.AppliedSCIMCredentialDigest to be backfilled after post-upgrade rotation")
 		}
-		prevDigest := converged.Annotations[standaloneSCIMDigestAnnotation]
+		prevDigest := converged.Status.AppliedSCIMCredentialDigest
 
 		// Rotate SCIM Secret concurrently with an unrelated non-remote spec edit (deletionPolicy):
 		// Generation != AppliedGeneration must still propagate the SCIM credential rotation.
@@ -1007,8 +1007,8 @@ func TestWave2A_StandaloneSecuritySCIMAndCustomPages(t *testing.T) {
 		if err := kube.Get(ctx, req.NamespacedName, &converged); err != nil {
 			t.Fatal(err)
 		}
-		if got := converged.Annotations[standaloneSCIMDigestAnnotation]; got == "" || got == prevDigest {
-			t.Fatalf("expected updated SCIM digest annotation after rotation+spec edit, got %q (prev %q)", got, prevDigest)
+		if got := converged.Status.AppliedSCIMCredentialDigest; got == "" || got == prevDigest {
+			t.Fatalf("expected updated Status.AppliedSCIMCredentialDigest after rotation+spec edit, got %q (prev %q)", got, prevDigest)
 		}
 	})
 }

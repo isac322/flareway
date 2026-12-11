@@ -219,3 +219,86 @@ func privateAccessInputs() Inputs {
 		}},
 	}
 }
+
+func TestPrivateLKGPersistsAcrossMinorCommentEditAndNonSecurityPending(t *testing.T) {
+	inputs := privateAccessInputs()
+	inputs.CloudflareAccount.Spec.AccountID = "acct-1"
+	inputs.CloudflareAccount.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+	inputs.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"*.internal.example"}
+	inputs.CloudflareAccount.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{AccountID: "acct-1"}
+	inputs.CloudflareAccount.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+	}
+	inputs.CloudflareTunnel = &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "tenant"},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "account"},
+			Listeners:  []v1alpha1.CloudflareTunnelListener{{Name: "private", Exposure: v1alpha1.ExposurePrivate, VirtualNetworkRef: &corev1.LocalObjectReference{Name: "prod"}}},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tunnel", AccountID: "acct-1", OwnershipVerified: true},
+	}
+	inputs.CloudflareTunnels = []v1alpha1.CloudflareTunnel{*inputs.CloudflareTunnel}
+	inputs.VirtualNetworks = []v1alpha1.VirtualNetwork{{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "tenant", Generation: 2},
+		Spec:       v1alpha1.VirtualNetworkSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}, Name: "prod", Comment: "minor edit"},
+		Status: v1alpha1.VirtualNetworkStatus{
+			VirtualNetworkID: "vnet-prod", Name: "prod", ObservedGeneration: 1, AppliedGeneration: 1, AppliedAccountID: "acct-1",
+			Conditions: []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+		},
+	}}
+	inputs.NetworkRoutes[0].Generation = 2
+	inputs.NetworkRoutes[0].Spec.Comment = "minor edit"
+	inputs.NetworkRoutes[0].Spec.TunnelRef = v1alpha1.TunnelReference{Name: "edge"}
+	inputs.NetworkRoutes[0].Status.Applied.AccountID = "acct-1"
+	inputs.NetworkRoutes[0].Status.Conditions = []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 2}}
+	inputs.HostnameRoutes[0].Generation = 2
+	inputs.HostnameRoutes[0].Spec.Comment = "minor edit"
+	inputs.HostnameRoutes[0].Spec.TunnelRef = v1alpha1.TunnelReference{Name: "edge"}
+	inputs.HostnameRoutes[0].Status.Applied.AccountID = "acct-1"
+	inputs.HostnameRoutes[0].Status.Conditions = []metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Invalid", ObservedGeneration: 2}}
+
+	if got := privateListenerVNetID(inputs, "private"); got != "vnet-prod" {
+		t.Fatalf("privateListenerVNetID on gen-2 comment edit = %q, want vnet-prod", got)
+	}
+	if !networkRouteAppliedCurrentForInputs(&inputs.NetworkRoutes[0], inputs, true) {
+		t.Fatal("NetworkRoute LKG dropped on gen-2 minor comment edit")
+	}
+	if !hostnameRouteAppliedCurrentForInputs(&inputs.HostnameRoutes[0], inputs, true) {
+		t.Fatal("HostnameRoute LKG dropped on gen-2 non-security Invalid condition")
+	}
+}
+
+func TestHostnameRouteLKGAuthorizesAppliedHostnameNotUnappliedSpec(t *testing.T) {
+	inputs := privateAccessInputs()
+	inputs.CloudflareAccount.Spec.AccountID = "acct-1"
+	inputs.CloudflareAccount.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+	inputs.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"allowed.internal.example"}
+	inputs.CloudflareAccount.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{AccountID: "acct-1"}
+	inputs.CloudflareAccount.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+	}
+	inputs.CloudflareTunnel = &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "tenant"},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "account"},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tunnel", AccountID: "acct-1", OwnershipVerified: true},
+	}
+	inputs.CloudflareTunnels = []v1alpha1.CloudflareTunnel{*inputs.CloudflareTunnel}
+	inputs.HostnameRoutes[0].Generation = 2
+	inputs.HostnameRoutes[0].Labels = map[string]string{
+		"flareway.bhyoo.com/platform-object":  "true",
+		"flareway.bhyoo.com/source-namespace": "tenant",
+	}
+	inputs.HostnameRoutes[0].Spec.Hostname = "allowed.internal.example"
+	inputs.HostnameRoutes[0].Spec.TunnelRef = v1alpha1.TunnelReference{Name: "edge"}
+	inputs.HostnameRoutes[0].Status.Applied.AccountID = "acct-1"
+	inputs.HostnameRoutes[0].Status.Applied.Hostname = "revoked.internal.example"
+	inputs.HostnameRoutes[0].Status.Conditions = []metav1.Condition{{
+		Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 2,
+	}}
+
+	if hostnameRouteAppliedCurrentForInputs(&inputs.HostnameRoutes[0], inputs, true) {
+		t.Fatal("HostnameRoute LKG authorized unapplied spec hostname while applied hostname was revoked")
+	}
+}

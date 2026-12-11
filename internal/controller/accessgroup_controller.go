@@ -300,8 +300,14 @@ func (r *AccessGroupReconciler) ensureManaged(ctx context.Context, api flareclou
 				return remote, false, "", false, err
 			}
 			if !found {
+				if persistErr := r.persistCreateAttempt(ctx, object, accountID, input.Name); persistErr != nil {
+					return remote, false, "", false, persistErr
+				}
 				created, err := api.CreateAccessGroup(ctx, scope, input)
 				return created, created.ID != "", "", false, err
+			}
+			if object.Status.CreateAttemptName != input.Name || object.Status.CreateAttemptAccountID != accountID {
+				return recovered, false, fmt.Sprintf("remote Access group %q (%s) already exists without a prior create attempt checkpoint; set adoption.mode=AdoptById to adopt it", input.Name, recovered.ID), false, nil
 			}
 			id, remote = recovered.ID, recovered
 			if persistErr := r.persistIdentity(ctx, object, scope, accountID, id, true); persistErr != nil {
@@ -760,6 +766,35 @@ func (r *AccessGroupReconciler) patchStatus(ctx context.Context, object *v1alpha
 			*object = *current
 			return nil
 		}
+		if err := r.Status().Patch(ctx, current, base); err != nil {
+			return err
+		}
+		*object = *current
+		return nil
+	})
+}
+
+func (r *AccessGroupReconciler) persistCreateAttempt(ctx context.Context, object *v1alpha1.AccessGroup, accountID, name string) error {
+	if object.Status.CreateAttemptName == name && object.Status.CreateAttemptAccountID == accountID {
+		return nil
+	}
+	if r.Client == nil && r.APIReader == nil {
+		object.Status.CreateAttemptName = name
+		object.Status.CreateAttemptAccountID = accountID
+		return nil
+	}
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		current := new(v1alpha1.AccessGroup)
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+			return err
+		}
+		if current.Status.CreateAttemptName == name && current.Status.CreateAttemptAccountID == accountID {
+			*object = *current
+			return nil
+		}
+		base := client.MergeFrom(current.DeepCopy())
+		current.Status.CreateAttemptName = name
+		current.Status.CreateAttemptAccountID = accountID
 		if err := r.Status().Patch(ctx, current, base); err != nil {
 			return err
 		}

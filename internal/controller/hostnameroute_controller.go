@@ -128,10 +128,11 @@ func (r *HostnameRouteReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		if getErr != nil {
 			return r.finishRemoteError(ctx, object, getErr)
 		}
+		owned := object.Status.OwnershipVerified && object.Status.RouteID == remote.ID
 		if conflict := validateObservedHostnameRoute(input, remote); conflict != "" {
-			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, hostname, false, false, metav1.ConditionFalse, "Conflict", conflict)
+			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, hostname, owned, false, metav1.ConditionFalse, "Conflict", conflict)
 		}
-		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, hostname, false, true, metav1.ConditionTrue, "Observed", "Hostname route is observed without mutation")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, hostname, owned, true, metav1.ConditionTrue, "Observed", "Hostname route is observed without mutation")
 	}
 	clusterID := gateClusterID(ctx, r.Client)
 	decision := evaluateGate(r.Freshness, r.Invalidator, freshness.GradeTraffic, gateInput{

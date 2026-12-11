@@ -306,7 +306,7 @@ type HostnameRouteExternalReference struct {
 // +kubebuilder:validation:XValidation:rule="has(self.tunnelRef.name) && size(self.tunnelRef.name) > 0",message="tunnelRef.name is required"
 type HostnameRouteSpec struct {
 	AccountRef corev1.LocalObjectReference `json:"accountRef"`
-	// +kubebuilder:validation:Pattern=`^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`
+	// +kubebuilder:validation:Pattern=`^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`
 	// +kubebuilder:validation:MaxLength=253
 	Hostname  string          `json:"hostname"`
 	TunnelRef TunnelReference `json:"tunnelRef"`

@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -354,6 +355,20 @@ func (r *AccessInfrastructureTargetReconciler) finishError(ctx context.Context, 
 }
 
 func (r *AccessInfrastructureTargetReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, err error) (ctrl.Result, error) {
+	if _, disp, _ := classifyReconcileError(err, ""); disp == dispositionRetry &&
+		!flarecloudflare.IsNotFound(err) &&
+		metaConditionTrue(object.Status.Conditions, "Accepted") {
+		forgetGate(r.Invalidator, "AccessInfrastructureTarget", client.ObjectKeyFromObject(object))
+		before := object.DeepCopy()
+		object.Status.ObservedGeneration = object.Generation
+		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", "CloudflareError", err.Error(), err, r.now())
+		if !equality.Semantic.DeepEqual(before.Status, object.Status) {
+			if patchErr := r.Status().Patch(ctx, object, client.MergeFrom(before)); patchErr != nil {
+				return ctrl.Result{}, errors.Join(err, patchErr)
+			}
+		}
+		return ctrl.Result{}, err
+	}
 	return finishClassifiedError(err, "CloudflareError", func(resolvedReason, message string) error {
 		return r.patchStatus(ctx, object, "", infrastructureTargetFromStatus(object.Status), object.Status.OwnershipVerified, nil, metav1.ConditionFalse, metav1.ConditionFalse, resolvedReason, message, object.Status.AppliedHash, object.Status.AppliedAt)
 	})

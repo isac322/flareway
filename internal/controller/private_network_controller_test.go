@@ -946,6 +946,69 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteVirtualNetwork")).To(gomega.BeZero())
 	})
 
+	ginkgo.It("preserves OwnershipVerified across ObserveOnly transitions when remote ID matches", func() {
+		fixture := newPrivateNetworkFixture("observe-ownership")
+		fixture.create()
+		vnet := fixture.createVirtualNetwork("vnet")
+		fixture.waitVirtualNetworkReady(vnet)
+		cidr := fixture.networkRoute("cidr", "10.97.0.0/16", vnet.Name)
+		gomega.Expect(testClient.Create(testContext, cidr)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(cidr), cidr)).To(gomega.Succeed())
+			g.Expect(statusutil.ConditionTrue(cidr.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+		hostname := fixture.hostnameRoute("host", "preserve.private.internal")
+		gomega.Expect(testClient.Create(testContext, hostname)).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(hostname), hostname)).To(gomega.Succeed())
+			g.Expect(statusutil.ConditionTrue(hostname.Status.Conditions, v1alpha1.PrivateNetworkConditionReady)).To(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(vnet), vnet)).To(gomega.Succeed())
+			before := vnet.DeepCopy()
+			vnet.Spec.ManagementPolicy = v1alpha1.ManagementPolicyObserveOnly
+			vnet.Spec.ExternalRef = &v1alpha1.VirtualNetworkExternalReference{VirtualNetworkID: vnet.Status.VirtualNetworkID}
+			g.Expect(testClient.Patch(testContext, vnet, client.MergeFrom(before))).To(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(cidr), cidr)).To(gomega.Succeed())
+			before := cidr.DeepCopy()
+			cidr.Spec.ManagementPolicy = v1alpha1.ManagementPolicyObserveOnly
+			cidr.Spec.ExternalRef = &v1alpha1.NetworkRouteExternalReference{RouteID: cidr.Status.RouteID}
+			g.Expect(testClient.Patch(testContext, cidr, client.MergeFrom(before))).To(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(hostname), hostname)).To(gomega.Succeed())
+			before := hostname.DeepCopy()
+			hostname.Spec.ManagementPolicy = v1alpha1.ManagementPolicyObserveOnly
+			hostname.Spec.ExternalRef = &v1alpha1.HostnameRouteExternalReference{RouteID: hostname.Status.RouteID}
+			g.Expect(testClient.Patch(testContext, hostname, client.MergeFrom(before))).To(gomega.Succeed())
+		}).WithTimeout(10 * time.Second).Should(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(vnet), vnet)).To(gomega.Succeed())
+			cVnet := statusutil.FindCondition(vnet.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
+			g.Expect(cVnet).NotTo(gomega.BeNil())
+			g.Expect(cVnet.Reason).To(gomega.Equal("Observed"))
+			g.Expect(vnet.Status.OwnershipVerified).To(gomega.BeTrue())
+
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(cidr), cidr)).To(gomega.Succeed())
+			cNet := statusutil.FindCondition(cidr.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
+			g.Expect(cNet).NotTo(gomega.BeNil())
+			g.Expect(cNet.Reason).To(gomega.Equal("Observed"))
+			g.Expect(cidr.Status.OwnershipVerified).To(gomega.BeTrue())
+
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(hostname), hostname)).To(gomega.Succeed())
+			cHost := statusutil.FindCondition(hostname.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted)
+			g.Expect(cHost).NotTo(gomega.BeNil())
+			g.Expect(cHost.Reason).To(gomega.Equal("Observed"))
+			g.Expect(hostname.Status.OwnershipVerified).To(gomega.BeTrue())
+		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+	})
+
 	ginkgo.It("keeps the applied claim and isolates peers when the network route IP lookup fails", func() {
 		fixture := newPrivateNetworkFixture("lookup-failure")
 		fixture.create()

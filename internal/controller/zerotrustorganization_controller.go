@@ -198,7 +198,7 @@ func (r *ZeroTrustOrganizationReconciler) Reconcile(ctx context.Context, request
 					return ctrl.Result{}, patchErr
 				}
 			}
-			return ctrl.Result{}, nil
+			return ctrl.Result{RequeueAfter: r.Freshness.TTL(freshness.GradeIndirect)}, nil
 		}
 	}
 

@@ -280,20 +280,23 @@ func (r *GatewayReconciler) privateDeviceSettingsForTunnel(ctx context.Context, 
 			object := &objects.Items[i]
 			if object.Name != "default" || !object.DeletionTimestamp.IsZero() ||
 				object.Spec.AccountRef.Name != account.Name ||
-				effectivePrivateManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyManaged ||
-				object.Status.ObservedGeneration != object.Generation {
+				effectivePrivateManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyManaged {
+				continue
+			}
+			if object.Status.ObservedGeneration != object.Generation {
 				continue
 			}
 			if conditionTrueForGeneration(object.Status.Conditions, v1alpha1.DeviceSettingsConditionAccepted, object.Generation) {
-				if object.Status.AppliedAccountID != "" && account.Spec.AccountID != "" && object.Status.AppliedAccountID != account.Spec.AccountID {
+				if (object.Status.AppliedGeneration != 0 && object.Status.AppliedGeneration != object.Generation) ||
+					(object.Status.AppliedAccountID != "" && account.Spec.AccountID != "" && object.Status.AppliedAccountID != account.Spec.AccountID) {
 					continue
 				}
 			} else if !allowPendingLKG ||
-				!conditionPendingAtGeneration(object.Status.Conditions, v1alpha1.DeviceSettingsConditionAccepted, object.Generation) ||
+				object.Status.AppliedGeneration == 0 ||
 				object.Status.AppliedGeneration != object.Generation ||
-				(object.Generation > 0 && object.Status.AppliedGeneration == 0) ||
 				object.Status.AppliedAccountID == "" || account.Spec.AccountID == "" ||
-				object.Status.AppliedAccountID != account.Spec.AccountID {
+				object.Status.AppliedAccountID != account.Spec.AccountID ||
+				deviceSettingsSecurityRejected(object.Status.Conditions) {
 				continue
 			}
 			var namespace corev1.Namespace
@@ -319,10 +322,11 @@ func (r *GatewayReconciler) privateDeviceSettingsForTunnel(ctx context.Context, 
 			if object.Status.Observed.GatewayProxyEnabled == nil || object.Status.Observed.GatewayUDPProxyEnabled == nil {
 				return observedDeviceSettings{}, "Authorized DeviceSettings/default has not observed the remote account settings yet", false, false, nil
 			}
-			return observedDeviceSettings{
+			observed := observedDeviceSettings{
 				GatewayProxyEnabled:    *object.Status.Observed.GatewayProxyEnabled,
 				GatewayUDPProxyEnabled: *object.Status.Observed.GatewayUDPProxyEnabled,
-			}, "", false, false, nil
+			}
+			return observed, "", false, false, nil
 		}
 	}
 	tryOutageLKG := func() (observedDeviceSettings, string, bool, bool, error) {
@@ -369,6 +373,19 @@ func (r *GatewayReconciler) privateDeviceSettingsForTunnel(ctx context.Context, 
 	observed := observedDeviceSettings{GatewayProxyEnabled: settings.GatewayProxyEnabled, GatewayUDPProxyEnabled: settings.GatewayUDPProxyEnabled}
 	r.recordObservedDeviceSettings(account.Name, account.Spec.AccountID, observed)
 	return observed, "", true, false, nil
+}
+
+func deviceSettingsSecurityRejected(conditions []metav1.Condition) bool {
+	cond := apimeta.FindStatusCondition(conditions, v1alpha1.DeviceSettingsConditionAccepted)
+	if cond == nil || cond.Status == metav1.ConditionTrue {
+		return false
+	}
+	switch cond.Reason {
+	case authz.ReasonRefNotPermitted, authz.ReasonUnsupportedValue, "Conflict", "Conflicted", "RemoteMissing", "TargetLost", "InvalidAccountRef":
+		return true
+	default:
+		return false
+	}
 }
 
 func allowPendingPrivateAccountLKG(account *v1alpha1.CloudflareAccount, tunnel *v1alpha1.CloudflareTunnel) bool {

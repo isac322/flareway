@@ -1474,6 +1474,47 @@ func TestIdentityProviderReconcilerSCIMProviderIDBindingRequiredForReady(t *test
 	}
 }
 
+func TestIdentityProviderMissingSCIMSecretDoesNotDisableRemoteSCIM(t *testing.T) {
+	trueValue := true
+	api := newParityIdentityProviderCloudflare()
+	provider := newSCIMCaptureIdentityProvider("scim-missing-secret")
+	provider.Spec.SCIMConfig.Enabled = &trueValue
+	reconciler, kube := newIdentityProviderParityReconciler(t, api, provider)
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(provider)}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	var secret corev1.Secret
+	if err := kube.Get(ctx, types.NamespacedName{Namespace: provider.Namespace, Name: provider.Spec.SCIMConfig.SecretRef.Name}, &secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := kube.Delete(ctx, &secret); err != nil {
+		t.Fatal(err)
+	}
+	updatesBefore := api.updates
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("unexpected error with missing SCIM secret: %v", err)
+	}
+	if api.updates != updatesBefore {
+		t.Fatalf("controller mutated Cloudflare remote SCIM on missing Secret: before=%d after=%d", updatesBefore, api.updates)
+	}
+	var observed v1alpha1.IdentityProvider
+	if err := kube.Get(ctx, req.NamespacedName, &observed); err != nil {
+		t.Fatal(err)
+	}
+	ready := identityProviderCondition(observed.Status.Conditions, "Ready")
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "SecretMissing" {
+		t.Fatalf("Ready condition = %#v, want False/SecretMissing", ready)
+	}
+	if remote := api.providers[observed.Status.IDPID]; remote.SCIMConfig == nil || remote.SCIMConfig.Enabled == nil || !*remote.SCIMConfig.Enabled {
+		t.Fatalf("remote SCIM was disabled when Secret went missing: %#v", remote.SCIMConfig)
+	}
+}
+
 func TestCaptureSCIMSecretRejectsProviderIDMismatch(t *testing.T) {
 	api := newParityIdentityProviderCloudflare()
 	provider := newSCIMCaptureIdentityProvider("scim")
@@ -2044,8 +2085,13 @@ func TestIdentityProviderReconcilerObserveOnlyPasskeysMetadata(t *testing.T) {
 				t.Fatal("seeded SCIM provider has no ID")
 			}
 			providerPath := providersPath + "/" + seeded.Result.ID
+			transientUsersErr := false
 			for _, endpoint := range []string{"users", "groups"} {
 				server.Handle(http.MethodGet, "^"+providerPath+"/scim/"+endpoint+"$", func(response http.ResponseWriter, _ *http.Request) {
+					if endpoint == "users" && transientUsersErr {
+						cfstub.WriteError(response, http.StatusServiceUnavailable, 10000, "temporary SCIM outage")
+						return
+					}
 					if endpoint == test.failEndpoint {
 						// A deterministic 403 must be observed once, not retried
 						// as a transient SDK or controller failure.
@@ -2144,6 +2190,24 @@ func TestIdentityProviderReconcilerObserveOnlyPasskeysMetadata(t *testing.T) {
 			}
 			if !reflect.DeepEqual(secretsAfter.Items, secretsBefore.Items) {
 				t.Fatal("SCIM observation created, changed, or adopted credentials")
+			}
+			if test.failEndpoint == "" {
+				transientUsersErr = true
+				if _, err := reconciler.Reconcile(ctx, scimRequest); err == nil {
+					t.Fatal("expected error when SCIM listing fails transiently")
+				}
+				var afterErr v1alpha1.IdentityProvider
+				if err := kube.Get(ctx, scimRequest.NamespacedName, &afterErr); err != nil {
+					t.Fatal(err)
+				}
+				acc := identityProviderCondition(afterErr.Status.Conditions, "Accepted")
+				rdy := identityProviderCondition(afterErr.Status.Conditions, "Ready")
+				if acc == nil || acc.Status != metav1.ConditionTrue {
+					t.Fatalf("transient SCIM error demoted Accepted: %#v", acc)
+				}
+				if rdy == nil || rdy.Status != metav1.ConditionFalse || rdy.Reason != "RemoteError" {
+					t.Fatalf("Ready = %#v, want False/RemoteError", rdy)
+				}
 			}
 		})
 	}

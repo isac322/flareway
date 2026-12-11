@@ -2782,6 +2782,11 @@ spec:
                 description: AppliedHash is the desired-state hash recorded after
                   the last successful remote convergence.
                 type: string
+              appliedScimCredentialDigest:
+                description: |-
+                  AppliedSCIMCredentialDigest tracks the last reconciled SCIM credential digest
+                  so Secret rotations retrigger updates without mutating metadata.annotations.
+                type: string
               bookmark:
                 description: AccessBookmarkApplicationStatus records observed bookmark
                   values.

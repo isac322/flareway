@@ -538,6 +538,10 @@ type AccessStandaloneApplicationStatus struct {
 	// AppliedAt is when AppliedHash was last recorded; nil means never applied.
 	// +optional
 	AppliedAt *metav1.Time `json:"appliedAt,omitempty"`
+	// AppliedSCIMCredentialDigest tracks the last reconciled SCIM credential digest
+	// so Secret rotations retrigger updates without mutating metadata.annotations.
+	// +optional
+	AppliedSCIMCredentialDigest string `json:"appliedScimCredentialDigest,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -79,23 +79,26 @@ type DevicePostureIntegrationExternalReference struct {
 // DevicePostureIntegrationSpec defines a Cloudflare device posture integration.
 // +kubebuilder:validation:XValidation:rule="self.managementPolicy != 'ObserveOnly' || has(self.externalRef)",message="ObserveOnly requires externalRef"
 // +kubebuilder:validation:XValidation:rule="self.adoption.mode != 'AdoptById' || has(self.externalRef)",message="AdoptById requires externalRef"
-// +kubebuilder:validation:XValidation:rule="self.type != 'WorkspaceOne' || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.authUrl) && size(self.config.authUrl) > 0 && has(self.config.clientId) && size(self.config.clientId) > 0 && has(self.config.clientSecretRef))",message="WorkspaceOne requires apiUrl, authUrl, clientId, and clientSecretRef"
-// +kubebuilder:validation:XValidation:rule="self.type != 'CrowdstrikeS2S' || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.clientId) && size(self.config.clientId) > 0 && has(self.config.customerId) && size(self.config.customerId) > 0 && has(self.config.clientSecretRef))",message="CrowdstrikeS2S requires apiUrl, clientId, customerId, and clientSecretRef"
-// +kubebuilder:validation:XValidation:rule="self.type != 'Uptycs' || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.customerId) && size(self.config.customerId) > 0 && has(self.config.clientKeyRef) && has(self.config.clientSecretRef))",message="Uptycs requires apiUrl, customerId, clientKeyRef, and clientSecretRef"
-// +kubebuilder:validation:XValidation:rule="self.type != 'Intune' || (has(self.config.clientId) && size(self.config.clientId) > 0 && has(self.config.customerId) && size(self.config.customerId) > 0 && has(self.config.clientSecretRef))",message="Intune requires clientId, customerId, and clientSecretRef"
-// +kubebuilder:validation:XValidation:rule="self.type != 'Kolide' || (has(self.config.clientId) && size(self.config.clientId) > 0 && has(self.config.clientSecretRef))",message="Kolide requires clientId and clientSecretRef"
-// +kubebuilder:validation:XValidation:rule="self.type != 'TaniumS2S' || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.clientSecretRef) && (has(self.config.accessClientIdRef) == has(self.config.accessClientSecretRef)))",message="TaniumS2S requires apiUrl and clientSecretRef; Access credentials must be supplied together"
-// +kubebuilder:validation:XValidation:rule="self.type != 'SentinelOneS2S' || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.clientSecretRef))",message="SentinelOneS2S requires apiUrl and clientSecretRef"
-// +kubebuilder:validation:XValidation:rule="self.type != 'CustomS2S' || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.accessClientIdRef) && has(self.config.accessClientSecretRef))",message="CustomS2S requires apiUrl and Access client credential references"
+// +kubebuilder:validation:XValidation:rule="self.managementPolicy == 'ObserveOnly' || (has(self.interval) && size(self.interval) > 0 && self.interval.matches('^[1-9][0-9]*[mh]$'))",message="Managed integrations require an interval matching ^[1-9][0-9]*[mh]$"
+// +kubebuilder:validation:XValidation:rule="self.managementPolicy == 'ObserveOnly' || self.type != 'WorkspaceOne' || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.authUrl) && size(self.config.authUrl) > 0 && has(self.config.clientId) && size(self.config.clientId) > 0 && has(self.config.clientSecretRef))",message="WorkspaceOne requires apiUrl, authUrl, clientId, and clientSecretRef"
+// +kubebuilder:validation:XValidation:rule="self.managementPolicy == 'ObserveOnly' || self.type != 'CrowdstrikeS2S' || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.clientId) && size(self.config.clientId) > 0 && has(self.config.customerId) && size(self.config.customerId) > 0 && has(self.config.clientSecretRef))",message="CrowdstrikeS2S requires apiUrl, clientId, customerId, and clientSecretRef"
+// +kubebuilder:validation:XValidation:rule="self.managementPolicy == 'ObserveOnly' || self.type != 'Uptycs' || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.customerId) && size(self.config.customerId) > 0 && has(self.config.clientKeyRef) && has(self.config.clientSecretRef))",message="Uptycs requires apiUrl, customerId, clientKeyRef, and clientSecretRef"
+// +kubebuilder:validation:XValidation:rule="self.managementPolicy == 'ObserveOnly' || self.type != 'Intune' || (has(self.config) && has(self.config.clientId) && size(self.config.clientId) > 0 && has(self.config.customerId) && size(self.config.customerId) > 0 && has(self.config.clientSecretRef))",message="Intune requires clientId, customerId, and clientSecretRef"
+// +kubebuilder:validation:XValidation:rule="self.managementPolicy == 'ObserveOnly' || self.type != 'Kolide' || (has(self.config) && has(self.config.clientId) && size(self.config.clientId) > 0 && has(self.config.clientSecretRef))",message="Kolide requires clientId and clientSecretRef"
+// +kubebuilder:validation:XValidation:rule="self.managementPolicy == 'ObserveOnly' || self.type != 'TaniumS2S' || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.clientSecretRef) && (has(self.config.accessClientIdRef) == has(self.config.accessClientSecretRef)))",message="TaniumS2S requires apiUrl and clientSecretRef; Access credentials must be supplied together"
+// +kubebuilder:validation:XValidation:rule="self.managementPolicy == 'ObserveOnly' || self.type != 'SentinelOneS2S' || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.clientSecretRef))",message="SentinelOneS2S requires apiUrl and clientSecretRef"
+// +kubebuilder:validation:XValidation:rule="self.managementPolicy == 'ObserveOnly' || self.type != 'CustomS2S' || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.accessClientIdRef) && has(self.config.accessClientSecretRef))",message="CustomS2S requires apiUrl and Access client credential references"
 type DevicePostureIntegrationSpec struct {
 	AccountRef corev1.LocalObjectReference  `json:"accountRef"`
 	Type       DevicePostureIntegrationType `json:"type"`
 	// +kubebuilder:validation:MinLength=1
 	Name string `json:"name"`
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:Pattern=`^[1-9][0-9]*[mh]$`
-	Interval string                         `json:"interval"`
-	Config   DevicePostureIntegrationConfig `json:"config"`
+	// +optional
+	// +kubebuilder:validation:Pattern=`^$|^[1-9][0-9]*[mh]$`
+	Interval string `json:"interval,omitempty"`
+	// +optional
+	// +kubebuilder:default={}
+	Config DevicePostureIntegrationConfig `json:"config,omitempty"`
 	// +kubebuilder:default=Managed
 	ManagementPolicy ManagementPolicy                           `json:"managementPolicy,omitempty"`
 	ExternalRef      *DevicePostureIntegrationExternalReference `json:"externalRef,omitempty"`

@@ -128,7 +128,7 @@ func (r *DeviceSettingsReconciler) Reconcile(ctx context.Context, request ctrl.R
 					return ctrl.Result{}, patchErr
 				}
 			}
-			return ctrl.Result{}, nil
+			return ctrl.Result{RequeueAfter: r.Freshness.TTL(freshness.GradeIndirect)}, nil
 		}
 		if _, err = api.UpdateDeviceSettings(ctx, deviceSettingsInput(object.Spec)); err != nil {
 			return r.finishRemoteError(ctx, object, err)

@@ -131,7 +131,7 @@ func TestAccessGroupRecoveryUsesExactNameFilterWithoutUpdatingConvergedState(t *
 	fake := &accessGroupParityCloudflare{groups: map[string]flarecloudflare.AccessGroup{remote.ID: remote}}
 	object := &v1alpha1.AccessGroup{
 		ObjectMeta: metav1.ObjectMeta{Generation: 3},
-		Status:     v1alpha1.AccessGroupStatus{ObservedGeneration: 3},
+		Status:     v1alpha1.AccessGroupStatus{ObservedGeneration: 3, CreateAttemptName: input.Name, CreateAttemptAccountID: "acct-1"},
 	}
 	scope := flarecloudflare.AccessScope{ZoneID: "zone-id"}
 

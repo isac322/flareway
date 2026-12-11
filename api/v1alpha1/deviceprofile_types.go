@@ -123,7 +123,7 @@ type DeviceProfileSplitTunnelEntry struct {
 	// +kubebuilder:validation:MinLength=3
 	// +kubebuilder:validation:MaxLength=49
 	Address *string `json:"address,omitempty"`
-	// +kubebuilder:validation:Pattern=`^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`
+	// +kubebuilder:validation:Pattern=`^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`
 	// +kubebuilder:validation:MaxLength=253
 	Host *string `json:"host,omitempty"`
 	// +kubebuilder:validation:MaxLength=256
