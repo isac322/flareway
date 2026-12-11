@@ -123,9 +123,9 @@ func AccessClientFromFactory(factory flarecloudflare.ClientFactory) NewAccessClo
 }
 
 var (
-	errRecordedZoneNotVerified     = faults.New(faults.ClassInvalid, "Invalid", "recorded zone ID is not verified")
-	errRecordedAccountMismatch     = faults.New(faults.ClassAccountMismatch, "Conflict", "recorded Cloudflare account ID does not match selected CloudflareAccount")
-	errAmbiguousAccountScoped404   = errors.New("remote resource not found in selected account while spec.zone differs from recorded account scope and original account ID is unrecorded")
+	errRecordedZoneNotVerified   = faults.New(faults.ClassInvalid, "Invalid", "recorded zone ID is not verified")
+	errRecordedAccountMismatch   = faults.New(faults.ClassAccountMismatch, "Conflict", "recorded Cloudflare account ID does not match selected CloudflareAccount")
+	errAmbiguousAccountScoped404 = errors.New("remote resource not found in selected account while spec.zone differs from recorded account scope and original account ID is unrecorded")
 )
 
 func verifyRecordedAccountID(account *v1alpha1.CloudflareAccount, recordedAccountID string) error {
@@ -324,8 +324,9 @@ func accessAccountAndClient(
 	if err := reader.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, secret); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil, &cloudflareAccountNotReadyError{
-				account: account.Name,
-				detail:  fmt.Sprintf("get Cloudflare API token Secret %s/%s: %v", ref.Namespace, ref.Name, err),
+				account:   account.Name,
+				detail:    fmt.Sprintf("get Cloudflare API token Secret %s/%s: %v", ref.Namespace, ref.Name, err),
+				secretLag: true,
 			}
 		}
 		return nil, nil, fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
@@ -344,8 +345,9 @@ func accessAccountAndClient(
 	token := secret.Data[key]
 	if len(token) == 0 {
 		return nil, nil, &cloudflareAccountNotReadyError{
-			account: account.Name,
-			detail:  fmt.Sprintf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key),
+			account:   account.Name,
+			detail:    fmt.Sprintf("cloudflare API token Secret %s/%s has no non-empty %q key", ref.Namespace, ref.Name, key),
+			secretLag: true,
 		}
 	}
 	api, err := factory(string(token), account.Spec.AccountID)

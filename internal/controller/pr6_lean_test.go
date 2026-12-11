@@ -988,8 +988,8 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), route)
 			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.NetworkRoute{}).WithObjects(objs...).Build()
 			reconciler := &NetworkRouteReconciler{Client: kube, Scheme: scheme, NewCloudflareClient: api.Client, Now: func() time.Time { return now }}
-			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}); err == nil || !strings.Contains(err.Error(), "ownership comment") {
-				t.Fatalf("forged NetworkRoute Reconcile err = %v, want ownership comment conflict", err)
+			if res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}); err != nil || res.RequeueAfter != privateNetworkRequeue {
+				t.Fatalf("forged NetworkRoute Reconcile res=%+v err=%v, want RequeueAfter=%v nil", res, err, privateNetworkRequeue)
 			}
 			if api.count("DeleteNetworkRoute") != 0 {
 				t.Fatalf("forged NetworkRoute called DeleteNetworkRoute: %v", api.callsSnapshot())
@@ -997,6 +997,9 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			var stored v1alpha1.NetworkRoute
 			if err := kube.Get(ctx, client.ObjectKeyFromObject(route), &stored); err != nil {
 				t.Fatal(err)
+			}
+			if blocked := meta.FindStatusCondition(stored.Status.Conditions, "CleanupBlocked"); blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" || !strings.Contains(blocked.Message, "ownership comment") {
+				t.Fatalf("CleanupBlocked = %#v, want True/Conflict naming ownership comment", blocked)
 			}
 			if !slices.Contains(stored.Finalizers, v1alpha1.NetworkRouteFinalizer) {
 				t.Fatalf("forged NetworkRoute lost finalizer")
@@ -1104,8 +1107,8 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), route)
 			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.HostnameRoute{}).WithObjects(objs...).Build()
 			reconciler := &HostnameRouteReconciler{Client: kube, Scheme: scheme, NewCloudflareClient: api.Client, Now: func() time.Time { return now }}
-			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}); err == nil || !strings.Contains(err.Error(), "ownership comment") {
-				t.Fatalf("forged HostnameRoute Reconcile err = %v, want ownership comment conflict", err)
+			if res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}); err != nil || res.RequeueAfter != privateNetworkRequeue {
+				t.Fatalf("forged HostnameRoute Reconcile res=%+v err=%v, want RequeueAfter=%v nil", res, err, privateNetworkRequeue)
 			}
 			if api.count("DeleteHostnameRoute") != 0 {
 				t.Fatalf("forged HostnameRoute called DeleteHostnameRoute: %v", api.callsSnapshot())
@@ -1113,6 +1116,9 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			var stored v1alpha1.HostnameRoute
 			if err := kube.Get(ctx, client.ObjectKeyFromObject(route), &stored); err != nil {
 				t.Fatal(err)
+			}
+			if blocked := meta.FindStatusCondition(stored.Status.Conditions, "CleanupBlocked"); blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" || !strings.Contains(blocked.Message, "ownership comment") {
+				t.Fatalf("CleanupBlocked = %#v, want True/Conflict naming ownership comment", blocked)
 			}
 			if !slices.Contains(stored.Finalizers, v1alpha1.HostnameRouteFinalizer) {
 				t.Fatalf("forged HostnameRoute lost finalizer")
@@ -1209,8 +1215,8 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), vnet)
 			kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.VirtualNetwork{}).WithObjects(objs...).Build()
 			reconciler := &VirtualNetworkReconciler{Client: kube, Scheme: scheme, NewCloudflareClient: api.Client, Now: func() time.Time { return now }}
-			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(vnet)}); err == nil || !strings.Contains(err.Error(), "ownership comment") {
-				t.Fatalf("forged VirtualNetwork Reconcile err = %v, want ownership comment conflict", err)
+			if res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(vnet)}); err != nil || res.RequeueAfter != privateNetworkRequeue {
+				t.Fatalf("forged VirtualNetwork Reconcile res=%+v err=%v, want RequeueAfter=%v nil", res, err, privateNetworkRequeue)
 			}
 			if api.count("DeleteVirtualNetwork") != 0 {
 				t.Fatalf("forged VirtualNetwork called DeleteVirtualNetwork: %v", api.callsSnapshot())
@@ -1218,6 +1224,9 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			var stored v1alpha1.VirtualNetwork
 			if err := kube.Get(ctx, client.ObjectKeyFromObject(vnet), &stored); err != nil {
 				t.Fatal(err)
+			}
+			if blocked := meta.FindStatusCondition(stored.Status.Conditions, "CleanupBlocked"); blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" || !strings.Contains(blocked.Message, "ownership comment") {
+				t.Fatalf("CleanupBlocked = %#v, want True/Conflict naming ownership comment", blocked)
 			}
 			if !slices.Contains(stored.Finalizers, v1alpha1.VirtualNetworkFinalizer) {
 				t.Fatalf("forged VirtualNetwork lost finalizer")
@@ -1327,8 +1336,8 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 				Client: kube, Scheme: scheme, Now: func() time.Time { return now },
 				NewCloudflareClient: func(string, string) (flarecloudflare.WARPConnectorAPI, error) { return remote, nil },
 			}
-			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warp)}); err == nil {
-				t.Fatal("expected missing Status.AccountID to fail closed")
+			if res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warp)}); err != nil || res.RequeueAfter != 0 {
+				t.Fatalf("expected missing Status.AccountID to fail closed without backoff, res=%+v err=%v", res, err)
 			}
 			if remote.deletes != 0 {
 				t.Fatalf("expected 0 deletes, got %d", remote.deletes)
@@ -1336,6 +1345,9 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 			var stored v1alpha1.WARPConnector
 			if err := kube.Get(ctx, client.ObjectKeyFromObject(warp), &stored); err != nil {
 				t.Fatal(err)
+			}
+			if blocked := meta.FindStatusCondition(stored.Status.Conditions, v1alpha1.WARPConnectorConditionCleanupBlocked); blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" {
+				t.Fatalf("CleanupBlocked = %#v, want True/Conflict", blocked)
 			}
 			if !slices.Contains(stored.Finalizers, v1alpha1.WARPConnectorFinalizer) {
 				t.Fatal("expected finalizer retained when Status.AccountID is missing")
@@ -1402,8 +1414,8 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 						Client: kube, Scheme: scheme, Now: func() time.Time { return now },
 						NewCloudflareClient: func(string, string) (flarecloudflare.WARPConnectorAPI, error) { return remote, nil },
 					}
-					if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warp)}); err == nil {
-						t.Fatal("expected mismatched remote WARPConnector to fail closed")
+					if res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(warp)}); err != nil || res.RequeueAfter != warpConnectorRequeue {
+						t.Fatalf("expected mismatched remote WARPConnector to fail closed via bounded poll without backoff, res=%+v err=%v", res, err)
 					}
 					if remote.deletes != 0 {
 						t.Fatalf("expected 0 deletes, got %d", remote.deletes)
@@ -1411,6 +1423,9 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 					var stored v1alpha1.WARPConnector
 					if err := kube.Get(ctx, client.ObjectKeyFromObject(warp), &stored); err != nil {
 						t.Fatal(err)
+					}
+					if blocked := meta.FindStatusCondition(stored.Status.Conditions, v1alpha1.WARPConnectorConditionCleanupBlocked); blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" {
+						t.Fatalf("CleanupBlocked = %#v, want True/Conflict", blocked)
 					}
 					if !slices.Contains(stored.Finalizers, v1alpha1.WARPConnectorFinalizer) {
 						t.Fatal("expected finalizer retained on remote mismatch")
@@ -1673,21 +1688,24 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 
 		t.Run("OwnershipVerified=True fail-closed checks on remote DeviceProfile", func(t *testing.T) {
 			for _, tc := range []struct {
-				name    string
-				fields  *v1alpha1.DeviceProfileFields
-				expect  v1alpha1.AdoptionExpect
-				extRef  *v1alpha1.DeviceProfileExternalReference
-				remote  flarecloudflare.DeviceProfile
+				name        string
+				fields      *v1alpha1.DeviceProfileFields
+				expect      v1alpha1.AdoptionExpect
+				extRef      *v1alpha1.DeviceProfileExternalReference
+				remote      flarecloudflare.DeviceProfile
+				wantRequeue time.Duration
 			}{
 				{
-					name:   "wrong remote name",
-					fields: &v1alpha1.DeviceProfileFields{Name: new("expected-name")},
-					remote: flarecloudflare.DeviceProfile{PolicyID: "dp-1", Name: "foreign-name"},
+					name:        "wrong remote name",
+					fields:      &v1alpha1.DeviceProfileFields{Name: new("expected-name")},
+					remote:      flarecloudflare.DeviceProfile{PolicyID: "dp-1", Name: "foreign-name"},
+					wantRequeue: privateNetworkRequeue,
 				},
 				{
-					name:   "remote default profile",
-					fields: &v1alpha1.DeviceProfileFields{Name: new("custom-profile")},
-					remote: flarecloudflare.DeviceProfile{PolicyID: "dp-1", Default: true, Name: "custom-profile"},
+					name:        "remote default profile",
+					fields:      &v1alpha1.DeviceProfileFields{Name: new("custom-profile")},
+					remote:      flarecloudflare.DeviceProfile{PolicyID: "dp-1", Default: true, Name: "custom-profile"},
+					wantRequeue: privateNetworkRequeue,
 				},
 				{
 					name:   "missing name proof",
@@ -1722,8 +1740,8 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 					objs := append(pr6BaseClusterObjects(), pr6RevokedAccount(now), profile)
 					kube := newDeviceProfileKube(objs...)
 					reconciler := &DeviceProfileReconciler{Client: kube, APIReader: kube, Scheme: scheme, NewCloudflareClient: api.Client}
-					if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err == nil {
-						t.Fatal("expected invalid/mismatched DeviceProfile delete to fail closed")
+					if res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)}); err != nil || res.RequeueAfter != tc.wantRequeue {
+						t.Fatalf("expected invalid/mismatched DeviceProfile delete to fail closed without backoff (wantRequeue=%v), res=%+v err=%v", tc.wantRequeue, res, err)
 					}
 					if slices.Contains(api.calls, "DeleteCustom") {
 						t.Fatalf("expected 0 DeleteCustom calls, got calls=%v", api.calls)
@@ -1731,6 +1749,9 @@ func TestQA4D2_PostGrantRevocationVerifiedCleanupAllSixCRDs(t *testing.T) {
 					var stored v1alpha1.DeviceProfile
 					if err := kube.Get(ctx, client.ObjectKeyFromObject(profile), &stored); err != nil {
 						t.Fatal(err)
+					}
+					if blocked := meta.FindStatusCondition(stored.Status.Conditions, "CleanupBlocked"); blocked == nil || blocked.Status != metav1.ConditionTrue {
+						t.Fatalf("CleanupBlocked = %#v, want True", blocked)
 					}
 					if !slices.Contains(stored.Finalizers, v1alpha1.DeviceProfileFinalizer) {
 						t.Fatal("expected finalizer retained on failed DeviceProfile verification")
@@ -1893,8 +1914,8 @@ func TestQA4E1_VirtualNetworkAndWARPConnectorWaitForTerminatingRoutes(t *testing
 		kube := accessApplicationTestClientBuilder(scheme).WithStatusSubresource(&v1alpha1.VirtualNetwork{}).WithObjects(objs...).Build()
 		reconciler := &VirtualNetworkReconciler{Client: kube, Scheme: scheme, NewCloudflareClient: api.Client, Now: func() time.Time { return now }}
 
-		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(vnet)}); err == nil {
-			t.Fatal("VirtualNetwork deletion succeeded while referencing terminating NetworkRoute still exists")
+		if res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(vnet)}); err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("VirtualNetwork deletion while referencing terminating NetworkRoute returned res=%+v err=%v, want Result{} nil", res, err)
 		}
 		if api.count("DeleteVirtualNetwork") != 0 {
 			t.Fatalf("DeleteVirtualNetwork called prematurely while route terminating: %v", api.callsSnapshot())

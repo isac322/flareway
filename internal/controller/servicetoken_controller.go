@@ -112,8 +112,9 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 			}
 		}
-		_ = r.patchStatus(ctx, object, flarecloudflare.AccessScope{}, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, privateErrorReason(err), err.Error(), serviceTokenStatusUpdate{})
-		return finishClassifiedError(err, privateErrorReason(err), nil)
+		return finishClassifiedError(err, privateErrorReason(err), func(reason, message string) error {
+			return r.patchStatus(ctx, object, flarecloudflare.AccessScope{}, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, reason, message, serviceTokenStatusUpdate{})
+		})
 	}
 	journalSecret, journal, journalErr := r.loadServiceTokenJournal(ctx, object)
 	if journalErr != nil {

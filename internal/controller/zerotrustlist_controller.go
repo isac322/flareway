@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -65,7 +66,7 @@ func (r *ZeroTrustListReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "ZeroTrustList", request.NamespacedName, err)
 	}
 	if !object.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.ZeroTrustListFinalizer) {
 		base := client.MergeFrom(object.DeepCopy())
@@ -369,49 +370,53 @@ func zeroTrustListDiff(desired []string, remote []flarecloudflare.GatewayListIte
 	return &v1alpha1.ZeroTrustListItemsDiff{Add: add, Remove: remove}
 }
 
-func (r *ZeroTrustListReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.ZeroTrustList) error {
+func (r *ZeroTrustListReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.ZeroTrustList) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.ZeroTrustListFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
+	}
+	failDelete := func(err error, defaultReason string) (ctrl.Result, error) {
+		return finishCleanupError(err, defaultReason, func(reason, message string) error {
+			return r.patchCleanupBlocked(ctx, object, reason, message)
+		})
 	}
 	if effectiveGlobalManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged && effectiveGlobalDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.ListID != "" && object.Status.OwnershipVerified {
 		account, token, err := globalAccountToken(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name)
 		if err != nil {
-			return r.cleanupFailure(ctx, object, "CredentialsUnavailable", err)
+			return failDelete(err, "CredentialsUnavailable")
 		}
 		if err = checkDeleteAccountMatch("ZeroTrustList", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
-			return r.cleanupFailure(ctx, object, "AccountMismatch", err)
+			return failDelete(err, "AccountMismatch")
 		}
 		if r.NewCloudflareClient == nil {
-			return r.cleanupFailure(ctx, object, "CredentialsUnavailable", fmt.Errorf("cloudflare Gateway client factory is required"))
+			return failDelete(fmt.Errorf("cloudflare Gateway client factory is required"), "CredentialsUnavailable")
 		}
 		api, err := r.NewCloudflareClient(token, account.Spec.AccountID)
 		if err != nil {
-			return r.cleanupFailure(ctx, object, "CredentialsUnavailable", err)
+			return failDelete(err, "CredentialsUnavailable")
 		}
 		if err = ignoreRemoteNotFound(api.DeleteGatewayList(ctx, object.Status.ListID)); err != nil {
-			return r.cleanupFailure(ctx, object, "ListDeleteFailed", err)
+			return failDelete(err, "ListDeleteFailed")
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	controllerutil.RemoveFinalizer(object, v1alpha1.ZeroTrustListFinalizer)
-	return r.Patch(ctx, object, base)
-}
-
-func (r *ZeroTrustListReconciler) cleanupFailure(ctx context.Context, object *v1alpha1.ZeroTrustList, reason string, err error) error {
-	if patchErr := r.patchCleanupBlocked(ctx, object, reason, err.Error()); patchErr != nil {
-		return patchErr
+	if err := r.Patch(ctx, object, base); err != nil {
+		return ctrl.Result{}, err
 	}
-	return err
+	return ctrl.Result{}, nil
 }
 
 func (r *ZeroTrustListReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.ZeroTrustList, reason, message string) error {
-	base := client.MergeFrom(object.DeepCopy())
+	before := object.DeepCopy()
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
 		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
 		accessCondition(object.Generation, v1alpha1.ZeroTrustListConditionReady, metav1.ConditionFalse, "CleanupBlocked", message),
 	)
-	return r.Status().Patch(ctx, object, base)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
+	return r.Status().Patch(ctx, object, client.MergeFrom(before))
 }
 
 func (r *ZeroTrustListReconciler) finishError(ctx context.Context, object *v1alpha1.ZeroTrustList, err error) (ctrl.Result, error) {

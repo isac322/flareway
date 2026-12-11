@@ -283,7 +283,7 @@ func TestClassifyReconcileErrorMatrix(t *testing.T) {
 			wantErrNil:    true,
 		},
 		{
-			name:          "faults_poll_wait_inside_audit_preserves_30s_poll",
+			name: "faults_poll_wait_inside_audit_preserves_30s_poll",
 			err: func() error {
 				var a faults.Audit
 				a.RecordError(remote404, faults.ClassInvalid, "TargetNotFound")

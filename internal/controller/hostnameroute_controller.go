@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -71,7 +72,7 @@ func (r *HostnameRouteReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "HostnameRoute", request.NamespacedName, err)
 	}
 	if !object.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.HostnameRouteFinalizer) {
 		base := client.MergeFrom(object.DeepCopy())
@@ -494,50 +495,55 @@ func (r *HostnameRouteReconciler) checkOverlap(ctx context.Context, account *v1a
 	return nil
 }
 
-func (r *HostnameRouteReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.HostnameRoute) error {
+func (r *HostnameRouteReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.HostnameRoute) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.HostnameRouteFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
+	}
+	failDelete := func(err error, defaultReason string) (ctrl.Result, error) {
+		return finishCleanupError(err, defaultReason, func(reason, message string) error {
+			return r.patchCleanupBlocked(ctx, object, reason, message)
+		})
 	}
 	if effectivePrivateManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly &&
 		effectivePrivateDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete &&
 		object.Status.RouteID != "" && object.Status.OwnershipVerified {
 		account, err := loadPrivateAccount(ctx, r.Client, object.Spec.AccountRef.Name)
 		if err != nil {
-			return err
+			return failDelete(err, "CredentialsUnavailable")
 		}
 		if err = checkDeleteAccountMatch("HostnameRoute", object.Status.Applied.AccountID, account.Spec.AccountID); err != nil {
-			return err
+			return failDelete(err, "AccountMismatch")
 		}
 		if _, namespaceErr := r.deletionManagementNamespace(object); namespaceErr != nil {
-			return namespaceErr
+			return failDelete(namespaceErr, "RefNotPermitted")
 		}
 		ownerComment, err := privateOwnerComment(ctx, r.Client, object, object.Spec.Comment)
 		if err != nil {
-			return err
+			return failDelete(err, "RemoteError")
 		}
 		api, err := privateNetworkClient(ctx, r.Client, account, r.NewCloudflareClient)
 		if err != nil {
-			return err
+			return failDelete(err, "CredentialsUnavailable")
 		}
 		remote, err := api.GetHostnameRoute(ctx, object.Status.RouteID)
 		if err != nil {
 			if !flarecloudflare.IsNotFound(err) {
-				return err
+				return failDelete(err, "RemoteError")
 			}
 		} else if !remote.Deleted {
 			if !privateCommentOwnedBy(remote.Comment, ownerComment) {
-				return privateInvalid("Conflict", "refusing to delete hostname route %q without this object's ownership comment", remote.ID)
+				return failDelete(newPollWaitError("Conflict", privateNetworkRequeue, nil, "refusing to delete hostname route %q without this object's ownership comment", remote.ID), "Conflict")
 			}
 			expectedTunnelType, typeErr := privateTunnelTypeForReference(object.Spec.TunnelRef.Kind)
 			if typeErr != nil {
-				return typeErr
+				return failDelete(typeErr, "Invalid")
 			}
 			recordedType := object.Status.Applied.TunnelType
 			if recordedType == "" {
 				recordedType = object.Status.TunnelType
 			}
 			if recordedType != "" && recordedType != privateTunnelRemoteType(expectedTunnelType) {
-				return privateInvalid("Conflict", "refusing to delete hostname route after tunnelRef.kind changed from %q to %q", recordedType, privateTunnelRemoteType(expectedTunnelType))
+				return failDelete(privateInvalid("Conflict", "refusing to delete hostname route after tunnelRef.kind changed from %q to %q", recordedType, privateTunnelRemoteType(expectedTunnelType)), "Conflict")
 			}
 			var candidates []flarecloudflare.HostnameRouteInput
 			if object.Status.Applied.Hostname != "" {
@@ -553,7 +559,7 @@ func (r *HostnameRouteReconciler) reconcileDelete(ctx context.Context, object *v
 				})
 			}
 			if len(candidates) == 0 {
-				return privateInvalid("Conflict", "refusing to delete hostname route %q without a recorded remote identity", remote.ID)
+				return failDelete(privateInvalid("Conflict", "refusing to delete hostname route %q without a recorded remote identity", remote.ID), "Conflict")
 			}
 			matched := false
 			var conflict string
@@ -564,16 +570,35 @@ func (r *HostnameRouteReconciler) reconcileDelete(ctx context.Context, object *v
 				}
 			}
 			if !matched {
-				return privateInvalid("Conflict", "refusing to delete changed hostname route: %s", conflict)
+				return failDelete(newPollWaitError("Conflict", privateNetworkRequeue, nil, "refusing to delete changed hostname route: %s", conflict), "Conflict")
 			}
 			if err = ignoreRemoteNotFound(api.DeleteHostnameRoute(ctx, object.Status.RouteID)); err != nil {
-				return err
+				if flarecloudflare.IsConflict(err) {
+					return failDelete(newPollWaitError("Conflict", privateNetworkRequeue, err, "%s", err.Error()), "Conflict")
+				}
+				return failDelete(err, "RemoteError")
 			}
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	controllerutil.RemoveFinalizer(object, v1alpha1.HostnameRouteFinalizer)
-	return r.Patch(ctx, object, base)
+	if err := r.Patch(ctx, object, base); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *HostnameRouteReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.HostnameRoute, reason, message string) error {
+	before := object.DeepCopy()
+	object.Status.ObservedGeneration = object.Generation
+	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
+		privateCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
+		privateCondition(object.Generation, v1alpha1.PrivateNetworkConditionReady, metav1.ConditionFalse, "CleanupBlocked", message),
+	)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
+	return r.Status().Patch(ctx, object, client.MergeFrom(before))
 }
 
 func (r *HostnameRouteReconciler) deletionManagementNamespace(object *v1alpha1.HostnameRoute) (string, error) {

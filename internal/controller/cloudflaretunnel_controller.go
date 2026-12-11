@@ -770,6 +770,9 @@ func (r *CloudflareTunnelReconciler) reconcileDelete(ctx context.Context, tunnel
 	if manageDNS && hasManagedDNS || needsRemote {
 		var account v1alpha1.CloudflareAccount
 		if err := r.Get(ctx, types.NamespacedName{Name: tunnel.Spec.AccountRef.Name}, &account); err != nil {
+			if apierrors.IsNotFound(err) {
+				return r.cleanupFailure(ctx, tunnel, status, clearIntent, "CredentialsUnavailable", fmt.Errorf("%w: get CloudflareAccount for cleanup: %w", errCloudflareAccountUnavailable, err))
+			}
 			return r.cleanupFailure(ctx, tunnel, status, clearIntent, "CredentialsUnavailable", fmt.Errorf("get CloudflareAccount for cleanup: %w", err))
 		}
 		accountID = account.Spec.AccountID

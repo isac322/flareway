@@ -89,15 +89,6 @@ func PrivateNetworkClientFromFactory(factory flarecloudflare.ClientFactory) NewP
 	}
 }
 
-func defaultValidationDisposition(reason string) errorDisposition {
-	switch reason {
-	case "Pending", "RefNotPermitted", "InvalidAccountRef":
-		return dispositionWaitWatch
-	default:
-		return dispositionTerminal
-	}
-}
-
 func privateInvalid(reason, format string, args ...any) error {
 	return faults.New(classForValidationReason(reason), reason, fmt.Sprintf(format, args...))
 }

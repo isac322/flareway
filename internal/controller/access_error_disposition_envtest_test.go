@@ -19,7 +19,9 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +39,7 @@ import (
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
@@ -59,9 +62,14 @@ func (a *transientPolicyCreateWindowAPI) CreateAccessPolicy(ctx context.Context,
 }
 
 func TestAccessControllersEnvtestForgetBackoffAndWatchRecovery(t *testing.T) {
+	gatewayAPIDir, err := gatewayAPIModuleDir()
+	if err != nil {
+		t.Fatalf("resolve gateway-api module dir: %v", err)
+	}
 	env := &envtest.Environment{
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "config", "crd", "bases"),
+			filepath.Join(gatewayAPIDir, "config", "crd", "standard"),
 		},
 		ErrorIfCRDPathMissing: true,
 	}
@@ -75,13 +83,14 @@ func TestAccessControllersEnvtestForgetBackoffAndWatchRecovery(t *testing.T) {
 	t.Cleanup(func() { _ = env.Stop() })
 
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, v1alpha1.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, gatewayv1.Install, v1alpha1.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	sink := &countingErrorSink{}
+	baseSink := &countingErrorSink{}
+	sink := newRecordingErrorSink(baseSink)
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme,
 		Metrics: metricsserver.Options{BindAddress: "0"},
@@ -252,13 +261,22 @@ func TestAccessControllersEnvtestForgetBackoffAndWatchRecovery(t *testing.T) {
 			}
 		}
 		return true
-	}, nil)
+	}, func() {
+		for i, spec := range specs {
+			cur := spec.newObject("denied-account", false)
+			_ = direct.Get(ctx, client.ObjectKeyFromObject(deniedObjs[i]), cur)
+			t.Logf("%s Ready=%v Accepted=%v", spec.name,
+				meta.FindStatusCondition(spec.conditions(cur), "Ready"),
+				meta.FindStatusCondition(spec.conditions(cur), "Accepted"))
+		}
+	})
 
 	// Hold RefNotPermitted long enough that error-driven exponential backoff on
 	// unfixed controllers accumulates >= 5.12s (10+ failures from 5ms base).
+	errorsBeforePhase1Hold := baseSink.errors.Load()
 	time.Sleep(7 * time.Second)
-	if got := sink.errors.Load(); got != 0 {
-		t.Errorf("controller error logs during RefNotPermitted hold = %d, want 0", got)
+	if got := baseSink.errors.Load() - errorsBeforePhase1Hold; got != 0 {
+		t.Errorf("controller error logs during RefNotPermitted hold = %d, want 0: %v", got, sink.snapshot())
 	}
 
 	// Grant platformObjects: Allowed and verify all 9 Access CRs recover via watches.
@@ -327,9 +345,10 @@ func TestAccessControllersEnvtestForgetBackoffAndWatchRecovery(t *testing.T) {
 		return acc != nil && acc.Status == metav1.ConditionFalse && acc.Reason == "RefNotPermitted"
 	}, nil)
 
+	errorsBeforePhase2Hold := baseSink.errors.Load()
 	time.Sleep(7 * time.Second)
-	if got := sink.errors.Load(); got != 0 {
-		t.Errorf("controller error logs during Phase 2 RefNotPermitted hold = %d, want 0", got)
+	if got := baseSink.errors.Load() - errorsBeforePhase2Hold; got != 0 {
+		t.Errorf("controller error logs during Phase 2 RefNotPermitted hold = %d, want 0: %v", got, sink.snapshot())
 	}
 
 	// Inject a 500ms transient failure window on CreateAccessPolicy, then grant
@@ -359,4 +378,33 @@ func TestAccessControllersEnvtestForgetBackoffAndWatchRecovery(t *testing.T) {
 	if attempts := cf.createAttempts.Load(); attempts < 2 {
 		t.Fatalf("CreateAccessPolicy attempts = %d, want >= 2 (transient failures + prompt retry)", attempts)
 	}
+}
+
+type recordingErrorSink struct {
+	base     *countingErrorSink
+	mu       *sync.Mutex
+	messages *[]string
+}
+
+func newRecordingErrorSink(base *countingErrorSink) *recordingErrorSink {
+	return &recordingErrorSink{base: base, mu: &sync.Mutex{}, messages: &[]string{}}
+}
+
+func (s *recordingErrorSink) Init(info logr.RuntimeInfo) { s.base.Init(info) }
+func (s *recordingErrorSink) Enabled(level int) bool     { return s.base.Enabled(level) }
+func (s *recordingErrorSink) Info(level int, msg string, keysAndValues ...any) {
+	s.base.Info(level, msg, keysAndValues...)
+}
+func (s *recordingErrorSink) Error(err error, msg string, keysAndValues ...any) {
+	s.base.Error(err, msg, keysAndValues...)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	*s.messages = append(*s.messages, fmt.Sprintf("msg=%q err=%v kv=%v", msg, err, keysAndValues))
+}
+func (s *recordingErrorSink) WithValues(...any) logr.LogSink { return s }
+func (s *recordingErrorSink) WithName(string) logr.LogSink   { return s }
+func (s *recordingErrorSink) snapshot() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), (*s.messages)...)
 }

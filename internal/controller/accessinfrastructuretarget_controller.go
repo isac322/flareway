@@ -80,7 +80,7 @@ func (r *AccessInfrastructureTargetReconciler) Reconcile(ctx context.Context, re
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessInfrastructureTargetFinalizer) {
 		before := object.DeepCopy()
-	base := client.MergeFrom(before)
+		base := client.MergeFrom(before)
 		controllerutil.AddFinalizer(object, v1alpha1.AccessInfrastructureTargetFinalizer)
 		if err := r.Patch(ctx, object, base); err != nil {
 			return ctrl.Result{}, fmt.Errorf("add AccessInfrastructureTarget finalizer: %w", err)
@@ -214,7 +214,7 @@ func (r *AccessInfrastructureTargetReconciler) ensureManaged(ctx context.Context
 			if shouldHold {
 				if !alreadyHeld {
 					before := object.DeepCopy()
-	base := client.MergeFrom(before)
+					base := client.MergeFrom(before)
 					object.Status.ObservedGeneration = object.Generation
 					object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", "DriftHold", holdMessage, nil, r.now())
 					if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {

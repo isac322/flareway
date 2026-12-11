@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -668,8 +669,23 @@ func (r *ZeroTrustOrganizationReconciler) reconcileDelete(ctx context.Context, o
 }
 
 func (r *ZeroTrustOrganizationReconciler) finishError(ctx context.Context, object *v1alpha1.ZeroTrustOrganization, err error) (ctrl.Result, error) {
-	return finishClassifiedError(err, "Pending", func(reason, message string) error {
-		return r.patchStatus(ctx, object, "", flarecloudflare.Organization{}, nil, nil, object.Status.ObservedUserRevocationRequest, metav1.ConditionFalse, reason, message)
+	defaultReason := "Pending"
+	if flarecloudflare.IsTransient(err) {
+		defaultReason = "CloudflareError"
+	}
+	reason, disp, _ := classifyReconcileError(err, defaultReason)
+	if disp == dispositionRetry && metaConditionTrue(object.Status.Conditions, v1alpha1.ZeroTrustOrganizationConditionAccepted) && !flarecloudflare.IsNotFound(err) {
+		forgetGate(r.Invalidator, "ZeroTrustOrganization", client.ObjectKeyFromObject(object))
+		base := client.MergeFrom(object.DeepCopy())
+		object.Status.ObservedGeneration = object.Generation
+		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.ZeroTrustOrganizationConditionAccepted, v1alpha1.ZeroTrustOrganizationConditionReady, reason, err.Error(), err, r.now())
+		if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+			return ctrl.Result{}, errors.Join(err, patchErr)
+		}
+		return ctrl.Result{}, err
+	}
+	return finishClassifiedError(err, defaultReason, func(resolvedReason, message string) error {
+		return r.patchStatus(ctx, object, "", flarecloudflare.Organization{}, nil, nil, object.Status.ObservedUserRevocationRequest, metav1.ConditionFalse, resolvedReason, message)
 	})
 }
 
