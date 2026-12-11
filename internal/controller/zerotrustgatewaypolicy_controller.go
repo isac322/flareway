@@ -170,7 +170,7 @@ func resolveGatewayPolicyDesired(ctx context.Context, kube client.Client, object
 	for _, ref := range refs {
 		list := new(v1alpha1.ZeroTrustList)
 		if err := kube.Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: ref.Name}, list); err != nil {
-			return result, privateInvalid("TargetNotFound", "the ZeroTrustList %s/%s was not found: %v", object.Namespace, ref.Name, err)
+			return result, classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("the ZeroTrustList %s/%s was not found", object.Namespace, ref.Name))
 		}
 		if !list.DeletionTimestamp.IsZero() || list.Spec.AccountRef.Name != object.Spec.AccountRef.Name {
 			return result, privateInvalid("RefNotPermitted", "the ZeroTrustList %s/%s is deleting or uses a different CloudflareAccount", object.Namespace, ref.Name)
@@ -266,7 +266,7 @@ func observeGatewayRule(ctx context.Context, api flarecloudflare.GatewayRuleAPI,
 		}
 	}
 	if len(matches) == 0 {
-		return flarecloudflare.GatewayRule{}, privateInvalid("TargetNotFound", "the Cloudflare Gateway rule %q was not found", object.Spec.Name)
+		return flarecloudflare.GatewayRule{}, remoteObservedMissingError(externalRefNotFoundRequeue, "the Cloudflare Gateway rule %q was not found", object.Spec.Name)
 	}
 	if len(matches) > 1 {
 		return flarecloudflare.GatewayRule{}, privateInvalid("Conflict", "multiple Cloudflare Gateway rules are named %q", object.Spec.Name)
@@ -726,20 +726,13 @@ func (r *ZeroTrustGatewayPolicyReconciler) patchCleanupBlocked(ctx context.Conte
 }
 
 func (r *ZeroTrustGatewayPolicyReconciler) finishError(ctx context.Context, object *v1alpha1.ZeroTrustGatewayPolicy, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.GatewayRule{ID: object.Status.RuleID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
-		return ctrl.Result{}, patchErr
-	}
-	if privateIsValidationError(err) {
-		if privateErrorReason(err) == "Pending" {
-			return ctrl.Result{RequeueAfter: globalRequeue}, nil
-		}
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{}, err
+	return finishClassifiedError(err, "Pending", func(reason, message string) error {
+		return r.patchStatus(ctx, object, "", flarecloudflare.GatewayRule{ID: object.Status.RuleID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, reason, message)
+	})
 }
 
 func (r *ZeroTrustGatewayPolicyReconciler) finishRemoteOrValidationError(ctx context.Context, object *v1alpha1.ZeroTrustGatewayPolicy, err error) (ctrl.Result, error) {
-	if privateIsValidationError(err) {
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
 		return r.finishError(ctx, object, err)
 	}
 	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, v1alpha1.ZeroTrustGatewayPolicyConditionAccepted) {

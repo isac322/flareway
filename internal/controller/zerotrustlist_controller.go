@@ -170,7 +170,7 @@ func observeGatewayList(ctx context.Context, api flarecloudflare.GatewayListAPI,
 		}
 	}
 	if len(matches) == 0 {
-		return flarecloudflare.GatewayList{}, privateInvalid("TargetNotFound", "the Cloudflare Gateway list %q was not found", object.Spec.Name)
+		return flarecloudflare.GatewayList{}, remoteObservedMissingError(externalRefNotFoundRequeue, "the Cloudflare Gateway list %q was not found", object.Spec.Name)
 	}
 	if len(matches) > 1 {
 		return flarecloudflare.GatewayList{}, privateInvalid("Conflict", "multiple Cloudflare Gateway lists are named %q", object.Spec.Name)
@@ -415,20 +415,13 @@ func (r *ZeroTrustListReconciler) patchCleanupBlocked(ctx context.Context, objec
 }
 
 func (r *ZeroTrustListReconciler) finishError(ctx context.Context, object *v1alpha1.ZeroTrustList, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.GatewayList{ID: object.Status.ListID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
-		return ctrl.Result{}, patchErr
-	}
-	if privateIsValidationError(err) {
-		if privateErrorReason(err) == "Pending" {
-			return ctrl.Result{RequeueAfter: globalRequeue}, nil
-		}
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{}, err
+	return finishClassifiedError(err, "Pending", func(reason, message string) error {
+		return r.patchStatus(ctx, object, "", flarecloudflare.GatewayList{ID: object.Status.ListID}, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, reason, message)
+	})
 }
 
 func (r *ZeroTrustListReconciler) finishRemoteOrValidationError(ctx context.Context, object *v1alpha1.ZeroTrustList, err error) (ctrl.Result, error) {
-	if privateIsValidationError(err) {
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
 		return r.finishError(ctx, object, err)
 	}
 	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, v1alpha1.ZeroTrustListConditionAccepted) {

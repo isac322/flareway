@@ -97,7 +97,8 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		if ruleErr == nil {
 			return nil
 		}
-		if accessReferenceErrorReason(ruleErr) == "Pending" {
+		var pending accessReferencePendingError
+		if errors.As(ruleErr, &pending) {
 			if pendingRuleErr == nil {
 				pendingRuleErr = ruleErr
 			}

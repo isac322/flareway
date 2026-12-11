@@ -495,27 +495,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		desiredHash = decision.DesiredHash
 	}
 	if err := referenceChecks.runAudit(ctx); err != nil {
-		if !faults.ClassOf(err).IsSecurity() {
-			lkgEligible, lkgErr := r.evaluateAccessApplicationLKG(ctx, application, resolved, lkgEvaluationOptions{})
-			if lkgErr != nil {
-				return ctrl.Result{}, lkgErr
-			}
-			if lkgEligible {
-				reason := accessValidationReason(err)
-				var requeue time.Duration
-				if faults.IsTransient(err) {
-					reason = "CloudflareError"
-					requeue = accessApplicationRequeue
-				}
-				var requeueErr error
-				requeue, requeueErr = r.lkgAuditRequeue(ctx, application, resolved, requeue)
-				if requeueErr != nil {
-					return ctrl.Result{}, requeueErr
-				}
-				return r.preserveAccessApplicationLKG(ctx, application, reason, err.Error(), resolved.compilation, requeue)
-			}
-		}
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(err), err.Error()))
+		return r.finishAccessApplicationDependencyFailure(ctx, application, resolved, err, lkgEvaluationOptions{}, false)
 	}
 	if err := r.checkRecordedScopeConflict(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application, ownerTag); err != nil {
 		if !faults.ClassOf(err).IsSecurity() {
@@ -1010,7 +990,15 @@ func (r *AccessApplicationReconciler) auditAccessDependencies(
 			return
 		}
 		if f, ok := faults.Classify(depErr); ok && f.Class != faults.ClassNone {
-			audit.RecordError(depErr, f.Class, f.Reason)
+			if isPolicy && isCurrentGenerationBound(application) && f.Class == faults.ClassInvalid && isAccessDependencyDeleted(depErr) {
+				cause := f.Cause
+				if cause == nil {
+					cause = f
+				}
+				audit.RecordFault(faults.WrapMessage(faults.ClassBoundDepDeleted, "TargetNotFound", f.Error(), cause))
+				return
+			}
+			audit.RecordFault(f)
 			return
 		}
 		if isAccessDependencyPendingError(depErr) {
@@ -1026,6 +1014,11 @@ func (r *AccessApplicationReconciler) auditAccessDependencies(
 			} else {
 				audit.RecordFault(faults.WrapMessage(faults.ClassInvalid, "TargetNotFound", depErr.Error(), depErr))
 			}
+			return
+		}
+		var validation accessValidationError
+		if _, disp, _ := classifyReconcileError(depErr, ""); disp == dispositionRetry && !errors.As(depErr, &validation) {
+			audit.RecordFault(faults.WrapMessage(faults.ClassTransient, accessValidationReason(depErr), depErr.Error(), depErr))
 			return
 		}
 		audit.RecordError(depErr, faults.ClassInvalid, accessValidationReason(depErr))
@@ -1073,16 +1066,43 @@ func (r *AccessApplicationReconciler) handleDependencyFault(
 			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 		}
 	}
-	if !dominant.Class.IsSecurity() {
-		lkgEligible, lkgErr := r.evaluateAccessApplicationLKG(ctx, application, resolved, lkgEvaluationOptions{allowZoneMismatch: true})
+	return r.finishAccessApplicationDependencyFailure(ctx, application, resolved, dominant, lkgEvaluationOptions{allowZoneMismatch: true}, false)
+}
+
+func (r *AccessApplicationReconciler) finishAccessApplicationDependencyFailure(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	resolved accessApplicationContext,
+	err error,
+	opts lkgEvaluationOptions,
+	outageRequeue bool,
+) (ctrl.Result, error) {
+	securityFailure := faults.ClassOf(err).IsSecurity()
+	reason := accessValidationReason(err)
+	_, disp, pollInterval := classifyReconcileError(err, "")
+	var validationErr accessValidationError
+	var pendingErr accessDependencyPendingError
+	retryTransientLookup := disp == dispositionRetry &&
+		!securityFailure &&
+		!isAccessDependencyDeleted(err) &&
+		!errors.As(err, &validationErr) &&
+		!errors.As(err, &pendingErr)
+	if !securityFailure {
+		lkgEligible, lkgErr := r.evaluateAccessApplicationLKG(ctx, application, resolved, opts)
 		if lkgErr != nil {
 			return ctrl.Result{}, lkgErr
 		}
 		if lkgEligible {
 			var requeue time.Duration
-			reason := accessValidationReason(dominant)
-			if faults.IsTransient(dominant) {
+			if faults.IsTransient(err) {
 				reason = "CloudflareError"
+			}
+			switch {
+			case flarecloudflare.IsTransient(err):
+				requeue = accessApplicationRequeue
+			case disp == dispositionWaitPoll && pollInterval > 0:
+				requeue = pollInterval
+			case outageRequeue:
 				requeue = accessApplicationRequeue
 			}
 			var requeueErr error
@@ -1090,10 +1110,32 @@ func (r *AccessApplicationReconciler) handleDependencyFault(
 			if requeueErr != nil {
 				return ctrl.Result{}, requeueErr
 			}
-			return r.preserveAccessApplicationLKG(ctx, application, reason, dominant.Error(), resolved.compilation, requeue)
+			res, patchErr := r.preserveAccessApplicationLKG(ctx, application, reason, err.Error(), resolved.compilation, requeue)
+			if patchErr != nil {
+				return res, patchErr
+			}
+			if retryTransientLookup && !flarecloudflare.IsTransient(err) {
+				return ctrl.Result{}, err
+			}
+			return res, nil
 		}
 	}
-	return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(dominant), dominant.Error()))
+	res, invErr := r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, reason, err.Error()))
+	if invErr != nil {
+		return res, invErr
+	}
+	if disp == dispositionWaitPoll && pollInterval > 0 {
+		noActiveRevocation := application.Status.ApplicationID == "" &&
+			len(application.Status.BypassApplications) == 0 &&
+			!applicationProgrammed(application)
+		if res.RequeueAfter == 0 || noActiveRevocation {
+			res.RequeueAfter = pollInterval
+		}
+	}
+	if retryTransientLookup {
+		return ctrl.Result{}, err
+	}
+	return res, nil
 }
 
 func rejectedFrom(compilation gatewayapi.AccessApplicationCompilation, reason, message string) gatewayapi.AccessApplicationCompilation {
@@ -2721,24 +2763,7 @@ func (r *AccessApplicationReconciler) reconcileAccountOutage(
 		return ctrl.Result{}, err
 	}
 	if dominant != nil && dominant.Class != faults.ClassPending {
-		if !dominant.Class.IsSecurity() {
-			lkgEligible, lkgErr := r.evaluateAccessApplicationLKG(ctx, application, resolved, lkgEvaluationOptions{allowZoneMismatch: true, requireAccountID: true})
-			if lkgErr != nil {
-				return ctrl.Result{}, lkgErr
-			}
-			if lkgEligible {
-				reason := accessValidationReason(dominant)
-				if faults.IsTransient(dominant) {
-					reason = "CloudflareError"
-				}
-				var delay time.Duration
-				if requeue || faults.IsTransient(dominant) {
-					delay = accessApplicationRequeue
-				}
-				return r.preserveAccessApplicationLKG(ctx, application, reason, dominant.Error(), resolved.compilation, delay)
-			}
-		}
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, accessValidationReason(dominant), dominant.Error()))
+		return r.finishAccessApplicationDependencyFailure(ctx, application, resolved, dominant, lkgEvaluationOptions{allowZoneMismatch: true, requireAccountID: true}, requeue)
 	}
 	handoffReady := true
 	if len(application.Status.DataPlanes) > 0 {

@@ -563,7 +563,7 @@ func authorizeAccessExternalReference(ctx context.Context, kube client.Reader, n
 	}
 	var namespace corev1.Namespace
 	if err := kube.Get(ctx, types.NamespacedName{Name: namespaceName}, &namespace); err != nil {
-		return fmt.Errorf("get Namespace %q: %w", namespaceName, err)
+		return classifyKubeLookupError(err, authz.ReasonRefNotPermitted, fmt.Sprintf("get Namespace %q", namespaceName))
 	}
 	decision := authz.Evaluate(account, &namespace, authz.Request{PlatformObject: true})
 	if !decision.Allowed {
@@ -734,7 +734,7 @@ func authorizeAccessReference(ctx context.Context, kube client.Reader, sourceNam
 	}
 	namespace := new(corev1.Namespace)
 	if err := kube.Get(ctx, types.NamespacedName{Name: sourceNamespace}, namespace); err != nil {
-		return err
+		return classifyKubeLookupError(err, authz.ReasonRefNotPermitted, fmt.Sprintf("get source Namespace %q", sourceNamespace))
 	}
 	var request authz.Request
 	switch kind {
@@ -819,7 +819,7 @@ func resolveGroupID(ctx context.Context, kube client.Client, namespace string, a
 			return "", err
 		}
 		if _, err := api.GetAccessGroup(ctx, flarecloudflare.AccessScope{}, ref.ExternalID); err != nil {
-			return "", fmt.Errorf("validate external AccessGroup: %w", err)
+			return "", classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external AccessGroup %q", ref.ExternalID))
 		}
 		return ref.ExternalID, nil
 	}
@@ -846,7 +846,7 @@ func resolveIDPID(ctx context.Context, kube client.Client, namespace string, acc
 			return "", err
 		}
 		if _, err := api.GetIdentityProvider(ctx, ref.ExternalID); err != nil {
-			return "", fmt.Errorf("validate external IdentityProvider: %w", err)
+			return "", classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external IdentityProvider %q", ref.ExternalID))
 		}
 		return ref.ExternalID, nil
 	}
@@ -873,7 +873,7 @@ func resolveServiceTokenID(ctx context.Context, kube client.Client, namespace st
 			return "", err
 		}
 		if _, err := api.GetServiceToken(ctx, flarecloudflare.AccessScope{}, ref.ExternalID); err != nil {
-			return "", fmt.Errorf("validate external ServiceToken: %w", err)
+			return "", classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external ServiceToken %q", ref.ExternalID))
 		}
 		return ref.ExternalID, nil
 	}
@@ -900,7 +900,7 @@ func resolvePostureID(ctx context.Context, kube client.Client, namespace string,
 			return "", err
 		}
 		if _, err := api.GetDevicePostureRule(ctx, ref.ExternalID); err != nil {
-			return "", fmt.Errorf("validate external DevicePostureRule: %w", err)
+			return "", classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external DevicePostureRule %q", ref.ExternalID))
 		}
 		return ref.ExternalID, nil
 	}

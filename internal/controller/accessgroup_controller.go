@@ -103,7 +103,8 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		if ruleErr == nil {
 			return nil
 		}
-		if accessReferenceErrorReason(ruleErr) == "Pending" {
+		var pending accessReferencePendingError
+		if errors.As(ruleErr, &pending) {
 			if pendingRuleErr == nil {
 				pendingRuleErr = ruleErr
 			}
@@ -667,8 +668,15 @@ func (r *AccessGroupReconciler) patchCleanupBlocked(ctx context.Context, object 
 }
 
 func (r *AccessGroupReconciler) finishError(ctx context.Context, object *v1alpha1.AccessGroup, scope flarecloudflare.AccessScope, reason string, err error) (ctrl.Result, error) {
-	return finishClassifiedError(err, reason, func(resolvedReason, message string) error {
-		return r.patchStatus(ctx, object, "", scope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, resolvedReason, message)
+	resolvedReason, disp, _ := classifyReconcileError(err, reason)
+	if disp == dispositionRetry && metaConditionTrue(object.Status.Conditions, "Accepted") && !flarecloudflare.IsNotFound(err) {
+		if patchErr := r.patchReadyError(ctx, object, resolvedReason, err.Error()); patchErr != nil {
+			return ctrl.Result{}, errors.Join(err, patchErr)
+		}
+		return ctrl.Result{}, err
+	}
+	return finishClassifiedError(err, reason, func(finalReason, message string) error {
+		return r.patchStatus(ctx, object, "", scope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, finalReason, message)
 	})
 }
 func accessGroupObservedState(remote flarecloudflare.AccessGroup) (*v1alpha1.AccessGroupObservedState, error) {

@@ -222,7 +222,7 @@ func (r *HostnameRouteReconciler) validateGeneratedRoute(ctx context.Context, ob
 	tunnelKey := types.NamespacedName{Namespace: sourceNamespace, Name: object.Spec.TunnelRef.Name}
 	tunnel := new(v1alpha1.CloudflareTunnel)
 	if err := r.Get(ctx, tunnelKey, tunnel); err != nil {
-		return "", true, privateInvalid("RefNotPermitted", "resolve generated HostnameRoute CloudflareTunnel %s: %v", tunnelKey, err)
+		return "", true, classifyKubeLookupError(err, "RefNotPermitted", fmt.Sprintf("resolve generated HostnameRoute CloudflareTunnel %s", tunnelKey))
 	}
 	if !tunnel.DeletionTimestamp.IsZero() || tunnel.Spec.AccountRef.Name != account.Name ||
 		tunnel.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly ||
@@ -233,7 +233,7 @@ func (r *HostnameRouteReconciler) validateGeneratedRoute(ctx context.Context, ob
 	gatewayKey := types.NamespacedName{Namespace: sourceNamespace, Name: tunnel.Status.GatewayRef.Name}
 	gateway := new(gatewayv1.Gateway)
 	if err := r.Get(ctx, gatewayKey, gateway); err != nil {
-		return "", true, privateInvalid("RefNotPermitted", "resolve generated HostnameRoute source Gateway %s: %v", gatewayKey, err)
+		return "", true, classifyKubeLookupError(err, "RefNotPermitted", fmt.Sprintf("resolve generated HostnameRoute source Gateway %s", gatewayKey))
 	}
 	if gateway.GetDeletionTimestamp() != nil {
 		return "", true, privateInvalid("RefNotPermitted", "generated HostnameRoute source Gateway %s is deleting", gatewayKey)
@@ -588,17 +588,9 @@ func (r *HostnameRouteReconciler) deletionManagementNamespace(object *v1alpha1.H
 }
 
 func (r *HostnameRouteReconciler) finishError(ctx context.Context, object *v1alpha1.HostnameRoute, err error) (ctrl.Result, error) {
-	patchErr := r.patchStatus(ctx, object, "", hostnameRouteFromStatus(object), object.Status.Applied.Hostname, object.Status.OwnershipVerified, false, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
-	if patchErr != nil {
-		return ctrl.Result{}, patchErr
-	}
-	if privateIsValidationError(err) {
-		if privateErrorReason(err) == "Pending" {
-			return ctrl.Result{RequeueAfter: privateNetworkRequeue}, nil
-		}
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{}, err
+	return finishClassifiedError(err, "Pending", func(reason, message string) error {
+		return r.patchStatus(ctx, object, "", hostnameRouteFromStatus(object), object.Status.Applied.Hostname, object.Status.OwnershipVerified, false, metav1.ConditionFalse, reason, message)
+	})
 }
 
 func (r *HostnameRouteReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.HostnameRoute, err error) (ctrl.Result, error) {

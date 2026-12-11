@@ -239,19 +239,19 @@ func (r *DevicePostureRuleReconciler) resolveIntegrationID(ctx context.Context, 
 	if ref.ExternalID != "" {
 		integrationAPI, ok := api.(flarecloudflare.DevicePostureIntegrationAPI)
 		if !ok {
-			return "", errors.New("the Cloudflare client does not support device posture integrations")
+			return "", newTerminalError("Invalid", "the Cloudflare client does not support device posture integrations")
 		}
 		remote, err := integrationAPI.GetDevicePostureIntegration(ctx, ref.ExternalID)
 		if err != nil {
-			return "", fmt.Errorf("validate external DevicePostureIntegration: %w", err)
+			return "", classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external DevicePostureIntegration %q", ref.ExternalID))
 		}
 		if expected, ok := devicePostureIntegrationTypeForRule(object.Spec.Type); ok && remote.Type != expected {
-			return "", fmt.Errorf("the DevicePostureIntegration type %q is not valid for %s; want %q", remote.Type, object.Spec.Type, expected)
+			return "", newTerminalError("Invalid", "the DevicePostureIntegration type %q is not valid for %s; want %q", remote.Type, object.Spec.Type, expected)
 		}
 		return ref.ExternalID, nil
 	}
 	if ref.ObjectRef == nil {
-		return "", errors.New("input.integrationRef.objectRef is required when externalId is unset")
+		return "", newTerminalError("Invalid", "input.integrationRef.objectRef is required when externalId is unset")
 	}
 	targetNamespace := ref.ObjectRef.Namespace
 	if targetNamespace == "" {
@@ -262,13 +262,13 @@ func (r *DevicePostureRuleReconciler) resolveIntegrationID(ctx context.Context, 
 	}
 	var integration v1alpha1.DevicePostureIntegration
 	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.ObjectRef.Name}, &integration); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get DevicePostureIntegration %s/%s", targetNamespace, ref.ObjectRef.Name))
 	}
 	if err := validateAccessReference(object.Namespace, targetNamespace, "DevicePostureIntegration", account.Name, integration.DeletionTimestamp, integration.Status.Conditions, integration.Spec.AccountRef.Name); err != nil {
 		return "", err
 	}
 	if expected, ok := devicePostureIntegrationTypeForRule(object.Spec.Type); ok && integration.Spec.Type != expected {
-		return "", fmt.Errorf("referenced DevicePostureIntegration type %q is not valid for %s; want %q", integration.Spec.Type, object.Spec.Type, expected)
+		return "", newTerminalError("Invalid", "referenced DevicePostureIntegration type %q is not valid for %s; want %q", integration.Spec.Type, object.Spec.Type, expected)
 	}
 	if integration.Status.IntegrationID == "" {
 		return "", accessReferencePendingError{message: "referenced DevicePostureIntegration is not ready"}

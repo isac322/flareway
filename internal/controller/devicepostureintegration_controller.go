@@ -122,7 +122,7 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 	}
 	credentials, revision, err := r.integrationCredentials(ctx, object)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, object.Status.IntegrationID, metav1.ConditionFalse, "SecretNotFound", err.Error())
+		return r.finishError(ctx, object, "Pending", err)
 	}
 	credentialsChanged := r.credentialsRevisionChanged(object, revision)
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
@@ -247,13 +247,13 @@ func (r *DevicePostureIntegrationReconciler) integrationCredentials(ctx context.
 		if secret == nil {
 			secret = new(corev1.Secret)
 			if err := r.Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: ref.Name}, secret); err != nil {
-				return "", err
+				return "", classifyKubeLookupError(err, "SecretNotFound", fmt.Sprintf("get Secret %s/%s", object.Namespace, ref.Name))
 			}
 			cache[ref.Name] = secret
 		}
 		value := trimSecret(secret.Data[ref.Key])
 		if value == "" {
-			return "", fmt.Errorf("secret %s/%s has no non-empty %q key", object.Namespace, ref.Name, ref.Key)
+			return "", newWatchWaitError("SecretNotFound", nil, "secret %s/%s has no non-empty %q key", object.Namespace, ref.Name, ref.Key)
 		}
 		revisions = append(revisions, ref.Name+":"+ref.Key+":"+string(secret.UID)+":"+secret.ResourceVersion)
 		return value, nil

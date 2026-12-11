@@ -176,7 +176,7 @@ func (r *ZeroTrustOrganizationReconciler) Reconcile(ctx context.Context, request
 	wouldApply := mergeOrganizationDiff(organizationWouldApply, dohWouldApply)
 	if effectiveGlobalManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		if absent {
-			return r.finishError(ctx, object, privateInvalid("TargetNotFound", "the Cloudflare Zero Trust organization was not found"))
+			return r.finishError(ctx, object, remoteObservedMissingError(externalRefNotFoundRequeue, "the Cloudflare Zero Trust organization was not found"))
 		}
 		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, observed, observedDOH, wouldApply, object.Status.ObservedUserRevocationRequest, metav1.ConditionTrue, "Observed", "Zero Trust organization is observed without mutation")
 	}
@@ -290,7 +290,7 @@ func (r *ZeroTrustOrganizationReconciler) resolveOrganizationInput(ctx context.C
 func (r *ZeroTrustOrganizationReconciler) resolveOrganizationCustomPageID(ctx context.Context, object *v1alpha1.ZeroTrustOrganization, account *v1alpha1.CloudflareAccount, api flarecloudflare.OrganizationAPI, ref v1alpha1.AccessObjectReference) (string, error) {
 	if ref.ExternalID != "" {
 		if _, err := api.GetAccessCustomPage(ctx, ref.ExternalID); err != nil {
-			return "", fmt.Errorf("validate external AccessCustomPage: %w", err)
+			return "", classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external AccessCustomPage %q", ref.ExternalID))
 		}
 		return ref.ExternalID, nil
 	}
@@ -300,13 +300,13 @@ func (r *ZeroTrustOrganizationReconciler) resolveOrganizationCustomPageID(ctx co
 	}
 	var page v1alpha1.AccessCustomPage
 	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.Name}, &page); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get AccessCustomPage %s/%s", targetNamespace, ref.Name))
 	}
 	if err := validateAccessReference(object.Namespace, targetNamespace, "AccessCustomPage", account.Name, page.DeletionTimestamp, page.Status.Conditions, page.Spec.AccountRef.Name); err != nil {
 		return "", err
 	}
 	if page.Status.CustomPageID == "" {
-		return "", fmt.Errorf("referenced AccessCustomPage is not ready")
+		return "", newWatchWaitError("Pending", nil, "referenced AccessCustomPage is not ready")
 	}
 	return page.Status.CustomPageID, nil
 }
@@ -314,7 +314,7 @@ func (r *ZeroTrustOrganizationReconciler) resolveOrganizationCustomPageID(ctx co
 func (r *ZeroTrustOrganizationReconciler) resolveOrganizationServiceTokenID(ctx context.Context, object *v1alpha1.ZeroTrustOrganization, account *v1alpha1.CloudflareAccount, api flarecloudflare.OrganizationAPI, ref v1alpha1.AccessObjectReference) (string, error) {
 	if ref.ExternalID != "" {
 		if _, err := api.GetServiceToken(ctx, flarecloudflare.AccessScope{}, ref.ExternalID); err != nil {
-			return "", fmt.Errorf("validate external ServiceToken: %w", err)
+			return "", classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external ServiceToken %q", ref.ExternalID))
 		}
 		return ref.ExternalID, nil
 	}
@@ -324,7 +324,7 @@ func (r *ZeroTrustOrganizationReconciler) resolveOrganizationServiceTokenID(ctx 
 	}
 	var token v1alpha1.ServiceToken
 	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.Name}, &token); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get ServiceToken %s/%s", targetNamespace, ref.Name))
 	}
 	if err := validateAccessReference(object.Namespace, targetNamespace, "ServiceToken", account.Name, token.DeletionTimestamp, token.Status.Conditions, token.Spec.AccountRef.Name); err != nil {
 		return "", err
@@ -333,7 +333,7 @@ func (r *ZeroTrustOrganizationReconciler) resolveOrganizationServiceTokenID(ctx 
 		return "", privateInvalid("Invalid", "referenced ServiceToken %s/%s is zone-scoped; organization DoH requires an account-scoped token", targetNamespace, token.Name)
 	}
 	if token.Status.TokenID == "" {
-		return "", fmt.Errorf("referenced ServiceToken is not ready")
+		return "", newWatchWaitError("Pending", nil, "referenced ServiceToken is not ready")
 	}
 	return token.Status.TokenID, nil
 }
@@ -668,16 +668,9 @@ func (r *ZeroTrustOrganizationReconciler) reconcileDelete(ctx context.Context, o
 }
 
 func (r *ZeroTrustOrganizationReconciler) finishError(ctx context.Context, object *v1alpha1.ZeroTrustOrganization, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.Organization{}, nil, nil, object.Status.ObservedUserRevocationRequest, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
-		return ctrl.Result{}, patchErr
-	}
-	if privateIsValidationError(err) {
-		if privateErrorReason(err) == "Pending" {
-			return ctrl.Result{RequeueAfter: globalRequeue}, nil
-		}
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{}, err
+	return finishClassifiedError(err, "Pending", func(reason, message string) error {
+		return r.patchStatus(ctx, object, "", flarecloudflare.Organization{}, nil, nil, object.Status.ObservedUserRevocationRequest, metav1.ConditionFalse, reason, message)
+	})
 }
 
 func (r *ZeroTrustOrganizationReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.ZeroTrustOrganization, err error) (ctrl.Result, error) {

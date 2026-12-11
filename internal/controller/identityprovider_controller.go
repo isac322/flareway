@@ -132,7 +132,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 
 	secretValue, err := r.clientSecret(ctx, object)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, "SecretNotFound", err.Error())
+		return r.finishError(ctx, object, "Pending", err)
 	}
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
@@ -392,7 +392,7 @@ func (r *IdentityProviderReconciler) clientSecret(ctx context.Context, object *v
 	}
 	var secret corev1.Secret
 	if err := r.Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: ref.Name}, &secret); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "SecretNotFound", fmt.Sprintf("get Secret %s/%s", object.Namespace, ref.Name))
 	}
 	key := ref.Key
 	if key == "" {
@@ -400,7 +400,7 @@ func (r *IdentityProviderReconciler) clientSecret(ctx context.Context, object *v
 	}
 	value := trimSecret(secret.Data[key])
 	if value == "" {
-		return "", fmt.Errorf("secret %s/%s has no non-empty %q key", object.Namespace, ref.Name, key)
+		return "", newWatchWaitError("SecretNotFound", nil, "secret %s/%s has no non-empty %q key", object.Namespace, ref.Name, key)
 	}
 	return value, nil
 }

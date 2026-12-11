@@ -623,10 +623,7 @@ func (r *AccessStandaloneApplicationReconciler) resolveStandalonePolicy(ctx cont
 	if reference.ExternalRef != nil {
 		policy, err := api.GetAccessPolicy(ctx, reference.ExternalRef.PolicyID)
 		if err != nil {
-			if flarecloudflare.IsNotFound(err) {
-				return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external AccessPolicy %q was not found: %v", reference.ExternalRef.PolicyID, err)}
-			}
-			return "", err
+			return "", classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external AccessPolicy %q", reference.ExternalRef.PolicyID))
 		}
 		return policy.ID, nil
 	}
@@ -642,10 +639,7 @@ func (r *AccessStandaloneApplicationReconciler) resolveStandalonePolicy(ctx cont
 	}
 	var policy v1alpha1.AccessPolicy
 	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: reference.PolicyRef.Name}, &policy); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("get AccessPolicy %s/%s: %v", targetNamespace, reference.PolicyRef.Name, err)}
-		}
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get AccessPolicy %s/%s", targetNamespace, reference.PolicyRef.Name))
 	}
 	if err := validateAccessReference(namespace, targetNamespace, "AccessPolicy", account.Name, policy.DeletionTimestamp, policy.Status.Conditions, policy.Spec.AccountRef.Name); err != nil {
 		return "", err
@@ -672,19 +666,13 @@ func (r *AccessStandaloneApplicationReconciler) resolveStandaloneIDP(ctx context
 	if reference.ExternalID != "" {
 		provider, err := api.GetIdentityProvider(ctx, reference.ExternalID)
 		if err != nil {
-			if flarecloudflare.IsNotFound(err) {
-				return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external IdentityProvider %q was not found: %v", reference.ExternalID, err)}
-			}
-			return "", err
+			return "", classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external IdentityProvider %q", reference.ExternalID))
 		}
 		return provider.ID, nil
 	}
 	var provider v1alpha1.IdentityProvider
 	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: reference.Name}, &provider); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("get IdentityProvider %s/%s: %v", namespace, reference.Name, err)}
-		}
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get IdentityProvider %s/%s", namespace, reference.Name))
 	}
 	if err := validateAccessReference(namespace, namespace, "IdentityProvider", account.Name, provider.DeletionTimestamp, provider.Status.Conditions, provider.Spec.AccountRef.Name); err != nil {
 		return "", err
@@ -711,10 +699,7 @@ func (c standaloneCustomPageCheck) verify(ctx context.Context, api flarecloudfla
 	for _, id := range c.externalIDs {
 		page, err := api.GetAccessCustomPage(ctx, id)
 		if err != nil {
-			if flarecloudflare.IsNotFound(err) {
-				return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external AccessCustomPage %q was not found: %v", id, err)}
-			}
-			return err
+			return classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external AccessCustomPage %q", id))
 		}
 		if page.ID != "" && page.ID != id {
 			return standaloneApplicationInvalid("Conflict", "external AccessCustomPage %q resolved unexpected ID %q", id, page.ID)
@@ -1010,10 +995,7 @@ func (r *AccessStandaloneApplicationReconciler) resolveSCIMMethod(ctx context.Co
 func (r *AccessStandaloneApplicationReconciler) readApplicationSecret(ctx context.Context, namespace string, reference v1alpha1.AccessApplicationSecretKeyReference) (string, error) {
 	var secret corev1.Secret
 	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: reference.Name}, &secret); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the Secret %s/%s was not found", namespace, reference.Name)}
-		}
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get Secret %s/%s", namespace, reference.Name))
 	}
 	value := trimSecret(secret.Data[reference.Key])
 	if value == "" {

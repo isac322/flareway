@@ -608,7 +608,7 @@ func (r *DeviceProfileReconciler) resolveProfileVirtualNetworks(ctx context.Cont
 	resolve := func(name string) (string, error) {
 		var network v1alpha1.VirtualNetwork
 		if err := r.Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: name}, &network); err != nil {
-			return "", deviceProfileInvalid("TargetNotFound", "resolve VirtualNetwork %s/%s: %v", object.Namespace, name, err)
+			return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("resolve VirtualNetwork %s/%s", object.Namespace, name))
 		}
 		if network.Spec.AccountRef.Name != object.Spec.AccountRef.Name {
 			return "", deviceProfileInvalid("RefNotPermitted", "the VirtualNetwork %s/%s uses CloudflareAccount %q", object.Namespace, name, network.Spec.AccountRef.Name)
@@ -695,7 +695,7 @@ func (r *DeviceProfileReconciler) resolveRemoteProfile(ctx context.Context, api 
 			}
 		}
 		if len(matches) == 0 {
-			return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("TargetNotFound", "no custom device profile matches name, match, and precedence")
+			return flarecloudflare.DeviceProfile{}, false, remoteObservedMissingError(externalRefNotFoundRequeue, "no custom device profile matches name, match, and precedence")
 		}
 		if len(matches) > 1 {
 			return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("Conflict", "%d custom device profiles match name, match, and precedence", len(matches))
@@ -1228,9 +1228,14 @@ func (r *DeviceProfileReconciler) finishError(ctx context.Context, object *v1alp
 		status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, problem.reason, problem.message)
 		return ctrl.Result{}, r.patchStatus(ctx, object, status)
 	}
-	if privateIsValidationError(err) {
-		status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
-		return ctrl.Result{}, r.patchStatus(ctx, object, status)
+	if errors.Is(err, errUnverifiedAccountSecretRevision) {
+		err = newWatchWaitError("Pending", nil, "%s", err.Error())
+	}
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+		return finishClassifiedError(err, "Pending", func(reason, message string) error {
+			status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, reason, message)
+			return r.patchStatus(ctx, object, status)
+		})
 	}
 	return r.finishRemoteError(ctx, object, err)
 }
