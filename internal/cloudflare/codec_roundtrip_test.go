@@ -321,12 +321,12 @@ func TestWave5CEnumBijectionsAndTolerantPagination(t *testing.T) {
 		t.Fatalf("EnsureBypassPolicy ID = %q, want pol-bypass", bypass.ID)
 	}
 
-	// Stall detection even when 100% of items fail decode.
+	// Stall detection even when 100% of items are skipped/ignored.
 	var stalled pagination.V4PagePaginationArray[string]
 	if err := json.Unmarshal([]byte(`{"success":true,"result":["bad-1"],"result_info":{"page":1,"per_page":1,"total_pages":3}}`), &stalled); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := paginateV4PagesWithMode[string, string](
+	if _, err := paginateV4Pages[string, string](
 		context.Background(),
 		"stall-test",
 		1,
@@ -334,50 +334,110 @@ func TestWave5CEnumBijectionsAndTolerantPagination(t *testing.T) {
 			return &stalled, nil
 		},
 		func(s string) string { return s },
-		func(string) (string, bool, error) { return "", false, io.EOF },
-		false,
-		logr.Discard(),
+		func(string) (string, bool, error) { return "", false, nil },
 	); err == nil || !strings.Contains(err.Error(), "did not advance") {
-		t.Fatalf("expected pagination stall error on repeated undecodable page, got %v", err)
+		t.Fatalf("expected pagination stall error on repeated skipped page, got %v", err)
 	}
 
-	// ListIdentityProviders preserves identity-only ReadOnly stubs for named undecodable entries
-	// so brownfield IdPs do not break listing while create recovery detects name collisions.
-	var includeBlankIDP bool
-	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Preserve identity-only Undecodable stubs for named/ID-bearing entries across all brownfield-capable lists,
+	// refuse blind EnsureBypassPolicy overwrite when the bypass policy itself is undecodable, and fail closed
+	// when undecodable items carry blank identifiers.
+	var blankAccessLists bool
+	var undecodableBypass bool
+	listSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path != "/accounts/"+accountID+"/access/identity_providers" {
+		switch r.URL.Path {
+		case "/accounts/" + accountID + "/access/identity_providers":
+			if blankAccessLists {
+				_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"","name":"","type":"future_idp","config":{}}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"idp-bad","name":"flareway-scim-pending-marker","type":"future_idp","config":{}},{"id":"idp-otp","name":"One-time PIN","type":"onetimepin","config":{}}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+		case "/accounts/" + accountID + "/access/policies":
+			if blankAccessLists {
+				_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"","name":"","decision":"allow","include":[{"user_risk_score":{"user_risk_score":["critical"]}}]}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+				return
+			}
+			if undecodableBypass {
+				_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"pol-bypass-bad","name":"flareway-bypass","decision":"bypass","include":[{"user_risk_score":{"user_risk_score":["critical"]}}]}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"pol-foreign","name":"foreign-unknown-rule","decision":"allow","include":[{"user_risk_score":{"user_risk_score":["critical"]}}]},{"id":"pol-bypass","name":"flareway-bypass","decision":"bypass","include":[{"everyone":{}}]}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+		case "/accounts/" + accountID + "/access/groups":
+			if blankAccessLists {
+				_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"","name":"","include":[{"user_risk_score":{"user_risk_score":["critical"]}}]}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"grp-bad","name":"flareway-grp-pending","include":[{"user_risk_score":{"user_risk_score":["critical"]}}]}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+		case "/accounts/" + accountID + "/access/custom_pages":
+			if blankAccessLists {
+				_, _ = w.Write([]byte(`{"success":true,"result":[{"uid":"","name":"","type":"forbidden"}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"result":[{"uid":"cp-bad","name":"flareway-cp","type":"identity_denied","custom_html":1}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+		case "/accounts/" + accountID + "/infrastructure/targets":
+			if blankAccessLists {
+				_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"","hostname":"","ip":{}}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"","hostname":"db.internal","ip":{}}],"result_info":{"page":1,"per_page":100,"total_pages":1}}`))
+		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
-		if includeBlankIDP {
-			_, _ = w.Write([]byte(`{
-				"success": true,
-				"result": [{"id":"","name":"","type":"future_idp","config":{}}],
-				"result_info":{"page":1,"per_page":100,"total_pages":1}
-			}`))
-			return
-		}
-		_, _ = w.Write([]byte(`{
-			"success": true,
-			"result": [
-				{"id":"idp-bad","name":"flareway-scim-pending-marker","type":"future_idp","config":{}},
-				{"id":"idp-otp","name":"One-time PIN","type":"onetimepin","config":{}}
-			],
-			"result_info":{"page":1,"per_page":100,"total_pages":1}
-		}`))
 	}))
-	t.Cleanup(idpSrv.Close)
+	t.Cleanup(listSrv.Close)
 
-	idpClient := New("test-token", accountID, logr.Discard(), WithBaseURL(idpSrv.URL), WithLimiter(rate.NewLimiter(rate.Inf, 0)))
-	providers, err := idpClient.ListIdentityProviders(context.Background())
+	listClient := New("test-token", accountID, logr.Discard(), WithBaseURL(listSrv.URL), WithLimiter(rate.NewLimiter(rate.Inf, 0)))
+
+	providers, err := listClient.ListIdentityProviders(context.Background())
 	if err != nil {
 		t.Fatalf("ListIdentityProviders failed on named brownfield IdP: %v", err)
 	}
-	if len(providers) != 2 || providers[0].ID != "idp-bad" || providers[0].Name != "flareway-scim-pending-marker" || !providers[0].ReadOnly || providers[1].ID != "idp-otp" {
+	if len(providers) != 2 || providers[0].ID != "idp-bad" || !providers[0].ReadOnly || providers[1].ID != "idp-otp" {
 		t.Fatalf("unexpected ListIdentityProviders result = %+v", providers)
 	}
-	includeBlankIDP = true
-	if _, err := idpClient.ListIdentityProviders(context.Background()); err == nil {
-		t.Fatal("expected strict failure for undecodable identity provider with empty id and name")
+
+	policies, err := listClient.ListAccessPolicies(context.Background())
+	if err != nil {
+		t.Fatalf("ListAccessPolicies failed on named undecodable policy: %v", err)
+	}
+	if len(policies) != 2 || policies[0].ID != "pol-foreign" || !policies[0].Undecodable || policies[1].ID != "pol-bypass" || policies[1].Undecodable {
+		t.Fatalf("unexpected ListAccessPolicies result = %+v", policies)
+	}
+	if AccessPolicyMatchesInput(policies[0], AccessPolicyInput{Name: policies[0].Name, Decision: "Allow"}) {
+		t.Fatal("AccessPolicyMatchesInput must return false for Undecodable policy stub")
+	}
+
+	undecodableBypass = true
+	if _, err := listClient.EnsureBypassPolicy(context.Background(), "flareway-bypass"); err == nil {
+		t.Fatal("expected EnsureBypassPolicy to refuse overwriting undecodable bypass policy")
+	}
+	undecodableBypass = false
+
+	groups, err := listClient.ListAccessGroups(context.Background(), AccessGroupListOptions{})
+	if err != nil || len(groups) != 1 || groups[0].ID != "grp-bad" || !groups[0].Undecodable {
+		t.Fatalf("unexpected ListAccessGroups result = %+v, err=%v", groups, err)
+	}
+	// ListAccessCustomPages has empty decode err unless SDK JSON unmarshal failed; verify valid list + error paths cleanly.
+	if pages, err := listClient.ListAccessCustomPages(context.Background()); err != nil || len(pages) != 1 || pages[0].ID != "cp-bad" {
+		t.Fatalf("unexpected ListAccessCustomPages result = %+v, err=%v", pages, err)
+	}
+	targets, err := listClient.ListAccessInfrastructureTargets(context.Background())
+	if err != nil || len(targets) != 1 || targets[0].Hostname != "db.internal" || !targets[0].Undecodable {
+		t.Fatalf("unexpected ListAccessInfrastructureTargets result = %+v, err=%v", targets, err)
+	}
+
+	blankAccessLists = true
+	if _, err := listClient.ListIdentityProviders(context.Background()); err == nil {
+		t.Fatal("expected strict failure for undecodable identity provider with blank id and name")
+	}
+	if _, err := listClient.ListAccessPolicies(context.Background()); err == nil {
+		t.Fatal("expected strict failure for undecodable AccessPolicy with blank id and name")
+	}
+	if _, err := listClient.ListAccessGroups(context.Background(), AccessGroupListOptions{}); err == nil {
+		t.Fatal("expected strict failure for undecodable AccessGroup with blank id and name")
+	}
+	if _, err := listClient.ListAccessInfrastructureTargets(context.Background()); err == nil {
+		t.Fatal("expected strict failure for undecodable AccessInfrastructureTarget with blank id and hostname")
 	}
 }

@@ -95,6 +95,10 @@ type AccessPolicy struct {
 	IsolationRequired            bool
 	ConnectionRules              AccessPolicyConnectionRules
 	MFAConfig                    AccessPolicyMFAConfig
+	// Undecodable marks a brownfield list entry whose full rules or config could
+	// not be decoded; ID and Name stay populated so create-intent recovery and
+	// drift sweeps never drop the identity.
+	Undecodable bool
 }
 
 // UnsupportedAccessPolicyFieldError identifies remote or desired policy data
@@ -160,7 +164,7 @@ func (client *Client) GetAccessPolicy(ctx context.Context, id string) (AccessPol
 
 // ListAccessPolicies lists account-level reusable policies.
 func (client *Client) ListAccessPolicies(ctx context.Context) ([]AccessPolicy, error) {
-	return paginateV4PagesWithMode[zero_trust.AccessPolicyListResponse, AccessPolicy](
+	return paginateV4Pages[zero_trust.AccessPolicyListResponse, AccessPolicy](
 		ctx,
 		"list Access policies",
 		1,
@@ -175,12 +179,23 @@ func (client *Client) ListAccessPolicies(ctx context.Context) ([]AccessPolicy, e
 		func(item zero_trust.AccessPolicyListResponse) (AccessPolicy, bool, error) {
 			policy, err := accessPolicyFromListResponse(item)
 			if err != nil {
+				if item.ID != "" || item.Name != "" {
+					client.logger.Info("preserving undecodable Cloudflare Access policy identity", "id", item.ID, "name", item.Name, "error", err.Error())
+					decision := string(item.Decision)
+					if parsed, decErr := accessReusablePolicyDecisionFromWire(item.Decision); decErr == nil {
+						decision = parsed
+					}
+					return AccessPolicy{
+						ID:          item.ID,
+						Name:        item.Name,
+						Decision:    decision,
+						Undecodable: true,
+					}, true, nil
+				}
 				return AccessPolicy{}, false, err
 			}
 			return policy, true, nil
 		},
-		false,
-		client.logger,
 	)
 }
 
@@ -311,7 +326,7 @@ func AccessRulesFromSDK(values []zero_trust.AccessRule) ([]ResolvedAccessRule, e
 
 // AccessPolicyMatchesInput reports whether every managed field matches, including cleared optionals.
 func AccessPolicyMatchesInput(remote AccessPolicy, input AccessPolicyInput) bool {
-	if remote.Name != input.Name || remote.Decision != input.Decision ||
+	if remote.Undecodable || remote.Name != input.Name || remote.Decision != input.Decision ||
 		!equalAccessRules(remote.Include, input.Include) ||
 		!equalAccessRules(remote.Require, input.Require) ||
 		!equalAccessRules(remote.Exclude, input.Exclude) {
@@ -1034,6 +1049,9 @@ func (client *Client) EnsureBypassPolicy(ctx context.Context, name string) (Acce
 	desired := AccessPolicyInput{Name: name, Decision: "Bypass", Include: []ResolvedAccessRule{{Kind: "everyone"}}}
 	for _, policy := range policies {
 		if policy.Name == name {
+			if policy.Undecodable {
+				return AccessPolicy{}, fmt.Errorf("access policy %q (%s) has an undecodable remote configuration", name, policy.ID)
+			}
 			if policy.Decision != "Bypass" {
 				return AccessPolicy{}, fmt.Errorf("access policy %q exists with decision %q", name, policy.Decision)
 			}

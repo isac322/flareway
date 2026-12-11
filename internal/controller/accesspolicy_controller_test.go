@@ -20,10 +20,14 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/go-logr/logr"
+	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -430,5 +434,72 @@ func TestAccessPolicyCloudflareErrorRequeuesUncheckpointedHijackBlockedAndPeerWa
 	reqs := r3.policiesForPeer(ctx, hijackPolicy)
 	if len(reqs) != 1 || reqs[0].NamespacedName != client.ObjectKeyFromObject(sibling) {
 		t.Fatalf("policiesForPeer = %v, want [%v]", reqs, client.ObjectKeyFromObject(sibling))
+	}
+}
+
+func TestAccessPolicyRecoveryStopsOnUndecodableMatchingStub(t *testing.T) {
+	ctx := context.Background()
+	policy := accessPolicyTestObject("recover-pol")
+	remoteName := "flareway/cluster-id/tenant-a/" + policy.Spec.Name
+
+	var postCalls, putCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodPost:
+			postCalls.Add(1)
+			t.Fatalf("unexpected duplicate POST %s", r.URL.Path)
+		case http.MethodPut:
+			putCalls.Add(1)
+			t.Fatalf("unexpected blind PUT %s", r.URL.Path)
+		case http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, "/access/policies") {
+				_, _ = w.Write([]byte(`{
+					"success": true,
+					"result": [{"id":"pol-undecodable","name":"` + remoteName + `","decision":"allow","include":[{"user_risk_score":{"user_risk_score":["critical"]}}]}],
+					"result_info":{"page":1,"per_page":100,"total_pages":1}
+				}`))
+				return
+			}
+		}
+		t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+	}))
+	defer srv.Close()
+
+	cfClient := flarecloudflare.New("test-token", "0123456789abcdef0123456789abcdef", logr.Discard(),
+		flarecloudflare.WithBaseURL(srv.URL), flarecloudflare.WithLimiter(rate.NewLimiter(rate.Inf, 0)),
+	)
+
+	// (1) Without CreateAttemptName checkpoint -> Conflict without POST/PUT.
+	kube1, scheme1 := accessPolicyTestFixture(t, v1alpha1.GrantPermissionAllowed, policy.DeepCopy())
+	r1 := &AccessPolicyReconciler{
+		Client: kube1, Scheme: scheme1,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cfClient, nil },
+	}
+	if _, err := r1.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(policy)}); err != nil {
+		t.Fatalf("unexpected err on Conflict: %v", err)
+	}
+	var current1 v1alpha1.AccessPolicy
+	if err := kube1.Get(ctx, client.ObjectKeyFromObject(policy), &current1); err != nil {
+		t.Fatal(err)
+	}
+	if ready := meta.FindStatusCondition(current1.Status.Conditions, "Ready"); ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "Conflict" {
+		t.Fatalf("Ready = %+v, want False/Conflict", ready)
+	}
+
+	// (2) With matching CreateAttemptName checkpoint -> stops recovery without blind PUT or duplicate POST.
+	checkpointed := policy.DeepCopy()
+	checkpointed.Status.CreateAttemptName = remoteName
+	checkpointed.Status.CreateAttemptAccountID = "0123456789abcdef0123456789abcdef"
+	kube2, scheme2 := accessPolicyTestFixture(t, v1alpha1.GrantPermissionAllowed, checkpointed)
+	r2 := &AccessPolicyReconciler{
+		Client: kube2, Scheme: scheme2,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cfClient, nil },
+	}
+	if _, err := r2.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(checkpointed)}); err == nil {
+		t.Fatal("expected error when recovered matching policy is undecodable")
+	}
+	if postCalls.Load() != 0 || putCalls.Load() != 0 {
+		t.Fatalf("unexpected mutations on undecodable recovery: posts=%d puts=%d", postCalls.Load(), putCalls.Load())
 	}
 }

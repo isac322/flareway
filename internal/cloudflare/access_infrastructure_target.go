@@ -51,10 +51,11 @@ type AccessInfrastructureTargetInput struct {
 
 // AccessInfrastructureTarget is the observed infrastructure-target state.
 type AccessInfrastructureTarget struct {
-	ID       string
-	Hostname string
-	IPV4     *AccessInfrastructureTargetAddress
-	IPV6     *AccessInfrastructureTargetAddress
+	ID          string
+	Hostname    string
+	IPV4        *AccessInfrastructureTargetAddress
+	IPV6        *AccessInfrastructureTargetAddress
+	Undecodable bool
 }
 
 // CreateAccessInfrastructureTarget creates an account-scoped infrastructure target.
@@ -107,7 +108,7 @@ func (client *Client) GetAccessInfrastructureTarget(ctx context.Context, id stri
 
 // ListAccessInfrastructureTargets returns every account-scoped infrastructure target.
 func (client *Client) ListAccessInfrastructureTargets(ctx context.Context) ([]AccessInfrastructureTarget, error) {
-	return paginateV4PagesWithMode[zero_trust.AccessInfrastructureTargetListResponse, AccessInfrastructureTarget](
+	return paginateV4Pages[zero_trust.AccessInfrastructureTargetListResponse, AccessInfrastructureTarget](
 		ctx,
 		"list Access infrastructure targets",
 		1,
@@ -122,12 +123,14 @@ func (client *Client) ListAccessInfrastructureTargets(ctx context.Context) ([]Ac
 		func(item zero_trust.AccessInfrastructureTargetListResponse) (AccessInfrastructureTarget, bool, error) {
 			target, err := validateInfrastructureTargetResponse(infrastructureTargetFromList(item))
 			if err != nil {
+				if item.ID != "" || item.Hostname != "" {
+					client.logger.Info("preserving undecodable Cloudflare Access infrastructure target identity", "id", item.ID, "hostname", item.Hostname, "error", err.Error())
+					return AccessInfrastructureTarget{ID: item.ID, Hostname: item.Hostname, Undecodable: true}, true, nil
+				}
 				return AccessInfrastructureTarget{}, false, err
 			}
 			return target, true, nil
 		},
-		false,
-		client.logger,
 	)
 }
 

@@ -247,6 +247,9 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				if object.Status.CreateAttemptName != input.Name || object.Status.CreateAttemptAccountID != account.Spec.AccountID {
 					return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, false, nil, metav1.ConditionFalse, "Conflict", fmt.Sprintf("remote Access policy %q (%s) already exists without a prior create attempt checkpoint; set adoption.mode=AdoptById to adopt it", input.Name, recovered.ID))
 				}
+				if recovered.Undecodable {
+					return r.finishAccessPolicyError(ctx, object, "CloudflareError", fmt.Errorf("remote Access policy %q (%s) could not be decoded during create recovery", input.Name, recovered.ID))
+				}
 				remote = recovered
 				policyID = remote.ID
 				owned = true
