@@ -552,13 +552,14 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err != nil {
 		var heldErr *accessApplicationDriftHeldError
 		if errors.As(err, &heldErr) {
+			requeueAfter := r.Freshness.TTL(freshness.GradeAuthz)
 			if heldErr.alreadyHeld {
-				return ctrl.Result{}, nil
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
 			}
 			status := *application.Status.DeepCopy()
 			status.ObservedGeneration = application.Generation
 			setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "DriftHold", heldErr.message, r.now())
-			return ctrl.Result{}, r.patchStatus(ctx, application, status)
+			return ctrl.Result{RequeueAfter: requeueAfter}, r.patchStatus(ctx, application, status)
 		}
 		if !faults.ClassOf(err).IsSecurity() {
 			lkgEligible, lkgErr := r.evaluateAccessApplicationLKG(ctx, application, resolved, lkgEvaluationOptions{})
@@ -635,13 +636,14 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err != nil {
 		var heldErr *accessApplicationDriftHeldError
 		if errors.As(err, &heldErr) {
+			requeueAfter := r.Freshness.TTL(freshness.GradeAuthz)
 			if heldErr.alreadyHeld {
-				return ctrl.Result{}, nil
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
 			}
 			status := *application.Status.DeepCopy()
 			status.ObservedGeneration = application.Generation
 			setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "DriftHold", heldErr.message, r.now())
-			return ctrl.Result{}, r.patchStatus(ctx, application, status)
+			return ctrl.Result{RequeueAfter: requeueAfter}, r.patchStatus(ctx, application, status)
 		}
 		if errors.Is(err, errAccessApplicationStaleGeneration) {
 			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil

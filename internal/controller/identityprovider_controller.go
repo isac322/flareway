@@ -339,13 +339,14 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 				object.Status.Conditions, "Ready",
 			)
 			if shouldHold {
+				requeueAfter := r.Freshness.TTL(freshness.GradeAuthz)
 				if alreadyHeld {
-					return ctrl.Result{}, nil
+					return ctrl.Result{RequeueAfter: requeueAfter}, nil
 				}
 				if patchErr := r.patchReadyError(ctx, object, "DriftHold", holdMessage); patchErr != nil {
 					return ctrl.Result{}, patchErr
 				}
-				return ctrl.Result{}, nil
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
 			}
 		}
 		enablingSCIM := !wasSCIMEnabled && identityProviderSCIMEnabled(input.SCIMConfig)

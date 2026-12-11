@@ -46,8 +46,9 @@ import (
 )
 
 const (
-	accessPolicyAccountIndex  = accessAccountIndex + ".accessPolicy"
-	accessPolicyDeleteRequeue = 2 * time.Second
+	accessPolicyAccountIndex    = accessAccountIndex + ".accessPolicy"
+	accessPolicyDependencyIndex = ".spec.dependencies.accessPolicy"
+	accessPolicyDeleteRequeue   = 2 * time.Second
 )
 
 // AccessPolicyReconciler manages reusable Cloudflare Access policies.
@@ -883,7 +884,26 @@ func (r *AccessPolicyReconciler) SetupWithManager(manager ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index AccessPolicy accounts: %w", err)
 	}
-	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessPolicy{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.policiesForPeer)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.policiesForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConsumer)).Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConsumer)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.policiesForNamespace))
+	if err := manager.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.AccessPolicy{}, accessPolicyDependencyIndex, func(object client.Object) []string {
+		policy := object.(*v1alpha1.AccessPolicy)
+		return accessRuleDependencyKeys(policy.Namespace, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude)
+	}); err != nil {
+		return fmt.Errorf("index AccessPolicy dependencies: %w", err)
+	}
+	depOpts := builder.WithPredicates(accessDependencyWatchPredicate)
+	consumerOpts := builder.WithPredicates(desiredStateChangedPredicate)
+	b := ctrl.NewControllerManagedBy(manager).
+		For(&v1alpha1.AccessPolicy{}, builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.policiesForPeer)).
+		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.policiesForAccount)).
+		Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency), depOpts).
+		Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency), depOpts).
+		Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency), depOpts).
+		Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency), depOpts).
+		Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency), depOpts).
+		Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConsumer), builder.WithPredicates(accessApplicationConsumerPredicate)).
+		Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConsumer), consumerOpts).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.policiesForNamespace), builder.WithPredicates(namespaceLabelsChangedPredicate))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
@@ -914,9 +934,13 @@ func (r *AccessPolicyReconciler) policiesForAccount(ctx context.Context, object 
 	}
 	return out
 }
-func (r *AccessPolicyReconciler) policiesForDependency(ctx context.Context, _ client.Object) []reconcile.Request {
+func (r *AccessPolicyReconciler) policiesForDependency(ctx context.Context, object client.Object) []reconcile.Request {
+	key, ok := accessDependencyObjectKey(object)
+	if !ok {
+		return nil
+	}
 	var list v1alpha1.AccessPolicyList
-	if err := r.List(ctx, &list); err != nil {
+	if err := r.List(ctx, &list, client.MatchingFields{accessPolicyDependencyIndex: key}); err != nil {
 		return nil
 	}
 	out := make([]reconcile.Request, len(list.Items))

@@ -505,7 +505,13 @@ func TestAccessApplicationDriftHold(t *testing.T) {
 	world.reconciler.Recorder = rec
 
 	converged := world.converge(t)
-	world.reconciler.Freshness = freshness.Policy{}
+	past := metav1.NewTime(world.reconciler.now().Add(-2 * time.Minute))
+	converged.Status.AppliedAt = &past
+	if err := world.kube.Status().Update(ctx, &converged); err != nil {
+		t.Fatal(err)
+	}
+	forgetGate(world.reconciler.Invalidator, "AccessApplication", client.ObjectKeyFromObject(&converged))
+	world.reconciler.Freshness = freshness.Policy{Authz: time.Minute}
 	if len(converged.Status.BypassApplications) != 1 {
 		t.Fatalf("expected 1 bypass child, got %#v", converged.Status.BypassApplications)
 	}
@@ -520,8 +526,12 @@ func TestAccessApplicationDriftHold(t *testing.T) {
 	acctFake.Put(parentRemote)
 	parentUpdatesBefore := countAccessCalls(acctFake.Calls(), "Update:"+parentID)
 
-	if _, err := world.reconcile(t); err != nil {
+	res, err := world.reconcile(t)
+	if err != nil {
 		t.Fatalf("parent DriftHold reconcile: %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("initial parent DriftHold RequeueAfter = %v, want > 0", res.RequeueAfter)
 	}
 	if got := countAccessCalls(acctFake.Calls(), "Update:"+parentID); got != parentUpdatesBefore {
 		t.Fatalf("DriftPolicyHold updated parent AccessApplication: %d != %d", got, parentUpdatesBefore)
@@ -531,14 +541,19 @@ func TestAccessApplicationDriftHold(t *testing.T) {
 		t.Fatalf("Programmed after parent OOB drift = %#v, want False/DriftHold", prog)
 	}
 
-	// Repeat reconcile while held -> no duplicate event.
+	// Repeat reconcile while held -> no duplicate event, bounded requeue preserved.
 	drainFakeEvents(rec)
-	if _, err := world.reconcile(t); err != nil {
+	res2, err := world.reconcile(t)
+	if err != nil {
 		t.Fatalf("repeat parent DriftHold reconcile: %v", err)
+	}
+	if res2.RequeueAfter <= 0 {
+		t.Fatalf("repeat parent DriftHold RequeueAfter = %v, want > 0", res2.RequeueAfter)
 	}
 	if evs := drainFakeEvents(rec); len(evs) != 0 {
 		t.Fatalf("expected no duplicate event on alreadyHeld parent reconcile, got %v", evs)
 	}
+	world.reconciler.Freshness = freshness.Policy{}
 
 	// Restore parent OOB drift and verify spec edit converges cleanly.
 	world.updateSpec(t, func(spec *v1alpha1.AccessApplicationSpec) {

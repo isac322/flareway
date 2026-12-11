@@ -503,8 +503,9 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	if err != nil {
 		var heldErr *tunnelDriftHeldError
 		if errors.As(err, &heldErr) {
+			requeueAfter := r.Freshness.TTL(freshness.GradeTraffic)
 			if heldErr.alreadyHeld {
-				return ctrl.Result{}, nil
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
 			}
 			status := tunnelOwnedStatus(tunnel, gatewayRef, gatewayUID, ownedConditions)
 			projectRemoteTunnelStatus(&status, remote, tunnel.Generation)
@@ -514,7 +515,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 			if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
-			return ctrl.Result{}, nil
+			return ctrl.Result{RequeueAfter: requeueAfter}, nil
 		}
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionTunnelReady, metav1.ConditionFalse, "CloudflareError", err.Error(), tunnel.Generation, now))
 		set(tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "Pending", "Waiting for the remote Tunnel", tunnel.Generation, now))
@@ -653,8 +654,9 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 	if err := r.reconcileConfiguration(ctx, cf, tunnel, &account, mode, &status, now); err != nil {
 		var heldErr *tunnelDriftHeldError
 		if errors.As(err, &heldErr) {
+			requeueAfter := r.Freshness.TTL(freshness.GradeTraffic)
 			if heldErr.alreadyHeld {
-				return ctrl.Result{}, nil
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
 			}
 			if heldErr.configVersion != nil {
 				status.ConfigVersion = *heldErr.configVersion
@@ -669,7 +671,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 			if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
-			return ctrl.Result{}, nil
+			return ctrl.Result{RequeueAfter: requeueAfter}, nil
 		}
 		if mode == v1alpha1.CloudflareTunnelConfigurationModeDirect {
 			setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionConfigApplied, metav1.ConditionFalse, "ConfigurationError", err.Error(), tunnel.Generation, now), now)
@@ -717,8 +719,9 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 		if dnsErr != nil {
 			var heldErr *tunnelDriftHeldError
 			if errors.As(dnsErr, &heldErr) {
+				requeueAfter := r.Freshness.TTL(freshness.GradeTraffic)
 				if heldErr.alreadyHeld {
-					return ctrl.Result{}, nil
+					return ctrl.Result{RequeueAfter: requeueAfter}, nil
 				}
 				setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "DriftHold", heldErr.message, tunnel.Generation, now), now)
 				setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionReady, metav1.ConditionFalse, "DriftHold", heldErr.message, tunnel.Generation, now), now)
@@ -726,7 +729,7 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 				if patchErr := r.patchOwnedStatus(ctx, tunnel, status, clearIntent); patchErr != nil {
 					return ctrl.Result{}, patchErr
 				}
-				return ctrl.Result{}, nil
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
 			}
 			setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "CloudflareError", dnsErr.Error(), tunnel.Generation, now), now)
 			setTunnelReadyPolicy(&status, tunnel, now)

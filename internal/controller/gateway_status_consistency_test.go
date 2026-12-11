@@ -649,6 +649,18 @@ var _ = ginkgo.Describe("Gateway tunnel status consistency (issue 92)", func() {
 		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesBefore))
 		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Reason).To(gomega.Equal("DriftHold"))
 
+		// An unrelated CloudflareTunnel spec edit (Generation bumps while ObservedGeneration lags)
+		// must NOT release DriftHold while the compiled Gateway config hash is unchanged.
+		unrelatedTunnel := f.tunnel()
+		prevGen := unrelatedTunnel.Generation
+		unrelatedTunnel.Spec.Connector = &v1alpha1.ConnectorSpec{Replicas: new(int32(3))}
+		gomega.Expect(f.direct.Update(f.ctx, unrelatedTunnel)).To(gomega.Succeed())
+		gomega.Expect(f.tunnel().Generation).To(gomega.BeNumerically(">", prevGen))
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesBefore))
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Reason).To(gomega.Equal("DriftHold"))
+
 		// Editing the Gateway spec changes desiredHash so Hold must release and apply.
 		f.setListenerHostname("edge-b.example.com")
 		_, err = f.reconciler.Reconcile(f.ctx, f.request)

@@ -217,13 +217,14 @@ func (r *WARPConnectorReconciler) Reconcile(ctx context.Context, request ctrl.Re
 	}
 	clients = boundedWARPConnectorClients(clients)
 	if driftHeld {
+		requeueAfter := r.Freshness.TTL(freshness.GradeIndirect)
 		if !newlyHeld && len(conflicts) == 0 {
-			return ctrl.Result{}, nil
+			return ctrl.Result{RequeueAfter: requeueAfter}, nil
 		}
 		if err := r.patchReadyStatus(ctx, object, remote, configuration, clients, failover, owned, conflicts, configurationDrift != "", true); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, nil
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 	clearGate(r.Invalidator, "WARPConnector", request.NamespacedName)
 	requeue := warpConnectorRequeue

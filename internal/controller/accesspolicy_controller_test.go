@@ -307,8 +307,8 @@ func TestAccessPolicyReconcileFailsClosedOnDuplicateMarkerName(t *testing.T) {
 	}
 }
 
-// A dependency change must enqueue dependents in every namespace: a grant may
-// permit a tenant AccessPolicy to reference a platform-namespace dependency.
+// A dependency change must enqueue referenced dependents across namespaces
+// without broadcasting to unrelated policies.
 func TestAccessPolicyDependencyWatchEnqueuesCrossNamespaceDependents(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
@@ -318,11 +318,27 @@ func TestAccessPolicyDependencyWatchEnqueuesCrossNamespaceDependents(t *testing.
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	dependent := &v1alpha1.AccessPolicy{ObjectMeta: metav1.ObjectMeta{Name: "dependent-policy", Namespace: "tenant-a"}}
 	crossDep := &v1alpha1.DevicePostureRule{ObjectMeta: metav1.ObjectMeta{Name: "posture-rule", Namespace: "platform"}}
 	localDep := &v1alpha1.DevicePostureRule{ObjectMeta: metav1.ObjectMeta{Name: "posture-rule", Namespace: "tenant-a"}}
+	dependent := &v1alpha1.AccessPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "dependent-policy", Namespace: "tenant-a"},
+		Spec: v1alpha1.AccessPolicySpec{
+			Include: []v1alpha1.AccessRule{
+				{DevicePosture: &v1alpha1.AccessDevicePostureRuleReference{RuleRef: v1alpha1.AccessObjectReference{Name: crossDep.Name, Namespace: crossDep.Namespace}}},
+				{DevicePosture: &v1alpha1.AccessDevicePostureRuleReference{RuleRef: v1alpha1.AccessObjectReference{Name: localDep.Name}}},
+			},
+		},
+	}
+	unrelated := &v1alpha1.AccessPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "unrelated-policy", Namespace: "tenant-b"},
+		Spec:       v1alpha1.AccessPolicySpec{Include: []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}}},
+	}
 	kube := fakeclient.NewClientBuilder().WithScheme(scheme).
-		WithObjects(dependent, crossDep, localDep).Build()
+		WithIndex(&v1alpha1.AccessPolicy{}, accessPolicyDependencyIndex, func(object client.Object) []string {
+			policy := object.(*v1alpha1.AccessPolicy)
+			return accessRuleDependencyKeys(policy.Namespace, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude)
+		}).
+		WithObjects(dependent, unrelated, crossDep, localDep).Build()
 	reconciler := &AccessPolicyReconciler{Client: kube, Scheme: scheme}
 	want := types.NamespacedName{Namespace: "tenant-a", Name: "dependent-policy"}
 
