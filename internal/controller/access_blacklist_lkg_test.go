@@ -93,7 +93,31 @@ func hasActiveAUDSecret(t *testing.T, r *AccessApplicationReconciler, app *v1alp
 // API errors) preserve the AUD Secret and LKG enforcement without 403s or revocations.
 func TestAccessApplicationNonSecurityEditsAndOutagesPreserveLKG(t *testing.T) {
 	t.Run("#272 policyRef typo edit preserves AUD Secret, emits Warning event, and avoids 403/revoke", func(t *testing.T) {
-		world := newBlacklistWorld(t)
+		managedPol := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "managed-allow", Namespace: "tenant", UID: "managed-allow-uid", Generation: 1},
+			Spec: v1alpha1.AccessPolicySpec{
+				AccountRef: corev1.LocalObjectReference{Name: "account"},
+				Name:       "managed-allow",
+				Decision:   v1alpha1.AccessPolicyDecisionAllow,
+				Include:    []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+			},
+			Status: v1alpha1.AccessPolicyStatus{
+				PolicyID:           "policy-allow",
+				AppliedGeneration:  1,
+				AppliedAccountID:   "0123456789abcdef0123456789abcdef",
+				ObservedGeneration: 1,
+				Conditions:         []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+			},
+		}
+		world := newBlacklistWorld(t, func(spec *v1alpha1.AccessApplication, acct *v1alpha1.CloudflareAccount) {
+			acct.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionAllowed
+			spec.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{
+				PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "managed-allow"},
+			}}
+		})
+		if err := world.kube.Create(context.Background(), managedPol); err != nil {
+			t.Fatal(err)
+		}
 		recorder := events.NewFakeRecorder(16)
 		world.reconciler.Recorder = recorder
 		app := world.converge(t)

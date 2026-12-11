@@ -753,6 +753,21 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 					continue
 				}
 				recordAuditDependencyError(&policyAudit, true, r.validateLocalAccessPolicyRules(ctx, policyNS, account, remote != nil, true, nil, appliedPolicy.Spec.Include, appliedPolicy.Spec.Require, appliedPolicy.Spec.Exclude))
+				if remote != nil && effectiveManagementPolicy(appliedPolicy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly && appliedPolicy.Status.PolicyID != "" {
+					policyID := appliedPolicy.Status.PolicyID
+					checks.add(func(ctx context.Context) error {
+						observed, err := remote.GetAccessPolicy(ctx, policyID)
+						if err != nil {
+							if isRemoteNotFound(err) {
+								return faults.WrapMessage(faults.ClassBoundDepDeleted, "TargetNotFound",
+									fmt.Sprintf("applied AccessPolicy %s/%s remote policy could not be resolved: %v", policyNS, policyName, err),
+									accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("applied AccessPolicy %s/%s remote policy could not be resolved: %v", policyNS, policyName, err)})
+							}
+							return fmt.Errorf("resolve applied AccessPolicy %s/%s remote policy: %w", policyNS, policyName, err)
+						}
+						return confirmResolvedID("applied AccessPolicy "+policyNS+"/"+policyName, policyID, observed.ID)
+					})
+				}
 			}
 		}
 	}

@@ -187,6 +187,10 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	var preflightChecks remoteReferenceChecks
 	if !resolved.compilation.Accepted {
 		compFault := classifyAccessCompilationFault(application, resolved)
+		if compFault.Class != faults.ClassTargetLoss {
+			resolved.compilation.TargetLoss = gatewayapi.AccessTargetLossNone
+			resolved.compilation.NoTargetsResolved = false
+		}
 		var audit faults.Audit
 		audit.RecordFault(compFault)
 		if !compFault.Class.IsSecurity() && resolved.account != nil {
@@ -217,6 +221,11 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				if faults.IsTransient(dominant) {
 					reason = "CloudflareError"
 					requeue = accessApplicationRequeue
+				}
+				var requeueErr error
+				requeue, requeueErr = r.lkgAuditRequeue(ctx, application, resolved, requeue)
+				if requeueErr != nil {
+					return ctrl.Result{}, requeueErr
 				}
 				return r.preserveAccessApplicationLKG(ctx, application, reason, dominant.Error(), resolved.compilation, requeue)
 			}
@@ -498,6 +507,11 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 					reason = "CloudflareError"
 					requeue = accessApplicationRequeue
 				}
+				var requeueErr error
+				requeue, requeueErr = r.lkgAuditRequeue(ctx, application, resolved, requeue)
+				if requeueErr != nil {
+					return ctrl.Result{}, requeueErr
+				}
 				return r.preserveAccessApplicationLKG(ctx, application, reason, err.Error(), resolved.compilation, requeue)
 			}
 		}
@@ -514,6 +528,11 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				var requeue time.Duration
 				if faults.IsTransient(err) {
 					requeue = accessApplicationRequeue
+				}
+				var requeueErr error
+				requeue, requeueErr = r.lkgAuditRequeue(ctx, application, resolved, requeue)
+				if requeueErr != nil {
+					return ctrl.Result{}, requeueErr
 				}
 				return r.preserveAccessApplicationLKG(ctx, application, reason, "Remote Access application scope check failed: "+err.Error(), resolved.compilation, requeue)
 			}
@@ -542,6 +561,11 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 					reason = "Invalid"
 				} else if faults.IsTransient(err) {
 					requeue = accessApplicationRequeue
+				}
+				var requeueErr error
+				requeue, requeueErr = r.lkgAuditRequeue(ctx, application, resolved, requeue)
+				if requeueErr != nil {
+					return ctrl.Result{}, requeueErr
 				}
 				return r.preserveAccessApplicationLKG(ctx, application, reason, "Remote Access application reconciliation failed: "+err.Error(), resolved.compilation, requeue)
 			}
@@ -613,6 +637,11 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 					reason = "Invalid"
 				} else if faults.IsTransient(err) {
 					requeue = accessApplicationRequeue
+				}
+				var requeueErr error
+				requeue, requeueErr = r.lkgAuditRequeue(ctx, application, resolved, requeue)
+				if requeueErr != nil {
+					return ctrl.Result{}, requeueErr
 				}
 				return r.preserveAccessApplicationLKG(ctx, application, reason, "Remote bypass application reconciliation failed: "+err.Error(), resolved.compilation, requeue)
 			}
@@ -916,13 +945,13 @@ func classifyAccessCompilationFault(application *v1alpha1.AccessApplication, res
 		return nil
 	}
 	if targetInfrastructureUnavailable(resolved.compilation) {
-		if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 || resolved.recordedTargetLost {
+		if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 || application.Status.ApplicationID == "" || resolved.recordedTargetLost {
 			return faults.New(faults.ClassTargetLoss, resolved.compilation.Reason, resolved.compilation.Message)
 		}
 		return faults.New(faults.ClassInvalid, resolved.compilation.Reason, resolved.compilation.Message)
 	}
 	if resolved.compilation.NoTargetsResolved &&
-		(accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 || resolved.recordedTargetLost) {
+		(accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 || application.Status.ApplicationID == "" || resolved.recordedTargetLost) {
 		// B8: all targets resolving to zero remaining targets on an already-bound
 		// generation or when the previously recorded bound target was deleted
 		// (for example, deleting the last HTTPRoute while a new generation is pending)
@@ -1055,6 +1084,11 @@ func (r *AccessApplicationReconciler) handleDependencyFault(
 			if faults.IsTransient(dominant) {
 				reason = "CloudflareError"
 				requeue = accessApplicationRequeue
+			}
+			var requeueErr error
+			requeue, requeueErr = r.lkgAuditRequeue(ctx, application, resolved, requeue)
+			if requeueErr != nil {
+				return ctrl.Result{}, requeueErr
 			}
 			return r.preserveAccessApplicationLKG(ctx, application, reason, dominant.Error(), resolved.compilation, requeue)
 		}

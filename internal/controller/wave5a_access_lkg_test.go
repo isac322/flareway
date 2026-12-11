@@ -606,8 +606,12 @@ func TestWave5AAccessLKGAndTypedAuthz(t *testing.T) {
 				PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "missing-typo-pol"},
 			})
 		})
-		if _, err := world.reconcile(t); err != nil {
+		res, err := world.reconcile(t)
+		if err != nil {
 			t.Fatal(err)
+		}
+		if res.RequeueAfter <= 0 {
+			t.Fatalf("gen-2 local typo retaining externalRef must schedule periodic remote audit requeue, got RequeueAfter=%v", res.RequeueAfter)
 		}
 		if !hasActiveAUDSecret(t, world.reconciler, &app) {
 			t.Fatal("gen-2 local typo alone with healthy ext-pol-1 must keep LKG")
@@ -635,15 +639,20 @@ func TestWave5AAccessLKGAndTypedAuthz(t *testing.T) {
 		world.remote.policies["ext-pol-2"] = flarecloudflare.AccessPolicy{ID: "ext-pol-2", Name: "ext-pol-2", Decision: "allow"}
 		world.remote.mu.Unlock()
 		app := world.converge(t)
+		initialID := app.Status.ApplicationID
 
-		// Edit Gen 2 with an unattached/mistyped Gateway alongside healthy HTTPRoute? No: mistyped TargetRefs so !Accepted.
+		// Edit Gen 2 with mistyped TargetRefs so !Accepted, keeping LKG alive and scheduling periodic remote audit.
 		world.updateSpec(t, func(spec *v1alpha1.AccessApplicationSpec) {
 			spec.TargetRefs = []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
 				LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "nonexistent-route"},
 			}}
 		})
-		if _, err := world.reconcile(t); err != nil {
+		res, err := world.reconcile(t)
+		if err != nil {
 			t.Fatal(err)
+		}
+		if res.RequeueAfter <= 0 {
+			t.Fatalf("gen-2 invalid target retaining externalRef must schedule periodic remote audit requeue, got RequeueAfter=%v", res.RequeueAfter)
 		}
 		if !hasActiveAUDSecret(t, world.reconciler, &app) {
 			t.Fatal("gen-2 targetRefs typo with healthy ext-pol-2 and healthy recorded HTTPRoute must keep LKG")
@@ -657,6 +666,58 @@ func TestWave5AAccessLKGAndTypedAuthz(t *testing.T) {
 		revoked := world.stored(t)
 		if revoked.Annotations[accessApplicationRevocationAnnotation] == "" || hasActiveAUDSecret(t, world.reconciler, &revoked) {
 			t.Fatal("remote 404 of retained externalRef policy must fail closed even on !Accepted target preflight")
+		}
+		// Pass 2 after tunnel Blocked ack: stale Gen-2 NoTargetsResolved must NOT set Released=true while Gen-1 HTTPRoute is still alive!
+		world.setTunnelGuard(t, v1alpha1.HostnameGuardBlocked, "app.example.test", 2)
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		afterAck := world.stored(t)
+		if afterAck.Status.Revocation != nil && afterAck.Status.Revocation.Released {
+			t.Fatalf("gen-2 HTTPRoute typo + B7 must NOT mark Revocation.Released=true while recorded Gen-1 HTTPRoute exists: %#v", afterAck.Status.Revocation)
+		}
+		if afterAck.Status.ApplicationID != initialID || !world.remote.Has(initialID) {
+			t.Fatalf("gen-2 HTTPRoute typo + B7 must preserve remote app ID=%q", initialID)
+		}
+	})
+
+	t.Run("R3 Blocking-1 gen-2 Gateway typo + B7 preserves live remote app on Pass 2", func(t *testing.T) {
+		world := newBlacklistWorld(t, func(spec *v1alpha1.AccessApplication, acct *v1alpha1.CloudflareAccount) {
+			acct.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+			spec.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{
+				ExternalRef: &v1alpha1.AccessApplicationPolicyExternalReference{PolicyID: "ext-pol-gw"},
+			}}
+		})
+		world.remote.mu.Lock()
+		world.remote.policies["ext-pol-gw"] = flarecloudflare.AccessPolicy{ID: "ext-pol-gw", Name: "ext-pol-gw", Decision: "allow"}
+		world.remote.mu.Unlock()
+		app := world.converge(t)
+		initialID := app.Status.ApplicationID
+
+		world.updateSpec(t, func(spec *v1alpha1.AccessApplicationSpec) {
+			spec.TargetRefs = []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+				LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: gatewayv1.GroupName, Kind: "Gateway", Name: "nonexistent-gateway"},
+			}}
+		})
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		if !hasActiveAUDSecret(t, world.reconciler, &app) {
+			t.Fatal("gen-2 Gateway typo with healthy Gen-1 recorded Gateway must preserve LKG")
+		}
+		world.remote.mu.Lock()
+		delete(world.remote.policies, "ext-pol-gw")
+		world.remote.mu.Unlock()
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		world.setTunnelGuard(t, v1alpha1.HostnameGuardBlocked, "app.example.test", 2)
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		afterAck := world.stored(t)
+		if afterAck.Status.ApplicationID != initialID || !world.remote.Has(initialID) {
+			t.Fatalf("gen-2 Gateway typo + B7 must NOT delete live remote app %q on Pass 2, got status.ApplicationID=%q", initialID, afterAck.Status.ApplicationID)
 		}
 	})
 

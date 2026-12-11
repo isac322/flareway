@@ -21,11 +21,23 @@ def extract_call_expr(text: str, open_paren_idx: int) -> str:
     depth = 0
     in_double = False
     in_raw = False
+    in_rune = False
+    in_line_comment = False
+    in_block_comment = False
     escaped = False
     i = open_paren_idx
-    while i < len(text):
+    n = len(text)
+    while i < n:
         ch = text[i]
-        if in_raw:
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+        elif in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 1
+        elif in_raw:
             if ch == "`":
                 in_raw = False
         elif in_double:
@@ -35,11 +47,26 @@ def extract_call_expr(text: str, open_paren_idx: int) -> str:
                 escaped = True
             elif ch == '"':
                 in_double = False
+        elif in_rune:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == "'":
+                in_rune = False
         else:
-            if ch == "`":
+            if ch == "/" and nxt == "/":
+                in_line_comment = True
+                i += 1
+            elif ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 1
+            elif ch == "`":
                 in_raw = True
             elif ch == '"':
                 in_double = True
+            elif ch == "'":
+                in_rune = True
             elif ch == "(":
                 depth += 1
             elif ch == ")":

@@ -32,6 +32,7 @@ import (
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/faults"
+	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/gatewayapi"
 )
 
@@ -106,8 +107,15 @@ func (r *AccessApplicationReconciler) recordedBoundGatewayKeys(ctx context.Conte
 				return nil, fmt.Errorf("get recorded ancestor HTTPRoute %s: %w", routeKey, err)
 			}
 			for _, parent := range route.Spec.ParentRefs {
-				if (parent.Group != nil && string(*parent.Group) != gatewayv1.GroupName) ||
-					(parent.Kind != nil && string(*parent.Kind) != "Gateway") {
+				parentGroup := gatewayv1.GroupName
+				if parent.Group != nil && *parent.Group != "" {
+					parentGroup = string(*parent.Group)
+				}
+				parentKind := "Gateway"
+				if parent.Kind != nil && *parent.Kind != "" {
+					parentKind = string(*parent.Kind)
+				}
+				if parentGroup != gatewayv1.GroupName || parentKind != "Gateway" {
 					continue
 				}
 				gwNS := route.Namespace
@@ -203,8 +211,15 @@ func (r *AccessApplicationReconciler) recordedAncestorsLost(ctx context.Context,
 				continue
 			}
 			for _, parent := range route.Spec.ParentRefs {
-				if (parent.Group != nil && string(*parent.Group) != gatewayv1.GroupName) ||
-					(parent.Kind != nil && string(*parent.Kind) != "Gateway") {
+				parentGroup := gatewayv1.GroupName
+				if parent.Group != nil && *parent.Group != "" {
+					parentGroup = string(*parent.Group)
+				}
+				parentKind := "Gateway"
+				if parent.Kind != nil && *parent.Kind != "" {
+					parentKind = string(*parent.Kind)
+				}
+				if parentGroup != gatewayv1.GroupName || parentKind != "Gateway" {
 					continue
 				}
 				gwNS := route.Namespace
@@ -382,6 +397,93 @@ func (r *AccessApplicationReconciler) preserveAccessApplicationLKG(
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *AccessApplicationReconciler) remoteAuditRequeueInterval() time.Duration {
+	if d := r.Freshness.TTL(freshness.GradeAuthz); d > 0 {
+		return d
+	}
+	return accessApplicationRequeue
+}
+
+func (r *AccessApplicationReconciler) lkgAuditRequeue(
+	ctx context.Context,
+	application *v1alpha1.AccessApplication,
+	resolved accessApplicationContext,
+	explicit time.Duration,
+) (time.Duration, error) {
+	if explicit > 0 {
+		return explicit, nil
+	}
+	if !resolved.accountReady || resolved.account == nil || application == nil || application.Status.ApplicationID == "" {
+		return 0, nil
+	}
+	hasRemote, err := r.hasRetainedRemotePolicies(ctx, application)
+	if err != nil {
+		return 0, err
+	}
+	if !hasRemote {
+		return 0, nil
+	}
+	return r.remoteAuditRequeueInterval(), nil
+}
+
+func (r *AccessApplicationReconciler) hasRetainedRemotePolicies(ctx context.Context, application *v1alpha1.AccessApplication) (bool, error) {
+	if application == nil || application.Status.ApplicationID == "" {
+		return false, nil
+	}
+	if effectiveManagementPolicy(application.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
+		return true, nil
+	}
+	for _, key := range application.Status.AppliedPolicies {
+		switch {
+		case strings.HasPrefix(key, "ext:"):
+			return true, nil
+		case strings.HasPrefix(key, "ref:"):
+			if r.Client == nil {
+				continue
+			}
+			rest := strings.TrimPrefix(key, "ref:")
+			policyNS, policyName, ok := strings.Cut(rest, "/")
+			if !ok || policyNS == "" || policyName == "" {
+				continue
+			}
+			var pol v1alpha1.AccessPolicy
+			if err := r.Get(ctx, types.NamespacedName{Namespace: policyNS, Name: policyName}, &pol); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return false, fmt.Errorf("get retained AccessPolicy %s/%s: %w", policyNS, policyName, err)
+			}
+			if effectiveManagementPolicy(pol.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
+				return true, nil
+			}
+		}
+	}
+	if len(application.Status.AppliedPolicies) == 0 && accessApplicationGenerationBound(application) {
+		for _, ref := range application.Spec.Policies {
+			if ref.ExternalRef != nil && ref.ExternalRef.PolicyID != "" {
+				return true, nil
+			}
+			if ref.PolicyRef != nil && ref.PolicyRef.Name != "" && r.Client != nil {
+				ns := ref.PolicyRef.Namespace
+				if ns == "" {
+					ns = application.Namespace
+				}
+				var pol v1alpha1.AccessPolicy
+				if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.PolicyRef.Name}, &pol); err != nil {
+					if apierrors.IsNotFound(err) {
+						continue
+					}
+					return false, fmt.Errorf("get bound AccessPolicy %s/%s: %w", ns, ref.PolicyRef.Name, err)
+				}
+				if effectiveManagementPolicy(pol.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
+					return true, nil
+				}
+			}
+		}
+	}
+	return false, nil
 }
 
 func canFreezeAccessApplicationOnAccountOutage(
