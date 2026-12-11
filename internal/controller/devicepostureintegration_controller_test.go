@@ -203,20 +203,12 @@ var _ = ginkgo.Describe("DevicePostureIntegration Controller", func() {
 })
 
 func cleanupDevicePostureIntegrationFixture(namespaceName, accountName string) {
-	ctx := context.Background()
-	var integrations flarewayv1alpha1.DevicePostureIntegrationList
-	if err := testClient.List(ctx, &integrations, client.InNamespace(namespaceName)); err == nil {
-		for i := range integrations.Items {
-			if len(integrations.Items[i].Finalizers) == 0 {
-				continue
-			}
-			before := integrations.Items[i].DeepCopy()
-			integrations.Items[i].Finalizers = nil
-			_ = testClient.Patch(ctx, &integrations.Items[i], client.MergeFrom(before))
-		}
-	}
-	_ = testClient.Delete(ctx, &flarewayv1alpha1.CloudflareAccount{ObjectMeta: metav1.ObjectMeta{Name: accountName}})
-	_ = testClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}})
+	forceDeleteNamespaceResources(
+		namespaceName,
+		func() client.ObjectList { return &flarewayv1alpha1.DevicePostureIntegrationList{} },
+		func() client.ObjectList { return &corev1.SecretList{} },
+	)
+	forceDeleteObjectAndWait(&flarewayv1alpha1.CloudflareAccount{ObjectMeta: metav1.ObjectMeta{Name: accountName}})
 }
 
 type fakeDevicePostureIntegrationCloudflare struct {

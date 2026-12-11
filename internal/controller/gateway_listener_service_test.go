@@ -30,7 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	ctrl "sigs.k8s.io/controller-runtime"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -112,22 +112,27 @@ func TestCloudflareModeListenerServiceDeleteRejectionDoesNotBlockGateway(t *test
 	if err := h.direct.Get(h.ctx, key, &corev1.Service{}); err != nil {
 		t.Fatalf("rejected delete removed the listener Service: %v", err)
 	}
-	if _, err := h.gatewayReconciler.Reconcile(h.ctx, ctrl.Request{NamespacedName: f.gatewayKey}); err != nil {
-		t.Fatalf("reconcile with a rejected listener Service delete failed: %v", err)
-	}
-	programmed := meta.FindStatusCondition(h.getGateway(t, f.gatewayKey).Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
-	if programmed == nil || programmed.Status != metav1.ConditionTrue {
-		t.Fatalf("Programmed after rejected listener Service delete = %#v, want True", programmed)
-	}
+	h.waitFor(t, 15*time.Second, "Gateway Programmed remains True after rejected listener Service delete", func() (bool, error) {
+		programmed := meta.FindStatusCondition(h.getGateway(t, f.gatewayKey).Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+		return programmed != nil && programmed.Status == metav1.ConditionTrue, nil
+	})
 
 	// Admit deletes and wake the Gateway through its owned-Service watch.
 	reject.Store(false)
-	var service corev1.Service
-	if err := h.direct.Get(h.ctx, key, &service); err != nil {
-		t.Fatalf("get listener Service: %v", err)
-	}
-	service.Labels = map[string]string{"example.com/touched": "true"}
-	if err := h.direct.Update(h.ctx, &service); err != nil {
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var service corev1.Service
+		if err := h.direct.Get(h.ctx, key, &service); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if service.Labels == nil {
+			service.Labels = map[string]string{}
+		}
+		service.Labels["example.com/touched"] = "true"
+		return h.direct.Update(h.ctx, &service)
+	}); err != nil && !apierrors.IsNotFound(err) {
 		t.Fatalf("touch listener Service: %v", err)
 	}
 	h.waitListenerServiceRemoved(t, f)

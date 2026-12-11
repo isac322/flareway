@@ -811,10 +811,20 @@ func newDeviceProfileFixture(name string) deviceProfileFixture {
 
 func (f deviceProfileFixture) create() {
 	gomega.Expect(testClient.Create(testContext, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: f.namespace, Labels: map[string]string{"profile": f.name}}})).To(gomega.Succeed())
+	ginkgo.DeferCleanup(func() {
+		forceDeleteNamespaceResources(
+			f.namespace,
+			func() client.ObjectList { return &v1alpha1.DeviceProfileList{} },
+			func() client.ObjectList { return &corev1.SecretList{} },
+		)
+	})
 	testAccountCloudflare.reset()
 	gomega.Expect(testClient.Create(testContext, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: f.secretName, Namespace: f.namespace}, Data: map[string][]byte{"token": []byte("profile-token")}})).To(gomega.Succeed())
 	createReadyDeviceProfileAccount(f.accountName, f.namespace, f.secretName, f.accountID, map[string]string{"profile": f.name})
+	ginkgo.DeferCleanup(forceDeleteAccount, f.accountName)
+	testDeviceProfileCloudflare.mu.Lock()
 	testDeviceProfileCloudflare.defaultProfile = flarecloudflare.DeviceProfile{PolicyID: "default-profile", Default: true}
+	testDeviceProfileCloudflare.mu.Unlock()
 }
 
 func createReadyDeviceProfileAccount(name, secretNamespace, secretName, accountID string, namespaceLabels map[string]string) {

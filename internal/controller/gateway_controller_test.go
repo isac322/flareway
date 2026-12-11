@@ -135,6 +135,9 @@ var _ = ginkgo.Describe("Gateway reconciler", ginkgo.Ordered, func() {
 			expectedOwner := metav1.NewControllerRef(&gateway, schema.GroupVersion{Group: gatewayv1.GroupVersion.Group, Version: gatewayv1.GroupVersion.Version}.WithKind("Gateway"))
 			g.Expect(xdsSecret.OwnerReferences).To(gomega.Equal([]metav1.OwnerReference{*expectedOwner}))
 			g.Expect(testSnapshots.Version(snapshotKey)).NotTo(gomega.BeEmpty())
+			programmed := findCondition(gateway.Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
+			g.Expect(programmed).NotTo(gomega.BeNil())
+			g.Expect(programmed.Status).NotTo(gomega.Equal(metav1.ConditionTrue))
 		}).WithTimeout(30 * time.Second).WithPolling(250 * time.Millisecond).Should(gomega.Succeed())
 
 		gomega.Consistently(func(g gomega.Gomega) {

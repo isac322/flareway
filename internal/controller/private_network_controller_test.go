@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -517,9 +518,13 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 		account.Spec.Grants[1].PlatformObjects = v1alpha1.GrantPermissionAllowed
 		gomega.Expect(testClient.Patch(testContext, &account, base)).To(gomega.Succeed())
 		var sourceGateway gatewayv1.Gateway
-		gomega.Expect(testClient.Get(testContext, fixture.gatewayKey, &sourceGateway)).To(gomega.Succeed())
-		sourceGateway.Spec.Infrastructure = nil
-		gomega.Expect(testClient.Update(testContext, &sourceGateway)).To(gomega.Succeed())
+		gomega.Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			if err := testAPIReader.Get(testContext, fixture.gatewayKey, &sourceGateway); err != nil {
+				return err
+			}
+			sourceGateway.Spec.Infrastructure = nil
+			return testClient.Update(testContext, &sourceGateway)
+		})).To(gomega.Succeed())
 		gomega.Eventually(func() error {
 			var tunnel v1alpha1.CloudflareTunnel
 			if err := testClient.Get(testContext, fixture.tunnelKey, &tunnel); err != nil {
@@ -1548,31 +1553,15 @@ func (f *privateNetworkFixture) tunnelID() string {
 }
 
 func forceDeletePrivateNetworkNamespace(namespace string) {
-	ctx := context.Background()
-	for _, list := range []client.ObjectList{&v1alpha1.NetworkRouteList{}, &v1alpha1.HostnameRouteList{}, &v1alpha1.VirtualNetworkList{}, &v1alpha1.CloudflareTunnelList{}} {
-		if err := testClient.List(ctx, list, client.InNamespace(namespace)); err != nil {
-			continue
-		}
-		switch objects := list.(type) {
-		case *v1alpha1.NetworkRouteList:
-			for i := range objects.Items {
-				clearFinalizers(ctx, &objects.Items[i])
-			}
-		case *v1alpha1.HostnameRouteList:
-			for i := range objects.Items {
-				clearFinalizers(ctx, &objects.Items[i])
-			}
-		case *v1alpha1.VirtualNetworkList:
-			for i := range objects.Items {
-				clearFinalizers(ctx, &objects.Items[i])
-			}
-		case *v1alpha1.CloudflareTunnelList:
-			for i := range objects.Items {
-				clearFinalizers(ctx, &objects.Items[i])
-			}
-		}
-	}
-	_ = testClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	forceDeleteNamespaceResources(
+		namespace,
+		func() client.ObjectList { return &v1alpha1.NetworkRouteList{} },
+		func() client.ObjectList { return &v1alpha1.HostnameRouteList{} },
+		func() client.ObjectList { return &v1alpha1.VirtualNetworkList{} },
+		func() client.ObjectList { return &v1alpha1.CloudflareTunnelList{} },
+		func() client.ObjectList { return &gatewayv1.GatewayList{} },
+		func() client.ObjectList { return &corev1.SecretList{} },
+	)
 }
 
 func clearFinalizers(ctx context.Context, object client.Object) {

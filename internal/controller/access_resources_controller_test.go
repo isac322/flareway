@@ -351,10 +351,12 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Reason).To(gomega.Equal("Pending"))
 		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		testResourceAccessCloudflare.mu.Lock()
-		gomega.Expect(testResourceAccessCloudflare.tokens).To(gomega.HaveLen(tokenCount))
-		gomega.Expect(testResourceAccessCloudflare.clientCalls).To(gomega.BeNumerically(">", clientCallsBeforeFailure))
+		tokensLen := len(testResourceAccessCloudflare.tokens)
+		callsAfterFailure := testResourceAccessCloudflare.clientCalls
 		testResourceAccessCloudflare.clientErr = nil
 		testResourceAccessCloudflare.mu.Unlock()
+		gomega.Expect(tokensLen).To(gomega.Equal(tokenCount))
+		gomega.Expect(callsAfterFailure).To(gomega.BeNumerically(">", clientCallsBeforeFailure))
 		for _, object := range []client.Object{policy, bypass, group, provider, posture, token} {
 			gomega.Expect(testClient.Delete(testContext, object)).To(gomega.Succeed())
 		}

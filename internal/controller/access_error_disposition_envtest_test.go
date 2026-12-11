@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -49,13 +50,13 @@ import (
 
 type transientPolicyCreateWindowAPI struct {
 	*dispositionTestCloudflare
-	failUntilUnixNano atomic.Int64
-	createAttempts    atomic.Int32
+	failRemaining  atomic.Int32
+	createAttempts atomic.Int32
 }
 
 func (a *transientPolicyCreateWindowAPI) CreateAccessPolicy(ctx context.Context, in flarecloudflare.AccessPolicyInput) (flarecloudflare.AccessPolicy, error) {
 	a.createAttempts.Add(1)
-	if until := a.failUntilUnixNano.Load(); until > 0 && time.Now().UnixNano() < until {
+	if remaining := a.failRemaining.Load(); remaining > 0 && a.failRemaining.Add(-1) >= 0 {
 		return flarecloudflare.AccessPolicy{}, errors.New("transient 429 during recovery burst")
 	}
 	return a.dispositionTestCloudflare.CreateAccessPolicy(ctx, in)
@@ -280,12 +281,14 @@ func TestAccessControllersEnvtestForgetBackoffAndWatchRecovery(t *testing.T) {
 	}
 
 	// Grant platformObjects: Allowed and verify all 9 Access CRs recover via watches.
-	var deniedAcc v1alpha1.CloudflareAccount
-	if err := direct.Get(ctx, types.NamespacedName{Name: "denied-account"}, &deniedAcc); err != nil {
-		t.Fatal(err)
-	}
-	deniedAcc.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
-	if err := direct.Update(ctx, &deniedAcc); err != nil {
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var deniedAcc v1alpha1.CloudflareAccount
+		if err := direct.Get(ctx, types.NamespacedName{Name: "denied-account"}, &deniedAcc); err != nil {
+			return err
+		}
+		deniedAcc.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+		return direct.Update(ctx, &deniedAcc)
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -310,8 +313,23 @@ func TestAccessControllersEnvtestForgetBackoffAndWatchRecovery(t *testing.T) {
 		}
 	})
 
-	// Verify AccessStandaloneApplication desiredStateChangedPredicate avoids self-reconcile churn.
-	callsBefore := cf.remoteCalls.Load()
+	// Let any concurrent watch fan-out settle before sampling the steady-state call count,
+	// then verify AccessStandaloneApplication desiredStateChangedPredicate avoids self-reconcile churn.
+	prevCalls := cf.remoteCalls.Load()
+	settledCalls := false
+	for range 40 {
+		time.Sleep(50 * time.Millisecond)
+		curCalls := cf.remoteCalls.Load()
+		if curCalls == prevCalls {
+			settledCalls = true
+			break
+		}
+		prevCalls = curCalls
+	}
+	if !settledCalls {
+		t.Fatalf("remote calls failed to settle after recovery: %d", cf.remoteCalls.Load())
+	}
+	callsBefore := prevCalls
 	time.Sleep(400 * time.Millisecond)
 	if callsAfter := cf.remoteCalls.Load(); callsAfter != callsBefore {
 		t.Fatalf("remote calls continued after convergence without spec change: before=%d after=%d", callsBefore, callsAfter)
@@ -351,20 +369,22 @@ func TestAccessControllersEnvtestForgetBackoffAndWatchRecovery(t *testing.T) {
 		t.Errorf("controller error logs during Phase 2 RefNotPermitted hold = %d, want 0: %v", got, sink.snapshot())
 	}
 
-	// Inject a 500ms transient failure window on CreateAccessPolicy, then grant
+	// Inject 2 transient failures on CreateAccessPolicy, then grant
 	// platformObjects: Allowed. On an unfixed controller, accumulated backoff >= 5.12s
 	// misses the 3s recovery window; with Queue.Forget(req), retries start at 5ms.
-	cf.failUntilUnixNano.Store(time.Now().Add(500 * time.Millisecond).UnixNano())
+	cf.failRemaining.Store(2)
 	cf.createAttempts.Store(0)
-	var deniedAcc2 v1alpha1.CloudflareAccount
-	if err := direct.Get(ctx, types.NamespacedName{Name: "denied-account-2"}, &deniedAcc2); err != nil {
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var deniedAcc2 v1alpha1.CloudflareAccount
+		if err := direct.Get(ctx, types.NamespacedName{Name: "denied-account-2"}, &deniedAcc2); err != nil {
+			return err
+		}
+		deniedAcc2.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+		return direct.Update(ctx, &deniedAcc2)
+	}); err != nil {
 		t.Fatal(err)
 	}
-	deniedAcc2.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
-	if err := direct.Update(ctx, &deniedAcc2); err != nil {
-		t.Fatal(err)
-	}
-	awaitCondition("recovery-policy Ready=True within 3s after 500ms recovery burst", 3*time.Second, func() bool {
+	awaitCondition("recovery-policy Ready=True within 3s after transient recovery failures", 3*time.Second, func() bool {
 		var cur v1alpha1.AccessPolicy
 		if err := direct.Get(ctx, client.ObjectKeyFromObject(policy2), &cur); err != nil {
 			return false

@@ -224,7 +224,10 @@ func stopSharedEnvPools() error {
 
 // wipeSharedManagerState cleans up any non-system resources left by a manager test
 // so the next manager starts against a clean informer cache without rebooting etcd/apiserver.
-func wipeSharedManagerState(t *testing.T, cfg *rest.Config) {
+func wipeSharedManagerState(t interface {
+	Helper()
+	Logf(string, ...any)
+}, cfg *rest.Config) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	_ = appsv1.AddToScheme(scheme)

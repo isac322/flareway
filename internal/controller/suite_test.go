@@ -24,10 +24,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -301,4 +306,78 @@ func (p *fakeSnapshotPublisher) Version(key string) string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.versions[key]
+}
+
+// forceDeleteObjectAndWait deletes a Kubernetes object, strips any finalizers
+// added concurrently by active controllers, and waits until APIReader observes
+// NotFound so subsequent Ginkgo specs cannot observe zombie reconciles.
+func forceDeleteObjectAndWait(obj client.Object) {
+	if testClient == nil || testAPIReader == nil || obj == nil {
+		return
+	}
+	ctx := context.Background()
+	key := client.ObjectKeyFromObject(obj)
+	_ = client.IgnoreNotFound(testClient.Delete(ctx, obj, client.GracePeriodSeconds(0)))
+	gomega.Eventually(func() bool {
+		copyObj, ok := obj.DeepCopyObject().(client.Object)
+		if !ok {
+			return true
+		}
+		err := testAPIReader.Get(ctx, key, copyObj)
+		if apierrors.IsNotFound(err) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if len(copyObj.GetFinalizers()) > 0 {
+			before := copyObj.DeepCopyObject().(client.Object)
+			copyObj.SetFinalizers(nil)
+			_ = testClient.Patch(ctx, copyObj, client.MergeFrom(before))
+		}
+		if copyObj.GetDeletionTimestamp().IsZero() {
+			_ = client.IgnoreNotFound(testClient.Delete(ctx, copyObj, client.GracePeriodSeconds(0)))
+		}
+		return false
+	}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+}
+
+// forceDeleteNamespaceResources deletes all objects returned by listBuilders in
+// namespace (stripping finalizers repeatedly until APIReader reports none
+// remain) and then deletes the Namespace itself.
+func forceDeleteNamespaceResources(namespace string, listBuilders ...func() client.ObjectList) {
+	if testClient == nil || testAPIReader == nil || namespace == "" {
+		return
+	}
+	ctx := context.Background()
+	gomega.Eventually(func() bool {
+		remaining := 0
+		for _, newList := range listBuilders {
+			list := newList()
+			if err := testAPIReader.List(ctx, list, client.InNamespace(namespace)); err != nil {
+				continue
+			}
+			items, err := apimeta.ExtractList(list)
+			if err != nil || len(items) == 0 {
+				continue
+			}
+			for _, raw := range items {
+				obj, ok := raw.(client.Object)
+				if !ok {
+					continue
+				}
+				remaining++
+				if len(obj.GetFinalizers()) > 0 {
+					before := obj.DeepCopyObject().(client.Object)
+					obj.SetFinalizers(nil)
+					_ = testClient.Patch(ctx, obj, client.MergeFrom(before))
+				}
+				if obj.GetDeletionTimestamp().IsZero() {
+					_ = client.IgnoreNotFound(testClient.Delete(ctx, obj, client.GracePeriodSeconds(0)))
+				}
+			}
+		}
+		return remaining == 0
+	}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+	_ = client.IgnoreNotFound(testClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
 }

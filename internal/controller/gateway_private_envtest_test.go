@@ -293,8 +293,12 @@ var _ = ginkgo.Describe("Gateway private prerequisites", func() {
 		gomega.Expect(testClient.Create(testContext, deniedNS)).To(gomega.Succeed())
 		gomega.Expect(testClient.Create(testContext, platformNS)).To(gomega.Succeed())
 		ginkgo.DeferCleanup(func() {
-			_ = testClient.Delete(testContext, deniedNS)
-			_ = testClient.Delete(testContext, platformNS)
+			lists := []func() client.ObjectList{
+				func() client.ObjectList { return &v1alpha1.DeviceSettingsList{} },
+				func() client.ObjectList { return &corev1.SecretList{} },
+			}
+			forceDeleteNamespaceResources(deniedNS.Name, lists...)
+			forceDeleteNamespaceResources(platformNS.Name, lists...)
 		})
 		account := &v1alpha1.CloudflareAccount{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("device-account-%d", fixtureID)},
