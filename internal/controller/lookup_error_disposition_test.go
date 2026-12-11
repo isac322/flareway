@@ -1283,6 +1283,26 @@ func TestAccessApplicationRemoteFailureAnd404PollWait(t *testing.T) {
 		if cls := faults.ClassOf(err); cls != faults.ClassBoundDepDeleted {
 			t.Fatalf("initial/bound PolicyRef 404 class = %v, want %v", cls, faults.ClassBoundDepDeleted)
 		}
+
+		// Previously active bypass policy disappearing during a pending spec edit must remain fail-closed.
+		pendingEditActivePolicyApp := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "app-pending-edit", Namespace: "tenant-a", Generation: 2},
+			Status: v1alpha1.AccessApplicationStatus{
+				ObservedGeneration: 1,
+				BypassApplications: []v1alpha1.AccessBypassApplicationStatus{{
+					Hostname:      "api.example.test",
+					Path:          "/public",
+					ApplicationID: "bypass-child-1",
+					PolicyID:      "pol-remote",
+				}},
+			},
+		}
+		_, err = r.resolveBypassPolicyReference(ctx, pendingEditActivePolicyApp, account, true, remote, v1alpha1.AccessApplicationPolicyReference{
+			PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "obs-pol"},
+		})
+		if cls := faults.ClassOf(err); cls != faults.ClassBoundDepDeleted {
+			t.Fatalf("active bypass PolicyRef 404 during pending spec edit class = %v, want %v", cls, faults.ClassBoundDepDeleted)
+		}
 	})
 
 	t.Run("LKG non-404 HTTP 400 preserves LKG with Invalid reason", func(t *testing.T) {

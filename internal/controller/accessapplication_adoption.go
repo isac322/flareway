@@ -80,16 +80,20 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	return r.reconcileRemoteApplicationWithDrift(ctx, remote, accountID, scope, application, input, ownerTag, "")
 }
 
-func accessApplicationTargetNotFoundClass(application *v1alpha1.AccessApplication) faults.Class {
-	if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+func accessApplicationTargetNotFoundClass(application *v1alpha1.AccessApplication, previouslyApplied bool) faults.Class {
+	if previouslyApplied || accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
 		return faults.ClassBoundDepDeleted
 	}
 	return faults.ClassInvalid
 }
 
 func newAccessApplicationTargetNotFoundFault(application *v1alpha1.AccessApplication, err error) error {
+	previouslyApplied := application != nil &&
+		application.Spec.ExternalRef != nil &&
+		application.Status.ApplicationID != "" &&
+		application.Status.ApplicationID == application.Spec.ExternalRef.ApplicationID
 	return newPollWaitFault(
-		accessApplicationTargetNotFoundClass(application),
+		accessApplicationTargetNotFoundClass(application, previouslyApplied),
 		"TargetNotFound",
 		externalRefNotFoundRequeue,
 		err,
