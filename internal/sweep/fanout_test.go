@@ -20,6 +20,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,14 +162,17 @@ func TestQA2A_1_SweepFanoutToAllKindSubscribers(t *testing.T) {
 	// Drain one event via unrelatedSub first to prove a single shared channel
 	// allows an unrelated subscriber to steal the wakeup from Tunnel & Gateway.
 	stopDrain := make(chan struct{})
-	stolen := 0
+	var stolen atomic.Int64
+	var drainWG sync.WaitGroup
+	drainWG.Add(1)
 	go func() {
+		defer drainWG.Done()
 		for {
 			select {
 			case <-stopDrain:
 				return
 			case <-unrelatedSub:
-				stolen++
+				stolen.Add(1)
 			}
 		}
 	}()
@@ -181,9 +186,10 @@ func TestQA2A_1_SweepFanoutToAllKindSubscribers(t *testing.T) {
 	// Give the unrelated goroutine a chance to steal if shared.
 	time.Sleep(20 * time.Millisecond)
 	close(stopDrain)
+	drainWG.Wait()
 
-	if stolen > 0 {
-		t.Fatalf("unrelated kind subscriber stole %d CloudflareTunnel drift event(s)", stolen)
+	if count := stolen.Load(); count > 0 {
+		t.Fatalf("unrelated kind subscriber stole %d CloudflareTunnel drift event(s)", count)
 	}
 
 	expectTunnelEvent := func(name string, ch <-chan event.GenericEvent) {

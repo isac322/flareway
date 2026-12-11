@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/cloudflare/cloudflare-go/v7/zero_trust"
+	"github.com/go-logr/logr"
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -39,8 +40,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -1143,12 +1147,107 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 	})
 
 	ginkgo.It("creates a managed Tunnel, token Secret, DNS record, and merged Ready status", func() {
+		// Run against an isolated manager without GatewayReconciler so the
+		// shared suite's GatewayReconciler cannot demote synthetic
+		// ConfigApplied=True status written via applyGatewayTunnelStatus.
+		t := ginkgo.GinkgoT()
+		cfg, err := sharedMgrPool.config()
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		ginkgo.DeferCleanup(func() { wipeSharedManagerState(t, cfg) })
+
+		isoScheme := runtime.NewScheme()
+		gomega.Expect(clientgoscheme.AddToScheme(isoScheme)).To(gomega.Succeed())
+		gomega.Expect(gatewayv1.Install(isoScheme)).To(gomega.Succeed())
+		gomega.Expect(v1alpha1.AddToScheme(isoScheme)).To(gomega.Succeed())
+
+		isoDirect, err := client.New(cfg, client.Options{Scheme: isoScheme})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		if err := isoDirect.Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: dataplane.DefaultOperatorNamespace}}); err != nil {
+			gomega.Expect(apierrors.IsAlreadyExists(err)).To(gomega.BeTrue())
+		}
+
+		isoAccountCF := newFakeAccountCloudflareFactory()
+		isoAccountCF.zones = []flarecloudflare.Zone{{ID: "zone-example", Name: "example.test"}}
+		isoTunnelCF := newFakeTunnelCloudflareFactory()
+
+		isoMgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme:     isoScheme,
+			Metrics:    metricsserver.Options{BindAddress: "0"},
+			Logger:     logr.Discard(),
+			Controller: ctrlconfig.Controller{SkipNameValidation: managerPtr(true)},
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect((&CloudflareAccountReconciler{
+			Client: isoMgr.GetClient(), Scheme: isoMgr.GetScheme(), Cloudflare: isoAccountCF,
+		}).SetupWithManager(isoMgr)).To(gomega.Succeed())
+		gomega.Expect((&CloudflareTunnelReconciler{
+			Client: isoMgr.GetClient(), APIReader: isoMgr.GetAPIReader(), Scheme: isoMgr.GetScheme(),
+			OperatorNamespace: dataplane.DefaultOperatorNamespace, NewCloudflareClient: isoTunnelCF.Client,
+		}).SetupWithManager(isoMgr)).To(gomega.Succeed())
+
+		isoCtx, isoCancel := context.WithCancel(context.Background())
+		mgrDone := make(chan error, 1)
+		go func() {
+			mgrDone <- isoMgr.Start(isoCtx)
+		}()
+		ginkgo.DeferCleanup(func() {
+			isoCancel()
+			gomega.Expect(<-mgrDone).To(gomega.Succeed())
+		})
+		gomega.Expect(isoMgr.GetCache().WaitForCacheSync(isoCtx)).To(gomega.BeTrue())
+
+		isoClient := isoMgr.GetClient()
+		isoReader := isoMgr.GetAPIReader()
 		fixture := newTunnelFixture("create", v1alpha1.ManagementPolicyManaged, v1alpha1.DNSModeManaged)
-		fixture.create()
+
+		gomega.Expect(isoClient.Create(isoCtx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name: fixture.namespace, Labels: map[string]string{"flareway.bhyoo.com/tenant": fixture.namespace},
+		}})).To(gomega.Succeed())
+		gomega.Expect(isoClient.Create(isoCtx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: fixture.credential.Name, Namespace: fixture.credential.Namespace},
+			Data:       map[string][]byte{"token": []byte("api-token")},
+		})).To(gomega.Succeed())
+		gomega.Expect(isoClient.Create(isoCtx, &v1alpha1.CloudflareAccount{
+			ObjectMeta: metav1.ObjectMeta{Name: fixture.account},
+			Spec: v1alpha1.CloudflareAccountSpec{
+				AccountID: fmt.Sprintf("%032x", tunnelFixtureCounter.Load()),
+				Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
+					Name: fixture.credential.Name, Namespace: fixture.credential.Namespace, Key: "token",
+				}},
+				Grants: []v1alpha1.CloudflareAccountGrant{{
+					NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"flareway.bhyoo.com/tenant": fixture.namespace}},
+					Hostnames:         []string{"*.example.test"}, Zones: []string{"example.test"},
+					Exposures: []v1alpha1.Exposure{v1alpha1.ExposurePublic},
+				}},
+			},
+		})).To(gomega.Succeed())
+		gomega.Eventually(func(g gomega.Gomega) {
+			var account v1alpha1.CloudflareAccount
+			g.Expect(isoReader.Get(isoCtx, types.NamespacedName{Name: fixture.account}, &account)).To(gomega.Succeed())
+			accepted := findCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)
+			g.Expect(accepted).NotTo(gomega.BeNil())
+			g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionTrue))
+			creds := findCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+			g.Expect(creds).NotTo(gomega.BeNil())
+			g.Expect(creds.Status).To(gomega.Equal(metav1.ConditionTrue))
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+
+		hostname := gatewayv1.Hostname(fixture.hostname)
+		gomega.Expect(isoClient.Create(isoCtx, &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Name: fixture.gatewayKey.Name, Namespace: fixture.gatewayKey.Namespace},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: "unused-by-tunnel-controller",
+				Listeners:        []gatewayv1.Listener{{Name: "public", Protocol: gatewayv1.HTTPProtocolType, Port: 80, Hostname: &hostname}},
+				Infrastructure: &gatewayv1.GatewayInfrastructure{ParametersRef: &gatewayv1.LocalParametersReference{
+					Group: gatewayv1.Group(v1alpha1.Group), Kind: gatewayv1.Kind("CloudflareTunnel"), Name: fixture.tunnelKey.Name,
+				}},
+			},
+		})).To(gomega.Succeed())
+		gomega.Expect(isoClient.Create(isoCtx, fixture.tunnel)).To(gomega.Succeed())
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			var tunnel v1alpha1.CloudflareTunnel
-			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
+			g.Expect(isoClient.Get(isoCtx, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
 			g.Expect(tunnel.Finalizers).To(gomega.ContainElement(v1alpha1.CloudflareTunnelFinalizer))
 			g.Expect(tunnel.Status.TunnelID).NotTo(gomega.BeEmpty())
 			g.Expect(tunnel.Status.AccountID).NotTo(gomega.BeEmpty())
@@ -1158,7 +1257,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(tunnel.Status.OwnershipVerified).To(gomega.BeTrue())
 			g.Expect(tunnel.Status.ConnectorTokenSecretRef).To(gomega.Equal(&corev1.LocalObjectReference{Name: "flareway-tunnel-" + fixture.tunnelKey.Name}))
 			var gateway gatewayv1.Gateway
-			g.Expect(testClient.Get(testContext, fixture.gatewayKey, &gateway)).To(gomega.Succeed())
+			g.Expect(isoClient.Get(isoCtx, fixture.gatewayKey, &gateway)).To(gomega.Succeed())
 			g.Expect(tunnel.Status.GatewayUID).To(gomega.Equal(gateway.UID))
 			g.Expect(tunnel.Status.GatewayRef).To(gomega.Equal(&corev1.LocalObjectReference{Name: fixture.gatewayKey.Name}))
 			g.Expect(tunnel.Status.Addresses).To(gomega.HaveLen(1))
@@ -1172,14 +1271,14 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			g.Expect(dnsReady.Status).To(gomega.Equal(metav1.ConditionTrue))
 
 			var secret corev1.Secret
-			g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: fixture.namespace, Name: "flareway-tunnel-" + fixture.tunnelKey.Name}, &secret)).To(gomega.Succeed())
+			g.Expect(isoClient.Get(isoCtx, types.NamespacedName{Namespace: fixture.namespace, Name: "flareway-tunnel-" + fixture.tunnelKey.Name}, &secret)).To(gomega.Succeed())
 			g.Expect(secret.Data["token"]).To(gomega.Equal([]byte("token-" + tunnel.Status.TunnelID)))
 			g.Expect(secret.OwnerReferences).To(gomega.HaveLen(1))
 		}).WithTimeout(20 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 		var tunnel v1alpha1.CloudflareTunnel
-		gomega.Expect(testClient.Get(testContext, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
-		gomega.Expect(applyGatewayTunnelStatus(&tunnel, []metav1.Condition{{
+		gomega.Expect(isoClient.Get(isoCtx, fixture.tunnelKey, &tunnel)).To(gomega.Succeed())
+		gomega.Expect(applyGatewayTunnelStatusWith(isoCtx, isoClient, &tunnel, []metav1.Condition{{
 			Type: v1alpha1.CloudflareTunnelConditionConfigApplied, Status: metav1.ConditionTrue,
 			Reason: "Applied", Message: "configuration converged", ObservedGeneration: tunnel.Generation,
 			LastTransitionTime: metav1.Now(),
@@ -1189,7 +1288,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			var current v1alpha1.CloudflareTunnel
-			g.Expect(testClient.Get(testContext, fixture.tunnelKey, &current)).To(gomega.Succeed())
+			g.Expect(isoClient.Get(isoCtx, fixture.tunnelKey, &current)).To(gomega.Succeed())
 			ready := findCondition(current.Status.Conditions, v1alpha1.CloudflareTunnelConditionReady)
 			g.Expect(ready).NotTo(gomega.BeNil())
 			g.Expect(ready.Status).To(gomega.Equal(metav1.ConditionTrue))
@@ -1198,7 +1297,7 @@ var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 			}}))
 		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
-		calls := testTunnelCloudflare.Calls()
+		calls := isoTunnelCF.Calls()
 		gomega.Expect(calls).To(gomega.ContainElement("CreateTunnel"))
 		gomega.Expect(calls).To(gomega.ContainElement("GetTunnelToken"))
 		gomega.Expect(calls).To(gomega.ContainElement("CreateCNAME"))
@@ -2509,21 +2608,19 @@ func (f *tunnelFixture) create() {
 	}
 	gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
 	ginkgo.DeferCleanup(forceDeleteAccount, account.Name)
-	gomega.Eventually(func() error {
+	gomega.Eventually(func(g gomega.Gomega) {
 		var current v1alpha1.CloudflareAccount
-		if err := testClient.Get(testContext, types.NamespacedName{Name: f.account}, &current); err != nil {
-			return err
-		}
-		current.Status.Verified.Zones = []v1alpha1.CloudflareVerifiedZone{{ID: "zone-example", Name: "example.test"}}
-		current.Status.Conditions = []metav1.Condition{{
-			Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted",
-			ObservedGeneration: current.Generation, LastTransitionTime: metav1.Now(),
-		}, {
-			Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid",
-			ObservedGeneration: current.Generation, LastTransitionTime: metav1.Now(),
-		}}
-		return testClient.Status().Update(testContext, &current)
-	}).WithTimeout(5 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
+		g.Expect(testAPIReader.Get(testContext, types.NamespacedName{Name: f.account}, &current)).To(gomega.Succeed())
+		accepted := findCondition(current.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted)
+		g.Expect(accepted).NotTo(gomega.BeNil())
+		g.Expect(accepted.Status).To(gomega.Equal(metav1.ConditionTrue))
+		creds := findCondition(current.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+		g.Expect(creds).NotTo(gomega.BeNil())
+		g.Expect(creds.Status).To(gomega.Equal(metav1.ConditionTrue))
+		g.Expect(current.Status.Verified.Zones).To(gomega.ContainElement(v1alpha1.CloudflareVerifiedZone{
+			ID: "zone-example", Name: "example.test",
+		}))
+	}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
 	hostname := gatewayv1.Hostname(f.hostname)
 	gateway := &gatewayv1.Gateway{
@@ -2550,6 +2647,10 @@ func ensureSystemNamespace(name string) {
 }
 
 func applyGatewayTunnelStatus(tunnel *v1alpha1.CloudflareTunnel, conditions []metav1.Condition, hostnames []v1alpha1.CloudflareTunnelHostnameStatus) error {
+	return applyGatewayTunnelStatusWith(testContext, testClient, tunnel, conditions, hostnames)
+}
+
+func applyGatewayTunnelStatusWith(ctx context.Context, c client.Client, tunnel *v1alpha1.CloudflareTunnel, conditions []metav1.Condition, hostnames []v1alpha1.CloudflareTunnelHostnameStatus) error {
 	conditionValues := make([]any, 0, len(conditions))
 	for _, condition := range conditions {
 		conditionValues = append(conditionValues, map[string]any{
@@ -2572,7 +2673,7 @@ func applyGatewayTunnelStatus(tunnel *v1alpha1.CloudflareTunnel, conditions []me
 		"metadata": map[string]any{"name": tunnel.Name, "namespace": tunnel.Namespace},
 		"status":   status,
 	}}
-	return testClient.Status().Apply(testContext, client.ApplyConfigurationFromUnstructured(apply), client.FieldOwner(gatewayFieldManager), client.ForceOwnership)
+	return c.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(apply), client.FieldOwner(gatewayFieldManager), client.ForceOwnership)
 }
 
 func applyGatewayTunnelVersion(tunnel *v1alpha1.CloudflareTunnel, desired, applied int64) error {
@@ -2587,19 +2688,15 @@ func applyGatewayTunnelVersion(tunnel *v1alpha1.CloudflareTunnel, desired, appli
 }
 
 func forceDeleteTunnelNamespace(namespace string) {
-	ctx := context.Background()
-	var tunnels v1alpha1.CloudflareTunnelList
-	if err := testClient.List(ctx, &tunnels, client.InNamespace(namespace)); err == nil {
-		for i := range tunnels.Items {
-			if len(tunnels.Items[i].Finalizers) > 0 {
-				before := tunnels.Items[i].DeepCopy()
-				tunnels.Items[i].Finalizers = nil
-				_ = testClient.Patch(ctx, &tunnels.Items[i], client.MergeFrom(before))
-			}
-			_ = testClient.Delete(ctx, &tunnels.Items[i], client.GracePeriodSeconds(0))
-		}
-	}
-	_ = testClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	forceDeleteNamespaceResources(
+		namespace,
+		func() client.ObjectList { return &v1alpha1.CloudflareTunnelList{} },
+		func() client.ObjectList { return &gatewayv1.GatewayList{} },
+		func() client.ObjectList { return &gatewayv1.HTTPRouteList{} },
+		func() client.ObjectList { return &v1alpha1.HostnameRouteList{} },
+		func() client.ObjectList { return &v1alpha1.NetworkRouteList{} },
+		func() client.ObjectList { return &corev1.SecretList{} },
+	)
 }
 
 type fakeTunnelCloudflareFactory struct {
@@ -2624,11 +2721,83 @@ func newFakeTunnelCloudflareFactory() *fakeTunnelCloudflareFactory {
 }
 
 func (f *fakeTunnelCloudflareFactory) Client(_ string, accountID string) (TunnelCloudflareClient, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.accountID = accountID
-	return f, nil
+	return &fakeTunnelCloudflareClient{factory: f, accountID: accountID}, nil
 }
+
+type fakeTunnelCloudflareClient struct {
+	factory   *fakeTunnelCloudflareFactory
+	accountID string
+}
+
+func (c *fakeTunnelCloudflareClient) CreateTunnel(ctx context.Context, name string) (RemoteTunnel, error) {
+	return c.factory.createTunnelForAccount(ctx, c.accountID, name)
+}
+
+func (c *fakeTunnelCloudflareClient) GetTunnel(ctx context.Context, tunnelID string) (RemoteTunnel, error) {
+	return c.factory.getTunnelForAccount(ctx, c.accountID, tunnelID)
+}
+
+func (c *fakeTunnelCloudflareClient) UpdateTunnelName(ctx context.Context, tunnelID, name string) (RemoteTunnel, error) {
+	return c.factory.UpdateTunnelName(ctx, tunnelID, name)
+}
+
+func (c *fakeTunnelCloudflareClient) DeleteTunnel(ctx context.Context, tunnelID string, cascade bool) error {
+	return c.factory.DeleteTunnel(ctx, tunnelID, cascade)
+}
+
+func (c *fakeTunnelCloudflareClient) GetTunnelToken(ctx context.Context, tunnelID string) (string, error) {
+	return c.factory.GetTunnelToken(ctx, tunnelID)
+}
+
+func (c *fakeTunnelCloudflareClient) GetTunnelConfiguration(ctx context.Context, tunnelID string) (flarecloudflare.TunnelConfiguration, error) {
+	return c.factory.GetTunnelConfiguration(ctx, tunnelID)
+}
+
+func (c *fakeTunnelCloudflareClient) UpdateTunnelConfiguration(ctx context.Context, tunnelID string, params zero_trust.TunnelCloudflaredConfigurationUpdateParams) (flarecloudflare.TunnelConfiguration, error) {
+	return c.factory.updateTunnelConfigurationForAccount(ctx, c.accountID, tunnelID, params)
+}
+
+func (c *fakeTunnelCloudflareClient) IssueTunnelManagementToken(ctx context.Context, tunnelID string, resources []flarecloudflare.TunnelManagementResource) (string, error) {
+	return c.factory.IssueTunnelManagementToken(ctx, tunnelID, resources)
+}
+
+func (c *fakeTunnelCloudflareClient) GetTunnelConnector(ctx context.Context, tunnelID, connectorID string, limit int64) (flarecloudflare.TunnelConnector, error) {
+	return c.factory.GetTunnelConnector(ctx, tunnelID, connectorID, limit)
+}
+
+func (c *fakeTunnelCloudflareClient) ListTunnelConnections(ctx context.Context, tunnelID string, limit int64) ([]flarecloudflare.TunnelConnector, bool, error) {
+	return c.factory.ListTunnelConnections(ctx, tunnelID, limit)
+}
+
+func (c *fakeTunnelCloudflareClient) EvictTunnelConnections(ctx context.Context, tunnelID string, connectorID *string) error {
+	return c.factory.EvictTunnelConnections(ctx, tunnelID, connectorID)
+}
+
+func (c *fakeTunnelCloudflareClient) WithTunnelLock(ctx context.Context, tunnelID string, fn func() error) error {
+	return c.factory.WithTunnelLock(ctx, tunnelID, fn)
+}
+
+func (c *fakeTunnelCloudflareClient) ListDNSRecords(ctx context.Context, zoneID, name string) ([]RemoteDNSRecord, error) {
+	return c.factory.ListDNSRecords(ctx, zoneID, name)
+}
+
+func (c *fakeTunnelCloudflareClient) ListDNSRecordsByComment(ctx context.Context, zoneID, commentContains string) ([]RemoteDNSRecord, error) {
+	return c.factory.ListDNSRecordsByComment(ctx, zoneID, commentContains)
+}
+
+func (c *fakeTunnelCloudflareClient) CreateCNAME(ctx context.Context, zoneID string, input RemoteDNSRecordInput) (RemoteDNSRecord, error) {
+	return c.factory.CreateCNAME(ctx, zoneID, input)
+}
+
+func (c *fakeTunnelCloudflareClient) UpdateCNAME(ctx context.Context, zoneID, recordID string, input RemoteDNSRecordInput) (RemoteDNSRecord, error) {
+	return c.factory.UpdateCNAME(ctx, zoneID, recordID, input)
+}
+
+func (c *fakeTunnelCloudflareClient) DeleteDNSRecord(ctx context.Context, zoneID, recordID string) error {
+	return c.factory.DeleteDNSRecord(ctx, zoneID, recordID)
+}
+
+var _ TunnelCloudflareClient = (*fakeTunnelCloudflareClient)(nil)
 
 func (f *fakeTunnelCloudflareFactory) Reset() {
 	f.mu.Lock()
@@ -2743,7 +2912,11 @@ func (f *fakeTunnelCloudflareFactory) record(operation string) error {
 	}
 	return nil
 }
-func (f *fakeTunnelCloudflareFactory) CreateTunnel(_ context.Context, name string) (RemoteTunnel, error) {
+func (f *fakeTunnelCloudflareFactory) CreateTunnel(ctx context.Context, name string) (RemoteTunnel, error) {
+	return f.createTunnelForAccount(ctx, "", name)
+}
+
+func (f *fakeTunnelCloudflareFactory) createTunnelForAccount(_ context.Context, accountID, name string) (RemoteTunnel, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.record("CreateTunnel"); err != nil {
@@ -2751,16 +2924,24 @@ func (f *fakeTunnelCloudflareFactory) CreateTunnel(_ context.Context, name strin
 	}
 	f.next++
 	id := fmt.Sprintf("tunnel-%d", f.next)
-	tunnel := f.normalizeTunnel(RemoteTunnel{ID: id, Name: name, Status: flarecloudflare.TunnelStatusHealthy})
+	tunnel := f.normalizeTunnelForAccount(accountID, RemoteTunnel{ID: id, Name: name, Status: flarecloudflare.TunnelStatusHealthy})
 	f.tunnels[id] = tunnel
 	f.tokens[id] = "token-" + id
-	f.configs[id] = f.configuration(id, 1)
+	f.configs[id] = f.configurationForAccount(accountID, id, 1)
 	return tunnel, nil
 }
 
 func (f *fakeTunnelCloudflareFactory) normalizeTunnel(tunnel RemoteTunnel) RemoteTunnel {
+	return f.normalizeTunnelForAccount("", tunnel)
+}
+
+func (f *fakeTunnelCloudflareFactory) normalizeTunnelForAccount(accountID string, tunnel RemoteTunnel) RemoteTunnel {
 	if tunnel.AccountTag == "" {
-		tunnel.AccountTag = f.accountID
+		if accountID != "" {
+			tunnel.AccountTag = accountID
+		} else {
+			tunnel.AccountTag = f.accountID
+		}
 	}
 	if tunnel.Type == "" {
 		tunnel.Type = flarecloudflare.TunnelTypeCloudflared
@@ -2781,14 +2962,25 @@ func (f *fakeTunnelCloudflareFactory) normalizeTunnel(tunnel RemoteTunnel) Remot
 }
 
 func (f *fakeTunnelCloudflareFactory) configuration(tunnelID string, version int64) flarecloudflare.TunnelConfiguration {
+	return f.configurationForAccount("", tunnelID, version)
+}
+
+func (f *fakeTunnelCloudflareFactory) configurationForAccount(accountID, tunnelID string, version int64) flarecloudflare.TunnelConfiguration {
+	if accountID == "" {
+		accountID = f.accountID
+	}
 	return flarecloudflare.TunnelConfiguration{
-		AccountID: f.accountID, TunnelID: tunnelID, Version: version,
+		AccountID: accountID, TunnelID: tunnelID, Version: version,
 		Source: flarecloudflare.TunnelConfigSourceCloudflare, CreatedAt: time.Unix(100, 0),
 		Config: []byte(`{"ingress":[{"service":"http_status:404"}]}`),
 	}
 }
 
-func (f *fakeTunnelCloudflareFactory) GetTunnel(_ context.Context, tunnelID string) (RemoteTunnel, error) {
+func (f *fakeTunnelCloudflareFactory) GetTunnel(ctx context.Context, tunnelID string) (RemoteTunnel, error) {
+	return f.getTunnelForAccount(ctx, "", tunnelID)
+}
+
+func (f *fakeTunnelCloudflareFactory) getTunnelForAccount(_ context.Context, accountID, tunnelID string) (RemoteTunnel, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.record("GetTunnel"); err != nil {
@@ -2798,11 +2990,11 @@ func (f *fakeTunnelCloudflareFactory) GetTunnel(_ context.Context, tunnelID stri
 	if !ok {
 		return RemoteTunnel{}, fmt.Errorf("tunnel %s not found", tunnelID)
 	}
-	tunnel = f.normalizeTunnel(tunnel)
+	tunnel = f.normalizeTunnelForAccount(accountID, tunnel)
 	f.tunnels[tunnelID] = tunnel
 	configuration := f.configs[tunnelID]
 	if configuration.AccountID == "" {
-		f.configs[tunnelID] = f.configuration(tunnelID, configuration.Version)
+		f.configs[tunnelID] = f.configurationForAccount(accountID, tunnelID, configuration.Version)
 	}
 	return tunnel, nil
 }
@@ -2862,14 +3054,18 @@ func (f *fakeTunnelCloudflareFactory) GetTunnelConfiguration(_ context.Context, 
 	return configuration, nil
 }
 
-func (f *fakeTunnelCloudflareFactory) UpdateTunnelConfiguration(_ context.Context, tunnelID string, _ zero_trust.TunnelCloudflaredConfigurationUpdateParams) (flarecloudflare.TunnelConfiguration, error) {
+func (f *fakeTunnelCloudflareFactory) UpdateTunnelConfiguration(ctx context.Context, tunnelID string, params zero_trust.TunnelCloudflaredConfigurationUpdateParams) (flarecloudflare.TunnelConfiguration, error) {
+	return f.updateTunnelConfigurationForAccount(ctx, "", tunnelID, params)
+}
+
+func (f *fakeTunnelCloudflareFactory) updateTunnelConfigurationForAccount(_ context.Context, accountID, tunnelID string, _ zero_trust.TunnelCloudflaredConfigurationUpdateParams) (flarecloudflare.TunnelConfiguration, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.record("UpdateTunnelConfiguration"); err != nil {
 		return flarecloudflare.TunnelConfiguration{}, err
 	}
 	version := f.configs[tunnelID].Version + 1
-	configuration := f.configuration(tunnelID, version)
+	configuration := f.configurationForAccount(accountID, tunnelID, version)
 	f.configs[tunnelID] = configuration
 	return configuration, nil
 }
@@ -3021,9 +3217,9 @@ var _ TunnelCloudflareClient = (*fakeTunnelCloudflareFactory)(nil)
 func expectTunnelStatusSettles(key types.NamespacedName) {
 	ginkgo.GinkgoHelper()
 	var settled string
-	gomega.Eventually(func() bool {
+	gomega.Eventually(func(g gomega.Gomega) bool {
 		var current v1alpha1.CloudflareTunnel
-		gomega.Expect(testClient.Get(testContext, key, &current)).To(gomega.Succeed())
+		g.Expect(testClient.Get(testContext, key, &current)).To(gomega.Succeed())
 		stable := current.ResourceVersion == settled
 		settled = current.ResourceVersion
 		return stable

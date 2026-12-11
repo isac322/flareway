@@ -30,7 +30,6 @@ import (
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -47,16 +46,8 @@ import (
 
 var _ = ginkgo.Describe("CloudflareAccount controller", func() {
 	cleanupObject := func(obj client.Object) {
-		key := client.ObjectKeyFromObject(obj)
 		ginkgo.DeferCleanup(func() {
-			_ = client.IgnoreNotFound(testClient.Delete(testContext, obj))
-			gomega.Eventually(func() bool {
-				copyObj, ok := obj.DeepCopyObject().(client.Object)
-				if !ok {
-					return true
-				}
-				return apierrors.IsNotFound(testAPIReader.Get(testContext, key, copyObj))
-			}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+			forceDeleteObjectAndWait(obj)
 		})
 	}
 
@@ -111,10 +102,11 @@ var _ = ginkgo.Describe("CloudflareAccount controller", func() {
 	})
 
 	ginkgo.It("reports a missing Secret without constructing a Cloudflare client", func() {
+		const missingSecretAccountID = "11111111111111111111111111111111"
 		account := &v1alpha1.CloudflareAccount{
 			ObjectMeta: metav1.ObjectMeta{Name: "account-missing-secret"},
 			Spec: v1alpha1.CloudflareAccountSpec{
-				AccountID: "0123456789abcdef0123456789abcdef",
+				AccountID: missingSecretAccountID,
 				Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{
 					Name: "does-not-exist", Namespace: "default", Key: "token",
 				}},
@@ -137,9 +129,9 @@ var _ = ginkgo.Describe("CloudflareAccount controller", func() {
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
 
 		testAccountCloudflare.mu.Lock()
-		tokens := slices.Clone(testAccountCloudflare.tokens)
+		accountIDs := slices.Clone(testAccountCloudflare.accountIDs)
 		testAccountCloudflare.mu.Unlock()
-		gomega.Expect(tokens).To(gomega.BeEmpty())
+		gomega.Expect(accountIDs).NotTo(gomega.ContainElement(missingSecretAccountID))
 
 		presentSecret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "does-not-exist", Namespace: "default"},

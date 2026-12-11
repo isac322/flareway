@@ -93,8 +93,9 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 		gomega.Expect(privateErrorReason(err)).To(gomega.Equal(authz.ReasonRefNotPermitted))
 		gomega.Expect(err.Error()).To(gomega.ContainSubstring("spec.grants[].unprotectedHostnames"))
 		testResourceAccessCloudflare.mu.Lock()
-		gomega.Expect(testResourceAccessCloudflare.clientCalls).To(gomega.Equal(clientCallsBeforeDenial))
+		clientCallsAfterDenial := testResourceAccessCloudflare.clientCalls
 		testResourceAccessCloudflare.mu.Unlock()
+		gomega.Expect(clientCallsAfterDenial).To(gomega.Equal(clientCallsBeforeDenial))
 
 		deniedCrossNamespace := readyAccount.DeepCopy()
 		deniedCrossNamespace.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionDenied
@@ -351,10 +352,12 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 			g.Expect(condition.Reason).To(gomega.Equal("Pending"))
 		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 		testResourceAccessCloudflare.mu.Lock()
-		gomega.Expect(testResourceAccessCloudflare.tokens).To(gomega.HaveLen(tokenCount))
-		gomega.Expect(testResourceAccessCloudflare.clientCalls).To(gomega.BeNumerically(">", clientCallsBeforeFailure))
+		tokensLen := len(testResourceAccessCloudflare.tokens)
+		callsAfterFailure := testResourceAccessCloudflare.clientCalls
 		testResourceAccessCloudflare.clientErr = nil
 		testResourceAccessCloudflare.mu.Unlock()
+		gomega.Expect(tokensLen).To(gomega.Equal(tokenCount))
+		gomega.Expect(callsAfterFailure).To(gomega.BeNumerically(">", clientCallsBeforeFailure))
 		for _, object := range []client.Object{policy, bypass, group, provider, posture, token} {
 			gomega.Expect(testClient.Delete(testContext, object)).To(gomega.Succeed())
 		}

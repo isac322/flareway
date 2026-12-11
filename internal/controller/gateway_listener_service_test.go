@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,9 +31,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	ctrl "sigs.k8s.io/controller-runtime"
+	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -90,8 +92,10 @@ func TestCloudflareModeGatewayWithoutAccountRemovesListenerService(t *testing.T)
 func TestCloudflareModeListenerServiceDeleteRejectionDoesNotBlockGateway(t *testing.T) {
 	var reject atomic.Bool
 	events := &capturingEventRecorder{}
+	rejectingClient := &serviceDeleteRejectingClient{reject: &reject}
 	h := newManagerHarnessWith(t, func(gw *GatewayReconciler, _ *CloudflareTunnelReconciler) {
-		gw.Client = &serviceDeleteRejectingClient{Client: gw.Client, reject: &reject}
+		rejectingClient.Client = gw.Client
+		gw.Client = rejectingClient
 		gw.Recorder = events
 	})
 	f := h.buildFixture(t, managerFixtureSpec{dnsMode: v1alpha1.DNSModeManaged, withAccount: true})
@@ -109,25 +113,45 @@ func TestCloudflareModeListenerServiceDeleteRejectionDoesNotBlockGateway(t *test
 		}
 		return false, nil
 	})
+	var rejectedEntry managerReconcileEntry
+	h.waitFor(t, 15*time.Second, "rejected-delete reconcile finishes", func() (bool, error) {
+		for _, entry := range h.trace.snapshot("gateway") {
+			if entry.ResultSeen && rejectingClient.hasRejectedID(entry.ID) {
+				rejectedEntry = entry
+				return true, nil
+			}
+		}
+		return false, nil
+	})
+	if rejectedEntry.Result == managerResultRateLimited {
+		h.dumpDiagnostics(t)
+		t.Fatalf("rejected listener Service delete caused failing reconcile: %#v", rejectedEntry)
+	}
 	if err := h.direct.Get(h.ctx, key, &corev1.Service{}); err != nil {
 		t.Fatalf("rejected delete removed the listener Service: %v", err)
 	}
-	if _, err := h.gatewayReconciler.Reconcile(h.ctx, ctrl.Request{NamespacedName: f.gatewayKey}); err != nil {
-		t.Fatalf("reconcile with a rejected listener Service delete failed: %v", err)
-	}
 	programmed := meta.FindStatusCondition(h.getGateway(t, f.gatewayKey).Status.Conditions, string(gatewayv1.GatewayConditionProgrammed))
 	if programmed == nil || programmed.Status != metav1.ConditionTrue {
+		h.dumpDiagnostics(t)
 		t.Fatalf("Programmed after rejected listener Service delete = %#v, want True", programmed)
 	}
 
 	// Admit deletes and wake the Gateway through its owned-Service watch.
 	reject.Store(false)
-	var service corev1.Service
-	if err := h.direct.Get(h.ctx, key, &service); err != nil {
-		t.Fatalf("get listener Service: %v", err)
-	}
-	service.Labels = map[string]string{"example.com/touched": "true"}
-	if err := h.direct.Update(h.ctx, &service); err != nil {
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var service corev1.Service
+		if err := h.direct.Get(h.ctx, key, &service); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+		if service.Labels == nil {
+			service.Labels = map[string]string{}
+		}
+		service.Labels["example.com/touched"] = "true"
+		return h.direct.Update(h.ctx, &service)
+	}); err != nil && !apierrors.IsNotFound(err) {
 		t.Fatalf("touch listener Service: %v", err)
 	}
 	h.waitListenerServiceRemoved(t, f)
@@ -136,14 +160,31 @@ func TestCloudflareModeListenerServiceDeleteRejectionDoesNotBlockGateway(t *test
 
 type serviceDeleteRejectingClient struct {
 	client.Client
-	reject *atomic.Bool
+	reject      *atomic.Bool
+	mu          sync.Mutex
+	rejectedIDs map[types.UID]struct{}
 }
 
 func (c *serviceDeleteRejectingClient) Delete(ctx context.Context, object client.Object, options ...client.DeleteOption) error {
 	if _, ok := object.(*corev1.Service); ok && c.reject.Load() {
+		if id := controller.ReconcileIDFromContext(ctx); id != "" {
+			c.mu.Lock()
+			if c.rejectedIDs == nil {
+				c.rejectedIDs = map[types.UID]struct{}{}
+			}
+			c.rejectedIDs[id] = struct{}{}
+			c.mu.Unlock()
+		}
 		return apierrors.NewForbidden(corev1.Resource("services"), object.GetName(), errors.New("admission webhook denied the request"))
 	}
 	return c.Client.Delete(ctx, object, options...)
+}
+
+func (c *serviceDeleteRejectingClient) hasRejectedID(id types.UID) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.rejectedIDs[id]
+	return ok
 }
 
 func listenerServiceKey(f *managerFixture) types.NamespacedName {

@@ -962,20 +962,11 @@ var _ = ginkgo.Describe("Gateway Cloudflare mode", func() {
 			},
 		}
 		gomega.Expect(testClient.Create(testContext, gateway)).To(gomega.Succeed())
-		direct := &GatewayReconciler{
-			Client:            testClient,
-			Scheme:            testClient.Scheme(),
-			Snapshots:         testSnapshots,
-			BuildSnapshot:     controlledSnapshotBuild,
-			OperatorNamespace: dataplane.DefaultOperatorNamespace,
-		}
 
 		deploymentKey := types.NamespacedName{Namespace: namespaceName, Name: "flareway-gw-" + gatewayName}
 		gomega.Eventually(func(g gomega.Gomega) {
-			_, err := direct.Reconcile(testContext, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: namespaceName, Name: gatewayName}})
-			g.Expect(err).NotTo(gomega.HaveOccurred())
 			var deployment appsv1.Deployment
-			err = testClient.Get(testContext, deploymentKey, &deployment)
+			err := testClient.Get(testContext, deploymentKey, &deployment)
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue())
 			var current gatewayv1.Gateway
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Namespace: namespaceName, Name: gatewayName}, &current)).To(gomega.Succeed())

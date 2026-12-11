@@ -69,6 +69,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1539,14 +1540,28 @@ func (f managerGatewayFactory) Client(token, accountID string) flarecloudflare.A
 // managerProber is the dataplane prober the gate consumes. Its answers are
 // mutable so tests can flip Pod readiness and reported config versions.
 type managerProber struct {
-	mu        sync.Mutex
-	ready     bool
-	versionFn func() int64
+	mu              sync.Mutex
+	ready           bool
+	versionFn       func() int64
+	epoch           int64
+	order           atomic.Int64
+	observedByID    map[types.UID]int64
+	observedSeqByID map[types.UID]int64
 }
 
-func (p *managerProber) ConfigVersion(context.Context, string) (int64, error) {
+func (p *managerProber) ConfigVersion(ctx context.Context, _ string) (int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if id := controller.ReconcileIDFromContext(ctx); id != "" {
+		if p.observedByID == nil {
+			p.observedByID = map[types.UID]int64{}
+		}
+		if p.observedSeqByID == nil {
+			p.observedSeqByID = map[types.UID]int64{}
+		}
+		p.observedByID[id] = p.epoch
+		p.observedSeqByID[id] = p.order.Add(1)
+	}
 	if p.versionFn != nil {
 		return p.versionFn(), nil
 	}
@@ -1567,6 +1582,27 @@ func (p *managerProber) set(ready bool, versionFn func() int64) {
 	defer p.mu.Unlock()
 	p.ready = ready
 	p.versionFn = versionFn
+	p.epoch++
+}
+
+func (p *managerProber) currentEpoch() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.epoch
+}
+
+func (p *managerProber) nextOrder() int64 {
+	return p.order.Add(1)
+}
+
+func (p *managerProber) observedSeqAtLeast(id types.UID, epoch int64) (int64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.observedByID[id] < epoch {
+		return 0, false
+	}
+	seq := p.observedSeqByID[id]
+	return seq, seq > 0
 }
 
 // managerSnapshotPublisher is a self-contained SnapshotPublisher with explicit
@@ -2632,7 +2668,7 @@ func TestQA92_02_ConvergedTunnelStatusQuiescent(t *testing.T) {
 	// Let any in-flight self-triggered work settle, then measure a no-change
 	// window: the post-fix contract is zero MODIFIED events, a stable
 	// resourceVersion, and zero self-induced reconciles.
-	time.Sleep(1500 * time.Millisecond)
+	h.waitQuiescent(t, f, 1500*time.Millisecond)
 	start := time.Now()
 	tunnel := h.getTunnel(t, f.tunnelKey)
 	baseRV := tunnel.ResourceVersion
@@ -2729,13 +2765,27 @@ func TestQA92_04_UnrelatedStatusBaselineStable(t *testing.T) {
 		_ = h.direct.Delete(h.ctx, &v1alpha1.GatewayClassConfig{ObjectMeta: metav1.ObjectMeta{Name: otherConfig}})
 	}()
 
-	// Let the unrelated objects reach their first stable status write.
-	time.Sleep(3 * time.Second)
-	start := time.Now()
 	otherGWKey := types.NamespacedName{Namespace: otherNS, Name: otherGW}
 	otherRouteKey := types.NamespacedName{Namespace: otherNS, Name: "route"}
 	otherPolicyKey := types.NamespacedName{Namespace: otherNS, Name: "policy"}
 	fixturePolicyKey := types.NamespacedName{Namespace: f.namespace, Name: f.policyName}
+
+	// Wait until the unrelated Gateway and HTTPRoute publish their initial status
+	// (the unreferenced BackendTLSPolicy receives no ancestor status because
+	// route has no backendRefs).
+	h.waitFor(t, 15*time.Second, "unrelated objects reach initial status", func() (bool, error) {
+		other := h.getGateway(t, otherGWKey)
+		if meta.FindStatusCondition(other.Status.Conditions, string(gatewayv1.GatewayConditionAccepted)) == nil {
+			return false, nil
+		}
+		var route gatewayv1.HTTPRoute
+		if err := h.direct.Get(h.ctx, otherRouteKey, &route); err != nil || len(route.Status.Parents) == 0 {
+			return false, nil
+		}
+		return true, nil
+	})
+	h.waitQuiescent(t, f, 1500*time.Millisecond)
+	start := time.Now()
 	gwRV := h.getGateway(t, f.gatewayKey).ResourceVersion
 	routeRV := ""
 	{
@@ -2865,7 +2915,7 @@ func TestQA92_25_AlternatingWritersConsistent(t *testing.T) {
 	h.assertSingleConditionOwner(t, f)
 
 	// After the stress, the object must return to write quiescence.
-	time.Sleep(1500 * time.Millisecond)
+	h.waitQuiescent(t, f, 1500*time.Millisecond)
 	quietStart := time.Now()
 	time.Sleep(1500 * time.Millisecond)
 	modified := h.recorder.modifiedAfter(managerTunnelGVR, f.tunnelKey, quietStart)
@@ -2888,12 +2938,14 @@ func TestQA92_28_GatewayChangeDuringCommit(t *testing.T) {
 
 	// Change the Gateway spec (generation bump) and immediately rewrite tunnel
 	// status several times to collide with the in-flight commit window.
-	gateway := h.getGateway(t, f.gatewayKey)
 	second := gatewayv1.Hostname(fmt.Sprintf("edge-b-%d.example.com", managerFixtureN.Add(1)))
-	gateway.Spec.Listeners = append(gateway.Spec.Listeners, gatewayv1.Listener{
-		Name: "http-2", Hostname: &second, Port: 8080, Protocol: gatewayv1.HTTPProtocolType,
-	})
-	if err := h.direct.Update(h.ctx, gateway); err != nil {
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		gateway := h.getGateway(t, f.gatewayKey)
+		gateway.Spec.Listeners = append(gateway.Spec.Listeners, gatewayv1.Listener{
+			Name: "http-2", Hostname: &second, Port: 8080, Protocol: gatewayv1.HTTPProtocolType,
+		})
+		return h.direct.Update(h.ctx, gateway)
+	}); err != nil {
 		t.Fatalf("update Gateway spec: %v", err)
 	}
 	for i := 0; i < 4; i++ {

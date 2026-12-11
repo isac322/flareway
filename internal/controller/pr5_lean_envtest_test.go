@@ -70,7 +70,16 @@ var _ = ginkgo.Describe("Lean PR5 Gateway finalizer & HostnameRoute teardown (4C
 			Labels: map[string]string{"pr5-4c": nsName, "kubernetes.io/metadata.name": nsName},
 		}}
 		gomega.Expect(testClient.Create(testContext, ns)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() { _ = testClient.Delete(testContext, ns) })
+		ginkgo.DeferCleanup(func() {
+			forceDeleteNamespaceResources(
+				nsName,
+				func() client.ObjectList { return &gatewayv1.GatewayList{} },
+				func() client.ObjectList { return &v1alpha1.CloudflareTunnelList{} },
+				func() client.ObjectList { return &v1alpha1.DeviceSettingsList{} },
+				func() client.ObjectList { return &v1alpha1.VirtualNetworkList{} },
+				func() client.ObjectList { return &corev1.SecretList{} },
+			)
+		})
 
 		token := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "cf-token", Namespace: nsName},
@@ -118,7 +127,7 @@ var _ = ginkgo.Describe("Lean PR5 Gateway finalizer & HostnameRoute teardown (4C
 		if err := testClient.Create(testContext, deviceSettings); err != nil && !apierrors.IsAlreadyExists(err) {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		}
-		ginkgo.DeferCleanup(func() { _ = client.IgnoreNotFound(testClient.Delete(testContext, deviceSettings)) })
+		ginkgo.DeferCleanup(func() { forceDeleteObjectAndWait(deviceSettings) })
 
 		vnet := &v1alpha1.VirtualNetwork{
 			ObjectMeta: metav1.ObjectMeta{Name: "default-vnet", Namespace: nsName},
@@ -129,7 +138,7 @@ var _ = ginkgo.Describe("Lean PR5 Gateway finalizer & HostnameRoute teardown (4C
 			},
 		}
 		gomega.Expect(testClient.Create(testContext, vnet)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() { _ = client.IgnoreNotFound(testClient.Delete(testContext, vnet)) })
+		ginkgo.DeferCleanup(func() { forceDeleteObjectAndWait(vnet) })
 		gomega.Eventually(func(g gomega.Gomega) {
 			var cur v1alpha1.VirtualNetwork
 			g.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(vnet), &cur)).To(gomega.Succeed())
@@ -712,7 +721,17 @@ var _ = ginkgo.Describe("Lean PR5 labels, explicit-tunnel DeviceSettings watch, 
 			Labels: map[string]string{"kubernetes.io/metadata.name": nsName},
 		}}
 		gomega.Expect(testClient.Create(testContext, ns)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() { _ = testClient.Delete(testContext, ns) })
+		ginkgo.DeferCleanup(func() {
+			forceDeleteNamespaceResources(
+				nsName,
+				func() client.ObjectList { return &gatewayv1.GatewayList{} },
+				func() client.ObjectList { return &appsv1.DeploymentList{} },
+				func() client.ObjectList { return &corev1.ServiceList{} },
+				func() client.ObjectList { return &networkingv1.NetworkPolicyList{} },
+				func() client.ObjectList { return &corev1.ConfigMapList{} },
+				func() client.ObjectList { return &corev1.SecretList{} },
+			)
+		})
 
 		cfg := &v1alpha1.GatewayClassConfig{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cfg-4f2-%d", fixtureID)},
@@ -721,22 +740,11 @@ var _ = ginkgo.Describe("Lean PR5 labels, explicit-tunnel DeviceSettings watch, 
 		gomega.Expect(testClient.Create(testContext, cfg)).To(gomega.Succeed())
 		ginkgo.DeferCleanup(func() { _ = client.IgnoreNotFound(testClient.Delete(testContext, cfg)) })
 
-		gwClass := &gatewayv1.GatewayClass{
-			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("class-4f2-%d", fixtureID)},
-			Spec: gatewayv1.GatewayClassSpec{
-				ControllerName: gatewayapi.ControllerName,
-				ParametersRef: &gatewayv1.ParametersReference{
-					Group: v1alpha1.Group, Kind: "GatewayClassConfig", Name: cfg.Name,
-				},
-			},
-		}
-		gomega.Expect(testClient.Create(testContext, gwClass)).To(gomega.Succeed())
-		ginkgo.DeferCleanup(func() { _ = client.IgnoreNotFound(testClient.Delete(testContext, gwClass)) })
-
+		gwClassName := fmt.Sprintf("class-4f2-%d", fixtureID)
 		gw := &gatewayv1.Gateway{
 			ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: nsName},
 			Spec: gatewayv1.GatewaySpec{
-				GatewayClassName: gatewayv1.ObjectName(gwClass.Name),
+				GatewayClassName: gatewayv1.ObjectName(gwClassName),
 				Listeners: []gatewayv1.Listener{{
 					Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType,
 				}},
@@ -750,7 +758,8 @@ var _ = ginkgo.Describe("Lean PR5 labels, explicit-tunnel DeviceSettings watch, 
 			g.Expect(gw.UID).NotTo(gomega.BeEmpty())
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
 
-		// Pre-create a pre-PR5 Deployment owned by gw whose immutable spec.selector uses the legacy label.
+		// Pre-create a pre-PR5 Deployment owned by gw before the GatewayClass exists so
+		// GatewayReconciler never races to create the Deployment first.
 		irGW := &ir.Gateway{Key: client.ObjectKeyFromObject(gw), UID: gw.UID}
 		dep := dataplane.BuildDeployment(irGW, cfg, dataplane.BootstrapConfigMapName(irGW), "legacyhash")
 		dep.Labels[dataplane.GatewayLabelKey] = legacyLabel
@@ -762,28 +771,31 @@ var _ = ginkgo.Describe("Lean PR5 labels, explicit-tunnel DeviceSettings watch, 
 			APIVersion: gatewayv1.GroupVersion.String(), Kind: "Gateway", Name: gw.Name, UID: gw.UID,
 			Controller: &controller, BlockOwnerDeletion: &blockOwner,
 		}}
-		// Replace or update existing Deployment with the pre-PR5 selector before reconciling an upgrade.
 		depKey := client.ObjectKeyFromObject(dep)
-		_ = client.IgnoreNotFound(testClient.Delete(testContext, dep))
-		gomega.Eventually(func() bool {
-			return apierrors.IsNotFound(testAPIReader.Get(testContext, depKey, &appsv1.Deployment{}))
-		}, 10*time.Second, 100*time.Millisecond).Should(gomega.BeTrue())
-		dep.ResourceVersion = ""
 		gomega.Expect(testClient.Create(testContext, dep)).To(gomega.Succeed())
+		// Wait until the manager informer cache observes the seeded Deployment before
+		// creating the GatewayClass so the very first reconcile reads it.
+		gomega.Eventually(func() error {
+			return testClient.Get(testContext, depKey, &appsv1.Deployment{})
+		}, 10*time.Second, 25*time.Millisecond).Should(gomega.Succeed())
+
+		gwClass := &gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: gwClassName},
+			Spec: gatewayv1.GatewayClassSpec{
+				ControllerName: gatewayapi.ControllerName,
+				ParametersRef: &gatewayv1.ParametersReference{
+					Group: v1alpha1.Group, Kind: "GatewayClassConfig", Name: cfg.Name,
+				},
+			},
+		}
+		gomega.Expect(testClient.Create(testContext, gwClass)).To(gomega.Succeed())
+		ginkgo.DeferCleanup(func() { _ = client.IgnoreNotFound(testClient.Delete(testContext, gwClass)) })
 
 		// Trigger Gateway reconciliation; must preserve legacyLabel on Deployment spec.selector without Invalid rejection,
 		// and align Service, PDB, and NetworkPolicy selectors to match Pods.
 		gomega.Eventually(func(g gomega.Gomega) {
 			var curGW gatewayv1.Gateway
 			g.Expect(testAPIReader.Get(testContext, client.ObjectKeyFromObject(gw), &curGW)).To(gomega.Succeed())
-			base := curGW.DeepCopy()
-			if curGW.Annotations == nil {
-				curGW.Annotations = map[string]string{}
-			}
-			curGW.Annotations["test.flareway.bhyoo.com/upgrade"] = "v2"
-			if err := testClient.Patch(testContext, &curGW, client.MergeFrom(base)); err != nil {
-				g.Expect(err).NotTo(gomega.HaveOccurred())
-			}
 
 			var curDep appsv1.Deployment
 			g.Expect(testAPIReader.Get(testContext, depKey, &curDep)).To(gomega.Succeed())
