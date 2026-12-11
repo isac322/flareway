@@ -34,7 +34,7 @@ Kinds by area:
 | `v0.3.3` | v1.6.3 | v1.37 (client-go v0.37.1) | `distroless-v1.39.3` | `2026.10.0` |
 | `v0.1.0` - `v0.3.1` | v1.6.2 | v1.37 (client-go v0.37.0) | `distroless-v1.39.0` | `2026.9.0` |
 
-A Flareway controller built for Gateway API v1.7.0 remains backward-compatible with clusters running Gateway API v1.6.x Standard CRDs for all v1.6.x resources and fields. Gateway API v1.7.0 Standard CRD features such as `HTTPRoute.spec.rules[].retry` require the v1.7.0 CRDs installed on the cluster. Cloudflare-mode data-plane Pods require Kubernetes `>= 1.29` for native sidecar `initContainers`.
+A Flareway controller built for Gateway API v1.7.0 remains backward-compatible with clusters running Gateway API v1.6.x Standard CRDs for all v1.6.x resources and fields. Gateway API v1.7.0 Standard CRD features such as `HTTPRoute.spec.rules[].retry` require the v1.7.0 CRDs installed on the cluster. The Helm chart enforces `kubeVersion: ">= 1.30.0-0"` for default `ValidatingAdmissionPolicy` guardrails and native sidecar `initContainers` in Cloudflare-mode data-plane Pods.
 
 ## Gateway class configuration
 

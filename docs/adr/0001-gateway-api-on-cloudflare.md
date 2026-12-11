@@ -47,7 +47,7 @@ Tunnel and one data-plane Deployment. Its data-plane Pods run upstream
 `cloudflared` and Envoy; conformance mode omits `cloudflared` and keeps Envoy in
 `containers`, and a Cloudflare-mode Gateway places Envoy (plus CoreDNS when
 private listeners exist) into Kubernetes native sidecars (`initContainers` with
-`restartPolicy: Always`, requiring Kubernetes `>= 1.29`) gated by
+`restartPolicy: Always`; `Chart.yaml` enforces `kubeVersion: ">= 1.30.0-0"` for default `ValidatingAdmissionPolicy` guardrails alongside native sidecars) gated by
 `startupProbe`s and `initial_fetch_timeout: 0s` on bootstrap `cds_config` and
 `lds_config`. Under unmodified upstream distroless images (`envoy` and
 `coredns`) and loopback-only `:19000`/`:18053` invariants, those probes gate

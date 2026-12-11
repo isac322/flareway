@@ -45,6 +45,9 @@ metadata:
   name: {{ .Values.gatewayClass.name }}
   labels:
     {{- include "flareway.labels" . | nindent 4 }}
+    {{- if not .Values.gatewayClass.config.conformanceMode }}
+    flareway.bhyoo.com/admission-policy: enabled
+    {{- end }}
 spec:
   controllerName: flareway.bhyoo.com/gateway-controller
   parametersRef:
