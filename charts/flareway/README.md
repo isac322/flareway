@@ -36,6 +36,8 @@ All controller groups default to enabled. The values map directly to the control
 
 `WARPConnector` follows `controllers.privateNetwork`; it has no independent chart switch. The installed ClusterRole includes the permissions required by every controller group, including each resource's main, status, and finalizer subresources.
 
+When both `controllers.access` and `controllers.organization` are disabled, the controller skips the Zero Trust organization read and reports `OrganizationObserved=Unknown` (`ControllersDisabled`). A Gateway-only install therefore needs only `Cloudflare Tunnel: Edit`, `Zone: Read`, and `DNS: Edit`; add `Access: Organizations, Identity Providers, and Groups: Read` and the Access permissions only when you enable those groups.
+
 Disabling a group changes which controller owns remote objects. Follow the [controller group steps](https://flareway.bhyoo.com/docs/operations/upgrade/#changing-controller-groups) before turning one off.
 
 ### Drift sweep ownership

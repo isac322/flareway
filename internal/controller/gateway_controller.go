@@ -326,6 +326,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	}
 	inputs.CloudflareTunnel = tunnel
 	inputs.CloudflareAccount = account
+	inputs.AccessApplications = effectiveAccessApplicationsForAccount(inputs.AccessApplications, inputs.AUDSecrets, account)
 	compiled, statuses, privateState, err := r.compileGatewayWithGuards(ctx, &gateway, tunnel, account, &inputs, block)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -348,6 +349,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		inputs.GatewayClassConfig = cfg.DeepCopy()
 		inputs.CloudflareTunnel = tunnel
 		inputs.CloudflareAccount = account
+		inputs.AccessApplications = effectiveAccessApplicationsForAccount(inputs.AccessApplications, inputs.AUDSecrets, account)
 		compiled, statuses, privateState, err = r.compileGatewayWithGuards(ctx, &gateway, tunnel, account, &inputs, block)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -1187,6 +1189,21 @@ func effectiveAccessApplicationsForDataPlane(
 	applications []v1alpha1.AccessApplication,
 	audSecrets map[types.NamespacedName]gatewayapi.AUDSecret,
 ) []v1alpha1.AccessApplication {
+	return effectiveAccessApplicationsForAccount(applications, audSecrets, nil)
+}
+
+// effectiveAccessApplicationsForAccount selects each application's data-plane
+// spec. While the referenced account is unready or its Access organization is
+// unobservable, a newer candidate cannot be admitted even before the
+// AccessApplication reports Accepted=False, so the committed LKG is used
+// (G3). The selection is idempotent: re-applying it to its own output with a
+// newly resolved account yields the same or the committed spec.
+func effectiveAccessApplicationsForAccount(
+	applications []v1alpha1.AccessApplication,
+	audSecrets map[types.NamespacedName]gatewayapi.AUDSecret,
+	account *v1alpha1.CloudflareAccount,
+) []v1alpha1.AccessApplication {
+	accountOutage := account != nil && (!cloudflareAccountReady(account) || cloudflareAccountOrganizationOutage(account))
 	effective := make([]v1alpha1.AccessApplication, len(applications))
 	for i := range applications {
 		app := applications[i]
@@ -1196,7 +1213,7 @@ func effectiveAccessApplicationsForDataPlane(
 			currentRejected := acceptedCond != nil &&
 				acceptedCond.ObservedGeneration == app.Generation &&
 				acceptedCond.Status == metav1.ConditionFalse
-			admittedCandidate := !currentRejected &&
+			admittedCandidate := !accountOutage && !currentRejected &&
 				handoff.Candidate != nil &&
 				handoff.Candidate.Generation == app.Generation
 			if !admittedCandidate {

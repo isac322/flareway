@@ -193,30 +193,72 @@ func newAccountOutageHarness(t *testing.T, extraObjs ...client.Object) *accountO
 	return h
 }
 
+// convergeHealthy drives the healthy account, AccessApplication, and Gateway
+// to a genuinely converged forwarding LKG: the tunnel records apps/app as
+// Guard=Forwarding at the applied config version, and the AccessApplication
+// has promoted its candidate handoff to Committed. The Gateway needs several
+// passes because the initial Access binding goes block-first, and each guard
+// change is recorded in tunnel status only after cloudflared reports the
+// pushed version (the Prober is advanced to the desired version after every
+// pass).
 func (h *accountOutageHarness) convergeHealthy(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
+	appKey := types.NamespacedName{Namespace: "apps", Name: "app"}
+	gwKey := types.NamespacedName{Namespace: "apps", Name: "edge"}
 	if _, err := h.acctR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "acct"}}); err != nil {
 		t.Fatalf("account reconcile: %v", err)
 	}
 	for i := 0; i < 2; i++ {
-		if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+		if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: appKey}); err != nil {
 			t.Fatalf("app reconcile %d: %v", i, err)
 		}
 	}
-	for i := 0; i < 4; i++ {
-		if _, err := h.gwR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "edge"}}); err != nil {
+	const maxGatewayPasses = 10
+	var tun v1alpha1.CloudflareTunnel
+	forwarding := false
+	for i := range maxGatewayPasses {
+		if _, err := h.gwR.Reconcile(ctx, ctrl.Request{NamespacedName: gwKey}); err != nil {
 			t.Fatalf("gw reconcile %d: %v", i, err)
 		}
 		_ = h.snapshots.ACK("apps/edge")
-		var tun v1alpha1.CloudflareTunnel
-		if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &tun); err == nil {
-			h.gwR.Prober = &staticGatewayProber{version: tun.Status.ConfigVersion.Desired, ready: true}
+		if err := h.kube.Get(ctx, gwKey, &tun); err != nil {
+			t.Fatalf("get tunnel after gw reconcile %d: %v", i, err)
+		}
+		h.gwR.Prober = &staticGatewayProber{version: tun.Status.ConfigVersion.Desired, ready: true}
+		if forwarding = tunnelForwardsApplication(&tun, appKey.String()); forwarding {
+			break
 		}
 	}
-	if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+	if !forwarding {
+		t.Fatalf("gateway did not converge to Guard=Forwarding for %s after %d passes: configVersion=%+v hostnames=%+v",
+			appKey, maxGatewayPasses, tun.Status.ConfigVersion, tun.Status.Hostnames)
+	}
+	if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: appKey}); err != nil {
 		t.Fatalf("app post-gw reconcile: %v", err)
 	}
+	secrets := listAppAUDSecrets(t, h.kube)
+	if len(secrets) != 1 || len(secrets[0].Data[v1alpha1.AccessApplicationCommittedHandoffSecretKey]) == 0 {
+		t.Fatalf("expected the AccessApplication to promote a Committed handoff after forwarding converged, got %d AUD Secrets", len(secrets))
+	}
+}
+
+// tunnelForwardsApplication reports whether the tunnel status records the
+// application as Forwarding at the applied, settled config version.
+func tunnelForwardsApplication(tun *v1alpha1.CloudflareTunnel, applicationKey string) bool {
+	config := tun.Status.ConfigVersion
+	if config.Applied <= 0 || config.Desired != config.Applied {
+		return false
+	}
+	for _, entry := range tun.Status.Hostnames {
+		if entry.AccessApplication == applicationKey &&
+			entry.Guard == v1alpha1.HostnameGuardForwarding &&
+			entry.AppliedVersion == config.Applied &&
+			entry.AccessBinding != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func xdsHasForwardForHost(t *testing.T, snapshots *fakeSnapshotPublisher, key, host string) bool {

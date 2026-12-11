@@ -238,6 +238,9 @@ func accessStandaloneScope(account *v1alpha1.CloudflareAccount, zoneName string)
 	if zoneName == "" {
 		return flarecloudflare.AccessScope{}, nil
 	}
+	if !cloudflareAccountZonesReady(account) {
+		return flarecloudflare.AccessScope{}, fmt.Errorf("zones for CloudflareAccount %q are not currently observed; zone %q cannot be resolved", account.Name, zoneName)
+	}
 	wanted := strings.ToLower(strings.TrimSuffix(zoneName, "."))
 	for _, zone := range account.Status.Verified.Zones {
 		if strings.ToLower(strings.TrimSuffix(zone.Name, ".")) == wanted {

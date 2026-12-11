@@ -31,6 +31,10 @@ const (
 	CloudflareAccountConditionReady = "Ready"
 	// CloudflareAccountConditionCleanupBlocked reports dependents preventing account deletion.
 	CloudflareAccountConditionCleanupBlocked = "CleanupBlocked"
+	// CloudflareAccountConditionZonesObserved reports whether account zones were listed; it never gates Accepted.
+	CloudflareAccountConditionZonesObserved = "ZonesObserved"
+	// CloudflareAccountConditionOrganizationObserved reports whether the Zero Trust organization was read; it never gates Accepted.
+	CloudflareAccountConditionOrganizationObserved = "OrganizationObserved"
 )
 
 // Exposure selects a Cloudflare public-edge or private-WARP exposure.

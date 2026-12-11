@@ -308,9 +308,10 @@ func main() {
 			}
 		}
 		if err := (&controller.CloudflareAccountReconciler{
-			Client:     observedClient,
-			Scheme:     mgr.GetScheme(),
-			Cloudflare: cloudflareFactory,
+			Client:                      observedClient,
+			Scheme:                      mgr.GetScheme(),
+			Cloudflare:                  cloudflareFactory,
+			SkipOrganizationObservation: !enableAccessControllers && !enableOrganizationControllers,
 		}).SetupWithManager(mgr); err != nil {
 			setupLog.Error(err, "Failed to set up CloudflareAccount controller")
 			os.Exit(1)

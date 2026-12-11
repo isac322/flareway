@@ -715,6 +715,10 @@ func (r *CloudflareTunnelReconciler) reconcileActive(ctx context.Context, tunnel
 			break
 		}
 		setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionTrue, "NotApplicable", "The Tunnel configuration has no public hostnames", tunnel.Generation, now), now)
+	case !cloudflareAccountZonesReady(&account):
+		// Retained status.verified.zones may be stale; refuse managed DNS
+		// writes until the zone probe is current again.
+		setStatusCondition(&status, tunnelCondition(v1alpha1.CloudflareTunnelConditionDNSReady, metav1.ConditionFalse, "ZonesUnavailable", fmt.Sprintf("Zones for CloudflareAccount %q are not currently observed; managed DNS records are not changed", account.Name), tunnel.Generation, now), now)
 	default:
 		dnsRecords, dnsConflict, dnsErr := r.ensureDNSForAccount(ctx, cf, tunnel, account.Spec.AccountID, dnsOwnerName, clusterID, remote.ID, publicHosts)
 		if dnsErr != nil {
@@ -1834,6 +1838,11 @@ func tunnelConvergedForGate(tunnel *v1alpha1.CloudflareTunnel, account *v1alpha1
 	if tunnel.Spec.DNS.Mode == v1alpha1.DNSModeExternal {
 		dnsReady := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
 		return dnsReady != nil && dnsReady.Status == metav1.ConditionTrue && dnsReady.ObservedGeneration == tunnel.Generation && len(tunnel.Status.DNSRecords) == 0
+	}
+	// Managed DNS requires a current zone observation; a stale zone probe
+	// must reach the DNS switch so DNSReady reports ZonesUnavailable.
+	if (len(hosts) > 0 || len(tunnel.Status.DNSRecords) > 0) && !cloudflareAccountZonesReady(account) {
+		return false
 	}
 	desired := make(map[string]string, len(hosts))
 	for _, host := range hosts {

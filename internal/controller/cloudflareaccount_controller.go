@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -64,6 +65,9 @@ type CloudflareAccountReconciler struct {
 	Scheme     *runtime.Scheme
 	Cloudflare flarecloudflare.AccountClientFactory
 	Now        func() time.Time
+	// SkipOrganizationObservation skips the Zero Trust organization probe when
+	// no controller consumes the organization identity.
+	SkipOrganizationObservation bool
 
 	deleteVerifyMu   sync.Mutex
 	lastDeleteVerify map[types.UID]deleteVerifyAttempt
@@ -134,74 +138,152 @@ func (r *CloudflareAccountReconciler) reconcileVerification(ctx context.Context,
 		return r.fail(ctx, account, now, "CredentialsInvalid", fmt.Sprintf("Cloudflare API token status is %q", verification.Status), false, nil, extraConditions...)
 	}
 
-	zones, err := api.ListZones(ctx)
-	if err != nil {
-		if flarecloudflare.IsTransient(err) && verifiedStatusMatchesAccount(account) && metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) {
-			return ctrl.Result{}, err
-		}
-		return r.fail(ctx, account, now, "CloudflareAPIError", "Cloudflare zones could not be listed", true, err, extraConditions...)
-	}
-	organization, err := api.GetOrganization(ctx)
-	if err != nil {
-		if flarecloudflare.IsTransient(err) && verifiedStatusMatchesAccount(account) && metaConditionTrue(account.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) {
-			return ctrl.Result{}, err
-		}
-		return r.fail(ctx, account, now, "CloudflareAPIError", "Cloudflare Zero Trust organization could not be read", true, err, extraConditions...)
-	}
-
-	authDomain := normalizeAuthDomain(organization.AuthDomain)
-	teamName, ok := teamNameFromAuthDomain(authDomain)
-	if !ok {
-		return r.fail(ctx, account, now, "InvalidOrganization", "Cloudflare Zero Trust organization returned an invalid auth domain", true, nil, extraConditions...)
-	}
-
-	verifiedZones := make([]v1alpha1.CloudflareVerifiedZone, 0, len(zones))
-	accountName := ""
-	for _, zone := range zones {
-		if zone.AccountID != "" && zone.AccountID != account.Spec.AccountID {
-			continue
-		}
-		if accountName == "" && zone.AccountName != "" {
-			accountName = zone.AccountName
-		}
-		verifiedZones = append(verifiedZones, v1alpha1.CloudflareVerifiedZone{ID: zone.ID, Name: zone.Name})
-	}
-	if accountName == "" {
-		accountName = organization.Name
-	}
-	slices.SortFunc(verifiedZones, func(left, right v1alpha1.CloudflareVerifiedZone) int {
-		if compared := strings.Compare(left.Name, right.Name); compared != 0 {
-			return compared
-		}
-		return strings.Compare(left.ID, right.ID)
-	})
-
-	base := client.MergeFromWithOptions(account.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	beforeStatus := account.Status.DeepCopy()
-	account.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{
+	retainPrior := verifiedStatusMatchesAccount(account)
+	prior := account.Status.Verified
+	newVerified := v1alpha1.CloudflareAccountVerifiedStatus{
 		AccountID:             account.Spec.AccountID,
-		AccountName:           accountName,
-		AuthDomain:            authDomain,
-		TeamName:              teamName,
 		SecretResourceVersion: secret.ResourceVersion,
-		Zones:                 verifiedZones,
 		// Neither token verification endpoint returns assigned permissions.
 		TokenPermissions: nil,
 	}
+	var transientErr error
+	var probeConditions []metav1.Condition
+
+	// Domain metadata probes are independent of credential verification: a
+	// failed probe reports its own condition and never revokes Accepted.
+	zoneAccountName := ""
+	zones, err := api.ListZones(ctx)
+	switch {
+	case err == nil:
+		verifiedZones := make([]v1alpha1.CloudflareVerifiedZone, 0, len(zones))
+		for _, zone := range zones {
+			if zone.AccountID != "" && zone.AccountID != account.Spec.AccountID {
+				continue
+			}
+			if zoneAccountName == "" && zone.AccountName != "" {
+				zoneAccountName = zone.AccountName
+			}
+			verifiedZones = append(verifiedZones, v1alpha1.CloudflareVerifiedZone{ID: zone.ID, Name: zone.Name})
+		}
+		slices.SortFunc(verifiedZones, func(left, right v1alpha1.CloudflareVerifiedZone) int {
+			if compared := strings.Compare(left.Name, right.Name); compared != 0 {
+				return compared
+			}
+			return strings.Compare(left.ID, right.ID)
+		})
+		newVerified.Zones = verifiedZones
+		probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionZonesObserved, metav1.ConditionTrue, "Listed", "Cloudflare zones were listed"))
+	case flarecloudflare.IsTransient(err):
+		transientErr = err
+		if retainPrior {
+			newVerified.Zones = prior.Zones
+		}
+		if !retainPrior || (len(prior.Zones) == 0 && !accountConditionObserved(account, v1alpha1.CloudflareAccountConditionZonesObserved)) {
+			probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionZonesObserved, metav1.ConditionUnknown, "TransientError", "Cloudflare zones could not be listed due to a transient error"))
+		}
+	default:
+		probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionZonesObserved, metav1.ConditionFalse, probeFailureReason(err), "Cloudflare zones could not be listed"))
+		if retainPrior {
+			newVerified.Zones = prior.Zones
+		}
+	}
+
+	orgAccountName := ""
+	if r.SkipOrganizationObservation {
+		probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionOrganizationObserved, metav1.ConditionUnknown, "ControllersDisabled", "Access and Organization controllers are disabled"))
+		if retainPrior {
+			newVerified.AuthDomain = prior.AuthDomain
+			newVerified.TeamName = prior.TeamName
+		}
+	} else {
+		organization, err := api.GetOrganization(ctx)
+		switch {
+		case err == nil:
+			authDomain := normalizeAuthDomain(organization.AuthDomain)
+			if teamName, ok := teamNameFromAuthDomain(authDomain); ok {
+				newVerified.AuthDomain = authDomain
+				newVerified.TeamName = teamName
+				orgAccountName = organization.Name
+				probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionOrganizationObserved, metav1.ConditionTrue, "Observed", "Cloudflare Zero Trust organization was read"))
+			} else {
+				// An unusable auth domain must not keep a stale identity alive.
+				probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionOrganizationObserved, metav1.ConditionFalse, "InvalidOrganization", "Cloudflare Zero Trust organization returned an invalid auth domain"))
+			}
+		case flarecloudflare.IsTransient(err):
+			if transientErr == nil {
+				transientErr = err
+			}
+			if retainPrior {
+				newVerified.AuthDomain = prior.AuthDomain
+				newVerified.TeamName = prior.TeamName
+			}
+			// Keep the prior condition only when it records a real observation; a
+			// ControllersDisabled placeholder must not survive Access re-enablement.
+			organizationCond := meta.FindStatusCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionOrganizationObserved)
+			legacyObserved := prior.AuthDomain != "" && (organizationCond == nil || organizationCond.Reason != "ControllersDisabled")
+			if !retainPrior || (!accountConditionObserved(account, v1alpha1.CloudflareAccountConditionOrganizationObserved) && !legacyObserved) {
+				probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionOrganizationObserved, metav1.ConditionUnknown, "TransientError", "Cloudflare Zero Trust organization could not be read due to a transient error"))
+			}
+		default:
+			probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionOrganizationObserved, metav1.ConditionFalse, probeFailureReason(err), "Cloudflare Zero Trust organization could not be read"))
+			if retainPrior {
+				newVerified.AuthDomain = prior.AuthDomain
+				newVerified.TeamName = prior.TeamName
+			}
+		}
+	}
+
+	switch {
+	case zoneAccountName != "":
+		newVerified.AccountName = zoneAccountName
+	case orgAccountName != "":
+		newVerified.AccountName = orgAccountName
+	case retainPrior:
+		newVerified.AccountName = prior.AccountName
+	}
+
+	base := client.MergeFromWithOptions(account.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	beforeStatus := account.Status.DeepCopy()
+	account.Status.Verified = newVerified
 	grantsCond, readyCond := accountGrantAndReadyConditions(account)
-	updates := append([]metav1.Condition{
+	updates := []metav1.Condition{
 		accountCondition(account, v1alpha1.CloudflareAccountConditionCredentialsValid, metav1.ConditionTrue, "Verified", "Cloudflare API token is active"),
 		accountCondition(account, v1alpha1.CloudflareAccountConditionAccepted, metav1.ConditionTrue, "Accepted", "Cloudflare account is verified"),
 		grantsCond,
 		readyCond,
-	}, extraConditions...)
+	}
+	updates = append(updates, probeConditions...)
+	updates = append(updates, extraConditions...)
 	account.Status.Conditions = statusutil.MergeConditions(account.Status.Conditions, now, updates...)
 	if !equality.Semantic.DeepEqual(*beforeStatus, account.Status) {
 		if err := r.Status().Patch(ctx, account, base); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
+	if transientErr != nil {
+		return ctrl.Result{}, transientErr
+	}
 	return ctrl.Result{RequeueAfter: cloudflareAccountRefresh}, nil
+}
+
+// accountConditionObserved reports whether a probe condition records an actual
+// observation (True or False) rather than an Unknown placeholder.
+func accountConditionObserved(account *v1alpha1.CloudflareAccount, conditionType string) bool {
+	condition := meta.FindStatusCondition(account.Status.Conditions, conditionType)
+	return condition != nil && (condition.Status == metav1.ConditionTrue || condition.Status == metav1.ConditionFalse)
+}
+
+// probeFailureReason classifies a definitive domain-metadata probe error.
+func probeFailureReason(err error) string {
+	statusCode, _ := flarecloudflare.StatusCode(err)
+	switch statusCode {
+	case http.StatusForbidden:
+		return "PermissionDenied"
+	case http.StatusNotFound:
+		return "NotFound"
+	default:
+		return "CloudflareAPIError"
+	}
 }
 
 func (r *CloudflareAccountReconciler) fail(ctx context.Context, account *v1alpha1.CloudflareAccount, now metav1.Time, reason, message string, credentialsValid bool, retryErr error, extraConditions ...metav1.Condition) (ctrl.Result, error) {

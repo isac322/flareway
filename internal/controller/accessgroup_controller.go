@@ -94,6 +94,9 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	if err != nil {
 		return r.finishError(ctx, object, recordedScope, privateErrorReason(err), err)
 	}
+	if object.Spec.Zone != "" && !cloudflareAccountZonesReady(account) {
+		return r.finishError(ctx, object, recordedScope, "Invalid", newTerminalError("Invalid", "zones for CloudflareAccount %q are not currently observed; zone %q cannot be resolved", account.Name, object.Spec.Zone))
+	}
 	scope, err := accessGroupScope(object.Spec.Zone, account.Status.Verified.Zones)
 	if err != nil {
 		return r.finishError(ctx, object, recordedScope, "Invalid", newTerminalError("Invalid", "%v", err))

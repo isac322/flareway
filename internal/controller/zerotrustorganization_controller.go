@@ -344,6 +344,9 @@ func organizationScope(account *v1alpha1.CloudflareAccount, zoneName string) (fl
 	if zoneName == "" {
 		return flarecloudflare.AccessScope{}, nil
 	}
+	if !cloudflareAccountZonesReady(account) {
+		return flarecloudflare.AccessScope{}, privateInvalid("Pending", "zones for CloudflareAccount %q are not currently observed; spec.zone %q cannot be resolved", account.Name, zoneName)
+	}
 	for _, zone := range account.Status.Verified.Zones {
 		if strings.EqualFold(strings.TrimSuffix(zone.Name, "."), strings.TrimSuffix(zoneName, ".")) {
 			if zone.ID == "" {

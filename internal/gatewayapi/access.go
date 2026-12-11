@@ -1074,22 +1074,29 @@ func partitionAccessVirtualHost(
 		case v1alpha1.AccessOriginJWTModeDisabled:
 			protected.OriginJWTDisabled = true
 			protected.Access = nil
-			if cloudflareAccountVerifiedForAccess(in.CloudflareAccount) && accessApplicationReady(in, key) {
+			expectedBinding := AccessBindingDigest(protected)
+			if cloudflareAccountVerifiedForAccess(in.CloudflareAccount) && accessApplicationReadyForDomain(in, key, host.Hostname, protected.Name, expectedBinding) {
 				protected.Guard = ir.GuardForwarding
 			} else {
 				protected.Guard = ir.GuardBlocked
 				protected.BlockReason = ir.BlockReasonAccessNotReady
 			}
 		default:
-			audiences, ready := accessAudiencesForDomain(in, statuses, key, base.ListenerName, host.Hostname)
+			audiences, ready := accessAudiencesForDomain(in, statuses, key, base.ListenerName, host.Hostname, protected.Name)
 			if ready && cloudflareAccountVerifiedForAccess(in.CloudflareAccount) {
 				protected.Access = &ir.AccessGuard{
 					AUDs: audiences, TeamName: in.CloudflareAccount.Status.Verified.TeamName, AuthDomain: in.CloudflareAccount.Status.Verified.AuthDomain,
 				}
-				if application != nil && application.Spec.Application.OptionsPreflightBypass != nil {
-					protected.Access.OptionsPreflightBypass = *application.Spec.Application.OptionsPreflightBypass
+				if !accessApplicationReadyForDomain(in, key, host.Hostname, protected.Name, AccessBindingDigest(protected)) {
+					protected.Access = nil
+					protected.Guard = ir.GuardBlocked
+					protected.BlockReason = ir.BlockReasonAccessNotReady
+				} else {
+					if application != nil && application.Spec.Application.OptionsPreflightBypass != nil {
+						protected.Access.OptionsPreflightBypass = *application.Spec.Application.OptionsPreflightBypass
+					}
+					protected.Guard = ir.GuardForwarding
 				}
-				protected.Guard = ir.GuardForwarding
 			} else {
 				protected.Access = nil
 				protected.Guard = ir.GuardBlocked
@@ -1290,7 +1297,51 @@ func cloudflareAccountVerifiedForAccess(account *v1alpha1.CloudflareAccount) boo
 	return legacyVerifiedAccountUnchanged(account)
 }
 
-func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
+// AccessBindingDigest returns a non-secret v2 binding identity string:
+// v2:<mode>:<appHash16>:<tenantHash16>:<sorted-sha256(aud)[:12]-csv>
+// Non-security attributes such as OptionsPreflightBypass are intentionally
+// excluded so toggling them never forces a false 403 transition.
+func AccessBindingDigest(domain ir.ProtectionDomain) string {
+	appSum := sha256.Sum256([]byte(domain.AccessApplication))
+	appHash := fmt.Sprintf("%x", appSum[:8])
+	if domain.Access == nil {
+		if domain.OriginJWTDisabled {
+			return fmt.Sprintf("v2:disabled:%s:-:", appHash)
+		}
+		if domain.AccessBinding != "" {
+			return domain.AccessBinding
+		}
+		return ""
+	}
+	mode := "required"
+	if domain.OriginJWTDisabled {
+		mode = "disabled"
+	}
+	tenantSum := sha256.Sum256([]byte(domain.Access.AuthDomain + "\x00" + domain.Access.TeamName))
+	tenantHash := fmt.Sprintf("%x", tenantSum[:8])
+	if domain.OriginJWTDisabled {
+		return fmt.Sprintf("v2:disabled:%s:-:", appHash)
+	}
+	canonicalAUDs := domain.Access.CanonicalAUDs()
+	audHashes := make([]string, 0, len(canonicalAUDs))
+	seen := make(map[string]struct{}, len(canonicalAUDs))
+	for _, aud := range canonicalAUDs {
+		sum := sha256.Sum256([]byte(aud))
+		h := fmt.Sprintf("%x", sum[:6])
+		if _, exists := seen[h]; !exists {
+			seen[h] = struct{}{}
+			audHashes = append(audHashes, h)
+		}
+	}
+	slices.Sort(audHashes)
+	return fmt.Sprintf("v2:%s:%s:%s:%s", mode, appHash, tenantHash, strings.Join(audHashes, ","))
+}
+
+func accessHandoffMatchesAccount(in Inputs, applicationKey types.NamespacedName, handoff AUDSecret) bool {
+	return accessHandoffMatchesAccountForDomain(in, applicationKey, handoff, "", "", "")
+}
+
+func accessHandoffMatchesAccountForDomain(in Inputs, applicationKey types.NamespacedName, handoff AUDSecret, hostname, protectionDomain, expectedBinding string) bool {
 	if !handoff.Ready || handoff.ApplicationID == "" || in.CloudflareAccount == nil {
 		return false
 	}
@@ -1303,7 +1354,8 @@ func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
 		return false
 	}
 	accountOutage := conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
-		conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid)
+		conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) ||
+		organizationObservationOutage(in.CloudflareAccount)
 	if accountOutage {
 		if accountID == "" || handoff.AccountID != accountID {
 			return false
@@ -1312,35 +1364,91 @@ func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
 			return false
 		}
 	}
+	// A candidate-only handoff that has neither been committed nor applied to
+	// this application's forwarding state cannot be admitted for the first
+	// time while the organization cannot be observed: during an outage, or
+	// while Access controllers are disabled and nothing can re-verify it.
+	// Committed handoffs, legacy handoffs without a candidate, and candidates
+	// already forwarding for this exact generation retain LKG.
+	if (accountOutage || organizationControllersDisabled(in.CloudflareAccount)) &&
+		handoff.Committed == nil && handoff.Candidate != nil &&
+		!tunnelHasAppliedForwardingForCandidate(in, applicationKey, handoff.Candidate, hostname, protectionDomain, expectedBinding) {
+		return false
+	}
 	return true
 }
 
-func accessApplicationReady(in Inputs, applicationKey types.NamespacedName) bool {
-	return accessHandoffMatchesAccount(in, in.AUDSecrets[applicationKey])
+// tunnelHasAppliedForwardingForCandidate reports whether the tunnel status
+// proves that this application's live spec, candidate generation, and exact
+// canonical binding were applied as a forwarding Access guard for the
+// requested hostname and protection domain at the tunnel's current applied
+// config version.
+func tunnelHasAppliedForwardingForCandidate(in Inputs, applicationKey types.NamespacedName, candidate *CommittedAccessHandoff, hostname, protectionDomain, expectedBinding string) bool {
+	tunnel := in.CloudflareTunnel
+	if tunnel == nil || candidate == nil || tunnel.Status.ConfigVersion.Applied <= 0 {
+		return false
+	}
+	if app := accessApplicationByKey(in.AccessApplications, applicationKey); app != nil &&
+		candidate.Generation > 0 && app.Generation > 0 && app.Generation != candidate.Generation {
+		return false
+	}
+	key := applicationKey.String()
+	wantHost := ir.NormalizeHostname(hostname)
+	for i := range tunnel.Status.Hostnames {
+		entry := &tunnel.Status.Hostnames[i]
+		if wantHost != "" && ir.NormalizeHostname(entry.Hostname) != wantHost {
+			continue
+		}
+		if protectionDomain != "" && entry.ProtectionDomain != protectionDomain {
+			continue
+		}
+		if expectedBinding != "" && entry.AccessBinding != expectedBinding {
+			continue
+		}
+		if entry.AccessApplication == key &&
+			entry.Guard == v1alpha1.HostnameGuardForwarding &&
+			entry.AppliedVersion == tunnel.Status.ConfigVersion.Applied &&
+			entry.AccessBinding != "" &&
+			(candidate.Generation <= 0 || entry.AccessApplicationGeneration == candidate.Generation) {
+			return true
+		}
+	}
+	return false
 }
 
-func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey types.NamespacedName, listener, hostname string) ([]string, bool) {
+func accessApplicationReadyForDomain(in Inputs, applicationKey types.NamespacedName, hostname, protectionDomain, expectedBinding string) bool {
+	return accessHandoffMatchesAccountForDomain(in, applicationKey, in.AUDSecrets[applicationKey], hostname, protectionDomain, expectedBinding)
+}
+
+func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey types.NamespacedName, listener, hostname, protectionDomain string) ([]string, bool) {
 	application := accessApplicationByKey(in.AccessApplications, applicationKey)
 	if application == nil || effectiveOriginJWTAudienceScope(application) == v1alpha1.AccessOriginJWTAudienceScopeApplication {
 		handoff := in.AUDSecrets[applicationKey]
-		if !accessApplicationReady(in, applicationKey) || handoff.AUD == "" {
+		if !accessApplicationReadyForDomain(in, applicationKey, hostname, protectionDomain, "") || handoff.AUD == "" {
 			return nil, false
 		}
 		return []string{handoff.AUD}, true
 	}
 	ownHandoff := in.AUDSecrets[applicationKey]
-	if !accessApplicationReady(in, applicationKey) || ownHandoff.AUD == "" {
+	if !accessApplicationReadyForDomain(in, applicationKey, hostname, protectionDomain, "") || ownHandoff.AUD == "" {
 		return nil, false
 	}
 	audiences := []string{ownHandoff.AUD}
+	outageOrDisabled := in.CloudflareAccount != nil &&
+		(conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
+			conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) ||
+			organizationObservationOutage(in.CloudflareAccount) ||
+			organizationControllersDisabled(in.CloudflareAccount))
 	for key, compilation := range statuses.AccessApplications {
 		if !compilation.Accepted || !compilationClaimsHostname(compilation, listener, hostname) {
 			continue
 		}
 		handoff := in.AUDSecrets[key]
-		if !accessApplicationReady(in, key) || handoff.AUD == "" {
-			// Skip unready siblings so an unrelated pending AccessApplication cannot
-			// force a false 403 on already-ready apps sharing this hostname.
+		if !accessApplicationReadyForDomain(in, key, hostname, "", "") || handoff.AUD == "" {
+			continue
+		}
+		if key != applicationKey && outageOrDisabled && handoff.Committed == nil && handoff.Candidate != nil &&
+			!tunnelAppliedBindingIncludesAUD(in.CloudflareTunnel, applicationKey, hostname, protectionDomain, handoff.AUD) {
 			continue
 		}
 		audiences = append(audiences, handoff.AUD)
@@ -1348,6 +1456,34 @@ func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey type
 	slices.Sort(audiences)
 	audiences = slices.Compact(audiences)
 	return audiences, len(audiences) > 0
+}
+
+// tunnelAppliedBindingIncludesAUD reports whether the owner's applied
+// forwarding binding for (applicationKey, hostname, protectionDomain) already
+// contains the given AUD hash at the tunnel's current applied config version.
+func tunnelAppliedBindingIncludesAUD(tunnel *v1alpha1.CloudflareTunnel, ownerKey types.NamespacedName, hostname, protectionDomain, aud string) bool {
+	if tunnel == nil || tunnel.Status.ConfigVersion.Applied <= 0 || aud == "" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(aud))
+	audHash := fmt.Sprintf("%x", sum[:6])
+	owner := ownerKey.String()
+	wantHost := ir.NormalizeHostname(hostname)
+	for i := range tunnel.Status.Hostnames {
+		entry := &tunnel.Status.Hostnames[i]
+		if entry.AccessApplication != owner ||
+			entry.Guard != v1alpha1.HostnameGuardForwarding ||
+			entry.AppliedVersion != tunnel.Status.ConfigVersion.Applied ||
+			ir.NormalizeHostname(entry.Hostname) != wantHost ||
+			(protectionDomain != "" && entry.ProtectionDomain != protectionDomain) {
+			continue
+		}
+		parts := strings.SplitN(entry.AccessBinding, ":", 5)
+		if len(parts) == 5 && slices.Contains(strings.Split(parts[4], ","), audHash) {
+			return true
+		}
+	}
+	return false
 }
 
 func claimCoveredByAccepted(acceptedClaims map[string][]accessClaim, gateway *ir.Gateway, claim accessClaim) bool {
@@ -2048,4 +2184,47 @@ func partitionCrossNamespaceUnprotectedRoutes(
 		})
 	}
 	return partitioned, allowedCount, drops
+}
+
+// organizationObservationOutage reports whether the CloudflareAccount's
+// independent Zero Trust organization probe marks the organization unusable:
+// False, Unknown for any reason other than ControllersDisabled, or a True
+// observation left over from an earlier account generation. An absent
+// condition (legacy status) is not an outage.
+func organizationObservationOutage(account *v1alpha1.CloudflareAccount) bool {
+	condition := organizationObservedCondition(account)
+	if condition == nil {
+		return false
+	}
+	switch condition.Status {
+	case metav1.ConditionFalse:
+		return true
+	case metav1.ConditionUnknown:
+		return condition.Reason != organizationReasonControllersDisabled
+	case metav1.ConditionTrue:
+		return account.Generation > 0 && condition.ObservedGeneration != account.Generation
+	}
+	return false
+}
+
+// organizationControllersDisabled reports whether the organization probe is
+// not running because Access controllers are disabled.
+func organizationControllersDisabled(account *v1alpha1.CloudflareAccount) bool {
+	condition := organizationObservedCondition(account)
+	return condition != nil && condition.Status == metav1.ConditionUnknown &&
+		condition.Reason == organizationReasonControllersDisabled
+}
+
+const organizationReasonControllersDisabled = "ControllersDisabled"
+
+func organizationObservedCondition(account *v1alpha1.CloudflareAccount) *metav1.Condition {
+	if account == nil {
+		return nil
+	}
+	for i := range account.Status.Conditions {
+		if account.Status.Conditions[i].Type == v1alpha1.CloudflareAccountConditionOrganizationObserved {
+			return &account.Status.Conditions[i]
+		}
+	}
+	return nil
 }
