@@ -213,6 +213,7 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 	dataObserver := &tunnelDataApplyObserver{}
 	h := newManagerHarnessWith(t, func(gw *GatewayReconciler, _ *CloudflareTunnelReconciler) {
 		gw.DriftPolicy = DriftPolicyHold
+		dataObserver.prober, _ = gw.Prober.(*managerProber)
 		dataObserver.Client = gw.Client
 		gw.Client = dataObserver
 	})
@@ -379,7 +380,11 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 	})
 	h.waitFor(t, 20*time.Second, "manager reconcile completes with Pod /config converged and Envoy ACK withheld", func() (bool, error) {
 		for _, entry := range h.trace.snapshot("gateway") {
-			if !entry.ResultSeen || entry.Result != managerResultRateLimited || !h.prober.observedAtLeast(entry.ID, proberEpoch) || !dataObserver.hasAppliedID(entry.ID) {
+			if !entry.ResultSeen || entry.Result != managerResultRateLimited {
+				continue
+			}
+			probeSeq, ok := h.prober.observedSeqAtLeast(entry.ID, proberEpoch)
+			if !ok || dataObserver.lastSeqForID(entry.ID) <= probeSeq {
 				continue
 			}
 			for _, read := range entry.Reads {
@@ -424,19 +429,19 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 
 type tunnelDataApplyObserver struct {
 	client.Client
-	mu         sync.Mutex
-	appliedIDs map[types.UID]struct{}
+	prober         *managerProber
+	mu             sync.Mutex
+	lastAppliedSeq map[types.UID]int64
 }
 
 func (c *tunnelDataApplyObserver) Status() client.SubResourceWriter {
 	return &tunnelDataApplyStatusWriter{SubResourceWriter: c.Client.Status(), observer: c}
 }
 
-func (c *tunnelDataApplyObserver) hasAppliedID(id types.UID) bool {
+func (c *tunnelDataApplyObserver) lastSeqForID(id types.UID) int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, ok := c.appliedIDs[id]
-	return ok
+	return c.lastAppliedSeq[id]
 }
 
 type tunnelDataApplyStatusWriter struct {
@@ -449,13 +454,14 @@ func (w *tunnelDataApplyStatusWriter) Apply(ctx context.Context, obj runtime.App
 	if err == nil {
 		var applyOpts client.SubResourceApplyOptions
 		applyOpts.ApplyOpts(opts)
-		if applyOpts.FieldManager == gatewayFieldManager {
+		if applyOpts.FieldManager == gatewayFieldManager && w.observer.prober != nil {
 			if id := controller.ReconcileIDFromContext(ctx); id != "" {
+				seq := w.observer.prober.nextOrder()
 				w.observer.mu.Lock()
-				if w.observer.appliedIDs == nil {
-					w.observer.appliedIDs = map[types.UID]struct{}{}
+				if w.observer.lastAppliedSeq == nil {
+					w.observer.lastAppliedSeq = map[types.UID]int64{}
 				}
-				w.observer.appliedIDs[id] = struct{}{}
+				w.observer.lastAppliedSeq[id] = seq
 				w.observer.mu.Unlock()
 			}
 		}

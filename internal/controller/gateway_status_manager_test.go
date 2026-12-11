@@ -1540,11 +1540,13 @@ func (f managerGatewayFactory) Client(token, accountID string) flarecloudflare.A
 // managerProber is the dataplane prober the gate consumes. Its answers are
 // mutable so tests can flip Pod readiness and reported config versions.
 type managerProber struct {
-	mu           sync.Mutex
-	ready        bool
-	versionFn    func() int64
-	epoch        int64
-	observedByID map[types.UID]int64
+	mu              sync.Mutex
+	ready           bool
+	versionFn       func() int64
+	epoch           int64
+	order           atomic.Int64
+	observedByID    map[types.UID]int64
+	observedSeqByID map[types.UID]int64
 }
 
 func (p *managerProber) ConfigVersion(ctx context.Context, _ string) (int64, error) {
@@ -1554,7 +1556,11 @@ func (p *managerProber) ConfigVersion(ctx context.Context, _ string) (int64, err
 		if p.observedByID == nil {
 			p.observedByID = map[types.UID]int64{}
 		}
+		if p.observedSeqByID == nil {
+			p.observedSeqByID = map[types.UID]int64{}
+		}
 		p.observedByID[id] = p.epoch
+		p.observedSeqByID[id] = p.order.Add(1)
 	}
 	if p.versionFn != nil {
 		return p.versionFn(), nil
@@ -1585,10 +1591,18 @@ func (p *managerProber) currentEpoch() int64 {
 	return p.epoch
 }
 
-func (p *managerProber) observedAtLeast(id types.UID, epoch int64) bool {
+func (p *managerProber) nextOrder() int64 {
+	return p.order.Add(1)
+}
+
+func (p *managerProber) observedSeqAtLeast(id types.UID, epoch int64) (int64, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.observedByID[id] >= epoch
+	if p.observedByID[id] < epoch {
+		return 0, false
+	}
+	seq := p.observedSeqByID[id]
+	return seq, seq > 0
 }
 
 // managerSnapshotPublisher is a self-contained SnapshotPublisher with explicit
