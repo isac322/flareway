@@ -1074,7 +1074,8 @@ func partitionAccessVirtualHost(
 		case v1alpha1.AccessOriginJWTModeDisabled:
 			protected.OriginJWTDisabled = true
 			protected.Access = nil
-			if cloudflareAccountVerifiedForAccess(in.CloudflareAccount) && accessApplicationReadyForDomain(in, key, host.Hostname, protected.Name) {
+			expectedBinding := AccessBindingDigest(protected)
+			if cloudflareAccountVerifiedForAccess(in.CloudflareAccount) && accessApplicationReadyForDomain(in, key, host.Hostname, protected.Name, expectedBinding) {
 				protected.Guard = ir.GuardForwarding
 			} else {
 				protected.Guard = ir.GuardBlocked
@@ -1086,10 +1087,16 @@ func partitionAccessVirtualHost(
 				protected.Access = &ir.AccessGuard{
 					AUDs: audiences, TeamName: in.CloudflareAccount.Status.Verified.TeamName, AuthDomain: in.CloudflareAccount.Status.Verified.AuthDomain,
 				}
-				if application != nil && application.Spec.Application.OptionsPreflightBypass != nil {
-					protected.Access.OptionsPreflightBypass = *application.Spec.Application.OptionsPreflightBypass
+				if !accessApplicationReadyForDomain(in, key, host.Hostname, protected.Name, AccessBindingDigest(protected)) {
+					protected.Access = nil
+					protected.Guard = ir.GuardBlocked
+					protected.BlockReason = ir.BlockReasonAccessNotReady
+				} else {
+					if application != nil && application.Spec.Application.OptionsPreflightBypass != nil {
+						protected.Access.OptionsPreflightBypass = *application.Spec.Application.OptionsPreflightBypass
+					}
+					protected.Guard = ir.GuardForwarding
 				}
-				protected.Guard = ir.GuardForwarding
 			} else {
 				protected.Access = nil
 				protected.Guard = ir.GuardBlocked
@@ -1290,11 +1297,51 @@ func cloudflareAccountVerifiedForAccess(account *v1alpha1.CloudflareAccount) boo
 	return legacyVerifiedAccountUnchanged(account)
 }
 
-func accessHandoffMatchesAccount(in Inputs, applicationKey types.NamespacedName, handoff AUDSecret) bool {
-	return accessHandoffMatchesAccountForDomain(in, applicationKey, handoff, "", "")
+// AccessBindingDigest returns a non-secret v2 binding identity string:
+// v2:<mode>:<appHash16>:<tenantHash16>:<sorted-sha256(aud)[:12]-csv>
+// Non-security attributes such as OptionsPreflightBypass are intentionally
+// excluded so toggling them never forces a false 403 transition.
+func AccessBindingDigest(domain ir.ProtectionDomain) string {
+	appSum := sha256.Sum256([]byte(domain.AccessApplication))
+	appHash := fmt.Sprintf("%x", appSum[:8])
+	if domain.Access == nil {
+		if domain.OriginJWTDisabled {
+			return fmt.Sprintf("v2:disabled:%s:-:", appHash)
+		}
+		if domain.AccessBinding != "" {
+			return domain.AccessBinding
+		}
+		return ""
+	}
+	mode := "required"
+	if domain.OriginJWTDisabled {
+		mode = "disabled"
+	}
+	tenantSum := sha256.Sum256([]byte(domain.Access.AuthDomain + "\x00" + domain.Access.TeamName))
+	tenantHash := fmt.Sprintf("%x", tenantSum[:8])
+	if domain.OriginJWTDisabled {
+		return fmt.Sprintf("v2:disabled:%s:-:", appHash)
+	}
+	canonicalAUDs := domain.Access.CanonicalAUDs()
+	audHashes := make([]string, 0, len(canonicalAUDs))
+	seen := make(map[string]struct{}, len(canonicalAUDs))
+	for _, aud := range canonicalAUDs {
+		sum := sha256.Sum256([]byte(aud))
+		h := fmt.Sprintf("%x", sum[:6])
+		if _, exists := seen[h]; !exists {
+			seen[h] = struct{}{}
+			audHashes = append(audHashes, h)
+		}
+	}
+	slices.Sort(audHashes)
+	return fmt.Sprintf("v2:%s:%s:%s:%s", mode, appHash, tenantHash, strings.Join(audHashes, ","))
 }
 
-func accessHandoffMatchesAccountForDomain(in Inputs, applicationKey types.NamespacedName, handoff AUDSecret, hostname, protectionDomain string) bool {
+func accessHandoffMatchesAccount(in Inputs, applicationKey types.NamespacedName, handoff AUDSecret) bool {
+	return accessHandoffMatchesAccountForDomain(in, applicationKey, handoff, "", "", "")
+}
+
+func accessHandoffMatchesAccountForDomain(in Inputs, applicationKey types.NamespacedName, handoff AUDSecret, hostname, protectionDomain, expectedBinding string) bool {
 	if !handoff.Ready || handoff.ApplicationID == "" || in.CloudflareAccount == nil {
 		return false
 	}
@@ -1325,20 +1372,18 @@ func accessHandoffMatchesAccountForDomain(in Inputs, applicationKey types.Namesp
 	// already forwarding for this exact generation retain LKG.
 	if (accountOutage || organizationControllersDisabled(in.CloudflareAccount)) &&
 		handoff.Committed == nil && handoff.Candidate != nil &&
-		!tunnelHasAppliedForwardingForCandidate(in, applicationKey, handoff.Candidate, hostname, protectionDomain) {
+		!tunnelHasAppliedForwardingForCandidate(in, applicationKey, handoff.Candidate, hostname, protectionDomain, expectedBinding) {
 		return false
 	}
 	return true
 }
 
 // tunnelHasAppliedForwardingForCandidate reports whether the tunnel status
-// proves that this application's live spec and candidate generation were
-// applied as a forwarding Access binding for the requested hostname and
-// protection domain at the tunnel's current applied config version. Another
-// application's entry, another hostname, a Blocked entry, an unapplied or
-// stale entry, or a candidate whose generation no longer matches the live
-// AccessApplication proves nothing.
-func tunnelHasAppliedForwardingForCandidate(in Inputs, applicationKey types.NamespacedName, candidate *CommittedAccessHandoff, hostname, protectionDomain string) bool {
+// proves that this application's live spec, candidate generation, and exact
+// canonical binding were applied as a forwarding Access guard for the
+// requested hostname and protection domain at the tunnel's current applied
+// config version.
+func tunnelHasAppliedForwardingForCandidate(in Inputs, applicationKey types.NamespacedName, candidate *CommittedAccessHandoff, hostname, protectionDomain, expectedBinding string) bool {
 	tunnel := in.CloudflareTunnel
 	if tunnel == nil || candidate == nil || tunnel.Status.ConfigVersion.Applied <= 0 {
 		return false
@@ -1357,6 +1402,9 @@ func tunnelHasAppliedForwardingForCandidate(in Inputs, applicationKey types.Name
 		if protectionDomain != "" && entry.ProtectionDomain != protectionDomain {
 			continue
 		}
+		if expectedBinding != "" && entry.AccessBinding != expectedBinding {
+			continue
+		}
 		if entry.AccessApplication == key &&
 			entry.Guard == v1alpha1.HostnameGuardForwarding &&
 			entry.AppliedVersion == tunnel.Status.ConfigVersion.Applied &&
@@ -1368,21 +1416,21 @@ func tunnelHasAppliedForwardingForCandidate(in Inputs, applicationKey types.Name
 	return false
 }
 
-func accessApplicationReadyForDomain(in Inputs, applicationKey types.NamespacedName, hostname, protectionDomain string) bool {
-	return accessHandoffMatchesAccountForDomain(in, applicationKey, in.AUDSecrets[applicationKey], hostname, protectionDomain)
+func accessApplicationReadyForDomain(in Inputs, applicationKey types.NamespacedName, hostname, protectionDomain, expectedBinding string) bool {
+	return accessHandoffMatchesAccountForDomain(in, applicationKey, in.AUDSecrets[applicationKey], hostname, protectionDomain, expectedBinding)
 }
 
 func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey types.NamespacedName, listener, hostname, protectionDomain string) ([]string, bool) {
 	application := accessApplicationByKey(in.AccessApplications, applicationKey)
 	if application == nil || effectiveOriginJWTAudienceScope(application) == v1alpha1.AccessOriginJWTAudienceScopeApplication {
 		handoff := in.AUDSecrets[applicationKey]
-		if !accessApplicationReadyForDomain(in, applicationKey, hostname, protectionDomain) || handoff.AUD == "" {
+		if !accessApplicationReadyForDomain(in, applicationKey, hostname, protectionDomain, "") || handoff.AUD == "" {
 			return nil, false
 		}
 		return []string{handoff.AUD}, true
 	}
 	ownHandoff := in.AUDSecrets[applicationKey]
-	if !accessApplicationReadyForDomain(in, applicationKey, hostname, protectionDomain) || ownHandoff.AUD == "" {
+	if !accessApplicationReadyForDomain(in, applicationKey, hostname, protectionDomain, "") || ownHandoff.AUD == "" {
 		return nil, false
 	}
 	audiences := []string{ownHandoff.AUD}
@@ -1391,7 +1439,7 @@ func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey type
 			continue
 		}
 		handoff := in.AUDSecrets[key]
-		if !accessApplicationReadyForDomain(in, key, hostname, "") || handoff.AUD == "" {
+		if !accessApplicationReadyForDomain(in, key, hostname, "", "") || handoff.AUD == "" {
 			continue
 		}
 		audiences = append(audiences, handoff.AUD)

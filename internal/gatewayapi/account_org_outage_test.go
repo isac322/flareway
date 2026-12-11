@@ -234,13 +234,17 @@ func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T
 		route2.Spec.Hostnames = []gatewayv1.Hostname{"new.example.com"}
 		in.HTTPRoutes = append(in.HTTPRoutes, *route2)
 		in.CloudflareTunnel.Status.ConfigVersion.Applied = 2
+		canonicalBinding := AccessBindingDigest(ir.ProtectionDomain{
+			AccessApplication: appKey.String(),
+			Access:            &ir.AccessGuard{AUDs: []string{"aud-1"}, TeamName: "team", AuthDomain: "team.cloudflareaccess.com"},
+		})
 		in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{{
 			Hostname:                    "app.example.com",
 			ProtectionDomain:            "web-access-apps-app-" + accessHostSuffix(appKey.String(), "app.example.com"),
 			AccessApplication:           appKey.String(),
 			Guard:                       v1alpha1.HostnameGuardForwarding,
 			AppliedVersion:              2,
-			AccessBinding:               "v2:required:binding-hash",
+			AccessBinding:               canonicalBinding,
 			AccessApplicationGeneration: 2,
 		}}
 		gw, _ := Translate(in)
@@ -255,6 +259,22 @@ func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T
 		}
 		if guards["new.example.com"] != ir.GuardBlocked {
 			t.Fatalf("newly added hostname during outage must stay blocked, got guards=%+v", guards)
+		}
+
+		// Overlapping but unequal AUD binding (e.g. ["aud-1","aud-2"] vs applied ["aud-1"])
+		// must NOT be admitted for a candidate-only handoff during an outage.
+		overlappingBinding := AccessBindingDigest(ir.ProtectionDomain{
+			AccessApplication: appKey.String(),
+			Access:            &ir.AccessGuard{AUDs: []string{"aud-1", "aud-2"}, TeamName: "team", AuthDomain: "team.cloudflareaccess.com"},
+		})
+		in.CloudflareTunnel.Status.Hostnames[0].AccessBinding = overlappingBinding
+		gw, _ = Translate(in)
+		for _, d := range gw.Domains {
+			for _, vh := range d.VirtualHosts {
+				if vh.Hostname == "app.example.com" && d.Guard != ir.GuardBlocked {
+					t.Fatalf("overlapping unequal AccessBinding must stay blocked during outage, got %+v", d)
+				}
+			}
 		}
 	})
 

@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sort"
@@ -242,39 +241,7 @@ func blockedAccessListeners(gateway *ir.Gateway) (messages map[string]string, ha
 // Non-security attributes such as OptionsPreflightBypass are intentionally
 // excluded so toggling them never forces a false 403 transition.
 func accessBindingDigest(domain ir.ProtectionDomain) string {
-	appSum := sha256.Sum256([]byte(domain.AccessApplication))
-	appHash := fmt.Sprintf("%x", appSum[:8])
-	if domain.Access == nil {
-		if domain.OriginJWTDisabled {
-			return fmt.Sprintf("v2:disabled:%s:-:", appHash)
-		}
-		if domain.AccessBinding != "" {
-			return domain.AccessBinding
-		}
-		return ""
-	}
-	mode := "required"
-	if domain.OriginJWTDisabled {
-		mode = "disabled"
-	}
-	tenantSum := sha256.Sum256([]byte(domain.Access.AuthDomain + "\x00" + domain.Access.TeamName))
-	tenantHash := fmt.Sprintf("%x", tenantSum[:8])
-	if domain.OriginJWTDisabled {
-		return fmt.Sprintf("v2:disabled:%s:-:", appHash)
-	}
-	canonicalAUDs := domain.Access.CanonicalAUDs()
-	audHashes := make([]string, 0, len(canonicalAUDs))
-	seen := make(map[string]struct{}, len(canonicalAUDs))
-	for _, aud := range canonicalAUDs {
-		sum := sha256.Sum256([]byte(aud))
-		h := fmt.Sprintf("%x", sum[:6])
-		if _, exists := seen[h]; !exists {
-			seen[h] = struct{}{}
-			audHashes = append(audHashes, h)
-		}
-	}
-	sort.Strings(audHashes)
-	return fmt.Sprintf("v2:%s:%s:%s:%s", mode, appHash, tenantHash, strings.Join(audHashes, ","))
+	return gatewayapi.AccessBindingDigest(domain)
 }
 
 type parsedAccessBinding struct {
