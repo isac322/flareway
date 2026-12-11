@@ -276,7 +276,7 @@ export const landingCopy: LandingCopy = {
 				lines: 'g:1-2,7',
 				titleHtml: 'A data-plane Deployment',
 				bodyHtml:
-					'One per <code>Gateway</code>: pods running <code>cloudflared</code> alongside Envoy and (for private listeners) CoreDNS native sidecars on Kubernetes &ge; 1.29.',
+					'One per <code>Gateway</code>: pods running <code>cloudflared</code> alongside Envoy and (for private listeners) CoreDNS native sidecars on Kubernetes &ge; 1.30.',
 			},
 			{
 				lines: 'g:14-17;r:10-11',
@@ -371,7 +371,7 @@ export const landingCopy: LandingCopy = {
 		ledeHtml:
 			'<code>helm template</code> renders what the chart would install, so you can read it before anything runs. Needs Helm 4.3 or a compatible Helm 3 client.',
 		command:
-			'helm template flareway oci://ghcr.io/isac322/charts/flareway \\\n  --namespace flareway-system \\\n  --kube-version 1.29.0 \\\n  --set gatewayClass.create=true \\\n  --set gatewayClass.config.accountRefName=example-account',
+			'helm template flareway oci://ghcr.io/isac322/charts/flareway \\\n  --namespace flareway-system \\\n  --kube-version 1.30.0 \\\n  --set gatewayClass.create=true \\\n  --set gatewayClass.config.accountRefName=example-account',
 		commandCaption: 'Pulls the published chart. No cluster, no Cloudflare credentials.',
 		copy: 'Copy',
 		copied: 'Copied',
@@ -382,6 +382,7 @@ export const landingCopy: LandingCopy = {
 			'RBAC',
 			'Services',
 			'NetworkPolicies',
+			'the three default <code>ValidatingAdmissionPolicy</code> guardrails',
 			'<code>GatewayClass/flareway</code>, because <code>gatewayClass.create=true</code>',
 			'its <code>GatewayClassConfig/default</code>, which names the <code>example-account</code> CloudflareAccount',
 		],

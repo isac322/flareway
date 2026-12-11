@@ -103,10 +103,38 @@ func TestWave4BValidatingAdmissionPolicies(t *testing.T) {
 	}
 	helmTemplate := string(helmTemplateRaw)
 	for _, policy := range policies {
+		for _, mc := range policy.Spec.MatchConditions {
+			if !strings.Contains(helmTemplate, mc.Expression) {
+				t.Fatalf("helm template missing matchCondition CEL expression from %s (%s): %s", policiesPath, policy.Name, mc.Expression)
+			}
+		}
 		for _, v := range policy.Spec.Validations {
 			if !strings.Contains(helmTemplate, v.Expression) {
 				t.Fatalf("helm template missing CEL expression from %s (%s): %s", policiesPath, policy.Name, v.Expression)
 			}
+		}
+	}
+	for _, requiredSnippet := range []string{
+		"flareway.bhyoo.com/admission-policy: enabled",
+		"parameterNotFoundAction: Allow",
+		`object.spec.gatewayClassName in %s`,
+	} {
+		if !strings.Contains(helmTemplate, requiredSnippet) {
+			t.Fatalf("helm template %s missing expected Option (a) snippet %q", helmTemplatePath, requiredSnippet)
+		}
+	}
+	gatewayClassTemplatePath := filepath.Join("..", "..", "charts", "flareway", "templates", "gatewayclass.yaml")
+	gatewayClassTemplateRaw, err := os.ReadFile(gatewayClassTemplatePath)
+	if err != nil {
+		t.Fatalf("read gatewayclass template %s: %v", gatewayClassTemplatePath, err)
+	}
+	gatewayClassTemplate := string(gatewayClassTemplateRaw)
+	for _, requiredSnippet := range []string{
+		"if not .Values.gatewayClass.config.conformanceMode",
+		"flareway.bhyoo.com/admission-policy: enabled",
+	} {
+		if !strings.Contains(gatewayClassTemplate, requiredSnippet) {
+			t.Fatalf("gatewayclass template %s missing expected label snippet %q", gatewayClassTemplatePath, requiredSnippet)
 		}
 	}
 
@@ -284,6 +312,13 @@ func TestWave4BValidatingAdmissionPolicies(t *testing.T) {
 		}
 
 		// Conformance / foreign GatewayClass is untouched by Flareway guardrails.
+		conformanceGC := &gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "conformance"},
+			Spec:       gatewayv1.GatewayClassSpec{ControllerName: "flareway.bhyoo.com/gateway-controller"},
+		}
+		if err := kube.Create(ctx, conformanceGC); err != nil {
+			t.Fatalf("create unlabeled conformance GatewayClass: %v", err)
+		}
 		conformanceGW := &gatewayv1.Gateway{
 			ObjectMeta: metav1.ObjectMeta{Namespace: nsNoDisable.Name, Name: "conformance-gw"},
 			Spec: gatewayv1.GatewaySpec{
@@ -293,7 +328,7 @@ func TestWave4BValidatingAdmissionPolicies(t *testing.T) {
 			},
 		}
 		if err := kube.Create(ctx, conformanceGW); err != nil {
-			t.Fatalf("expected conformance GatewayClass to bypass Flareway VAP, got: %v", err)
+			t.Fatalf("expected unlabeled conformance GatewayClass to bypass Flareway VAP, got: %v", err)
 		}
 
 		ipType := gatewayv1.IPAddressType
@@ -392,6 +427,110 @@ func TestWave4BValidatingAdmissionPolicies(t *testing.T) {
 		}
 		if err := kube.Create(ctx, allowedNoneGW); err != nil {
 			t.Fatalf("expected allowedListeners From=None to succeed, got: %v", err)
+		}
+	})
+
+	t.Run("gateway-guardrails-explicit-allowlist", func(t *testing.T) {
+		explicitPolicy := policies[0].DeepCopy()
+		explicitPolicy.Name = "flareway-gateway-guardrails-explicit"
+		explicitPolicy.ResourceVersion = ""
+		explicitPolicy.UID = ""
+		explicitPolicy.Spec.ParamKind = nil
+		explicitPolicy.Spec.MatchConditions = []admissionregistrationv1.MatchCondition{
+			{Name: "skip-deleting-objects", Expression: "!has(object.metadata.deletionTimestamp)"},
+			{Name: "flareway-gateway-class", Expression: `object.spec.gatewayClassName in ["explicit-only"]`},
+		}
+		if err := kube.Create(ctx, explicitPolicy); err != nil {
+			t.Fatalf("create explicit allowlist VAP: %v", err)
+		}
+		defer func() { _ = kube.Delete(ctx, explicitPolicy) }()
+
+		explicitBinding := bindings[0].DeepCopy()
+		explicitBinding.Name = "flareway-gateway-guardrails-explicit"
+		explicitBinding.ResourceVersion = ""
+		explicitBinding.UID = ""
+		explicitBinding.Spec.PolicyName = explicitPolicy.Name
+		explicitBinding.Spec.ParamRef = nil
+		if err := kube.Create(ctx, explicitBinding); err != nil {
+			t.Fatalf("create explicit allowlist Binding: %v", err)
+		}
+		defer func() { _ = kube.Delete(ctx, explicitBinding) }()
+
+		// Remove the selector-based gateway-guardrails binding temporarily so only explicit allowlist governs.
+		if err := kube.Delete(ctx, bindings[0].DeepCopy()); err != nil {
+			t.Fatalf("delete selector binding: %v", err)
+		}
+		defer func() {
+			restore := bindings[0].DeepCopy()
+			restore.ResourceVersion = ""
+			restore.UID = ""
+			if err := kube.Create(ctx, restore); err != nil {
+				t.Errorf("restore selector binding: %v", err)
+			}
+		}()
+
+		explicitGC := &gatewayv1.GatewayClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "explicit-only"},
+			Spec:       gatewayv1.GatewayClassSpec{ControllerName: "flareway.bhyoo.com/gateway-controller"},
+		}
+		if err := kube.Create(ctx, explicitGC); err != nil {
+			t.Fatalf("create explicit-only GatewayClass: %v", err)
+		}
+
+		// Wait until explicit allowlist policy is enforced for "explicit-only".
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			probe := &gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsNoDisable.Name, Name: "explicit-warmup-probe"},
+				Spec: gatewayv1.GatewaySpec{
+					GatewayClassName: "explicit-only",
+					Listeners:        []gatewayv1.Listener{{Name: "reserved", Port: 18000, Protocol: gatewayv1.HTTPProtocolType, Hostname: &hostname}},
+				},
+			}
+			err := kube.Create(ctx, probe)
+			if apierrors.IsInvalid(err) && strings.Contains(err.Error(), "reserved for Flareway data-plane sidecars") {
+				break
+			}
+			if err == nil {
+				_ = kube.Delete(ctx, probe)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("explicit allowlist VAP did not become active in time (last err=%v)", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		// Labeled Flareway class NOT in explicit allowlist bypasses explicit allowlist policy
+		// once selector-binding removal propagates in kube-apiserver.
+		deadline = time.Now().Add(10 * time.Second)
+		for {
+			bypassedGW := &gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Namespace: nsNoDisable.Name, Name: "explicit-bypassed-labeled-gw"},
+				Spec: gatewayv1.GatewaySpec{
+					GatewayClassName: "flareway",
+					Listeners:        []gatewayv1.Listener{{Name: "tcp", Port: 18000, Protocol: gatewayv1.TCPProtocolType}},
+				},
+			}
+			err := kube.Create(ctx, bypassedGW)
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected class outside explicit gatewayClassNames to bypass explicit allowlist VAP, got: %v", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		// Valid Gateway on explicit-only class succeeds.
+		okExplicitGW := &gatewayv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{Namespace: nsNoDisable.Name, Name: "explicit-valid-gw"},
+			Spec: gatewayv1.GatewaySpec{
+				GatewayClassName: "explicit-only",
+				Listeners:        []gatewayv1.Listener{{Name: "http", Port: 80, Protocol: gatewayv1.HTTPProtocolType, Hostname: &hostname}},
+			},
+		}
+		if err := kube.Create(ctx, okExplicitGW); err != nil {
+			t.Fatalf("expected valid Gateway on explicit-only class to succeed, got: %v", err)
 		}
 	})
 

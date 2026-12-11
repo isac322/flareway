@@ -175,14 +175,17 @@ gatewayClass:
     # values place only the controller-manager pod.
     scheduling: {}
 
-# Optional Kubernetes >= 1.30 ValidatingAdmissionPolicy guardrails. Disabled by
-# default to preserve Kubernetes 1.29 compatibility and leave Gateway API
-# conformance and foreign GatewayClasses untouched.
+# Default Kubernetes >= 1.30 ValidatingAdmissionPolicy guardrails. Enabled by
+# default while leaving Gateway API conformance and foreign GatewayClasses
+# untouched.
 admissionPolicy:
-  enabled: false
+  enabled: true
   failurePolicy: Fail
   validationActions:
     - Deny
-  # Empty defaults to [gatewayClass.name] only when gatewayClass.create=true with
-  # gatewayClass.config.conformanceMode=false; required otherwise.
+  # Empty selects GatewayClasses with controllerName
+  # flareway.bhyoo.com/gateway-controller labeled
+  # flareway.bhyoo.com/admission-policy: enabled (set automatically when
+  # gatewayClass.create=true with gatewayClass.config.conformanceMode=false).
+  # Set explicit names to restrict gateway-guardrails to an allowlist instead.
   gatewayClassNames: []

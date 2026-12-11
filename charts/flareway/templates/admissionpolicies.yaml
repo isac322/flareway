@@ -1,14 +1,9 @@
 {{- $ap := .Values.admissionPolicy | default dict -}}
-{{- if dig "enabled" false $ap }}
+{{- if dig "enabled" true $ap }}
 {{- $failurePolicy := dig "failurePolicy" "Fail" $ap -}}
 {{- $actions := dig "validationActions" (list "Deny") $ap -}}
 {{- $classes := dig "gatewayClassNames" (list) $ap -}}
-{{- if empty $classes -}}
-  {{- if or (not .Values.gatewayClass.create) .Values.gatewayClass.config.conformanceMode -}}
-    {{- fail "admissionPolicy.enabled=true requires explicit admissionPolicy.gatewayClassNames naming Cloudflare-mode GatewayClasses unless gatewayClass.create=true with gatewayClass.config.conformanceMode=false" -}}
-  {{- end -}}
-  {{- $classes = list .Values.gatewayClass.name -}}
-{{- end }}
+{{- $useExplicitClasses := not (empty $classes) -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -17,6 +12,11 @@ metadata:
     {{- include "flareway.labels" . | nindent 4 }}
 spec:
   failurePolicy: {{ $failurePolicy }}
+  {{- if not $useExplicitClasses }}
+  paramKind:
+    apiVersion: gateway.networking.k8s.io/v1
+    kind: GatewayClass
+  {{- end }}
   matchConstraints:
     resourceRules:
       - apiGroups: ["gateway.networking.k8s.io"]
@@ -26,8 +26,13 @@ spec:
   matchConditions:
     - name: skip-deleting-objects
       expression: "!has(object.metadata.deletionTimestamp)"
+    {{- if $useExplicitClasses }}
     - name: flareway-gateway-class
       expression: {{ printf "object.spec.gatewayClassName in %s" ($classes | toJson) | quote }}
+    {{- else }}
+    - name: flareway-gateway-class
+      expression: "params != null && params.spec.controllerName == 'flareway.bhyoo.com/gateway-controller' && object.spec.gatewayClassName == params.metadata.name"
+    {{- end }}
   validations:
     - expression: "!has(object.spec.addresses) || size(object.spec.addresses) == 0"
       message: "spec.addresses is not supported by Flareway Gateways"
@@ -56,6 +61,13 @@ metadata:
     {{- include "flareway.labels" . | nindent 4 }}
 spec:
   policyName: {{ include "flareway.fullname" . }}-gateway-guardrails
+  {{- if not $useExplicitClasses }}
+  paramRef:
+    selector:
+      matchLabels:
+        flareway.bhyoo.com/admission-policy: enabled
+    parameterNotFoundAction: Allow
+  {{- end }}
   validationActions:
     {{- toYaml $actions | nindent 4 }}
 ---

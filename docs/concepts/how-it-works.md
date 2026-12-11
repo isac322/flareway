@@ -26,7 +26,7 @@ Flareway then runs one data-plane Deployment for that Gateway. Each pod holds
 `cloudflared` and Envoy, plus a CoreDNS sidecar when the Gateway has private
 listeners. In Cloudflare mode, Envoy (and CoreDNS when private listeners exist)
 runs as a Kubernetes native sidecar (`initContainers` with
-`restartPolicy: Always`, requiring Kubernetes `>= 1.29`):
+`restartPolicy: Always`; the Helm chart sets `kubeVersion: ">= 1.30.0-0"` for default admission guardrails and native sidecar data-plane Pods):
 
 - CoreDNS and Envoy start first and must pass their `startupProbe`s before
   `cloudflared` starts (`initial_fetch_timeout: 0s` on bootstrap `cds_config` and

@@ -146,34 +146,63 @@ check_manifest "Kustomize render" "${tmp}/kustomize.yaml"
 check_zap_args "Helm render (logging.development=true logging.level=debug logging.encoder=console)" \
   "${tmp}/helm-development.yaml" true debug console
 
-# Verify opt-in ValidatingAdmissionPolicy rendering (disabled by default; requires
-# explicit gatewayClassNames unless gatewayClass.create=true with conformanceMode=false).
-if grep -q "kind: ValidatingAdmissionPolicy" "${tmp}/helm.yaml"; then
-  echo "Helm default render must not emit ValidatingAdmissionPolicy when admissionPolicy.enabled is false" >&2
+# Verify ValidatingAdmissionPolicy rendering (enabled by default on Kubernetes >= 1.30
+# with Option (a) hybrid scoping: paramRef label selector when gatewayClassNames is
+# empty, or explicit gatewayClassName allowlist when supplied).
+if [[ $(grep -c -E '^kind: ValidatingAdmissionPolicy$' "${tmp}/helm.yaml") -ne 3 ]] || \
+   [[ $(grep -c -E '^kind: ValidatingAdmissionPolicyBinding$' "${tmp}/helm.yaml") -ne 3 ]]; then
+  echo "Helm default render must emit 3 ValidatingAdmissionPolicy and 3 Binding objects when admissionPolicy.enabled defaults to true" >&2
   exit 1
 fi
-if "${helm_bin}" template "${release}" "${chart_dir}" --namespace "${namespace}" \
-  --set admissionPolicy.enabled=true >/dev/null 2>&1; then
-  echo "Helm render must reject admissionPolicy.enabled=true when gatewayClass.create=false without explicit gatewayClassNames" >&2
-  exit 1
-fi
+for required in 'kind: GatewayClass' 'parameterNotFoundAction: Allow' 'flareway.bhyoo.com/admission-policy: enabled'; do
+  if ! grep -q "${required}" "${tmp}/helm.yaml"; then
+    echo "Helm default render must include ${required} for paramRef selector scoping" >&2
+    exit 1
+  fi
+done
+
 "${helm_bin}" template "${release}" "${chart_dir}" --namespace "${namespace}" \
-  --set admissionPolicy.enabled=true --set admissionPolicy.gatewayClassNames='{flareway}' >"${tmp}/helm-admission-explicit.yaml"
+  --set admissionPolicy.enabled=false >"${tmp}/helm-admission-disabled.yaml"
+if grep -q "kind: ValidatingAdmissionPolicy" "${tmp}/helm-admission-disabled.yaml"; then
+  echo "Helm render must not emit ValidatingAdmissionPolicy when admissionPolicy.enabled=false" >&2
+  exit 1
+fi
+
+"${helm_bin}" template "${release}" "${chart_dir}" --namespace "${namespace}" \
+  --set admissionPolicy.gatewayClassNames='{flareway}' >"${tmp}/helm-admission-explicit.yaml"
 if [[ $(grep -c -E '^kind: ValidatingAdmissionPolicy$' "${tmp}/helm-admission-explicit.yaml") -ne 3 ]] || \
    [[ $(grep -c -E '^kind: ValidatingAdmissionPolicyBinding$' "${tmp}/helm-admission-explicit.yaml") -ne 3 ]]; then
   echo "Helm render with explicit gatewayClassNames must emit 3 ValidatingAdmissionPolicy and 3 Binding objects" >&2
   exit 1
 fi
+if ! grep -Fq 'object.spec.gatewayClassName in [\"flareway\"]' "${tmp}/helm-admission-explicit.yaml" || \
+   grep -q 'paramRef:' "${tmp}/helm-admission-explicit.yaml"; then
+  echo "Helm render with explicit gatewayClassNames must use allowlist matchCondition without paramRef" >&2
+  exit 1
+fi
+
 "${helm_bin}" template "${release}" "${chart_dir}" --namespace "${namespace}" \
-  --set admissionPolicy.enabled=true --set gatewayClass.create=true --set gatewayClass.config.accountRefName=prod >"${tmp}/helm-admission-created.yaml"
+  --set gatewayClass.create=true --set gatewayClass.config.accountRefName=prod >"${tmp}/helm-admission-created.yaml"
 if [[ $(grep -c -E '^kind: ValidatingAdmissionPolicy$' "${tmp}/helm-admission-created.yaml") -ne 3 ]] || \
    [[ $(grep -c -E '^kind: ValidatingAdmissionPolicyBinding$' "${tmp}/helm-admission-created.yaml") -ne 3 ]]; then
   echo "Helm render with gatewayClass.create=true must emit 3 ValidatingAdmissionPolicy and 3 Binding objects" >&2
   exit 1
 fi
-if "${helm_bin}" template "${release}" "${chart_dir}" --namespace "${namespace}" \
-  --set admissionPolicy.enabled=true --set gatewayClass.create=true --set gatewayClass.config.conformanceMode=true >/dev/null 2>&1; then
-  echo "Helm render must reject admissionPolicy.enabled=true when gatewayClass.config.conformanceMode=true without gatewayClassNames" >&2
+if ! awk '/^kind: GatewayClass$/{flag=1} /^---$/{flag=0} flag && /flareway\.bhyoo\.com\/admission-policy: enabled/{found=1} END{exit !found}' "${tmp}/helm-admission-created.yaml"; then
+  echo "Helm render with gatewayClass.create=true and conformanceMode=false must label GatewayClass with flareway.bhyoo.com/admission-policy: enabled" >&2
   exit 1
 fi
+
+"${helm_bin}" template "${release}" "${chart_dir}" --namespace "${namespace}" \
+  --set gatewayClass.create=true --set gatewayClass.config.conformanceMode=true >"${tmp}/helm-admission-conformance.yaml"
+if [[ $(grep -c -E '^kind: ValidatingAdmissionPolicy$' "${tmp}/helm-admission-conformance.yaml") -ne 3 ]] || \
+   [[ $(grep -c -E '^kind: ValidatingAdmissionPolicyBinding$' "${tmp}/helm-admission-conformance.yaml") -ne 3 ]]; then
+  echo "Helm render with conformanceMode=true must emit 3 ValidatingAdmissionPolicy and 3 Binding objects" >&2
+  exit 1
+fi
+if awk '/^kind: GatewayClass$/{flag=1} /^---$/{flag=0} flag && /flareway\.bhyoo\.com\/admission-policy: enabled/{found=1} END{exit !found}' "${tmp}/helm-admission-conformance.yaml"; then
+  echo "Helm render with gatewayClass.config.conformanceMode=true must not label GatewayClass with flareway.bhyoo.com/admission-policy: enabled" >&2
+  exit 1
+fi
+
 "${kustomize_bin}" build config/admission-policy >/dev/null
