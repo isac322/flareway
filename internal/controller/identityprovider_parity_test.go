@@ -940,7 +940,7 @@ func TestIdentityProviderReconcilerSCIMDisabledAfterAmbiguousCreateRecoversWitho
 	if identityProviderRemoteSCIMEnabled(api.providers["idp-1"].SCIMConfig) {
 		t.Fatalf("disabled recovery enabled SCIM: %#v", api.providers["idp-1"].SCIMConfig)
 	}
-	if err := reconciler.reconcileDelete(ctx, &recovered); err != nil {
+	if _, err := reconciler.reconcileDelete(ctx, &recovered); err != nil {
 		t.Fatal(err)
 	}
 	if api.deletes != 1 || len(api.providers) != 0 {
@@ -1079,7 +1079,7 @@ func TestIdentityProviderReconcilerSCIMJournalSurvivesSecretRefRemovalOrChange(t
 			if deleting.Status.IDPID != "idp-1" || !deleting.Status.OwnershipVerified {
 				t.Fatalf("recovered status = %#v", deleting.Status)
 			}
-			if err := reconciler.reconcileDelete(ctx, &deleting); err != nil {
+			if _, err := reconciler.reconcileDelete(ctx, &deleting); err != nil {
 				t.Fatal(err)
 			}
 			if api.deletes != 1 || len(api.providers) != 0 {
@@ -1119,7 +1119,7 @@ func TestIdentityProviderReconcileDeleteCleansStatusAndIssuedJournalRemotes(t *t
 	if err := kube.Get(context.Background(), client.ObjectKeyFromObject(provider), &deleting); err != nil {
 		t.Fatal(err)
 	}
-	if err := reconciler.reconcileDelete(context.Background(), &deleting); err != nil {
+	if _, err := reconciler.reconcileDelete(context.Background(), &deleting); err != nil {
 		t.Fatal(err)
 	}
 	if api.deletes != 2 || len(api.providers) != 0 {
@@ -1146,7 +1146,7 @@ func TestIdentityProviderReconcileDeleteCleansIssuedAmbiguousCreate(t *testing.T
 	if deleting.Status.IDPID != "" {
 		t.Fatalf("ambiguous create status = %#v", deleting.Status)
 	}
-	if err := reconciler.reconcileDelete(ctx, &deleting); err != nil {
+	if _, err := reconciler.reconcileDelete(ctx, &deleting); err != nil {
 		t.Fatal(err)
 	}
 	if api.deletes != 1 || len(api.providers) != 0 {
@@ -1368,7 +1368,7 @@ func TestIdentityProviderReconcilerSCIMSecretRecoversDeletionAfterReadyStatusFai
 	if err := kube.Get(ctx, client.ObjectKeyFromObject(provider), &deleting); err != nil {
 		t.Fatal(err)
 	}
-	if err := reconciler.reconcileDelete(ctx, &deleting); err != nil {
+	if _, err := reconciler.reconcileDelete(ctx, &deleting); err != nil {
 		t.Fatal(err)
 	}
 	if api.deletes != 1 {
@@ -1405,7 +1405,7 @@ func TestIdentityProviderReconcileDeleteSkipsSCIMRecoveryWithoutRemoteDeletePoli
 			if err := kube.Get(context.Background(), client.ObjectKeyFromObject(provider), &deleting); err != nil {
 				t.Fatal(err)
 			}
-			if err := reconciler.reconcileDelete(context.Background(), &deleting); err != nil {
+			if _, err := reconciler.reconcileDelete(context.Background(), &deleting); err != nil {
 				t.Fatal(err)
 			}
 			if api.deletes != 0 {
@@ -2172,7 +2172,7 @@ func TestIdentityProviderReconcilerProtectsReadOnlyProviders(t *testing.T) {
 	}
 	observed.Status.IDPID = "read-only"
 	observed.Status.OwnershipVerified = true
-	if err := reconciler.reconcileDelete(context.Background(), &observed); err != nil {
+	if _, err := reconciler.reconcileDelete(context.Background(), &observed); err != nil {
 		t.Fatal(err)
 	}
 	if api.deletes != 0 {
@@ -2709,7 +2709,7 @@ func TestIdentityProviderReconcilerSCIMPreparedNonCreationErrorsRollBack(t *test
 				now := metav1.NewTime(clock)
 				deleting.DeletionTimestamp = &now
 				callsBeforeDelete := len(stub.Journal())
-				if err := reconciler.reconcileDelete(context.Background(), &deleting); err != nil {
+				if _, err := reconciler.reconcileDelete(context.Background(), &deleting); err != nil {
 					t.Fatalf("reconcileDelete blocked with revoked grant after rollback: %v", err)
 				}
 				if len(stub.Journal()) != callsBeforeDelete {
@@ -2865,7 +2865,7 @@ func TestIdentityProviderReconcilerSCIMPreparedNonCreationErrorsRollBack(t *test
 		_ = kube.Get(context.Background(), client.ObjectKeyFromObject(provider), &deleting)
 		now := metav1.NewTime(clock)
 		deleting.DeletionTimestamp = &now
-		if err := reconciler.reconcileDelete(context.Background(), &deleting); err != nil {
+		if _, err := reconciler.reconcileDelete(context.Background(), &deleting); err != nil {
 			t.Fatalf("reconcileDelete with prepared state and revoked grant failed: %v", err)
 		}
 	})

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -108,7 +109,7 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 	r.observeStandaloneApplicationGeneration(object)
 	if !object.DeletionTimestamp.IsZero() {
 		r.forgetStandaloneApplicationUpdate(object)
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessStandaloneApplicationFinalizer) {
 		base := client.MergeFrom(object.DeepCopy())
@@ -122,24 +123,19 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 	operation := authz.Request{Zone: object.Spec.Zone, PlatformObject: true}
 	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, operation, r.NewCloudflareClient)
 	if err != nil {
-		res, finishErr := r.finishError(ctx, object, privateErrorReason(err), err)
-		if _, waiting := cloudflareAccountNotReady(err); waiting && finishErr != nil {
-			return ctrl.Result{}, nil
-		}
-		return res, finishErr
+		return r.finishError(ctx, object, privateErrorReason(err), err)
 	}
 	scope, err := accessStandaloneScope(account, object.Spec.Zone)
 	if err != nil {
-		return r.finishError(ctx, object, "Invalid", err)
+		return r.finishError(ctx, object, "Invalid", standaloneApplicationInvalid("Invalid", "%s", err.Error()))
 	}
 	input, customPageCheck, err := r.applicationInput(ctx, object, account, api)
 	if err != nil {
-		var pendingErr accessReferencePendingError
-		if errors.As(err, &pendingErr) || isAccessDependencyPendingError(err) || faults.ClassOf(err) == faults.ClassPending {
-			if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, "Pending", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, ""); patchErr != nil {
-				return ctrl.Result{}, patchErr
-			}
-			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+		if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+			return r.finishError(ctx, object, accessValidationReason(err), err)
+		}
+		if isAccessDependencyPendingError(err) || faults.ClassOf(err) == faults.ClassPending {
+			return r.finishError(ctx, object, "Pending", newPollWaitFault(faults.ClassPending, "Pending", accessApplicationRequeue, err, "%s", err.Error()))
 		}
 		if standaloneIsValidationOrSecurityError(err) {
 			return r.finishError(ctx, object, standaloneErrorReason(err), err)
@@ -149,7 +145,7 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.ApplicationID == "" {
-			return r.finishError(ctx, object, "Invalid", errors.New("management policy ObserveOnly requires externalRef.applicationId"))
+			return r.finishError(ctx, object, "Invalid", standaloneApplicationInvalid("Invalid", "management policy ObserveOnly requires externalRef.applicationId"))
 		}
 		if err := customPageCheck.verify(ctx, api); err != nil {
 			if standaloneIsValidationOrSecurityError(err) {
@@ -1154,34 +1150,49 @@ func (r *AccessStandaloneApplicationReconciler) accessStandaloneRecordedAccountI
 	return parts[0], nil
 }
 
-func (r *AccessStandaloneApplicationReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.AccessStandaloneApplication) error {
+func (r *AccessStandaloneApplicationReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.AccessStandaloneApplication) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessStandaloneApplicationFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
 	}
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly && effectiveStandaloneDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.ApplicationID != "" && object.Status.OwnershipVerified {
 		recordedAccountID, err := r.accessStandaloneRecordedAccountID(ctx, object)
 		if err != nil {
-			return err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		api, account, err := accessClientForRecordedZone(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, recordedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
-			return err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
 		if object.Status.ZoneID == "" && recordedAccountID == "" && object.Spec.Zone != "" {
 			remote, getErr := api.GetAccessApplication(ctx, scope, object.Status.ApplicationID)
 			if getErr != nil {
-				return ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
+				err = ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
+				if err == nil {
+					err = errAmbiguousAccountScoped404
+				}
+				return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 			if remote.ID != object.Status.ApplicationID {
-				return fmt.Errorf("%w: remote Access application ID %q does not match status.applicationId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.ApplicationID)
+				mismatchErr := fmt.Errorf("%w: remote Access application ID %q does not match status.applicationId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.ApplicationID)
+				return finishCleanupError(mismatchErr, "Conflict", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 			if account.Spec.AccountID == "" {
-				return errors.New("selected CloudflareAccount spec.accountId is empty")
+				return finishCleanupError(newTerminalError("Invalid", "selected CloudflareAccount spec.accountId is empty"), "Invalid", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 			signedBinding, signErr := r.signDeleteAccountBinding(ctx, object, account.Spec.AccountID)
 			if signErr != nil {
-				return signErr
+				return ctrl.Result{}, signErr
 			}
 			base := client.MergeFromWithOptions(object.DeepCopy(), client.MergeFromWithOptimisticLock{})
 			if object.Annotations == nil {
@@ -1189,44 +1200,62 @@ func (r *AccessStandaloneApplicationReconciler) reconcileDelete(ctx context.Cont
 			}
 			object.Annotations[accessStandaloneApplicationDeleteAccountAnnotation] = signedBinding
 			if err := r.Patch(ctx, object, base); err != nil {
-				return err
+				return ctrl.Result{}, err
 			}
 			recordedAccountID = account.Spec.AccountID
 		}
 		if err := ignoreRecordedScopeDeleteNotFound(api.RevokeAccessApplicationTokens(ctx, scope, object.Status.ApplicationID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
-			return err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		if err := ignoreRecordedScopeDeleteNotFound(api.DeleteAccessApplication(ctx, scope, object.Status.ApplicationID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
-			return err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	controllerutil.RemoveFinalizer(object, v1alpha1.AccessStandaloneApplicationFinalizer)
-	return r.Patch(ctx, object, base)
+	return ctrl.Result{}, r.Patch(ctx, object, base)
+}
+
+func (r *AccessStandaloneApplicationReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, reason, message string) error {
+	forgetGate(r.Invalidator, "AccessStandaloneApplication", client.ObjectKeyFromObject(object))
+	before := object.DeepCopy()
+	base := client.MergeFrom(before)
+	object.Status.ObservedGeneration = object.Generation
+	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
+		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
+		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
+	)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
+	return r.Status().Patch(ctx, object, base)
 }
 
 func (r *AccessStandaloneApplicationReconciler) finishError(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, reason string, err error) (ctrl.Result, error) {
-	terminal := standaloneIsValidationOrSecurityError(err)
-	if terminal {
+	resolvedReason, disp, _ := classifyReconcileError(err, reason)
+	if standaloneIsValidationOrSecurityError(err) || disp == dispositionTerminal {
 		r.clearStandaloneApplicationUpdate(object)
 	}
 	remote := standaloneApplicationFromStatus(object.Status)
-	if patchErr := r.patchStatus(ctx, object, remote, flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, reason, err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, ""); patchErr != nil {
-		return ctrl.Result{}, patchErr
-	}
-	if terminal {
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{}, err
+	return finishClassifiedError(err, resolvedReason, func(finalReason, message string) error {
+		return r.patchStatus(ctx, object, remote, flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, finalReason, message, object.Status.AppliedHash, object.Status.AppliedAt, "")
+	})
 }
 
 func (r *AccessStandaloneApplicationReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, err error) (ctrl.Result, error) {
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+		return r.finishError(ctx, object, accessValidationReason(err), err)
+	}
 	accepted := metav1.ConditionFalse
 	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, "Accepted") {
 		accepted = metav1.ConditionTrue
 	}
 	if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), accepted, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, ""); patchErr != nil {
-		return ctrl.Result{}, patchErr
+		return ctrl.Result{}, errors.Join(err, patchErr)
 	}
 	return ctrl.Result{}, err
 }
@@ -1240,7 +1269,8 @@ func (r *AccessStandaloneApplicationReconciler) patchStatus(ctx context.Context,
 	if accepted != metav1.ConditionTrue || ready != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "AccessStandaloneApplication", client.ObjectKeyFromObject(object))
 	}
-	base := client.MergeFrom(object.DeepCopy())
+	before := object.DeepCopy()
+	base := client.MergeFrom(before)
 	object.Status.AppliedHash = appliedHash
 	object.Status.AppliedAt = appliedAt
 	if accepted == metav1.ConditionTrue && ready == metav1.ConditionTrue && effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly {
@@ -1266,6 +1296,9 @@ func (r *AccessStandaloneApplicationReconciler) patchStatus(ctx context.Context,
 		accessCondition(object.Generation, "Accepted", accepted, reason, message),
 		accessCondition(object.Generation, "Ready", ready, reason, message),
 	)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
 	return r.Status().Patch(ctx, object, base)
 }
 
@@ -1412,6 +1445,17 @@ func standaloneApplicationFromStatus(status v1alpha1.AccessStandaloneApplication
 type standaloneApplicationValidationError struct{ reason, message string }
 
 func (err standaloneApplicationValidationError) Error() string { return err.message }
+
+func (err standaloneApplicationValidationError) reconcileErrorClass() (string, errorDisposition, time.Duration) {
+	reason := err.reason
+	if reason == "" {
+		reason = "Invalid"
+	}
+	if isWatchDrivenReason(reason) {
+		return reason, dispositionWaitWatch, 0
+	}
+	return reason, dispositionTerminal, 0
+}
 func standaloneApplicationInvalid(reason, format string, args ...any) error {
 	return standaloneApplicationValidationError{reason: reason, message: fmt.Sprintf(format, args...)}
 }

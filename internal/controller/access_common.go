@@ -48,8 +48,9 @@ const accessAccountIndex = ".spec.accountRef.name"
 // account treat it as a dependency wait rather than a reconcile failure: the
 // CloudflareAccount watches requeue dependents when the account recovers.
 type cloudflareAccountNotReadyError struct {
-	account string
-	detail  string
+	account   string
+	detail    string
+	secretLag bool
 }
 
 func (e *cloudflareAccountNotReadyError) Error() string {
@@ -61,6 +62,28 @@ func (e *cloudflareAccountNotReadyError) Error() string {
 
 func (e *cloudflareAccountNotReadyError) Unwrap() error {
 	return errCloudflareAccountUnavailable
+}
+
+func (e *cloudflareAccountNotReadyError) reconcileErrorClass() (string, errorDisposition, time.Duration) {
+	if e.secretLag {
+		return "Pending", dispositionWaitPoll, accessApplicationRequeue
+	}
+	return "Pending", dispositionWaitWatch, 0
+}
+
+type cloudflareAccountNotFoundError struct {
+	account string
+	cause   error
+}
+
+func (e *cloudflareAccountNotFoundError) Error() string {
+	return fmt.Sprintf("get CloudflareAccount %q: %v", e.account, e.cause)
+}
+
+func (e *cloudflareAccountNotFoundError) Unwrap() error { return e.cause }
+
+func (e *cloudflareAccountNotFoundError) reconcileErrorClass() (string, errorDisposition, time.Duration) {
+	return "Pending", dispositionWaitWatch, 0
 }
 
 // cloudflareAccountNotReady returns the account name when err reports an
@@ -100,8 +123,8 @@ func AccessClientFromFactory(factory flarecloudflare.ClientFactory) NewAccessClo
 }
 
 var (
-	errRecordedZoneNotVerified     = errors.New("recorded zone ID is not verified")
-	errRecordedAccountMismatch     = errors.New("recorded Cloudflare account ID does not match selected CloudflareAccount")
+	errRecordedZoneNotVerified     = faults.New(faults.ClassInvalid, "Invalid", "recorded zone ID is not verified")
+	errRecordedAccountMismatch     = faults.New(faults.ClassAccountMismatch, "Conflict", "recorded Cloudflare account ID does not match selected CloudflareAccount")
 	errAmbiguousAccountScoped404   = errors.New("remote resource not found in selected account while spec.zone differs from recorded account scope and original account ID is unrecorded")
 )
 
@@ -239,7 +262,7 @@ func authorizeAccessAccountNamespace(
 ) error {
 	namespace := new(corev1.Namespace)
 	if err := reader.Get(ctx, types.NamespacedName{Name: namespaceName}, namespace); err != nil {
-		return fmt.Errorf("get request Namespace %q: %w", namespaceName, err)
+		return classifyKubeLookupError(err, authz.ReasonRefNotPermitted, fmt.Sprintf("get request Namespace %q", namespaceName))
 	}
 	decision := authz.Evaluate(account, namespace, operation)
 	if !decision.Allowed {
@@ -270,13 +293,16 @@ func accessAccountAndClient(
 	postReady func(account *v1alpha1.CloudflareAccount) error,
 ) (flarecloudflare.AccessAPI, *v1alpha1.CloudflareAccount, error) {
 	if accountName == "" {
-		return nil, nil, errors.New("accountRef.name is required")
+		return nil, nil, privateInvalid("InvalidAccountRef", "accountRef.name is required")
 	}
 	if factory == nil {
 		return nil, nil, errors.New("cloudflare Access client factory is required")
 	}
 	account := new(v1alpha1.CloudflareAccount)
 	if err := reader.Get(ctx, types.NamespacedName{Name: accountName}, account); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, &cloudflareAccountNotFoundError{account: accountName, cause: err}
+		}
 		return nil, nil, fmt.Errorf("get CloudflareAccount %q: %w", accountName, err)
 	}
 	if authorize != nil {
@@ -306,8 +332,9 @@ func accessAccountAndClient(
 	}
 	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
 		return nil, nil, &cloudflareAccountNotReadyError{
-			account: account.Name,
-			detail:  fmt.Sprintf("cloudflare API token Secret %s/%s revision %q is not yet verified", ref.Namespace, ref.Name, secret.ResourceVersion),
+			account:   account.Name,
+			secretLag: true,
+			detail:    fmt.Sprintf("cloudflare API token Secret %s/%s revision %q is not yet verified", ref.Namespace, ref.Name, secret.ResourceVersion),
 		}
 	}
 	key := ref.Key
@@ -335,6 +362,10 @@ type accessReferencePendingError struct {
 }
 
 func (e accessReferencePendingError) Error() string { return e.message }
+
+func (e accessReferencePendingError) reconcileErrorClass() (string, errorDisposition, time.Duration) {
+	return "Pending", dispositionWaitPoll, accessApplicationRequeue
+}
 
 func cloudflareAccountReady(account *v1alpha1.CloudflareAccount) bool {
 	return account != nil &&
@@ -798,7 +829,7 @@ func resolveGroupID(ctx context.Context, kube client.Client, namespace string, a
 	}
 	var object v1alpha1.AccessGroup
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.Name}, &object); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get AccessGroup %s/%s", targetNamespace, ref.Name))
 	}
 	if err := validateAccessReference(namespace, targetNamespace, "AccessGroup", account.Name, object.DeletionTimestamp, object.Status.Conditions, object.Spec.AccountRef.Name); err != nil {
 		return "", err
@@ -825,7 +856,7 @@ func resolveIDPID(ctx context.Context, kube client.Client, namespace string, acc
 	}
 	var object v1alpha1.IdentityProvider
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.Name}, &object); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get IdentityProvider %s/%s", targetNamespace, ref.Name))
 	}
 	if err := validateAccessReference(namespace, targetNamespace, "IdentityProvider", account.Name, object.DeletionTimestamp, object.Status.Conditions, object.Spec.AccountRef.Name); err != nil {
 		return "", err
@@ -852,7 +883,7 @@ func resolveServiceTokenID(ctx context.Context, kube client.Client, namespace st
 	}
 	var object v1alpha1.ServiceToken
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.Name}, &object); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get ServiceToken %s/%s", targetNamespace, ref.Name))
 	}
 	if err := validateAccessReference(namespace, targetNamespace, "ServiceToken", account.Name, object.DeletionTimestamp, object.Status.Conditions, object.Spec.AccountRef.Name); err != nil {
 		return "", err
@@ -879,7 +910,7 @@ func resolvePostureID(ctx context.Context, kube client.Client, namespace string,
 	}
 	var object v1alpha1.DevicePostureRule
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.Name}, &object); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get DevicePostureRule %s/%s", targetNamespace, ref.Name))
 	}
 	if err := validateAccessReference(namespace, targetNamespace, "DevicePostureRule", account.Name, object.DeletionTimestamp, object.Status.Conditions, object.Spec.AccountRef.Name); err != nil {
 		return "", err
@@ -908,7 +939,7 @@ func resolveListID(ctx context.Context, kube client.Client, namespace string, ac
 	object := &unstructured.Unstructured{}
 	object.SetGroupVersionKind(schema.GroupVersionKind{Group: v1alpha1.Group, Version: v1alpha1.Version, Kind: "ZeroTrustList"})
 	if err := kube.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.Name}, object); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get ZeroTrustList %s/%s", targetNamespace, ref.Name))
 	}
 	if timestamp := object.GetDeletionTimestamp(); timestamp != nil && !timestamp.IsZero() {
 		return "", faults.New(faults.ClassInvalid, "TargetNotFound", "referenced ZeroTrustList is deleting")

@@ -18,12 +18,12 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -40,6 +40,7 @@ import (
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/faults"
 	"github.com/isac322/flareway/internal/freshness"
 )
 
@@ -75,10 +76,11 @@ func (r *AccessInfrastructureTargetReconciler) Reconcile(ctx context.Context, re
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "AccessInfrastructureTarget", request.NamespacedName, err)
 	}
 	if !object.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessInfrastructureTargetFinalizer) {
-		base := client.MergeFrom(object.DeepCopy())
+		before := object.DeepCopy()
+	base := client.MergeFrom(before)
 		controllerutil.AddFinalizer(object, v1alpha1.AccessInfrastructureTargetFinalizer)
 		if err := r.Patch(ctx, object, base); err != nil {
 			return ctrl.Result{}, fmt.Errorf("add AccessInfrastructureTarget finalizer: %w", err)
@@ -97,7 +99,7 @@ func (r *AccessInfrastructureTargetReconciler) Reconcile(ctx context.Context, re
 
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.TargetID == "" {
-			return r.finishError(ctx, object, "Invalid", errors.New("management policy ObserveOnly requires externalRef.targetId"))
+			return r.finishError(ctx, object, "Invalid", newTerminalError("Invalid", "management policy ObserveOnly requires externalRef.targetId"))
 		}
 		remote, getErr := api.GetAccessInfrastructureTarget(ctx, object.Spec.ExternalRef.TargetID)
 		if getErr != nil {
@@ -211,7 +213,8 @@ func (r *AccessInfrastructureTargetReconciler) ensureManaged(ctx context.Context
 			)
 			if shouldHold {
 				if !alreadyHeld {
-					base := client.MergeFrom(object.DeepCopy())
+					before := object.DeepCopy()
+	base := client.MergeFrom(before)
 					object.Status.ObservedGeneration = object.Generation
 					object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", "DriftHold", holdMessage, nil, r.now())
 					if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
@@ -264,7 +267,7 @@ func (r *AccessInfrastructureTargetReconciler) resolveVirtualNetwork(ctx context
 	}
 	var virtualNetwork v1alpha1.VirtualNetwork
 	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: reference.Name}, &virtualNetwork); err != nil {
-		return "", infrastructureTargetInvalid("TargetNotFound", "get VirtualNetwork %s/%s: %v", namespace, reference.Name, err)
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get VirtualNetwork %s/%s", namespace, reference.Name))
 	}
 	if !virtualNetwork.DeletionTimestamp.IsZero() {
 		return "", infrastructureTargetInvalid("TargetNotFound", "the VirtualNetwork %s/%s is deleting", namespace, reference.Name)
@@ -299,43 +302,61 @@ func infrastructureTargetWouldApply(input flarecloudflare.AccessInfrastructureTa
 	}
 }
 
-func (r *AccessInfrastructureTargetReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget) error {
+func (r *AccessInfrastructureTargetReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.AccessInfrastructureTargetFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
 	}
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly && effectiveInfrastructureTargetDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.TargetID != "" && object.Status.OwnershipVerified {
 		api, account, err := accessClientForAccount(ctx, r.readClient(), object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
-			return err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		if err = checkDeleteAccountMatch("AccessInfrastructureTarget", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
-			return err
+			return finishCleanupError(err, "Conflict", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		if err = ignoreRemoteNotFound(api.BulkDeleteAccessInfrastructureTargets(ctx, []string{object.Status.TargetID})); err != nil {
-			return fmt.Errorf("delete Access infrastructure target %q: %w", object.Status.TargetID, err)
+			deleteErr := fmt.Errorf("delete Access infrastructure target %q: %w", object.Status.TargetID, err)
+			return finishCleanupError(deleteErr, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 	}
-	base := client.MergeFrom(object.DeepCopy())
+	before := object.DeepCopy()
+	base := client.MergeFrom(before)
 	controllerutil.RemoveFinalizer(object, v1alpha1.AccessInfrastructureTargetFinalizer)
-	return r.Patch(ctx, object, base)
+	return ctrl.Result{}, r.Patch(ctx, object, base)
+}
+
+func (r *AccessInfrastructureTargetReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, reason, message string) error {
+	forgetGate(r.Invalidator, "AccessInfrastructureTarget", client.ObjectKeyFromObject(object))
+	before := object.DeepCopy()
+	base := client.MergeFrom(before)
+	object.Status.ObservedGeneration = object.Generation
+	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
+		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
+		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
+	)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
+	return r.Status().Patch(ctx, object, base)
 }
 
 func (r *AccessInfrastructureTargetReconciler) finishError(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, reason string, err error) (ctrl.Result, error) {
 	remote := infrastructureTargetFromStatus(object.Status)
-	if patchErr := r.patchStatus(ctx, object, "", remote, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, metav1.ConditionFalse, reason, err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
-		return ctrl.Result{}, patchErr
-	}
-	if infrastructureTargetIsValidationError(err) {
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{}, err
+	return finishClassifiedError(err, reason, func(resolvedReason, message string) error {
+		return r.patchStatus(ctx, object, "", remote, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, metav1.ConditionFalse, resolvedReason, message, object.Status.AppliedHash, object.Status.AppliedAt)
+	})
 }
 
 func (r *AccessInfrastructureTargetReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, "", infrastructureTargetFromStatus(object.Status), object.Status.OwnershipVerified, nil, metav1.ConditionFalse, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
-		return ctrl.Result{}, patchErr
-	}
-	return ctrl.Result{}, err
+	return finishClassifiedError(err, "CloudflareError", func(resolvedReason, message string) error {
+		return r.patchStatus(ctx, object, "", infrastructureTargetFromStatus(object.Status), object.Status.OwnershipVerified, nil, metav1.ConditionFalse, metav1.ConditionFalse, resolvedReason, message, object.Status.AppliedHash, object.Status.AppliedAt)
+	})
 }
 
 func (r *AccessInfrastructureTargetReconciler) finishObserved(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, remote flarecloudflare.AccessInfrastructureTarget, wouldApply *v1alpha1.AccessInfrastructureTargetObservedState, ready metav1.ConditionStatus, reason, message string) (ctrl.Result, error) {
@@ -347,7 +368,8 @@ func (r *AccessInfrastructureTargetReconciler) patchStatus(ctx context.Context, 
 	if accepted != metav1.ConditionTrue || ready != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "AccessInfrastructureTarget", client.ObjectKeyFromObject(object))
 	}
-	base := client.MergeFrom(object.DeepCopy())
+	before := object.DeepCopy()
+	base := client.MergeFrom(before)
 	object.Status.AppliedHash = appliedHash
 	object.Status.AppliedAt = appliedAt
 	if accepted == metav1.ConditionTrue && ready == metav1.ConditionTrue && effectiveManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly {
@@ -370,6 +392,9 @@ func (r *AccessInfrastructureTargetReconciler) patchStatus(ctx context.Context, 
 		accessCondition(object.Generation, "Accepted", accepted, reason, message),
 		accessCondition(object.Generation, "Ready", ready, reason, message),
 	)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
 	return r.Status().Patch(ctx, object, base)
 }
 
@@ -395,28 +420,20 @@ func infrastructureTargetFromStatus(status v1alpha1.AccessInfrastructureTargetSt
 	return remote
 }
 
-type infrastructureTargetValidationError struct {
-	reason  string
-	message string
-}
-
-func (err infrastructureTargetValidationError) Error() string { return err.message }
-
 func infrastructureTargetInvalid(reason, format string, args ...any) error {
-	return infrastructureTargetValidationError{reason: reason, message: fmt.Sprintf(format, args...)}
+	if reason == "" {
+		reason = "Invalid"
+	}
+	return faults.New(classForValidationReason(reason), reason, fmt.Sprintf(format, args...))
 }
 
 func infrastructureTargetIsValidationError(err error) bool {
-	var validation infrastructureTargetValidationError
-	return errors.As(err, &validation)
+	return faults.ClassOf(err) != faults.ClassNone && !faults.IsTransient(err)
 }
 
 func infrastructureTargetErrorReason(err error) string {
-	var validation infrastructureTargetValidationError
-	if errors.As(err, &validation) {
-		return validation.reason
-	}
-	return "Pending"
+	reason, _, _ := classifyReconcileError(err, "Pending")
+	return reason
 }
 func effectiveInfrastructureTargetDeletionPolicy(policy v1alpha1.DeletionPolicy) v1alpha1.DeletionPolicy {
 	if policy == "" {

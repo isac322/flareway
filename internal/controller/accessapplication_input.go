@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1034,11 +1035,26 @@ func (r *AccessApplicationReconciler) readAccessApplicationSecret(ctx context.Co
 }
 
 type accessValidationError struct {
-	reason  string
-	message string
+	reason       string
+	message      string
+	disp         errorDisposition
+	requeueAfter time.Duration
+	cause        error
 }
 
 func (err accessValidationError) Error() string { return err.message }
+
+func (err accessValidationError) Unwrap() error { return err.cause }
+
+func (err accessValidationError) reconcileErrorClass() (string, errorDisposition, time.Duration) {
+	if err.disp != dispositionRetry {
+		return err.reason, err.disp, err.requeueAfter
+	}
+	if isWatchDrivenReason(err.reason) {
+		return err.reason, dispositionWaitWatch, 0
+	}
+	return err.reason, dispositionTerminal, 0
+}
 
 type accessDependencyDeletedError struct {
 	err error

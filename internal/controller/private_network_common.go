@@ -37,6 +37,7 @@ import (
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/dataplane"
+	"github.com/isac322/flareway/internal/faults"
 )
 
 const (
@@ -88,36 +89,38 @@ func PrivateNetworkClientFromFactory(factory flarecloudflare.ClientFactory) NewP
 	}
 }
 
-type privateValidationError struct {
-	reason  string
-	message string
+func defaultValidationDisposition(reason string) errorDisposition {
+	switch reason {
+	case "Pending", "RefNotPermitted", "InvalidAccountRef":
+		return dispositionWaitWatch
+	default:
+		return dispositionTerminal
+	}
 }
 
-func (err privateValidationError) Error() string { return err.message }
-
 func privateInvalid(reason, format string, args ...any) error {
-	return privateValidationError{reason: reason, message: fmt.Sprintf(format, args...)}
+	return faults.New(classForValidationReason(reason), reason, fmt.Sprintf(format, args...))
 }
 
 func privateErrorReason(err error) string {
-	var validation privateValidationError
-	if errors.As(err, &validation) {
-		return validation.reason
+	if reason, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry && reason != "" {
+		return reason
 	}
 	return "Pending"
 }
 
 func privateErrorMessage(err error) string {
-	var validation privateValidationError
-	if errors.As(err, &validation) {
-		return validation.message
+	if f, ok := faults.Classify(err); ok {
+		return f.Error()
 	}
 	return err.Error()
 }
 
 func privateIsValidationError(err error) bool {
-	var validation privateValidationError
-	return errors.As(err, &validation)
+	if f, ok := faults.Classify(err); ok {
+		return !f.Transient && f.Class != faults.ClassTransient
+	}
+	return false
 }
 
 func loadPrivateAccountObject(ctx context.Context, kube client.Client, accountName string) (*v1alpha1.CloudflareAccount, error) {
@@ -133,6 +136,8 @@ func loadPrivateAccountObject(ctx context.Context, kube client.Client, accountNa
 	}
 	return account, nil
 }
+
+var errUnverifiedAccountSecretRevision = errors.New("unverified CloudflareAccount API token Secret revision")
 
 func requirePrivateAccountReady(account *v1alpha1.CloudflareAccount) error {
 	if !cloudflareAccountReady(account) {
@@ -181,7 +186,7 @@ func verifiedAccountAPIToken(ctx context.Context, kube client.Client, account *v
 		return "", fmt.Errorf("get Cloudflare API token Secret %s/%s: %w", ref.Namespace, ref.Name, err)
 	}
 	if verifiedRV := account.Status.Verified.SecretResourceVersion; verifiedRV != "" && secret.ResourceVersion != verifiedRV {
-		return "", privateInvalid("Pending", "the CloudflareAccount %q API token Secret %s/%s revision %q is not yet verified", account.Name, ref.Namespace, ref.Name, secret.ResourceVersion)
+		return "", newPollWaitFault(faults.ClassPending, "Pending", privateNetworkRequeue, errUnverifiedAccountSecretRevision, "the CloudflareAccount %q API token Secret %s/%s revision %q is not yet verified", account.Name, ref.Namespace, ref.Name, secret.ResourceVersion)
 	}
 	key := ref.Key
 	if key == "" {
