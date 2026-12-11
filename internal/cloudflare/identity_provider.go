@@ -162,7 +162,7 @@ func (client *Client) GetIdentityProvider(ctx context.Context, id string) (Ident
 
 // ListIdentityProviders is part of the Flareway API.
 func (client *Client) ListIdentityProviders(ctx context.Context) ([]IdentityProvider, error) {
-	return paginateV4PagesWithMode[zero_trust.IdentityProviderListResponse, IdentityProvider](
+	return paginateV4Pages[zero_trust.IdentityProviderListResponse, IdentityProvider](
 		ctx,
 		"list Access identity providers",
 		1,
@@ -179,12 +179,22 @@ func (client *Client) ListIdentityProviders(ctx context.Context) ([]IdentityProv
 		func(item zero_trust.IdentityProviderListResponse) (IdentityProvider, bool, error) {
 			provider, decodeErr := identityProviderFromListSDK(&item)
 			if decodeErr != nil {
+				// Preserve identity-only read-only stubs when ID or Name is present so
+				// unrelated brownfield IdPs do not break listing while create-intent recovery
+				// still detects colliding names and stops duplicate creates.
+				if item.ID != "" || item.Name != "" {
+					client.logger.Info("preserving read-only identity stub for undecodable Cloudflare identity provider", "id", item.ID, "name", item.Name, "error", decodeErr.Error())
+					return IdentityProvider{
+						ID:       item.ID,
+						Name:     item.Name,
+						Type:     identityProviderTypeFromSDK(item.Type),
+						ReadOnly: true,
+					}, true, nil
+				}
 				return IdentityProvider{}, false, decodeErr
 			}
 			return provider, true, nil
 		},
-		false,
-		client.logger,
 	)
 }
 

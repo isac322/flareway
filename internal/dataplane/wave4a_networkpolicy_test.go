@@ -18,6 +18,7 @@ package dataplane
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -92,5 +93,52 @@ func TestBuildNetworkPolicyDNSPortsAndWARPRouting(t *testing.T) {
 	gotLabels := SelectorLabels(gwPublic)
 	if gotLabels["app.kubernetes.io/name"] != "flareway-gateway" || gotLabels[GatewayLabelKey] == "" {
 		t.Fatalf("SelectorLabels() = %#v, want app.kubernetes.io/name and %s", gotLabels, GatewayLabelKey)
+	}
+}
+
+func TestClusterOptionsBootstrapNetworkPolicyAndHost(t *testing.T) {
+	t.Parallel()
+
+	if got := XDSServiceHostFor(ClusterOptions{OperatorNamespace: "ops", ClusterDomain: "."}); got != "flareway-xds.ops.svc.cluster.local" {
+		t.Fatalf("dot ClusterDomain host = %q, want default cluster.local fallback", got)
+	}
+	opts := ClusterOptions{
+		OperatorNamespace: "flareway-ops",
+		ClusterDomain:     "corp.internal.",
+		XDSPort:           19090,
+		DNSPorts:          []int32{1053},
+	}
+	if got := XDSServiceHostFor(opts); got != "flareway-xds.flareway-ops.svc.corp.internal" {
+		t.Fatalf("XDSServiceHostFor(custom) = %q", got)
+	}
+
+	gw := &ir.Gateway{
+		Key:        types.NamespacedName{Namespace: "apps", Name: "custom"},
+		Cloudflare: &ir.Cloudflare{WARPRouting: false},
+		Listeners:  []ir.Listener{{Name: "web", EnvoyPort: 18080}},
+	}
+	cm, err := BuildBootstrapConfigMapWithOptions(gw, nil, opts)
+	if err != nil {
+		t.Fatalf("BuildBootstrapConfigMapWithOptions() error = %v", err)
+	}
+	bootstrapYAML := cm.Data["bootstrap.yaml"]
+	if !strings.Contains(bootstrapYAML, "flareway-xds.flareway-ops.svc.corp.internal") || !strings.Contains(bootstrapYAML, "19090") {
+		t.Fatalf("bootstrap bootstrap.yaml missing custom domain/port:\n%s", bootstrapYAML)
+	}
+
+	np := BuildNetworkPolicyWithOptions(gw, nil, opts)
+	var sawXDSPort, sawDNSPort bool
+	for _, rule := range np.Spec.Egress {
+		for _, p := range rule.Ports {
+			if p.Port != nil && p.Port.IntVal == 19090 {
+				sawXDSPort = true
+			}
+			if p.Port != nil && p.Port.IntVal == 1053 {
+				sawDNSPort = true
+			}
+		}
+	}
+	if !sawXDSPort || !sawDNSPort {
+		t.Fatalf("NetworkPolicy missing custom xDS/DNS ports: xds=%t dns=%t egress=%#v", sawXDSPort, sawDNSPort, np.Spec.Egress)
 	}
 }

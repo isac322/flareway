@@ -258,7 +258,7 @@ The referenced route must cover the private destination. `networkRouteRef` and `
 - `Application` accepts only this application's AUD.
 - `Hostname` accepts every ready application AUD for the compiled hostname and requires `mode: Required`.
 
-Private HTTP/HTTPS listeners with `originJWT.mode: Required` require standard port `80` (HTTP) or `443` (HTTPS), because Cloudflare Access only injects `Cf-Access-Jwt-Assertion` over WARP on those ports; non-standard private ports must set `originJWT.mode: Disabled`. On encrypted `:443` private listeners, `assumeGatewayTLSDecryption: true` records the platform's assertion that Cloudflare Gateway TLS decryption is active; without either prerequisite, Flareway blocks only the offending domain rather than denying unrelated domains on that listener.
+Cloudflare Access only injects `Cf-Access-Jwt-Assertion` over WARP on standard ports `80` (HTTP) and `443` (HTTPS), and Flareway private Gateway listeners accept only `HTTPS`. Non-standard private ports (`!= 80/443`) must set `originJWT.mode: Disabled`, and `:443` private HTTPS listeners with `originJWT.mode: Required` require `assumeGatewayTLSDecryption: true` to record the platform's assertion that Cloudflare Gateway TLS decryption is active; without either prerequisite, Flareway blocks only the offending domain rather than denying unrelated domains on that listener.
 
 #### Explicit bypass-child adoption
 

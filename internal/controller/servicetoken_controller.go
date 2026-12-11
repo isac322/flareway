@@ -312,18 +312,17 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", "remote service token ID is not verified as owned or adopted", serviceTokenStatusUpdate{})
 	}
 	// Capture leaked/disabled remote state before UpdateServiceToken so a
-	// disabled token still rotates immediately without overlapping grace and
-	// without re-enabling the leaked secret beforehand.
+	// disabled token still rotates immediately (or stops in recovery if an
+	// earlier rotate returned an ambiguous error) without re-enabling the
+	// un-rotated secret beforehand.
 	emergencyRotation := !remote.Enabled
-	manualRotationPending := false
+	deferSyncForRotation := false
 	if object.Spec.Rotation.Mode == v1alpha1.ServiceTokenRotationManual && rotationRequested(object) && scope.ZoneID == "" {
 		applied, _, appliedErr := r.rotationApplied(ctx, object)
 		if appliedErr != nil && !apierrors.IsNotFound(appliedErr) {
 			return ctrl.Result{}, appliedErr
 		}
-		requestedAtStr := object.Spec.Rotation.RequestedAt.UTC().Format(time.RFC3339Nano)
-		recovering := rotatingJournal != nil && rotatingJournal.rotationRequestedAt == requestedAtStr
-		manualRotationPending = !applied && !recovering
+		deferSyncForRotation = !applied
 	}
 	syncToken := func() (ctrl.Result, bool, error) {
 		if !serviceTokenMatchesInput(remote, input) {
@@ -353,7 +352,7 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		}
 		return ctrl.Result{}, false, nil
 	}
-	if !emergencyRotation || !manualRotationPending {
+	if !emergencyRotation || !deferSyncForRotation {
 		if res, done, syncErr := syncToken(); done {
 			return res, syncErr
 		}

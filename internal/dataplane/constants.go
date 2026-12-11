@@ -97,10 +97,10 @@ func (o ClusterOptions) withDefaults() ClusterOptions {
 	if o.OperatorNamespace == "" {
 		o.OperatorNamespace = DefaultOperatorNamespace
 	}
+	o.ClusterDomain = strings.TrimSuffix(strings.TrimSpace(o.ClusterDomain), ".")
 	if o.ClusterDomain == "" {
 		o.ClusterDomain = DefaultClusterDomain
 	}
-	o.ClusterDomain = strings.TrimSuffix(o.ClusterDomain, ".")
 	if o.XDSPort <= 0 {
 		o.XDSPort = XDSPort
 	}

@@ -426,3 +426,24 @@ func TestDeploymentsUseRecreateAndProbes(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBindPort(t *testing.T) {
+	cases := []struct {
+		addr     string
+		fallback int32
+		want     int32
+	}{
+		{":18000", 18000, 18000},
+		{"127.0.0.1:28000", 18000, 28000},
+		{"[::]:19443", 18000, 19443},
+		{"", 18000, 18000},
+		{"invalid", 18000, 18000},
+		{":0", 18000, 18000},
+		{":70000", 18000, 18000},
+	}
+	for _, tc := range cases {
+		if got := parseBindPort(tc.addr, tc.fallback); got != tc.want {
+			t.Fatalf("parseBindPort(%q, %d) = %d, want %d", tc.addr, tc.fallback, got, tc.want)
+		}
+	}
+}

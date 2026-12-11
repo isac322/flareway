@@ -1022,3 +1022,101 @@ func TestServiceTokenEmergencyRotationBypassesGraceAndRotatesFirst(t *testing.T)
 		t.Fatalf("unexpected previous secret expiry annotation retained on emergency rotation")
 	}
 }
+
+func TestServiceTokenEmergencyRotationRecoveryKeepsDisabledTokenDisabled(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	api := &serviceTokenFakeAPI{
+		now:     func() time.Time { return now },
+		tokens:  make(map[string]flarecloudflare.ServiceToken),
+		secrets: make(map[string]string),
+	}
+	world := newServiceTokenWorld(t, api, now)
+
+	const remoteID = "tok-leaked-recover"
+	api.tokens[remoteID] = flarecloudflare.ServiceToken{
+		ID:       remoteID,
+		Name:     "token",
+		ClientID: "cid-1",
+		Duration: "8760h",
+		Enabled:  false,
+	}
+	api.secrets[remoteID] = "leaked-secret"
+
+	var stored v1alpha1.ServiceToken
+	if err := world.kube.Get(ctx, world.request.NamespacedName, &stored); err != nil {
+		t.Fatal(err)
+	}
+	stored.Status.TokenID = remoteID
+	stored.Status.OwnershipVerified = true
+	stored.Status.ObservedGeneration = 1
+	stored.Status.AppliedGeneration = 1
+	stored.Status.AppliedAccountID = world.account.Spec.AccountID
+	if err := world.kube.Status().Update(ctx, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := world.kube.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "tenant",
+			Name:      "token-credentials",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         v1alpha1.GroupVersion.String(),
+				Kind:               "ServiceToken",
+				Name:               stored.Name,
+				UID:                stored.UID,
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+			}},
+			Annotations: map[string]string{
+				v1alpha1.ServiceTokenIDAnnotation: remoteID,
+			},
+		},
+		Data: map[string][]byte{
+			v1alpha1.ServiceTokenClientIDKey:     []byte("cid-1"),
+			v1alpha1.ServiceTokenClientSecretKey: []byte("leaked-secret"),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	requestedAt := metav1.NewTime(now)
+	stored.Generation = 2
+	stored.Spec.Rotation.RequestedAt = &requestedAt
+	if err := world.kube.Update(ctx, &stored); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 1: RotateServiceToken fails ambiguously (503). Journal must be preserved and UpdateServiceToken not called.
+	api.rotateErr = cloudflareAPIError(http.StatusServiceUnavailable)
+	api.calls = nil
+	world.restart(nil)
+	if _, err := world.reconciler.Reconcile(ctx, world.request); err == nil {
+		t.Fatal("expected error from failing RotateServiceToken")
+	}
+	if api.updates != 0 {
+		t.Fatalf("Pass 1 updates = %d, want 0 (must not re-enable disabled token before rotate)", api.updates)
+	}
+
+	// Pass 2: Retrying while the rotating journal for requestedAt is unresolved must halt in RotationRecoveryRequired
+	// and keep the leaked remote token disabled without calling UpdateServiceToken.
+	api.rotateErr = nil
+	api.calls = nil
+	world.restart(nil)
+	if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+		t.Fatalf("Pass 2 recovery Reconcile error = %v", err)
+	}
+	if api.updates != 0 || api.rotates != 0 {
+		t.Fatalf("Pass 2 must neither re-enable leaked token nor double-rotate: updates=%d rotates=%d calls=%v", api.updates, api.rotates, api.calls)
+	}
+	if api.tokens[remoteID].Enabled {
+		t.Fatal("leaked remote ServiceToken was re-enabled while rotation remained unconfirmed")
+	}
+	var current v1alpha1.ServiceToken
+	if err := world.kube.Get(ctx, world.request.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	ready := serviceTokenCondition(current.Status.Conditions, "Ready")
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "RotationRecoveryRequired" {
+		t.Fatalf("Ready = %+v, want False/RotationRecoveryRequired", ready)
+	}
+}

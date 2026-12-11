@@ -55,10 +55,12 @@ Envoy converge. `ConfigApplied=True` and matching desired/applied versions
 prove the published configuration reached the data plane, including its
 blocked rules; they do not prove all managed DNS records or private routing
 prerequisites are ready. A missing private VirtualNetwork or HostnameRoute
-blocks its listener, while a missing origin-JWT TLS-decryption contract on a
-private HTTPS/TLS listener blocks only the offending domain (`cleartext HTTP`
-private listeners do not carry Access JWTs and are exempt). Healthy listeners can
-still converge. Shared account and DeviceSettings failures
+blocks its listener, while a missing `:443` / `assumeGatewayTLSDecryption`
+origin-JWT contract on a private HTTPS listener (`originJWT.mode: Required`)
+blocks only the offending domain (private listeners are HTTPS-only on Flareway,
+and non-`80`/`443` ports must set `originJWT.mode: Disabled` because Cloudflare
+Access only injects Access JWTs over WARP on standard ports `80`/`443`).
+Healthy listeners can still converge. Shared account and DeviceSettings failures
 deny unprovisioned and uncached private listeners; during a transient
 CloudflareAccount outage, already-converged private listeners keep
 last-known-good forwarding only when an authorized converged

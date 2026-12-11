@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -222,5 +223,30 @@ func TestNextClientCertRotationDelay(t *testing.T) {
 	dueDelay, ok := NextClientCertRotationDelay(secret, rt)
 	if !ok || dueDelay != 0 {
 		t.Fatalf("at RotationTime delay = (%v, %v), want (0, true)", dueDelay, ok)
+	}
+}
+
+func TestServerTLSProviderWithClusterDomainSAN(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	kube := fake.NewClientBuilder().WithScheme(scheme).Build()
+	provider := NewServerTLSProvider(kube, "flareway-ops", WithNow(time.Now), WithClusterDomain("corp.internal."))
+	if err := provider.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh() error = %v", err)
+	}
+	cfg := provider.TLSConfig()
+	handshaked, err := cfg.GetConfigForClient(&tls.ClientHelloInfo{})
+	if err != nil {
+		t.Fatalf("GetConfigForClient() error = %v", err)
+	}
+	leaf, err := x509.ParseCertificate(handshaked.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatalf("ParseCertificate() error = %v", err)
+	}
+	const wantSAN = "flareway-xds.flareway-ops.svc.corp.internal"
+	if !slices.Contains(leaf.DNSNames, wantSAN) {
+		t.Fatalf("server cert DNSNames = %v, want %q", leaf.DNSNames, wantSAN)
 	}
 }

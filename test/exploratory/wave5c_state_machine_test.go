@@ -455,4 +455,64 @@ func (m *rotationMachine) EmergencyRotateWhenDisabled(rt *rapid.T) {
 	}
 }
 
+func (m *rotationMachine) AmbiguousRotateRecovery(rt *rapid.T) {
+	ctx := context.Background()
+	var tok v1alpha1.ServiceToken
+	must(rt, m.h.apiReader.Get(ctx, types.NamespacedName{Namespace: m.ns, Name: m.tokName}, &tok), "get token")
+
+	disabledOutOfBand := rapid.Bool().Draw(rt, "disabledOutOfBand")
+	if disabledOutOfBand {
+		for _, item := range m.h.stub.State.AccessServiceTokens("accounts/" + wave5cAccountID) {
+			if item.ID == tok.Status.TokenID {
+				item.Enabled = false
+				m.h.stub.State.AddAccessServiceToken(wave5cAccountID, item, "leaked-placeholder")
+				break
+			}
+		}
+	}
+
+	if m.inGrace {
+		m.clockMu.Lock()
+		m.clock = m.clock.Add(65 * time.Minute)
+		m.clockMu.Unlock()
+	}
+
+	// Inject one ambiguous 503 on RotateServiceToken: controller must halt in RotationRecoveryRequired
+	// without re-enabling a disabled remote token before a new RequestedAt confirms recovery.
+	m.h.stub.Fault(http.MethodPost, `^/accounts/[^/]+/access/service_tokens/[^/]+/rotate$`, cfstub.Fault{Status: http.StatusServiceUnavailable, Times: 1})
+	beforeUpdates := countPublicCalls(m.h.stub, http.MethodPut, `^/accounts/[^/]+/access/service_tokens/[^/]+$`)
+	m.bumpRequestedAt(rt)
+	must(rt, m.h.waitStable(ctx, expectObject(types.NamespacedName{Namespace: m.ns, Name: m.tokName}, &v1alpha1.ServiceToken{}, func(obj client.Object) error {
+		cur := obj.(*v1alpha1.ServiceToken)
+		ready := meta.FindStatusCondition(cur.Status.Conditions, "Ready")
+		if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "RotationRecoveryRequired" {
+			return fmt.Errorf("token %s Ready=%+v, want False/RotationRecoveryRequired", cur.Name, ready)
+		}
+		return nil
+	})), "rotation recovery required")
+
+	if disabledOutOfBand {
+		afterUpdates := countPublicCalls(m.h.stub, http.MethodPut, `^/accounts/[^/]+/access/service_tokens/[^/]+$`)
+		if afterUpdates != beforeUpdates {
+			rt.Fatalf("emergency rotation recovery called PUT UpdateServiceToken (%d -> %d) while unconfirmed", beforeUpdates, afterUpdates)
+		}
+		for _, item := range m.h.stub.State.AccessServiceTokens("accounts/" + wave5cAccountID) {
+			if item.ID == tok.Status.TokenID && item.Enabled {
+				rt.Fatalf("disabled remote token was re-enabled while rotation remained unconfirmed")
+			}
+		}
+	}
+
+	// Bump RequestedAt to explicitly acknowledge and recover cleanly.
+	beforeRotates := countPublicCalls(m.h.stub, http.MethodPost, `^/accounts/[^/]+/access/service_tokens/[^/]+/rotate$`)
+	m.bumpRequestedAt(rt)
+	must(rt, m.h.waitStable(ctx, m.tokenReadyExpectation()), "recovered after explicit requestedAt bump")
+	afterRotates := countPublicCalls(m.h.stub, http.MethodPost, `^/accounts/[^/]+/access/service_tokens/[^/]+/rotate$`)
+	if afterRotates != beforeRotates+1 {
+		rt.Fatalf("recovery rotate calls = %d -> %d, want +1", beforeRotates, afterRotates)
+	}
+	m.rotCount++
+	m.inGrace = !disabledOutOfBand
+}
+
 func (m *rotationMachine) Check(*rapid.T) {}

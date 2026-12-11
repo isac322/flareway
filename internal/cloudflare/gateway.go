@@ -368,7 +368,7 @@ func (client *Client) ReplaceGatewayListItems(ctx context.Context, listID, name 
 }
 
 func (client *Client) listGatewayListItems(ctx context.Context, listID string) ([]GatewayListItem, error) {
-	return paginateV4PagesWithMode[zero_trust.GatewayItem, GatewayListItem](
+	return paginateV4Pages[zero_trust.GatewayItem, GatewayListItem](
 		ctx,
 		"list Cloudflare Gateway list items",
 		1,
@@ -386,8 +386,6 @@ func (client *Client) listGatewayListItems(ctx context.Context, listID string) (
 		func(item zero_trust.GatewayItem) (GatewayListItem, bool, error) {
 			return GatewayListItem{Value: item.Value, Description: item.Description}, true, nil
 		},
-		false,
-		client.logger,
 	)
 }
 

@@ -340,4 +340,44 @@ func TestWave5CEnumBijectionsAndTolerantPagination(t *testing.T) {
 	); err == nil || !strings.Contains(err.Error(), "did not advance") {
 		t.Fatalf("expected pagination stall error on repeated undecodable page, got %v", err)
 	}
+
+	// ListIdentityProviders preserves identity-only ReadOnly stubs for named undecodable entries
+	// so brownfield IdPs do not break listing while create recovery detects name collisions.
+	var includeBlankIDP bool
+	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/accounts/"+accountID+"/access/identity_providers" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if includeBlankIDP {
+			_, _ = w.Write([]byte(`{
+				"success": true,
+				"result": [{"id":"","name":"","type":"future_idp","config":{}}],
+				"result_info":{"page":1,"per_page":100,"total_pages":1}
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"success": true,
+			"result": [
+				{"id":"idp-bad","name":"flareway-scim-pending-marker","type":"future_idp","config":{}},
+				{"id":"idp-otp","name":"One-time PIN","type":"onetimepin","config":{}}
+			],
+			"result_info":{"page":1,"per_page":100,"total_pages":1}
+		}`))
+	}))
+	t.Cleanup(idpSrv.Close)
+
+	idpClient := New("test-token", accountID, logr.Discard(), WithBaseURL(idpSrv.URL), WithLimiter(rate.NewLimiter(rate.Inf, 0)))
+	providers, err := idpClient.ListIdentityProviders(context.Background())
+	if err != nil {
+		t.Fatalf("ListIdentityProviders failed on named brownfield IdP: %v", err)
+	}
+	if len(providers) != 2 || providers[0].ID != "idp-bad" || providers[0].Name != "flareway-scim-pending-marker" || !providers[0].ReadOnly || providers[1].ID != "idp-otp" {
+		t.Fatalf("unexpected ListIdentityProviders result = %+v", providers)
+	}
+	includeBlankIDP = true
+	if _, err := idpClient.ListIdentityProviders(context.Background()); err == nil {
+		t.Fatal("expected strict failure for undecodable identity provider with empty id and name")
+	}
 }
