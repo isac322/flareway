@@ -751,8 +751,12 @@ func TestServiceTokenRecordedZoneDelete(t *testing.T) {
 				clientCalls++
 				return otherAPI, nil
 			}
-			_, err := world.reconciler.Reconcile(ctx, world.request)
-			if !errors.Is(err, tc.wantErr) {
+			res, err := world.reconciler.Reconcile(ctx, world.request)
+			if errors.Is(tc.wantErr, errRecordedAccountMismatch) {
+				if err != nil || res.RequeueAfter != 0 {
+					t.Fatalf("res = %+v, err = %v; want Result{} nil (no backoff on recorded account mismatch)", res, err)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
 			if clientCalls != tc.wantCalls {
@@ -766,8 +770,8 @@ func TestServiceTokenRecordedZoneDelete(t *testing.T) {
 				t.Fatalf("expected finalizer retained, err=%v finalizers=%v", err, retained.Finalizers)
 			}
 			blocked := serviceTokenCondition(retained.Status.Conditions, "CleanupBlocked")
-			if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" {
-				t.Fatalf("CleanupBlocked = %#v, want True/Conflict", blocked)
+			if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" || !strings.Contains(blocked.Message, tc.wantErr.Error()) {
+				t.Fatalf("CleanupBlocked = %#v, want True/Conflict containing %q", blocked, tc.wantErr.Error())
 			}
 		})
 	}

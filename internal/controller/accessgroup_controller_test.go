@@ -21,6 +21,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -123,7 +124,7 @@ func TestAccessGroupErrorPreservesRecordedZoneID(t *testing.T) {
 			mutate: func(g *v1alpha1.AccessGroup) {
 				g.Spec.AccountRef.Name = "missing-account"
 			},
-			wantErr: true,
+			wantReason: "Pending",
 		},
 		{
 			name: "unverified_target_zone_preserves_recorded_zone",
@@ -509,14 +510,15 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 		if err := kube.Delete(ctx, grp); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := r.Reconcile(ctx, req); err == nil || clientCalls != 0 {
-			t.Fatalf("expected denial with 0 client calls, err=%v clientCalls=%d", err, clientCalls)
-		} else if reason := privateErrorReason(err); reason != authz.ReasonRefNotPermitted {
-			t.Fatalf("denial reason = %q, want %q", reason, authz.ReasonRefNotPermitted)
+		if res, err := r.Reconcile(ctx, req); err != nil || res.RequeueAfter != 0 || clientCalls != 0 {
+			t.Fatalf("expected non-backoff denial with 0 client calls, res=%+v err=%v clientCalls=%d", res, err, clientCalls)
 		}
 		var retained v1alpha1.AccessGroup
 		if err := kube.Get(ctx, req.NamespacedName, &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessGroupFinalizer) {
 			t.Fatalf("expected finalizer kept on denied delete, err=%v finalizers=%v", err, retained.Finalizers)
+		}
+		if blocked := serviceTokenCondition(retained.Status.Conditions, "CleanupBlocked"); blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != authz.ReasonRefNotPermitted {
+			t.Fatalf("CleanupBlocked = %#v, want True/%s", blocked, authz.ReasonRefNotPermitted)
 		}
 	})
 
@@ -577,9 +579,9 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 			if err := kube.Delete(ctx, grp); err != nil {
 				t.Fatal(err)
 			}
-			_, err := r.Reconcile(ctx, req)
-			if !errors.Is(err, errRecordedZoneNotVerified) || clientCalls != 0 {
-				t.Fatalf("expected errRecordedZoneNotVerified with 0 client calls, err=%v clientCalls=%d", err, clientCalls)
+			res, err := r.Reconcile(ctx, req)
+			if err != nil || res.RequeueAfter != 0 || clientCalls != 0 {
+				t.Fatalf("expected non-backoff blocked delete with 0 client calls, res=%+v err=%v clientCalls=%d", res, err, clientCalls)
 			}
 			if _, ok := cf.zones["zone-a"]["grp-1"]; !ok {
 				t.Fatal("remote group in zone-a was unexpectedly deleted")
@@ -587,6 +589,9 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 			var retained v1alpha1.AccessGroup
 			if err := kube.Get(ctx, req.NamespacedName, &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessGroupFinalizer) {
 				t.Fatalf("expected finalizer kept on unverified recorded zone delete, err=%v finalizers=%v", err, retained.Finalizers)
+			}
+			if blocked := serviceTokenCondition(retained.Status.Conditions, "CleanupBlocked"); blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Invalid" || !strings.Contains(blocked.Message, errRecordedZoneNotVerified.Error()) {
+				t.Fatalf("CleanupBlocked = %#v, want True/Invalid matching errRecordedZoneNotVerified", blocked)
 			}
 		})
 	}
@@ -754,8 +759,12 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 
 			clientCalls = 0
 			activeCF = otherCF
-			_, err := r.Reconcile(ctx, req)
-			if !errors.Is(err, tc.wantErr) {
+			res, err := r.Reconcile(ctx, req)
+			if errors.Is(tc.wantErr, errRecordedAccountMismatch) {
+				if err != nil || res.RequeueAfter != 0 {
+					t.Fatalf("res=%+v err=%v, want Result{} nil (no backoff on recorded account mismatch)", res, err)
+				}
+			} else if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
 			if clientCalls != tc.wantCalls {
@@ -767,6 +776,9 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 			var retained v1alpha1.AccessGroup
 			if err := kube.Get(ctx, req.NamespacedName, &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessGroupFinalizer) {
 				t.Fatalf("expected finalizer retained, err=%v finalizers=%v", err, retained.Finalizers)
+			}
+			if blocked := serviceTokenCondition(retained.Status.Conditions, "CleanupBlocked"); blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" || !strings.Contains(blocked.Message, tc.wantErr.Error()) {
+				t.Fatalf("CleanupBlocked = %#v, want True/Conflict containing %q", blocked, tc.wantErr.Error())
 			}
 		})
 	}

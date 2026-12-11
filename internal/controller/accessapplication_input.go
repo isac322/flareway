@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -76,7 +77,7 @@ func dependencyAccountMatches(appliedAccountID, wantAccountID string) bool {
 func authorizeAccessNamespacePlatformObject(ctx context.Context, kube client.Client, namespaceName string, account *v1alpha1.CloudflareAccount, request authz.Request) error {
 	var namespace corev1.Namespace
 	if err := kube.Get(ctx, types.NamespacedName{Name: namespaceName}, &namespace); err != nil {
-		return fmt.Errorf("get namespace %q: %w", namespaceName, err)
+		return classifyKubeLookupError(err, authz.ReasonRefNotPermitted, fmt.Sprintf("get namespace %q", namespaceName))
 	}
 	decision := authz.Evaluate(account, &namespace, request)
 	if !decision.Allowed {
@@ -146,6 +147,11 @@ func (r *AccessApplicationReconciler) validateLocalAccessPolicyRules(ctx context
 					audit.RecordFault(faults.WrapMessage(class, "TargetNotFound", wrapped.Error(), wrapped))
 					continue
 				}
+				var validation accessValidationError
+				if _, disp, _ := classifyReconcileError(wrapped, ""); disp == dispositionRetry && !errors.As(err, &validation) {
+					audit.RecordFault(faults.WrapMessage(faults.ClassTransient, accessValidationReason(wrapped), wrapped.Error(), wrapped))
+					continue
+				}
 				audit.RecordError(wrapped, faults.ClassInvalid, accessValidationReason(err))
 			}
 		}
@@ -164,7 +170,7 @@ func (r *AccessApplicationReconciler) validateLocalAccessRule(ctx context.Contex
 		}
 	}
 	if set != 1 {
-		return fmt.Errorf("expected exactly one rule field, got %d", set)
+		return accessValidationError{reason: "Invalid", message: fmt.Sprintf("expected exactly one rule field, got %d", set)}
 	}
 	checkStatus := func(targetNamespace, kind string, generation, appliedGeneration int64, appliedAccountID string, conditions []metav1.Condition, authzReq authz.Request) error {
 		return r.verifyAccessDependencyStatus(
@@ -368,7 +374,7 @@ func (r *AccessApplicationReconciler) validateLocalAccessListRule(ctx context.Co
 		return authorizeAccessExternalReference(ctx, r.Client, namespace, account)
 	}
 	if rule.ListRef == nil {
-		return errors.New("listId or listRef is required")
+		return accessValidationError{reason: "Invalid", message: "listId or listRef is required"}
 	}
 	targetNamespace := referenceNamespace(namespace, *rule.ListRef)
 	if err := authorizeAccessReference(ctx, r.Client, namespace, targetNamespace, account, "ZeroTrustList"); err != nil {
@@ -515,7 +521,15 @@ func recordAuditDependencyError(audit *faults.Audit, bound bool, err error) {
 		return
 	}
 	if f, ok := faults.Classify(err); ok && f.Class != faults.ClassNone {
-		audit.RecordError(err, f.Class, f.Reason)
+		if bound && f.Class == faults.ClassInvalid && isAccessDependencyDeleted(err) {
+			cause := f.Cause
+			if cause == nil {
+				cause = f
+			}
+			audit.RecordFault(faults.WrapMessage(faults.ClassBoundDepDeleted, "TargetNotFound", f.Error(), cause))
+			return
+		}
+		audit.RecordFault(f)
 		return
 	}
 	if isAccessDependencyPendingError(err) {
@@ -528,6 +542,11 @@ func recordAuditDependencyError(audit *faults.Audit, bound bool, err error) {
 			class = faults.ClassBoundDepDeleted
 		}
 		audit.RecordFault(faults.WrapMessage(class, "TargetNotFound", err.Error(), err))
+		return
+	}
+	var validation accessValidationError
+	if _, disp, _ := classifyReconcileError(err, ""); disp == dispositionRetry && !errors.As(err, &validation) {
+		audit.RecordFault(faults.WrapMessage(faults.ClassTransient, accessValidationReason(err), err.Error(), err))
 		return
 	}
 	audit.RecordError(err, faults.ClassInvalid, accessValidationReason(err))
@@ -581,7 +600,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 	ids := make([]string, 0, len(application.Spec.Policies))
 	var namespace corev1.Namespace
 	if err := r.Get(ctx, types.NamespacedName{Name: application.Namespace}, &namespace); err != nil {
-		return nil, fmt.Errorf("get AccessApplication namespace: %w", err)
+		return nil, classifyKubeLookupError(err, authz.ReasonRefNotPermitted, fmt.Sprintf("get AccessApplication namespace %q", application.Namespace))
 	}
 	var policyAudit faults.Audit
 	bound := accessApplicationGenerationBound(application)
@@ -612,9 +631,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 							if boundOrInitial {
 								class = faults.ClassBoundDepDeleted
 							}
-							return faults.WrapMessage(class, "TargetNotFound",
-								fmt.Sprintf("external Access policy %q could not be resolved: %v", policyID, err),
-								accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external Access policy %q could not be resolved: %v", policyID, err)})
+							return newPollWaitFault(class, "TargetNotFound", externalRefNotFoundRequeue, err, "external Access policy %q could not be resolved: %v", policyID, err)
 						}
 						return fmt.Errorf("resolve external Access policy %q: %w", policyID, err)
 					}
@@ -693,9 +710,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 						if boundOrInitial {
 							class = faults.ClassBoundDepDeleted
 						}
-						return faults.WrapMessage(class, "TargetNotFound",
-							fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", policyNamespace, policyName, err),
-							accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s remote policy could not be resolved: %v", policyNamespace, policyName, err)})
+						return newPollWaitFault(class, "TargetNotFound", externalRefNotFoundRequeue, err, "the AccessPolicy %s/%s remote policy could not be resolved: %v", policyNamespace, policyName, err)
 					}
 					return fmt.Errorf("resolve AccessPolicy %s/%s remote policy: %w", policyNamespace, policyName, err)
 				}
@@ -786,9 +801,18 @@ func (r *AccessApplicationReconciler) resolveIdentityProviders(ctx context.Conte
 		id, err := r.resolveIdentityProviderReference(ctx, application.Namespace, reference, account, remote, checks, boundOrInitial)
 		if err != nil {
 			f, fOk := faults.Classify(err)
+			var validation accessValidationError
 			switch {
 			case fOk && f.Class != faults.ClassNone:
-				idpAudit.RecordFault(f)
+				if bound && f.Class == faults.ClassInvalid && isAccessDependencyDeleted(err) {
+					cause := f.Cause
+					if cause == nil {
+						cause = f
+					}
+					idpAudit.RecordFault(faults.WrapMessage(faults.ClassBoundDepDeleted, "TargetNotFound", f.Error(), cause))
+				} else {
+					idpAudit.RecordFault(f)
+				}
 			case isAccessDependencyPendingError(err):
 				idpAudit.RecordFault(faults.WrapMessage(faults.ClassPending, "Pending", err.Error(), err))
 			case isAccessDependencyDeleted(err):
@@ -798,7 +822,11 @@ func (r *AccessApplicationReconciler) resolveIdentityProviders(ctx context.Conte
 				}
 				idpAudit.RecordFault(faults.WrapMessage(class, "TargetNotFound", err.Error(), err))
 			default:
-				idpAudit.RecordError(err, faults.ClassInvalid, accessValidationReason(err))
+				if _, disp, _ := classifyReconcileError(err, ""); disp == dispositionRetry && !errors.As(err, &validation) {
+					idpAudit.RecordFault(faults.WrapMessage(faults.ClassTransient, accessValidationReason(err), err.Error(), err))
+				} else {
+					idpAudit.RecordError(err, faults.ClassInvalid, accessValidationReason(err))
+				}
 			}
 			continue
 		}
@@ -833,9 +861,7 @@ func (r *AccessApplicationReconciler) resolveIdentityProviderReference(
 						if boundOrInitial {
 							class = faults.ClassBoundDepDeleted
 						}
-						return faults.WrapMessage(class, "TargetNotFound",
-							fmt.Sprintf("external IdentityProvider %q could not be resolved: %v", providerID, err),
-							accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external IdentityProvider %q could not be resolved: %v", providerID, err)})
+						return newPollWaitFault(class, "TargetNotFound", externalRefNotFoundRequeue, err, "external IdentityProvider %q could not be resolved: %v", providerID, err)
 					}
 					return fmt.Errorf("resolve external IdentityProvider %q: %w", providerID, err)
 				}
@@ -880,9 +906,7 @@ func (r *AccessApplicationReconciler) resolveIdentityProviderReference(
 					if boundOrInitial {
 						class = faults.ClassBoundDepDeleted
 					}
-					return faults.WrapMessage(class, "TargetNotFound",
-						fmt.Sprintf("the IdentityProvider %s/%s remote provider could not be resolved: %v", namespace, providerName, err),
-						accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the IdentityProvider %s/%s remote provider could not be resolved: %v", namespace, providerName, err)})
+					return newPollWaitFault(class, "TargetNotFound", externalRefNotFoundRequeue, err, "the IdentityProvider %s/%s remote provider could not be resolved: %v", namespace, providerName, err)
 				}
 				return fmt.Errorf("resolve IdentityProvider %s/%s remote provider: %w", namespace, providerName, err)
 			}
@@ -1034,11 +1058,26 @@ func (r *AccessApplicationReconciler) readAccessApplicationSecret(ctx context.Co
 }
 
 type accessValidationError struct {
-	reason  string
-	message string
+	reason       string
+	message      string
+	disp         errorDisposition
+	requeueAfter time.Duration
+	cause        error
 }
 
 func (err accessValidationError) Error() string { return err.message }
+
+func (err accessValidationError) Unwrap() error { return err.cause }
+
+func (err accessValidationError) reconcileErrorClass() (string, errorDisposition, time.Duration) {
+	if err.disp != dispositionRetry {
+		return err.reason, err.disp, err.requeueAfter
+	}
+	if isWatchDrivenReason(err.reason) {
+		return err.reason, dispositionWaitWatch, 0
+	}
+	return err.reason, dispositionTerminal, 0
+}
 
 type accessDependencyDeletedError struct {
 	err error
@@ -1066,13 +1105,13 @@ func accessValidationReason(err error) string {
 	if faults.IsTransient(err) {
 		return "CloudflareError"
 	}
-	if reason := privateErrorReason(err); reason != "" && reason != "Pending" {
+	if reason, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry && reason != "" {
 		return reason
 	}
 	if apierrors.IsNotFound(err) || isAccessDependencyDeleted(err) {
 		return "TargetNotFound"
 	}
-	return "Invalid"
+	return "Pending"
 }
 
 func remoteApplicationInput(

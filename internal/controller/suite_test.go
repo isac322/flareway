@@ -191,11 +191,22 @@ func controlledSnapshotBuild(gateway *ir.Gateway, cfg *v1alpha1.GatewayClassConf
 	return translator.Build(gateway, cfg)
 }
 
-func gatewayAPIModuleDirectory() string {
+func gatewayAPIModuleDir() (string, error) {
 	command := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/gateway-api")
 	output, err := command.Output()
-	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
+	if err != nil {
+		return "", err
+	}
 	directory := strings.TrimSpace(string(output))
+	if directory == "" {
+		return "", fmt.Errorf("empty sigs.k8s.io/gateway-api module directory")
+	}
+	return directory, nil
+}
+
+func gatewayAPIModuleDirectory() string {
+	directory, err := gatewayAPIModuleDir()
+	gomega.ExpectWithOffset(1, err).NotTo(gomega.HaveOccurred())
 	gomega.ExpectWithOffset(1, directory).NotTo(gomega.BeEmpty())
 	return directory
 }

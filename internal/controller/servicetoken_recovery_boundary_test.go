@@ -74,6 +74,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 )
 
@@ -774,8 +775,8 @@ func TestServiceTokenGrantRevocationDeniesBeforeRemote(t *testing.T) {
 		world := newServiceTokenWorld(t, api, serviceTokenBoundaryClock)
 		revoke(t, world)
 
-		if _, err := world.reconciler.Reconcile(ctx, world.request); err == nil {
-			t.Fatal("reconcile unexpectedly succeeded after the grant was revoked")
+		if res, err := world.reconciler.Reconcile(ctx, world.request); err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("expected non-backoff terminal denial after grant revocation, got res=%+v err=%v", res, err)
 		}
 		if len(api.calls) != 0 {
 			t.Fatalf("Cloudflare API was called after the grant was revoked: %v", api.calls)
@@ -784,8 +785,8 @@ func TestServiceTokenGrantRevocationDeniesBeforeRemote(t *testing.T) {
 		if err := world.kube.Get(ctx, world.request.NamespacedName, &current); err != nil {
 			t.Fatal(err)
 		}
-		if ready := serviceTokenCondition(current.Status.Conditions, "Ready"); ready == nil || ready.Status == metav1.ConditionTrue {
-			t.Fatalf("denied reconcile reported Ready: %#v", current.Status.Conditions)
+		if ready := serviceTokenCondition(current.Status.Conditions, "Ready"); ready == nil || ready.Status == metav1.ConditionTrue || ready.Reason != authz.ReasonRefNotPermitted {
+			t.Fatalf("denied reconcile Ready condition = %#v, want False/%s", ready, authz.ReasonRefNotPermitted)
 		}
 	})
 
@@ -797,8 +798,15 @@ func TestServiceTokenGrantRevocationDeniesBeforeRemote(t *testing.T) {
 		calls := len(api.calls)
 
 		world.restart(nil)
-		if _, err := world.reconciler.Reconcile(ctx, world.request); err == nil {
-			t.Fatal("reconcile unexpectedly succeeded after the grant was revoked")
+		if res, err := world.reconciler.Reconcile(ctx, world.request); err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("expected non-backoff terminal denial for pending attempt after grant revocation, got res=%+v err=%v", res, err)
+		}
+		var frozen v1alpha1.ServiceToken
+		if err := world.kube.Get(ctx, world.request.NamespacedName, &frozen); err != nil {
+			t.Fatal(err)
+		}
+		if ready := serviceTokenCondition(frozen.Status.Conditions, "Ready"); ready == nil || ready.Status == metav1.ConditionTrue || ready.Reason != authz.ReasonRefNotPermitted {
+			t.Fatalf("frozen pending attempt Ready = %#v, want False/%s", ready, authz.ReasonRefNotPermitted)
 		}
 		if len(api.calls) != calls {
 			t.Fatalf("Cloudflare API was called for a pending attempt after revocation: %v", api.calls[calls:])
@@ -1595,8 +1603,8 @@ func TestServiceTokenAttemptMarkerProtectsJournalCreateFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	world.restart(nil)
-	if _, err := world.reconciler.Reconcile(ctx, world.request); err == nil {
-		t.Fatal("blocked deletion unexpectedly succeeded")
+	if res, err := world.reconciler.Reconcile(ctx, world.request); err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("expected non-backoff blocked deletion without error return, got res=%+v err=%v", res, err)
 	}
 	var blocked v1alpha1.ServiceToken
 	if err := world.kube.Get(ctx, world.request.NamespacedName, &blocked); err != nil {
@@ -1768,8 +1776,15 @@ func TestServiceTokenCleanupRecordedZoneAndAPIReader(t *testing.T) {
 			Now:                 func() time.Time { return serviceTokenBoundaryClock },
 		}
 		callsBefore := len(api.calls)
-		if _, err := world.reconciler.Reconcile(ctx, world.request); err == nil {
-			t.Fatal("expected delete blocked when live APIReader sees revoked grant")
+		if res, err := world.reconciler.Reconcile(ctx, world.request); err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("expected non-backoff blocked delete when live APIReader sees revoked grant, got res=%+v err=%v", res, err)
+		}
+		var blocked v1alpha1.ServiceToken
+		if err := world.kube.Get(ctx, world.request.NamespacedName, &blocked); err != nil {
+			t.Fatal(err)
+		}
+		if cond := serviceTokenCondition(blocked.Status.Conditions, "CleanupBlocked"); cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != authz.ReasonRefNotPermitted {
+			t.Fatalf("CleanupBlocked = %#v, want True/%s", cond, authz.ReasonRefNotPermitted)
 		}
 		if len(api.calls) != callsBefore {
 			t.Fatalf("expected 0 remote calls through stale cache, got %v", api.calls[callsBefore:])

@@ -309,8 +309,8 @@ func TestVirtualNetworkBlockedDeletionReportsCleanupBlocked(t *testing.T) {
 	if err := kube.Get(ctx, client.ObjectKeyFromObject(vnet), current); err != nil {
 		t.Fatalf("get VirtualNetwork: %v", err)
 	}
-	if err := reconciler.reconcileDelete(ctx, current); err == nil {
-		t.Fatal("reconcileDelete succeeded while a NetworkRoute still references the VirtualNetwork")
+	if res, err := reconciler.reconcileDelete(ctx, current); err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("reconcileDelete while a NetworkRoute still references the VirtualNetwork returned res=%+v err=%v, want Result{} nil (no backoff)", res, err)
 	}
 
 	final := &v1alpha1.VirtualNetwork{}

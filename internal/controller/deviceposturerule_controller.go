@@ -26,6 +26,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -77,7 +78,7 @@ func (r *DevicePostureRuleReconciler) Reconcile(ctx context.Context, request ctr
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "DevicePostureRule", request.NamespacedName, err)
 	}
 	if !object.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.DevicePostureRuleFinalizer) {
 		base := client.MergeFrom(object.DeepCopy())
@@ -95,8 +96,7 @@ func (r *DevicePostureRuleReconciler) Reconcile(ctx context.Context, request ctr
 	}
 	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, operation, r.NewCloudflareClient)
 	if err != nil {
-		_ = r.patchStatus(ctx, object, "", nil, object.Status.RuleID, metav1.ConditionFalse, privateErrorReason(err), err.Error())
-		return ctrl.Result{}, err
+		return r.finishError(ctx, object, privateErrorReason(err), err)
 	}
 	if object.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly {
 		if object.Spec.ExternalRef == nil || object.Spec.ExternalRef.RuleID == "" {
@@ -113,13 +113,13 @@ func (r *DevicePostureRuleReconciler) Reconcile(ctx context.Context, request ctr
 		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, &remote, id, metav1.ConditionTrue, "Ready", "Device posture rule is observed")
 	}
 	if err = validateDevicePostureRuleSpec(&object.Spec); err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, object.Status.RuleID, metav1.ConditionFalse, "Invalid", err.Error())
+		return r.finishError(ctx, object, "Invalid", privateInvalid("Invalid", "%s", err.Error()))
 	}
 
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
 		forgetGate(r.Invalidator, "DevicePostureRule", request.NamespacedName)
-		return ctrl.Result{}, err
+		return r.finishError(ctx, object, "Pending", err)
 	}
 	description := object.Spec.Description
 	if description != "" {
@@ -133,13 +133,7 @@ func (r *DevicePostureRuleReconciler) Reconcile(ctx context.Context, request ctr
 		if reason == "CloudflareError" || faults.IsTransient(err) {
 			return r.finishRemoteError(ctx, object, err)
 		}
-		if patchErr := r.patchStatus(ctx, object, "", nil, object.Status.RuleID, metav1.ConditionFalse, reason, err.Error()); patchErr != nil {
-			return ctrl.Result{}, patchErr
-		}
-		if reason == "Pending" {
-			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
-		}
-		return ctrl.Result{}, nil
+		return r.finishError(ctx, object, reason, err)
 	}
 	input := flarecloudflare.DevicePostureRuleInput{Name: name, Type: object.Spec.Type, Description: description, Schedule: object.Spec.Schedule, Expiration: object.Spec.Expiration, Match: object.Spec.Match, Input: object.Spec.Input, ConnectionID: connectionID}
 
@@ -245,19 +239,19 @@ func (r *DevicePostureRuleReconciler) resolveIntegrationID(ctx context.Context, 
 	if ref.ExternalID != "" {
 		integrationAPI, ok := api.(flarecloudflare.DevicePostureIntegrationAPI)
 		if !ok {
-			return "", errors.New("the Cloudflare client does not support device posture integrations")
+			return "", newTerminalError("Invalid", "the Cloudflare client does not support device posture integrations")
 		}
 		remote, err := integrationAPI.GetDevicePostureIntegration(ctx, ref.ExternalID)
 		if err != nil {
-			return "", fmt.Errorf("validate external DevicePostureIntegration: %w", err)
+			return "", classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("validate external DevicePostureIntegration %q", ref.ExternalID))
 		}
 		if expected, ok := devicePostureIntegrationTypeForRule(object.Spec.Type); ok && remote.Type != expected {
-			return "", fmt.Errorf("the DevicePostureIntegration type %q is not valid for %s; want %q", remote.Type, object.Spec.Type, expected)
+			return "", newTerminalError("Invalid", "the DevicePostureIntegration type %q is not valid for %s; want %q", remote.Type, object.Spec.Type, expected)
 		}
 		return ref.ExternalID, nil
 	}
 	if ref.ObjectRef == nil {
-		return "", errors.New("input.integrationRef.objectRef is required when externalId is unset")
+		return "", newTerminalError("Invalid", "input.integrationRef.objectRef is required when externalId is unset")
 	}
 	targetNamespace := ref.ObjectRef.Namespace
 	if targetNamespace == "" {
@@ -268,13 +262,13 @@ func (r *DevicePostureRuleReconciler) resolveIntegrationID(ctx context.Context, 
 	}
 	var integration v1alpha1.DevicePostureIntegration
 	if err := r.Get(ctx, types.NamespacedName{Namespace: targetNamespace, Name: ref.ObjectRef.Name}, &integration); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("get DevicePostureIntegration %s/%s", targetNamespace, ref.ObjectRef.Name))
 	}
 	if err := validateAccessReference(object.Namespace, targetNamespace, "DevicePostureIntegration", account.Name, integration.DeletionTimestamp, integration.Status.Conditions, integration.Spec.AccountRef.Name); err != nil {
 		return "", err
 	}
 	if expected, ok := devicePostureIntegrationTypeForRule(object.Spec.Type); ok && integration.Spec.Type != expected {
-		return "", fmt.Errorf("referenced DevicePostureIntegration type %q is not valid for %s; want %q", integration.Spec.Type, object.Spec.Type, expected)
+		return "", newTerminalError("Invalid", "referenced DevicePostureIntegration type %q is not valid for %s; want %q", integration.Spec.Type, object.Spec.Type, expected)
 	}
 	if integration.Status.IntegrationID == "" {
 		return "", accessReferencePendingError{message: "referenced DevicePostureIntegration is not ready"}
@@ -604,25 +598,45 @@ func devicePostureInputFieldSet(value v1alpha1.DevicePostureInput) map[string]bo
 	return fields
 }
 
-func (r *DevicePostureRuleReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.DevicePostureRule) error {
+func (r *DevicePostureRuleReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.DevicePostureRule) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.DevicePostureRuleFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
 	}
 	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete && object.Status.RuleID != "" && object.Status.OwnershipVerified {
 		api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
-			return err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		if err = checkDeleteAccountMatch("DevicePostureRule", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
-			return err
+			return finishCleanupError(err, "Conflict", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		if err = ignoreRemoteNotFound(api.DeleteDevicePostureRule(ctx, object.Status.RuleID)); err != nil {
-			return err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	controllerutil.RemoveFinalizer(object, v1alpha1.DevicePostureRuleFinalizer)
-	return r.Patch(ctx, object, base)
+	return ctrl.Result{}, r.Patch(ctx, object, base)
+}
+
+func (r *DevicePostureRuleReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.DevicePostureRule, reason, message string) error {
+	forgetGate(r.Invalidator, "DevicePostureRule", client.ObjectKeyFromObject(object))
+	baseObject := object.DeepCopy()
+	object.Status.ObservedGeneration = object.Generation
+	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
+		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
+		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
+	)
+	if equality.Semantic.DeepEqual(baseObject.Status, object.Status) {
+		return nil
+	}
+	return r.Status().Patch(ctx, object, client.MergeFrom(baseObject))
 }
 
 func (r *DevicePostureRuleReconciler) patchStatus(ctx context.Context, object *v1alpha1.DevicePostureRule, accountID string, remote *flarecloudflare.DevicePostureRule, id string, status metav1.ConditionStatus, reason, message string) error {
@@ -647,19 +661,23 @@ func (r *DevicePostureRuleReconciler) patchStatus(ctx context.Context, object *v
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), accessCondition(object.Generation, "Accepted", status, reason, message), accessCondition(object.Generation, "Ready", status, reason, message))
-	if reflect.DeepEqual(baseObject.Status, object.Status) {
+	if equality.Semantic.DeepEqual(baseObject.Status, object.Status) {
 		return nil
 	}
 	return r.Status().Patch(ctx, object, client.MergeFrom(baseObject))
 }
 
-// finishRemoteError records the remote failure before returning it for retry.
-// A missing remote object fails closed with Accepted=False; a transient error
-// preserves an established Accepted=True so dependents are not torn down by a
-// temporary Cloudflare outage. The remote argument stays nil so a failed call
-// never stamps ownership or changes the recorded ID.
+func (r *DevicePostureRuleReconciler) finishError(ctx context.Context, object *v1alpha1.DevicePostureRule, reason string, err error) (ctrl.Result, error) {
+	return finishClassifiedError(err, reason, func(resolvedReason, message string) error {
+		return r.patchStatus(ctx, object, "", nil, object.Status.RuleID, metav1.ConditionFalse, resolvedReason, message)
+	})
+}
+
 func (r *DevicePostureRuleReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.DevicePostureRule, err error) (ctrl.Result, error) {
 	forgetGate(r.Invalidator, "DevicePostureRule", client.ObjectKeyFromObject(object))
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+		return r.finishError(ctx, object, "Invalid", err)
+	}
 	reason := "CloudflareError"
 	if flarecloudflare.IsNotFound(err) {
 		reason = "RemoteMissing"
@@ -671,9 +689,9 @@ func (r *DevicePostureRuleReconciler) finishRemoteError(ctx context.Context, obj
 	baseObject := object.DeepCopy()
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), conditions...)
-	if !reflect.DeepEqual(baseObject.Status, object.Status) {
+	if !equality.Semantic.DeepEqual(baseObject.Status, object.Status) {
 		if patchErr := r.Status().Patch(ctx, object, client.MergeFrom(baseObject)); patchErr != nil {
-			return ctrl.Result{}, patchErr
+			return ctrl.Result{}, errors.Join(err, patchErr)
 		}
 	}
 	return ctrl.Result{}, err

@@ -100,8 +100,8 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccountWithD
 					if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
 						class = faults.ClassBoundDepDeleted
 					}
-					return nil, nil, faults.WrapMessage(class, "TargetNotFound",
-						fmt.Sprintf("observe bypass Access application %s%s: %v", bypass.Hostname, bypass.Path, err), err)
+					return nil, nil, newPollWaitFault(class, "TargetNotFound", externalRefNotFoundRequeue, err,
+						"observe bypass Access application %s%s: %v", bypass.Hostname, bypass.Path, err)
 				}
 				return nil, nil, fmt.Errorf("observe bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err)
 			}
@@ -220,8 +220,8 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccountWithD
 			child, err = remote.GetAccessApplication(ctx, scope, declared.ExternalRef.ApplicationID)
 			if err != nil {
 				if isRemoteNotFound(err) {
-					return nil, nil, faults.Wrap(faults.ClassBoundDepDeleted, "TargetNotFound",
-						fmt.Errorf("get adopted bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err))
+					return nil, nil, newPollWaitFault(faults.ClassBoundDepDeleted, "TargetNotFound", externalRefNotFoundRequeue, err,
+						"get adopted bypass Access application %s%s: %v", bypass.Hostname, bypass.Path, err)
 				}
 				return nil, nil, fmt.Errorf("get adopted bypass Access application %s%s: %w", bypass.Hostname, bypass.Path, err)
 			}
@@ -665,9 +665,9 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 		policy, err := remote.GetAccessPolicy(ctx, reference.ExternalRef.PolicyID)
 		if err != nil {
 			if isRemoteNotFound(err) {
-				return "", faults.WrapMessage(faults.ClassBoundDepDeleted, "TargetNotFound",
-					fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err),
-					accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err)})
+				msg := fmt.Sprintf("external bypass Access policy %q could not be resolved: %v", reference.ExternalRef.PolicyID, err)
+				return "", newPollWaitFault(faults.ClassBoundDepDeleted, "TargetNotFound", externalRefNotFoundRequeue,
+					accessValidationError{reason: "TargetNotFound", message: msg}, "%s", msg)
 			}
 			return "", fmt.Errorf("resolve external bypass Access policy %q: %w", reference.ExternalRef.PolicyID, err)
 		}

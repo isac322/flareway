@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -96,7 +97,8 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		if ruleErr == nil {
 			return nil
 		}
-		if accessReferenceErrorReason(ruleErr) == "Pending" {
+		var pending accessReferencePendingError
+		if errors.As(ruleErr, &pending) {
 			if pendingRuleErr == nil {
 				pendingRuleErr = ruleErr
 			}
@@ -106,33 +108,21 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	}
 	include, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Include)
 	if hardErr := captureRuleErr(err); hardErr != nil {
-		if reason := accessReferenceErrorReason(hardErr); reason == "CloudflareError" {
-			return r.finishAccessPolicyError(ctx, object, reason, hardErr)
-		}
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+		return r.finishAccessPolicyError(ctx, object, accessReferenceErrorReason(hardErr), hardErr)
 	}
 	require, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Require)
 	if hardErr := captureRuleErr(err); hardErr != nil {
-		if reason := accessReferenceErrorReason(hardErr); reason == "CloudflareError" {
-			return r.finishAccessPolicyError(ctx, object, reason, hardErr)
-		}
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+		return r.finishAccessPolicyError(ctx, object, accessReferenceErrorReason(hardErr), hardErr)
 	}
 	if object.Spec.Require == nil {
 		require = nil
 	}
 	exclude, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Exclude)
 	if hardErr := captureRuleErr(err); hardErr != nil {
-		if reason := accessReferenceErrorReason(hardErr); reason == "CloudflareError" {
-			return r.finishAccessPolicyError(ctx, object, reason, hardErr)
-		}
-		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+		return r.finishAccessPolicyError(ctx, object, accessReferenceErrorReason(hardErr), hardErr)
 	}
 	if pendingRuleErr != nil {
-		if patchErr := r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, "Pending", pendingRuleErr.Error()); patchErr != nil {
-			return ctrl.Result{}, patchErr
-		}
-		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+		return r.finishAccessPolicyError(ctx, object, "Pending", pendingRuleErr)
 	}
 	if object.Spec.Exclude == nil {
 		exclude = nil
@@ -562,24 +552,23 @@ func accessRulesObserved(values []flarecloudflare.ResolvedAccessRule) ([]v1alpha
 
 func (r *AccessPolicyReconciler) finishAccessPolicyError(ctx context.Context, object *v1alpha1.AccessPolicy, reason string, err error) (ctrl.Result, error) {
 	if accessPolicyErrorReason(err) == "Unsupported" {
+		err = newTerminalError("Unsupported", "%s", err.Error())
 		reason = "Unsupported"
 	}
-	if reason == "CloudflareError" && metaConditionTrue(object.Status.Conditions, "Accepted") && !flarecloudflare.IsNotFound(err) {
-		if patchErr := r.patchAccessPolicyReadyError(ctx, object, reason, err.Error()); patchErr != nil {
-			return ctrl.Result{}, patchErr
+	classifiedReason, disp, requeueAfter := classifyReconcileError(err, reason)
+	if reason == "CloudflareError" && metaConditionTrue(object.Status.Conditions, "Accepted") && !flarecloudflare.IsNotFound(err) && disp == dispositionRetry {
+		if patchErr := r.patchAccessPolicyReadyError(ctx, object, classifiedReason, err.Error()); patchErr != nil {
+			return ctrl.Result{}, errors.Join(err, patchErr)
 		}
 		return ctrl.Result{}, err
 	}
-	if patchErr := r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, reason, err.Error()); patchErr != nil {
+	if patchErr := r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, classifiedReason, err.Error()); patchErr != nil {
+		if disp == dispositionRetry {
+			return ctrl.Result{}, errors.Join(err, patchErr)
+		}
 		return ctrl.Result{}, patchErr
 	}
-	if _, waiting := cloudflareAccountNotReady(err); waiting {
-		return ctrl.Result{}, nil
-	}
-	if reason == "Unsupported" || reason == "Invalid" || reason == "Conflict" {
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{}, err
+	return disp.reconcileResult(err, requeueAfter)
 }
 
 func (r *AccessPolicyReconciler) patchAccessPolicyReadyError(ctx context.Context, object *v1alpha1.AccessPolicy, reason, message string) error {
@@ -593,9 +582,14 @@ func (r *AccessPolicyReconciler) patchAccessPolicyReadyError(ctx context.Context
 		if current.Generation != generation {
 			return nil
 		}
-		base := client.MergeFrom(current.DeepCopy())
+		before := current.DeepCopy()
+		base := client.MergeFrom(before)
 		current.Status.ObservedGeneration = generation
 		current.Status.Conditions = preserveAcceptedCondition(current.Status.Conditions, generation, "Accepted", "Ready", reason, message, nil, r.now())
+		if equality.Semantic.DeepEqual(before.Status, current.Status) {
+			*object = *current
+			return nil
+		}
 		if err := r.Status().Patch(ctx, current, base); err != nil {
 			return err
 		}
@@ -649,20 +643,26 @@ func (r *AccessPolicyReconciler) reconcileDelete(ctx context.Context, object *v1
 		}
 		if len(references) > 0 {
 			message := "Access policy is still referenced by " + strings.Join(references, ", ")
-			if patchErr := r.patchCleanupBlocked(ctx, object, message); patchErr != nil {
+			if patchErr := r.patchCleanupBlocked(ctx, object, "Referenced", message); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
 			return ctrl.Result{RequeueAfter: accessPolicyDeleteRequeue}, nil
 		}
 		api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
-			return ctrl.Result{}, err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		if err = checkDeleteAccountMatch("AccessPolicy", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
-			return ctrl.Result{}, err
+			return finishCleanupError(err, "Conflict", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		if err = ignoreRemoteNotFound(api.DeleteAccessPolicy(ctx, object.Status.PolicyID)); err != nil {
-			return ctrl.Result{}, err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
@@ -728,14 +728,34 @@ func accessApplicationReferencesPolicy(app *v1alpha1.AccessApplication, policy *
 	return false
 }
 
-func (r *AccessPolicyReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.AccessPolicy, message string) error {
-	base := client.MergeFrom(object.DeepCopy())
-	object.Status.ObservedGeneration = object.Generation
-	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
-		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, "Referenced", message),
-		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
-	)
-	return r.Status().Patch(ctx, object, base)
+func (r *AccessPolicyReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.AccessPolicy, reason, message string) error {
+	forgetGate(r.Invalidator, "AccessPolicy", client.ObjectKeyFromObject(object))
+	generation := object.Generation
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		current := new(v1alpha1.AccessPolicy)
+		if err := r.Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+			return err
+		}
+		if current.Generation != generation {
+			return nil
+		}
+		before := current.DeepCopy()
+		base := client.MergeFrom(before)
+		current.Status.ObservedGeneration = generation
+		current.Status.Conditions = mergeAccessConditions(current.Status.Conditions, r.now(),
+			accessCondition(generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
+			accessCondition(generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
+		)
+		if equality.Semantic.DeepEqual(before.Status, current.Status) {
+			*object = *current
+			return nil
+		}
+		if err := r.Status().Patch(ctx, current, base); err != nil {
+			return err
+		}
+		*object = *current
+		return nil
+	})
 }
 func (r *AccessPolicyReconciler) patchAccessPolicyStatus(ctx context.Context, object *v1alpha1.AccessPolicy, accountID string, remote *flarecloudflare.AccessPolicy, owned bool, wouldApply *v1alpha1.AccessPolicyObservedState, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
@@ -767,7 +787,8 @@ func (r *AccessPolicyReconciler) patchAccessPolicyStatus(ctx context.Context, ob
 		if current.Generation != generation {
 			return nil
 		}
-		base := client.MergeFrom(current.DeepCopy())
+		before := current.DeepCopy()
+		base := client.MergeFrom(before)
 		if persistIdentity {
 			current.Status.PolicyID = remote.ID
 			current.Status.OwnershipVerified = owned
@@ -784,6 +805,10 @@ func (r *AccessPolicyReconciler) patchAccessPolicyStatus(ctx context.Context, ob
 		current.Status.AppliedAt = object.Status.AppliedAt
 		current.Status.ObservedGeneration = generation
 		current.Status.Conditions = mergeAccessConditions(current.Status.Conditions, r.now(), accessCondition(generation, "Accepted", status, reason, message), accessCondition(generation, "Ready", status, reason, message))
+		if equality.Semantic.DeepEqual(before.Status, current.Status) {
+			*object = *current
+			return nil
+		}
 		if err := r.Status().Patch(ctx, current, base); err != nil {
 			return err
 		}

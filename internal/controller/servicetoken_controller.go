@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -112,8 +113,9 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				return ctrl.Result{RequeueAfter: time.Millisecond}, nil
 			}
 		}
-		_ = r.patchStatus(ctx, object, flarecloudflare.AccessScope{}, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, privateErrorReason(err), err.Error(), serviceTokenStatusUpdate{})
-		return ctrl.Result{}, err
+		return finishClassifiedError(err, privateErrorReason(err), func(reason, message string) error {
+			return r.patchStatus(ctx, object, flarecloudflare.AccessScope{}, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, reason, message, serviceTokenStatusUpdate{})
+		})
 	}
 	journalSecret, journal, journalErr := r.loadServiceTokenJournal(ctx, object)
 	if journalErr != nil {
@@ -144,7 +146,9 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Conflict", "service token journal identity does not match the live spec; refusing to resume", serviceTokenStatusUpdate{})
 		}
 		if journal == nil || validRejectedForObserve {
-			return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Invalid", err.Error(), serviceTokenStatusUpdate{})
+			return finishClassifiedError(err, "Invalid", func(reason, message string) error {
+				return r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, reason, message, serviceTokenStatusUpdate{})
+			})
 		}
 		// A verified-zone status flap must not strand a pending attempt: resume
 		// under the journaled zone binding after normal grant authorization.
@@ -185,7 +189,9 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
 		forgetGate(r.Invalidator, "ServiceToken", request.NamespacedName)
-		return ctrl.Result{}, err
+		return finishClassifiedError(err, "Pending", func(reason, message string) error {
+			return r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, reason, message, serviceTokenStatusUpdate{OwnershipVerified: object.Status.OwnershipVerified})
+		})
 	}
 	input := flarecloudflare.ServiceTokenInput{Name: name, Duration: object.Spec.Duration, Enabled: object.Spec.Enabled}
 	if rejected, rejectErr := r.rejectServiceTokenSecretCollision(ctx, object, scope, flarecloudflare.ServiceToken{}); rejected || rejectErr != nil {
@@ -487,12 +493,12 @@ func serviceTokenScope(zoneName string, zones []v1alpha1.CloudflareVerifiedZone)
 	for _, zone := range zones {
 		if strings.ToLower(strings.TrimSuffix(zone.Name, ".")) == wanted {
 			if zone.ID == "" {
-				return flarecloudflare.AccessScope{}, fmt.Errorf("zone %q has no verified ID in CloudflareAccount status.verified.zones", zoneName)
+				return flarecloudflare.AccessScope{}, privateInvalid("Invalid", "zone %q has no verified ID in CloudflareAccount status.verified.zones", zoneName)
 			}
 			return flarecloudflare.AccessScope{ZoneID: zone.ID}, nil
 		}
 	}
-	return flarecloudflare.AccessScope{}, fmt.Errorf("zone %q was not verified for the referenced CloudflareAccount", zoneName)
+	return flarecloudflare.AccessScope{}, privateInvalid("Invalid", "zone %q was not verified for the referenced CloudflareAccount", zoneName)
 }
 
 func serviceTokenMatchesInput(remote flarecloudflare.ServiceToken, input flarecloudflare.ServiceTokenInput) bool {
@@ -711,16 +717,22 @@ func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1
 	}
 	journalSecret, journal, journalErr := r.loadServiceTokenJournal(ctx, object)
 	if journalErr != nil && !errors.Is(journalErr, errServiceTokenJournalForeign) {
-		return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "JournalError", journalErr)
+		return finishCleanupError(journalErr, "JournalError", func(reason, message string) error {
+			return r.patchCleanupBlocked(ctx, object, reason, message)
+		})
 	}
 	attemptMarked := controllerutil.ContainsFinalizer(object, serviceTokenAttemptFinalizer)
 	if journal != nil && journal.phase == serviceTokenJournalPhaseRejected {
 		if bad := journal.validateRejected(); bad != nil {
-			return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "JournalError", bad)
+			return finishCleanupError(bad, "JournalError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		deleteDestination := object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly
 		if err := r.cleanupRejectedServiceTokenAttempt(ctx, object, journalSecret, journal, deleteDestination); err != nil {
-			return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "JournalError", err)
+			return finishCleanupError(err, "JournalError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		journalSecret = nil
 		journal = nil
@@ -734,7 +746,7 @@ func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1
 			}
 			if len(references) > 0 {
 				msg := fmt.Sprintf("ServiceToken is still referenced by %s", strings.Join(references, ", "))
-				if patchErr := r.patchCleanupBlockedStatus(ctx, object, "Referenced", msg); patchErr != nil {
+				if patchErr := r.patchCleanupBlocked(ctx, object, "Referenced", msg); patchErr != nil {
 					return ctrl.Result{}, patchErr
 				}
 				return ctrl.Result{RequeueAfter: serviceTokenDeleteRequeue}, nil
@@ -742,7 +754,9 @@ func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1
 			recordedAccountID := object.Status.AppliedAccountID
 			api, account, err := accessClientForRecordedZone(ctx, r.apiReader(), object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, recordedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 			if err != nil {
-				return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
+				return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 			scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
 			if object.Status.ZoneID == "" && recordedAccountID == "" && object.Spec.Zone != "" {
@@ -752,14 +766,20 @@ func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1
 					if err == nil {
 						err = errAmbiguousAccountScoped404
 					}
-					return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
+					return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+						return r.patchCleanupBlocked(ctx, object, reason, message)
+					})
 				}
 				if remote.ID != object.Status.TokenID {
 					mismatchErr := fmt.Errorf("%w: remote service token ID %q does not match status.tokenId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.TokenID)
-					return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "Conflict", mismatchErr)
+					return finishCleanupError(mismatchErr, "Conflict", func(reason, message string) error {
+						return r.patchCleanupBlocked(ctx, object, reason, message)
+					})
 				}
 				if account.Spec.AccountID == "" {
-					return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "Invalid", errors.New("selected CloudflareAccount spec.accountId is empty"))
+					return finishCleanupError(newTerminalError("Invalid", "selected CloudflareAccount spec.accountId is empty"), "Invalid", func(reason, message string) error {
+						return r.patchCleanupBlocked(ctx, object, reason, message)
+					})
 				}
 				statusBase := client.MergeFromWithOptions(object.DeepCopy(), client.MergeFromWithOptimisticLock{})
 				object.Status.AppliedAccountID = account.Spec.AccountID
@@ -769,22 +789,30 @@ func (r *ServiceTokenReconciler) reconcileDelete(ctx context.Context, object *v1
 				recordedAccountID = object.Status.AppliedAccountID
 			}
 			if err = ignoreRecordedScopeDeleteNotFound(api.DeleteServiceToken(ctx, scope, object.Status.TokenID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
-				return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
+				return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 		}
 		if journal != nil && object.Status.TokenID == "" {
 			if err := r.cleanupPendingServiceTokenJournal(ctx, object, journal); err != nil {
-				return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "RemoteError", err)
+				return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 		} else if object.Status.TokenID == "" && attemptMarked {
 			if err := r.cleanupUntrackedServiceTokenAttempts(ctx, object); err != nil {
-				return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, serviceTokenCleanupErrorReason(err), err)
+				return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 		}
 	}
 	if journalSecret != nil {
 		if err := r.deleteServiceTokenJournalSecret(ctx, journalSecret); err != nil {
-			return ctrl.Result{}, r.patchCleanupBlocked(ctx, object, "JournalError", err)
+			return finishCleanupError(err, "JournalError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
@@ -878,7 +906,8 @@ func (r *ServiceTokenReconciler) referencingConsumers(ctx context.Context, token
 }
 
 func (r *ServiceTokenReconciler) patchStatus(ctx context.Context, object *v1alpha1.ServiceToken, scope flarecloudflare.AccessScope, remote flarecloudflare.ServiceToken, status metav1.ConditionStatus, reason, message string, update serviceTokenStatusUpdate) error {
-	base := client.MergeFrom(object.DeepCopy())
+	before := object.DeepCopy()
+	base := client.MergeFrom(before)
 	if remote.ID != "" && (status == metav1.ConditionTrue || update.OwnershipVerified) {
 		object.Status.TokenID = remote.ID
 		object.Status.ClientID = remote.ClientID
@@ -909,8 +938,10 @@ func (r *ServiceTokenReconciler) patchStatus(ctx context.Context, object *v1alph
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "ServiceToken", client.ObjectKeyFromObject(object))
 	}
-	if err := r.Status().Patch(ctx, object, base); err != nil {
-		return err
+	if !equality.Semantic.DeepEqual(before.Status, object.Status) {
+		if err := r.Status().Patch(ctx, object, base); err != nil {
+			return err
+		}
 	}
 	if status == metav1.ConditionTrue || remote.ID != "" {
 		r.clearServiceTokenCreateBackoff(client.ObjectKeyFromObject(object))
@@ -993,36 +1024,18 @@ func (r *ServiceTokenReconciler) finishRemoteErrorForAttempt(ctx context.Context
 	return err
 }
 
-func serviceTokenCleanupErrorReason(err error) string {
-	if errors.Is(err, errRecordedAccountMismatch) || errors.Is(err, errAmbiguousAccountScoped404) {
-		return "Conflict"
-	}
-	if errors.Is(err, errRecordedZoneNotVerified) {
-		return "Invalid"
-	}
-	if _, notReady := cloudflareAccountNotReady(err); notReady {
-		return "AccountUnavailable"
-	}
-	if privateIsValidationError(err) {
-		return privateErrorReason(err)
-	}
-	return "RemoteError"
-}
-
-func (r *ServiceTokenReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.ServiceToken, reason string, cause error) error {
-	if patchErr := r.patchCleanupBlockedStatus(ctx, object, reason, cause.Error()); patchErr != nil {
-		return errors.Join(cause, patchErr)
-	}
-	return cause
-}
-
-func (r *ServiceTokenReconciler) patchCleanupBlockedStatus(ctx context.Context, object *v1alpha1.ServiceToken, reason, message string) error {
-	base := client.MergeFrom(object.DeepCopy())
+func (r *ServiceTokenReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.ServiceToken, reason, message string) error {
+	forgetGate(r.Invalidator, "ServiceToken", client.ObjectKeyFromObject(object))
+	before := object.DeepCopy()
+	base := client.MergeFrom(before)
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
 		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
 		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
 	)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
 	return r.Status().Patch(ctx, object, base)
 }
 

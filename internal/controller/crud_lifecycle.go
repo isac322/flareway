@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
+	"github.com/isac322/flareway/internal/faults"
 	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/observability"
 )
@@ -81,7 +82,11 @@ func evaluateOutOfBandDrift(
 // provisioning account differs from the currently resolved CloudflareAccount.
 func checkDeleteAccountMatch(kind, recordedAccountID, currentAccountID string) error {
 	if recordedAccountID != "" && currentAccountID != "" && recordedAccountID != currentAccountID {
-		return fmt.Errorf("%s was provisioned under Cloudflare account %q, not current account %q; restore spec.accountRef to delete it cleanly", kind, recordedAccountID, currentAccountID)
+		return faults.New(
+			faults.ClassAccountMismatch,
+			"AccountMismatch",
+			fmt.Sprintf("%s was provisioned under Cloudflare account %q, not current account %q; restore spec.accountRef to delete it cleanly", kind, recordedAccountID, currentAccountID),
+		)
 	}
 	return nil
 }

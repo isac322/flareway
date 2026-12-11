@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -90,25 +91,19 @@ func (r *AccessCustomPageReconciler) Reconcile(ctx context.Context, request ctrl
 
 	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 	if err != nil {
-		if finishErr := r.finishError(ctx, object, privateErrorReason(err), err); finishErr != nil {
-			if _, waiting := cloudflareAccountNotReady(err); waiting {
-				return ctrl.Result{}, nil
-			}
-			return ctrl.Result{}, finishErr
-		}
-		return ctrl.Result{}, nil
+		return r.finishError(ctx, object, privateErrorReason(err), err)
 	}
 	input, err := r.customPageInput(ctx, object)
 	if err != nil {
-		return ctrl.Result{}, r.finishError(ctx, object, "Invalid", err)
+		return r.finishError(ctx, object, "Pending", err)
 	}
 	if effectiveManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 		if object.Spec.ExternalRef == nil {
-			return ctrl.Result{}, r.finishError(ctx, object, "Invalid", errors.New("management policy ObserveOnly for AccessCustomPage requires externalRef"))
+			return r.finishError(ctx, object, "Invalid", privateInvalid("Invalid", "management policy ObserveOnly for AccessCustomPage requires externalRef"))
 		}
 		remote, getErr := api.GetAccessCustomPage(ctx, object.Spec.ExternalRef.CustomPageID)
 		if getErr != nil {
-			return ctrl.Result{}, r.finishRemoteError(ctx, object, getErr)
+			return r.finishRemoteError(ctx, object, getErr)
 		}
 		drift := accessCustomPageDrift(input, remote)
 		message := "Access custom page is observed without mutation"
@@ -142,7 +137,7 @@ func (r *AccessCustomPageReconciler) Reconcile(ctx context.Context, request ctrl
 
 	remote, warningsObserved, driftHeld, err := r.reconcileManaged(ctx, api, account.Spec.AccountID, object, input)
 	if err != nil {
-		return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
+		return r.finishRemoteError(ctx, object, err)
 	}
 	if driftHeld {
 		return ctrl.Result{}, nil
@@ -227,13 +222,13 @@ func (r *AccessCustomPageReconciler) reconcileManaged(ctx context.Context, api f
 
 func (r *AccessCustomPageReconciler) customPageInput(ctx context.Context, object *v1alpha1.AccessCustomPage) (flarecloudflare.AccessCustomPageInput, error) {
 	if object.Spec.Name == "" {
-		return flarecloudflare.AccessCustomPageInput{}, errors.New("custom page name is required")
+		return flarecloudflare.AccessCustomPageInput{}, privateInvalid("Invalid", "custom page name is required")
 	}
 	if object.Spec.HTML == "" {
-		return flarecloudflare.AccessCustomPageInput{}, errors.New("custom page HTML is required")
+		return flarecloudflare.AccessCustomPageInput{}, privateInvalid("Invalid", "custom page HTML is required")
 	}
 	if len(object.Spec.HTML) > accessCustomPageHTMLMaxLength {
-		return flarecloudflare.AccessCustomPageInput{}, fmt.Errorf("custom page HTML exceeds the %d-character limit", accessCustomPageHTMLMaxLength)
+		return flarecloudflare.AccessCustomPageInput{}, privateInvalid("Invalid", "custom page HTML exceeds the %d-character limit", accessCustomPageHTMLMaxLength)
 	}
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
@@ -290,17 +285,26 @@ func (r *AccessCustomPageReconciler) reconcileDelete(ctx context.Context, object
 		}
 		api, account, clientErr := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if clientErr != nil {
-			return ctrl.Result{}, clientErr
+			return finishCleanupError(clientErr, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlockedConditions(ctx, object, reason, message)
+			})
 		}
 		if err := checkDeleteAccountMatch("AccessCustomPage", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
-			return ctrl.Result{}, err
+			return finishCleanupError(err, "Conflict", func(reason, message string) error {
+				return r.patchCleanupBlockedConditions(ctx, object, reason, message)
+			})
 		}
 		deletedID, deleteErr := api.DeleteAccessCustomPage(ctx, object.Status.CustomPageID)
 		if deleteErr != nil && !flarecloudflare.IsNotFound(deleteErr) {
-			return ctrl.Result{}, deleteErr
+			return finishCleanupError(deleteErr, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlockedConditions(ctx, object, reason, message)
+			})
 		}
 		if deleteErr == nil && deletedID != "" && deletedID != object.Status.CustomPageID {
-			return ctrl.Result{}, fmt.Errorf("delete Access custom page %q returned ID %q", object.Status.CustomPageID, deletedID)
+			mismatchErr := fmt.Errorf("delete Access custom page %q returned ID %q", object.Status.CustomPageID, deletedID)
+			return finishCleanupError(mismatchErr, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlockedConditions(ctx, object, reason, message)
+			})
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
@@ -390,7 +394,8 @@ func (r *AccessCustomPageReconciler) patchStatus(ctx context.Context, object *v1
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "AccessCustomPage", client.ObjectKeyFromObject(object))
 	}
-	base := client.MergeFrom(object.DeepCopy())
+	before := object.DeepCopy()
+	base := client.MergeFrom(before)
 	object.Status.AppliedHash = appliedHash
 	object.Status.AppliedAt = appliedAt
 	if status == metav1.ConditionTrue {
@@ -430,31 +435,41 @@ func (r *AccessCustomPageReconciler) patchStatus(ctx context.Context, object *v1
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), conditions...)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
 	return r.Status().Patch(ctx, object, base)
 }
 
 func (r *AccessCustomPageReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.AccessCustomPage, message string) error {
-	base := client.MergeFrom(object.DeepCopy())
+	return r.patchCleanupBlockedConditions(ctx, object, "Referenced", message)
+}
+
+func (r *AccessCustomPageReconciler) patchCleanupBlockedConditions(ctx context.Context, object *v1alpha1.AccessCustomPage, reason, message string) error {
+	forgetGate(r.Invalidator, "AccessCustomPage", client.ObjectKeyFromObject(object))
+	before := object.DeepCopy()
+	base := client.MergeFrom(before)
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
 		accessCondition(object.Generation, v1alpha1.AccessCustomPageConditionReady, metav1.ConditionFalse, "CleanupBlocked", message),
 		accessCondition(object.Generation, v1alpha1.AccessCustomPageConditionDegraded, metav1.ConditionTrue, "CleanupBlocked", message),
-		accessCondition(object.Generation, v1alpha1.AccessCustomPageConditionCleanupBlocked, metav1.ConditionTrue, "Referenced", message),
+		accessCondition(object.Generation, v1alpha1.AccessCustomPageConditionCleanupBlocked, metav1.ConditionTrue, reason, message),
 	)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
 	return r.Status().Patch(ctx, object, base)
 }
 
-func (r *AccessCustomPageReconciler) finishError(ctx context.Context, object *v1alpha1.AccessCustomPage, reason string, err error) error {
-	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.AccessCustomPage{}, object.Status.OwnershipVerified, metav1.ConditionFalse, reason, err.Error(), nil, nil, false, object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
-		return errors.Join(err, patchErr)
-	}
-	return err
+func (r *AccessCustomPageReconciler) finishError(ctx context.Context, object *v1alpha1.AccessCustomPage, reason string, err error) (ctrl.Result, error) {
+	return finishClassifiedError(err, reason, func(resolvedReason, message string) error {
+		return r.patchStatus(ctx, object, "", flarecloudflare.AccessCustomPage{}, object.Status.OwnershipVerified, metav1.ConditionFalse, resolvedReason, message, nil, nil, false, object.Status.AppliedHash, object.Status.AppliedAt)
+	})
 }
 
-func (r *AccessCustomPageReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.AccessCustomPage, err error) error {
-	var validation accessValidationError
-	if errors.As(err, &validation) {
-		return r.finishError(ctx, object, validation.reason, err)
+func (r *AccessCustomPageReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.AccessCustomPage, err error) (ctrl.Result, error) {
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+		return r.finishError(ctx, object, "Invalid", err)
 	}
 	reason := "CloudflareError"
 	if flarecloudflare.IsNotFound(err) {
@@ -462,16 +477,19 @@ func (r *AccessCustomPageReconciler) finishRemoteError(ctx context.Context, obje
 	}
 	if reason == "CloudflareError" && metaConditionTrue(object.Status.Conditions, v1alpha1.AccessCustomPageConditionAccepted) {
 		forgetGate(r.Invalidator, "AccessCustomPage", client.ObjectKeyFromObject(object))
-		base := client.MergeFrom(object.DeepCopy())
+		before := object.DeepCopy()
+		base := client.MergeFrom(before)
 		object.Status.ObservedGeneration = object.Generation
 		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.AccessCustomPageConditionAccepted, v1alpha1.AccessCustomPageConditionReady, reason, err.Error(), err, r.now())
 		object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
 			accessCondition(object.Generation, v1alpha1.AccessCustomPageConditionDegraded, metav1.ConditionTrue, reason, err.Error()),
 		)
-		if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
-			return errors.Join(err, patchErr)
+		if !equality.Semantic.DeepEqual(before.Status, object.Status) {
+			if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+				return ctrl.Result{}, errors.Join(err, patchErr)
+			}
 		}
-		return err
+		return ctrl.Result{}, err
 	}
 	return r.finishError(ctx, object, reason, err)
 }

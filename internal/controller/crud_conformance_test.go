@@ -1846,8 +1846,8 @@ func TestCRUDControllerConformance(t *testing.T) {
 						t.Fatal(err)
 					}
 					cf.resetCounts()
-					if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err == nil {
-						t.Fatal("expected delete account mismatch error")
+					if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+						t.Fatalf("unexpected error on terminal delete account mismatch block: %v", err)
 					}
 					cf.mu.Lock()
 					dels := cf.deletes
@@ -1860,6 +1860,10 @@ func TestCRUDControllerConformance(t *testing.T) {
 					}
 					if len(cur.GetFinalizers()) == 0 {
 						t.Fatal("finalizer removed despite delete account mismatch")
+					}
+					conds, _ := tc.inspect(cur)
+					if blocked := meta.FindStatusCondition(conds, "CleanupBlocked"); blocked == nil || blocked.Status != metav1.ConditionTrue {
+						t.Fatalf("CleanupBlocked = %#v, want True", blocked)
 					}
 				})
 			}

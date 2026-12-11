@@ -237,8 +237,8 @@ func TestZeroTrustListDeletionBlockedByReferencingConsumers(t *testing.T) {
 			if err := kube.Delete(ctx, list); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err == nil {
-				t.Fatal("expected deletion blocked while consumer references ZeroTrustList")
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatalf("unexpected error on terminal Referenced block: %v", err)
 			}
 			var current v1alpha1.ZeroTrustList
 			if err := kube.Get(ctx, key, &current); err != nil {

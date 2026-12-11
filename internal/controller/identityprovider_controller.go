@@ -27,6 +27,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -98,7 +99,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 	}
 	if !object.DeletionTimestamp.IsZero() {
 		r.scimCreateBackoff.clear(request.NamespacedName)
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.IdentityProviderFinalizer) {
 		base := client.MergeFrom(object.DeepCopy())
@@ -111,14 +112,13 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 
 	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 	if err != nil {
-		_ = r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, privateErrorReason(err), err.Error())
-		return ctrl.Result{}, err
+		return r.finishError(ctx, object, privateErrorReason(err), err)
 	}
 	if object.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly {
 		r.scimCreateBackoff.clear(request.NamespacedName)
 		remote, getErr := api.GetIdentityProvider(ctx, object.Spec.ExternalRef.IDPID)
 		if getErr != nil {
-			return ctrl.Result{}, r.finishRemoteError(ctx, object, getErr)
+			return r.finishRemoteError(ctx, object, getErr)
 		}
 		if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
 			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "Conflict", "remote identity provider name does not match expectation")
@@ -126,7 +126,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		directory, directoryErr := r.readSCIMDirectory(ctx, api, remote)
 		if directoryErr != nil {
 			if flarecloudflare.IsNotFound(directoryErr) || metaConditionTrue(object.Status.Conditions, "Accepted") {
-				return ctrl.Result{}, r.finishRemoteError(ctx, object, directoryErr)
+				return r.finishRemoteError(ctx, object, directoryErr)
 			}
 			_ = r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "Pending", directoryErr.Error())
 			return ctrl.Result{}, directoryErr
@@ -134,17 +134,17 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, directory, metav1.ConditionTrue, "Ready", "Identity provider is observed")
 	}
 	if identityProviderSCIMEnabled(object.Spec.SCIMConfig) && (object.Spec.SCIMConfig.SecretRef == nil || object.Spec.SCIMConfig.SecretRef.Name == "") {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, "Invalid", "SCIM secretRef is required when SCIM is enabled")
+		return r.finishError(ctx, object, "Invalid", privateInvalid("Invalid", "SCIM secretRef is required when SCIM is enabled"))
 	}
 
 	secretValue, err := r.clientSecret(ctx, object)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, "SecretNotFound", err.Error())
+		return r.finishError(ctx, object, "Pending", err)
 	}
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
 		forgetGate(r.Invalidator, "IdentityProvider", request.NamespacedName)
-		return ctrl.Result{}, err
+		return r.finishError(ctx, object, "Pending", err)
 	}
 	input := flarecloudflare.IdentityProviderInput{Name: name, Type: object.Spec.Type, Config: object.Spec.Config, SCIMConfig: object.Spec.SCIMConfig, ClientSecret: secretValue}
 	clusterID := gateClusterID(ctx, r.Client)
@@ -173,7 +173,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 			return pendingRes, pendingErr
 		}
 		if pendingErr != nil {
-			return ctrl.Result{}, r.finishRemoteError(ctx, object, pendingErr)
+			return r.finishRemoteError(ctx, object, pendingErr)
 		}
 		if pending {
 			if pendingRemote.ID == "" {
@@ -188,7 +188,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 	if object.Spec.SCIMConfig != nil && (id == "" || !object.Status.OwnershipVerified) {
 		recoveredID, recoverErr := r.recoverSCIMProviderID(ctx, object)
 		if recoverErr != nil {
-			return ctrl.Result{}, r.finishRemoteError(ctx, object, recoverErr)
+			return r.finishRemoteError(ctx, object, recoverErr)
 		}
 		if recoveredID != "" {
 			if id != "" && id != recoveredID {
@@ -197,7 +197,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 			id = recoveredID
 			remote, err = api.GetIdentityProvider(ctx, id)
 			if err != nil {
-				return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
+				return r.finishRemoteError(ctx, object, err)
 			}
 			recovered = true
 		}
@@ -208,7 +208,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 			id = object.Spec.ExternalRef.IDPID
 			remote, err = api.GetIdentityProvider(ctx, id)
 			if err != nil {
-				return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
+				return r.finishRemoteError(ctx, object, err)
 			}
 			if object.Spec.Adoption.Expect.Name != "" && remote.Name != object.Spec.Adoption.Expect.Name {
 				return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "Conflict", "remote identity provider name does not match adoption expectation")
@@ -236,7 +236,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 				switch createState {
 				case identityProviderSCIMCreatePrepared:
 					if pendingErr != nil && !pendingOccupied {
-						return ctrl.Result{}, r.finishRemoteError(ctx, object, pendingErr)
+						return r.finishRemoteError(ctx, object, pendingErr)
 					}
 					if pendingOccupied {
 						conflictErr := r.setSCIMCreateIntentState(ctx, object, pendingName, identityProviderSCIMCreatePrepared, identityProviderSCIMCreateConflict)
@@ -256,7 +256,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 					}
 				case identityProviderSCIMCreateIssued:
 					if pendingErr != nil {
-						return ctrl.Result{}, r.finishRemoteError(ctx, object, pendingErr)
+						return r.finishRemoteError(ctx, object, pendingErr)
 					}
 					if pendingFound {
 						remote = pendingRemote
@@ -271,7 +271,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 				remote, err = api.CreateIdentityProvider(ctx, createInput)
 			}
 			if err != nil {
-				return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
+				return r.finishRemoteError(ctx, object, err)
 			}
 			r.scimCreateBackoff.clear(request.NamespacedName)
 			created = true
@@ -302,7 +302,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		if remote.ID == "" {
 			remote, err = api.GetIdentityProvider(ctx, id)
 			if err != nil {
-				return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
+				return r.finishRemoteError(ctx, object, err)
 			}
 		}
 		if recovered {
@@ -321,7 +321,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		if input.SAMLCertificateSetID == "" {
 			certificate, certificateErr := api.CreateIdentityProviderSAMLCertificate(ctx, id)
 			if certificateErr != nil {
-				return ctrl.Result{}, r.finishRemoteError(ctx, object, certificateErr)
+				return r.finishRemoteError(ctx, object, certificateErr)
 			}
 			input.SAMLCertificateSetID = certificate.ID
 			remote.SAMLCertificateSetID = certificate.ID
@@ -357,7 +357,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		}
 		remote, err = api.UpdateIdentityProvider(ctx, id, input)
 		if err != nil {
-			return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
+			return r.finishRemoteError(ctx, object, err)
 		}
 		if enablingSCIM {
 			if err = r.captureSCIMSecret(ctx, object, id, remote.SCIMSecret); err != nil {
@@ -379,7 +379,7 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 	}
 	directory, err := r.readSCIMDirectory(ctx, api, remote)
 	if err != nil {
-		return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
+		return r.finishRemoteError(ctx, object, err)
 	}
 	if err := r.patchStatus(ctx, object, account.Spec.AccountID, remote, directory, metav1.ConditionTrue, "Ready", "Identity provider is synchronized"); err != nil {
 		return ctrl.Result{}, err
@@ -409,7 +409,7 @@ func (r *IdentityProviderReconciler) clientSecret(ctx context.Context, object *v
 	}
 	var secret corev1.Secret
 	if err := r.Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: ref.Name}, &secret); err != nil {
-		return "", err
+		return "", classifyKubeLookupError(err, "SecretNotFound", fmt.Sprintf("get Secret %s/%s", object.Namespace, ref.Name))
 	}
 	key := ref.Key
 	if key == "" {
@@ -417,7 +417,7 @@ func (r *IdentityProviderReconciler) clientSecret(ctx context.Context, object *v
 	}
 	value := trimSecret(secret.Data[key])
 	if value == "" {
-		return "", fmt.Errorf("secret %s/%s has no non-empty %q key", object.Namespace, ref.Name, key)
+		return "", newWatchWaitError("SecretNotFound", nil, "secret %s/%s has no non-empty %q key", object.Namespace, ref.Name, key)
 	}
 	return value, nil
 }
@@ -978,9 +978,9 @@ func equalStringSet(observed, desired []string) bool {
 	return slices.Equal(observed, desired)
 }
 
-func (r *IdentityProviderReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.IdentityProvider) error {
+func (r *IdentityProviderReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.IdentityProvider) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.IdentityProviderFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
 	}
 	shouldDeleteRemote := object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete
 	id := object.Status.IDPID
@@ -991,7 +991,9 @@ func (r *IdentityProviderReconciler) reconcileDelete(ctx context.Context, object
 		if id == "" {
 			recoveredID, err := r.recoverSCIMProviderIDForDeletion(ctx, object)
 			if err != nil {
-				return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
+				return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 			if recoveredID != "" {
 				id = recoveredID
@@ -1001,23 +1003,31 @@ func (r *IdentityProviderReconciler) reconcileDelete(ctx context.Context, object
 		var err error
 		pendingName, pendingState, err = r.recoverSCIMCreateIntentForDeletion(ctx, object)
 		if err != nil {
-			return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 	}
 	if shouldDeleteRemote && ((id != "" && ownershipVerified) || (pendingName != "" && pendingState == identityProviderSCIMCreateIssued)) {
 		api, _, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
-			return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		if id != "" && ownershipVerified {
 			remote, getErr := api.GetIdentityProvider(ctx, id)
 			if getErr != nil {
 				if err = ignoreRemoteNotFound(getErr); err != nil {
-					return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
+					return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+						return r.patchCleanupBlocked(ctx, object, reason, message)
+					})
 				}
 			} else if !remote.ReadOnly {
 				if err = ignoreRemoteNotFound(api.DeleteIdentityProvider(ctx, id)); err != nil {
-					return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
+					return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+						return r.patchCleanupBlocked(ctx, object, reason, message)
+					})
 				}
 			}
 		}
@@ -1034,25 +1044,28 @@ func (r *IdentityProviderReconciler) reconcileDelete(ctx context.Context, object
 			}
 			pendingRemote, found, _, findErr := findPendingSCIMIdentityProvider(ctx, api, input)
 			if findErr != nil {
-				return r.patchCleanupBlocked(ctx, object, "RemoteError", findErr)
+				return finishCleanupError(findErr, "RemoteError", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 			if found && pendingRemote.ID != id && !pendingRemote.ReadOnly {
 				if err = ignoreRemoteNotFound(api.DeleteIdentityProvider(ctx, pendingRemote.ID)); err != nil {
-					return r.patchCleanupBlocked(ctx, object, "RemoteError", err)
+					return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+						return r.patchCleanupBlocked(ctx, object, reason, message)
+					})
 				}
 			}
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	controllerutil.RemoveFinalizer(object, v1alpha1.IdentityProviderFinalizer)
-	return r.Patch(ctx, object, base)
+	return ctrl.Result{}, r.Patch(ctx, object, base)
 }
 func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1alpha1.IdentityProvider, accountID string, remote flarecloudflare.IdentityProvider, directory *v1alpha1.IdentityProviderSCIMDirectoryStatus, status metav1.ConditionStatus, reason, message string) error {
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
 	}
-	beforeStatus := object.Status
-	base := client.MergeFrom(object.DeepCopy())
+	before := object.DeepCopy()
 	if status == metav1.ConditionTrue {
 		object.Status.IDPID = remote.ID
 		object.Status.OwnershipVerified = object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && !remote.ReadOnly
@@ -1076,10 +1089,10 @@ func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), accessCondition(object.Generation, "Accepted", status, reason, message), accessCondition(object.Generation, "Ready", status, reason, message))
-	if reflect.DeepEqual(beforeStatus, object.Status) {
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
 		return nil
 	}
-	return r.Status().Patch(ctx, object, base)
+	return r.Status().Patch(ctx, object, client.MergeFrom(before))
 }
 
 // finishRemoteError reports a failed remote call on the object's conditions.
@@ -1088,6 +1101,7 @@ func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1
 // remote identifiers are preserved while Ready flips to False.
 func (r *IdentityProviderReconciler) patchRemoteError(ctx context.Context, object *v1alpha1.IdentityProvider, err error) error {
 	forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
+	before := object.DeepCopy()
 	conditions := []metav1.Condition{
 		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "RemoteError", err.Error()),
 	}
@@ -1097,10 +1111,12 @@ func (r *IdentityProviderReconciler) patchRemoteError(ctx context.Context, objec
 			accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "RemoteMissing", err.Error()),
 		}
 	}
-	base := client.MergeFrom(object.DeepCopy())
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), conditions...)
-	if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
+	if patchErr := r.Status().Patch(ctx, object, client.MergeFrom(before)); patchErr != nil {
 		return errors.Join(err, patchErr)
 	}
 	return nil
@@ -1108,31 +1124,43 @@ func (r *IdentityProviderReconciler) patchRemoteError(ctx context.Context, objec
 
 func (r *IdentityProviderReconciler) patchReadyError(ctx context.Context, object *v1alpha1.IdentityProvider, reason, message string) error {
 	forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
-	base := client.MergeFrom(object.DeepCopy())
+	before := object.DeepCopy()
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", reason, message, nil, r.now())
-	return r.Status().Patch(ctx, object, base)
-}
-
-func (r *IdentityProviderReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.IdentityProvider, err error) error {
-	if patchErr := r.patchRemoteError(ctx, object, err); patchErr != nil {
-		return patchErr
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
 	}
-	return err
+	return r.Status().Patch(ctx, object, client.MergeFrom(before))
 }
 
-func (r *IdentityProviderReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.IdentityProvider, reason string, cause error) error {
-	base := client.MergeFrom(object.DeepCopy())
-	message := cause.Error()
+func (r *IdentityProviderReconciler) finishError(ctx context.Context, object *v1alpha1.IdentityProvider, reason string, err error) (ctrl.Result, error) {
+	return finishClassifiedError(err, reason, func(resolvedReason, message string) error {
+		return r.patchStatus(ctx, object, "", flarecloudflare.IdentityProvider{ID: object.Status.IDPID}, nil, metav1.ConditionFalse, resolvedReason, message)
+	})
+}
+
+func (r *IdentityProviderReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.IdentityProvider, err error) (ctrl.Result, error) {
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+		return r.finishError(ctx, object, "Invalid", err)
+	}
+	if patchErr := r.patchRemoteError(ctx, object, err); patchErr != nil {
+		return ctrl.Result{}, errors.Join(err, patchErr)
+	}
+	return ctrl.Result{}, err
+}
+
+func (r *IdentityProviderReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.IdentityProvider, reason, message string) error {
+	forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
+	before := object.DeepCopy()
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
 		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
 		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
 	)
-	if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
-		return errors.Join(cause, patchErr)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
 	}
-	return cause
+	return r.Status().Patch(ctx, object, client.MergeFrom(before))
 }
 
 func identityProviderSAMLCertificateStatus(value *flarecloudflare.IdentityProviderSAMLCertificateSet) *v1alpha1.IdentityProviderSAMLCertificateSetStatus {

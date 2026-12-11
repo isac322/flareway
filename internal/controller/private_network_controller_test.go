@@ -1403,8 +1403,15 @@ var _ = ginkgo.Describe("Private network controllers", ginkgo.Ordered, func() {
 			g.Expect(zombie.Finalizers).To(gomega.ContainElement(v1alpha1.HostnameRouteFinalizer))
 		}).WithTimeout(1 * time.Second).WithPolling(100 * time.Millisecond).Should(gomega.Succeed())
 		gomega.Expect(testPrivateNetworkCloudflare.count("DeleteHostnameRoute")).To(gomega.BeZero())
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(zombie), zombie)).To(gomega.Succeed())
+			blocked := meta.FindStatusCondition(zombie.Status.Conditions, "CleanupBlocked")
+			g.Expect(blocked).NotTo(gomega.BeNil())
+			g.Expect(blocked.Status).To(gomega.Equal(metav1.ConditionTrue))
+			g.Expect(blocked.Reason).To(gomega.Equal("Conflict"))
+		}).WithTimeout(10 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
 
-		// Once the remote ownership comment is verified, cleanup finishes even outside the tenant grant.
+		// Once the remote ownership comment is verified, bounded polling completes cleanup even outside the tenant grant.
 		testPrivateNetworkCloudflare.putHostnameRoute(flarecloudflare.HostnameRoute{
 			ID: "zombie-hostname-route", Hostname: "private.internal", TunnelID: fixture.tunnelID(), Comment: zombieOwner,
 		})

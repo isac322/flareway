@@ -62,6 +62,13 @@ func TestIdentityProviderDriftHold(t *testing.T) {
 	world.reconciler.Recorder = rec
 
 	created := world.createProvider(ctx, t)
+	past := metav1.NewTime(clock.Add(-2 * time.Minute))
+	created.Status.AppliedAt = &past
+	if err := world.kube.Status().Update(ctx, &created); err != nil {
+		t.Fatal(err)
+	}
+	forgetGate(world.reconciler.Invalidator, "IdentityProvider", world.request.NamespacedName)
+	world.reconciler.Freshness = freshness.Policy{Authz: time.Minute}
 	drainFakeEvents(rec)
 
 	// Out-of-band remote change at converged generation holds without overwriting.
@@ -69,8 +76,12 @@ func TestIdentityProviderDriftHold(t *testing.T) {
 	remote.Name = "drifted-oob"
 	api.providers[created.Status.IDPID] = remote
 
-	if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+	res, err := world.reconciler.Reconcile(ctx, world.request)
+	if err != nil {
 		t.Fatalf("first DriftHold reconcile: %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("initial IdentityProvider DriftHold RequeueAfter = %v, want > 0", res.RequeueAfter)
 	}
 	if got := api.providers[created.Status.IDPID].Name; got != "drifted-oob" {
 		t.Fatalf("DriftPolicyHold overwrote out-of-band IDP name to %q", got)
@@ -89,10 +100,15 @@ func TestIdentityProviderDriftHold(t *testing.T) {
 		t.Fatalf("expected 1 OutOfBandChange event, got %v", evs)
 	}
 
-	// Re-reconcile while already held emits no duplicate event or overwrite.
-	if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+	// Re-reconcile while already held emits no duplicate event or overwrite, and preserves bounded requeue.
+	res2, err := world.reconciler.Reconcile(ctx, world.request)
+	if err != nil {
 		t.Fatalf("repeat DriftHold reconcile: %v", err)
 	}
+	if res2.RequeueAfter <= 0 {
+		t.Fatalf("repeat IdentityProvider DriftHold RequeueAfter = %v, want > 0", res2.RequeueAfter)
+	}
+	world.reconciler.Freshness = freshness.Policy{}
 	if got := api.providers[created.Status.IDPID].Name; got != "drifted-oob" {
 		t.Fatalf("repeat DriftHold overwrote IDP name to %q", got)
 	}
@@ -156,13 +172,28 @@ func TestServiceTokenDriftHold(t *testing.T) {
 	drainFakeEvents(rec)
 
 	// Out-of-band remote duration drift at converged generation holds without Update.
+	if err := world.kube.Get(ctx, world.request.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	past := metav1.NewTime(clock.Add(-2 * time.Minute))
+	current.Status.AppliedAt = &past
+	if err := world.kube.Status().Update(ctx, &current); err != nil {
+		t.Fatal(err)
+	}
+	forgetGate(world.reconciler.Invalidator, "ServiceToken", world.request.NamespacedName)
+	world.reconciler.Freshness = freshness.Policy{Authz: time.Minute}
+
 	remote := api.tokens[issued.Status.TokenID]
 	remote.Duration = "24h"
 	api.tokens[issued.Status.TokenID] = remote
 	updatesBefore := api.updates
 
-	if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+	res, err := world.reconciler.Reconcile(ctx, world.request)
+	if err != nil {
 		t.Fatalf("DriftHold reconcile: %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("initial ServiceToken DriftHold RequeueAfter = %v, want > 0", res.RequeueAfter)
 	}
 	if api.updates != updatesBefore {
 		t.Fatalf("DriftPolicyHold updated service token despite OOB drift: updates=%d want %d", api.updates, updatesBefore)
@@ -180,10 +211,15 @@ func TestServiceTokenDriftHold(t *testing.T) {
 		t.Fatalf("expected 1 OutOfBandChange event, got %v", evs)
 	}
 
-	// Repeat reconcile while alreadyHeld skips duplicate updates and events.
-	if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+	// Repeat reconcile while alreadyHeld skips duplicate updates and events, and preserves bounded requeue.
+	res2, err := world.reconciler.Reconcile(ctx, world.request)
+	if err != nil {
 		t.Fatalf("repeat DriftHold reconcile: %v", err)
 	}
+	if res2.RequeueAfter <= 0 {
+		t.Fatalf("repeat ServiceToken DriftHold RequeueAfter = %v, want > 0", res2.RequeueAfter)
+	}
+	world.reconciler.Freshness = freshness.Policy{}
 	if api.updates != updatesBefore {
 		t.Fatalf("repeat DriftHold updated remote token: %d != %d", api.updates, updatesBefore)
 	}
@@ -230,14 +266,29 @@ func TestWARPConnectorDriftHold(t *testing.T) {
 	drainFakeEvents(rec)
 
 	// (1) Out-of-band remote rename is held cleanly.
+	var current v1alpha1.WARPConnector
+	if err := kube.Get(ctx, req.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	past := metav1.NewTime(clock.Add(-2 * time.Minute))
+	current.Status.AppliedAt = &past
+	if err := kube.Status().Update(ctx, &current); err != nil {
+		t.Fatal(err)
+	}
+	forgetGate(reconciler.Invalidator, "WARPConnector", req.NamespacedName)
+	reconciler.Freshness = freshness.Policy{Indirect: time.Minute}
+
 	remote.connector.Name = "renamed-oob"
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+	res, err := reconciler.Reconcile(ctx, req)
+	if err != nil {
 		t.Fatalf("name DriftHold reconcile: %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("initial WARPConnector DriftHold RequeueAfter = %v, want > 0", res.RequeueAfter)
 	}
 	if remote.nameUpdates != 0 {
 		t.Fatalf("name DriftHold overwrote remote name: updates=%d", remote.nameUpdates)
 	}
-	var current v1alpha1.WARPConnector
 	if err := kube.Get(ctx, req.NamespacedName, &current); err != nil {
 		t.Fatal(err)
 	}
@@ -251,11 +302,16 @@ func TestWARPConnectorDriftHold(t *testing.T) {
 	}
 	firstMsg := ready.Message
 
-	// Re-reconcile while alreadyHeld keeps non-empty Ready message and emits no extra event.
+	// Re-reconcile while alreadyHeld keeps non-empty Ready message, preserves requeue, and emits no extra event.
 	drainFakeEvents(rec)
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+	res2, err := reconciler.Reconcile(ctx, req)
+	if err != nil {
 		t.Fatalf("repeat name DriftHold reconcile: %v", err)
 	}
+	if res2.RequeueAfter <= 0 {
+		t.Fatalf("repeat WARPConnector DriftHold RequeueAfter = %v, want > 0", res2.RequeueAfter)
+	}
+	reconciler.Freshness = freshness.Policy{}
 	if err := kube.Get(ctx, req.NamespacedName, &current); err != nil {
 		t.Fatal(err)
 	}
@@ -568,14 +624,28 @@ func TestAccessApplicationDriftHold(t *testing.T) {
 	}
 
 	// (2) Bypass child out-of-band remote change is also held without calling Update.
+	postSpecApp := world.stored(t)
+	postSpecPast := metav1.NewTime(world.reconciler.now().Add(-2 * time.Minute))
+	postSpecApp.Status.AppliedAt = &postSpecPast
+	if err := world.kube.Status().Update(ctx, &postSpecApp); err != nil {
+		t.Fatal(err)
+	}
+	forgetGate(world.reconciler.Invalidator, "AccessApplication", client.ObjectKeyFromObject(&postSpecApp))
+	world.reconciler.Freshness = freshness.Policy{Authz: time.Minute}
+
 	childRemote, _ := acctFake.GetAccessApplication(ctx, flarecloudflare.AccessScope{}, childID)
 	childRemote.AppLauncherVisible = new(true)
 	acctFake.Put(childRemote)
 	childUpdatesBefore := countAccessCalls(acctFake.Calls(), "Update:"+childID)
 
-	if _, err := world.reconcile(t); err != nil {
+	bypassRes, err := world.reconcile(t)
+	if err != nil {
 		t.Fatalf("bypass DriftHold reconcile: %v", err)
 	}
+	if bypassRes.RequeueAfter <= 0 {
+		t.Fatalf("bypass DriftHold RequeueAfter = %v, want > 0", bypassRes.RequeueAfter)
+	}
+	world.reconciler.Freshness = freshness.Policy{}
 	if got := countAccessCalls(acctFake.Calls(), "Update:"+childID); got != childUpdatesBefore {
 		t.Fatalf("DriftPolicyHold updated bypass child %s: %d != %d", childID, got, childUpdatesBefore)
 	}
@@ -767,10 +837,22 @@ func TestCloudflareTunnelDriftHold(t *testing.T) {
 		}
 
 		// Inject Direct config out-of-band version bump.
+		past := metav1.NewTime(now.Add(-2 * time.Minute))
+		stored.Status.ConfigVersion.AppliedAt = &past
+		if err := kube.Status().Update(ctx, &stored); err != nil {
+			t.Fatal(err)
+		}
+		forgetGate(r.Invalidator, "CloudflareTunnel", req.NamespacedName)
+		r.Freshness = freshness.Policy{Traffic: time.Minute}
+
 		factory.SetConfigVersion(stored.Status.TunnelID, stored.Status.ConfigVersion.Applied+5)
 		updatesBefore := countCall(factory.Calls(), "UpdateTunnelConfiguration")
-		if _, err := r.Reconcile(ctx, req); err != nil {
+		res, err := r.Reconcile(ctx, req)
+		if err != nil {
 			t.Fatalf("Direct config DriftHold reconcile: %v", err)
+		}
+		if res.RequeueAfter <= 0 {
+			t.Fatalf("initial Direct config DriftHold RequeueAfter = %v, want > 0", res.RequeueAfter)
 		}
 		if got := countCall(factory.Calls(), "UpdateTunnelConfiguration"); got != updatesBefore {
 			t.Fatalf("Direct config DriftHold called UpdateTunnelConfiguration: %d != %d", got, updatesBefore)
@@ -785,11 +867,16 @@ func TestCloudflareTunnelDriftHold(t *testing.T) {
 			t.Fatalf("Ready = %#v, want False/DriftHold", ready)
 		}
 
-		// Repeat reconcile while alreadyHeld skips duplicate updates and events.
+		// Repeat reconcile while alreadyHeld skips duplicate updates and events, and preserves bounded requeue.
 		drainFakeEvents(rec)
-		if _, err := r.Reconcile(ctx, req); err != nil {
+		res2, err := r.Reconcile(ctx, req)
+		if err != nil {
 			t.Fatalf("repeat Direct config DriftHold reconcile: %v", err)
 		}
+		if res2.RequeueAfter <= 0 {
+			t.Fatalf("repeat Direct config DriftHold RequeueAfter = %v, want > 0", res2.RequeueAfter)
+		}
+		r.Freshness = freshness.Policy{}
 		if evs := drainFakeEvents(rec); len(evs) != 0 {
 			t.Fatalf("expected no duplicate event on alreadyHeld Direct config, got %v", evs)
 		}
