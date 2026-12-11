@@ -17,7 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,10 +28,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
-	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -57,6 +62,11 @@ var _ = ginkgo.Describe("Wave 3D conformance Service transitions", func() {
 
 		reconciler := &GatewayReconciler{Client: testClient, Scheme: testClient.Scheme()}
 		key := types.NamespacedName{Namespace: namespaceName, Name: "dataplane"}
+		ginkgo.DeferCleanup(func() {
+			_ = client.IgnoreNotFound(testClient.Delete(testContext, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+			}))
+		})
 		lb := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
 			Spec: corev1.ServiceSpec{
@@ -64,13 +74,18 @@ var _ = ginkgo.Describe("Wave 3D conformance Service transitions", func() {
 				Selector:                      map[string]string{"app": "gw"},
 				AllocateLoadBalancerNodePorts: ptr.To(true),
 				ExternalTrafficPolicy:         corev1.ServiceExternalTrafficPolicyLocal,
-				HealthCheckNodePort:           32123,
 				Ports: []corev1.ServicePort{{
-					Name: "listener-0", Protocol: corev1.ProtocolTCP, Port: 80, TargetPort: intstr.FromInt32(10080), NodePort: 31234,
+					Name: "listener-0", Protocol: corev1.ProtocolTCP, Port: 80, TargetPort: intstr.FromInt32(10080),
 				}},
 			},
 		}
 		gomega.Expect(reconcileGatewayOwnedObject(testContext, reconciler.Client, reconciler.Scheme, gateway, lb)).To(gomega.Succeed())
+
+		var current corev1.Service
+		gomega.Expect(testAPIReader.Get(testContext, key, &current)).To(gomega.Succeed())
+		gomega.Expect(current.Spec.HealthCheckNodePort).To(gomega.BeNumerically(">", 0))
+		gomega.Expect(current.Spec.Ports).To(gomega.HaveLen(1))
+		gomega.Expect(current.Spec.Ports[0].NodePort).To(gomega.BeNumerically(">", 0))
 
 		// Transition LoadBalancer -> selector-less ClusterIP health Service (invalid listeners).
 		clusterIP := &corev1.Service{
@@ -86,7 +101,6 @@ var _ = ginkgo.Describe("Wave 3D conformance Service transitions", func() {
 			return reconcileGatewayOwnedObject(testContext, reconciler.Client, reconciler.Scheme, gateway, clusterIP)
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
 
-		var current corev1.Service
 		gomega.Expect(testAPIReader.Get(testContext, key, &current)).To(gomega.Succeed())
 		gomega.Expect(current.Spec.Type).To(gomega.Equal(corev1.ServiceTypeClusterIP))
 		gomega.Expect(current.Spec.Selector).To(gomega.BeNil())
@@ -99,6 +113,10 @@ var _ = ginkgo.Describe("Wave 3D conformance Service transitions", func() {
 		gomega.Eventually(func() error {
 			return reconcileGatewayOwnedObject(testContext, reconciler.Client, reconciler.Scheme, gateway, lb.DeepCopy())
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+
+		gomega.Expect(testAPIReader.Get(testContext, key, &current)).To(gomega.Succeed())
+		reallocatedNodePort := current.Spec.Ports[0].NodePort
+		gomega.Expect(reallocatedNodePort).To(gomega.BeNumerically(">", 0))
 
 		nodePort := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
@@ -118,7 +136,7 @@ var _ = ginkgo.Describe("Wave 3D conformance Service transitions", func() {
 		gomega.Expect(current.Spec.Type).To(gomega.Equal(corev1.ServiceTypeNodePort))
 		gomega.Expect(current.Spec.AllocateLoadBalancerNodePorts).To(gomega.BeNil())
 		gomega.Expect(current.Spec.HealthCheckNodePort).To(gomega.BeZero())
-		gomega.Expect(current.Spec.Ports[0].NodePort).To(gomega.Equal(int32(31234)))
+		gomega.Expect(current.Spec.Ports[0].NodePort).To(gomega.Equal(reallocatedNodePort))
 	})
 })
 
@@ -192,8 +210,12 @@ func TestWave3D_GatewayExceedingStatusBoundsPreservesLKG(t *testing.T) {
 }
 
 func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreservesDefer(t *testing.T) {
+	dataObserver := &tunnelDataApplyObserver{}
 	h := newManagerHarnessWith(t, func(gw *GatewayReconciler, _ *CloudflareTunnelReconciler) {
 		gw.DriftPolicy = DriftPolicyHold
+		dataObserver.prober, _ = gw.Prober.(*managerProber)
+		dataObserver.Client = gw.Client
+		gw.Client = dataObserver
 	})
 	f := h.buildFixture(t, managerFixtureSpec{
 		dnsMode:     v1alpha1.DNSModeExternal,
@@ -259,14 +281,22 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 
 	// Remove the secret listener/host while keeping healthy.example.com and
 	// overflowing >256 hosts on *.bulk.example.com.
-	curGW := h.getGateway(t, f.gatewayKey)
-	curGW.Spec.Listeners = []gatewayv1.Listener{
-		{Name: "healthy", Hostname: new(gatewayv1.Hostname("healthy.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
-		{Name: "bulk", Hostname: new(gatewayv1.Hostname("*.bulk.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+	updateGateway := func(mutate func(*gatewayv1.Gateway)) {
+		t.Helper()
+		if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			curGW := h.getGateway(t, f.gatewayKey)
+			mutate(curGW)
+			return h.direct.Update(h.ctx, curGW)
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := h.direct.Update(h.ctx, curGW); err != nil {
-		t.Fatal(err)
-	}
+	updateGateway(func(gw *gatewayv1.Gateway) {
+		gw.Spec.Listeners = []gatewayv1.Listener{
+			{Name: "healthy", Hostname: new(gatewayv1.Hostname("healthy.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+			{Name: "bulk", Hostname: new(gatewayv1.Hostname("*.bulk.example.com")), Port: 80, Protocol: gatewayv1.HTTPProtocolType},
+		}
+	})
 	for chunk := range 17 {
 		chunkHosts := make([]gatewayv1.Hostname, 0, 16)
 		for i := range 16 {
@@ -317,14 +347,12 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 	h.remote.configs[convergedTunnel.Status.TunnelID] = restored
 	h.remote.mu.Unlock()
 
-	curGW = h.getGateway(t, f.gatewayKey)
-	if curGW.Annotations == nil {
-		curGW.Annotations = map[string]string{}
-	}
-	curGW.Annotations["test.flareway.bhyoo.com/retrigger"] = "1"
-	if err := h.direct.Update(h.ctx, curGW); err != nil {
-		t.Fatal(err)
-	}
+	updateGateway(func(gw *gatewayv1.Gateway) {
+		if gw.Annotations == nil {
+			gw.Annotations = map[string]string{}
+		}
+		gw.Annotations["test.flareway.bhyoo.com/retrigger"] = "1"
+	})
 
 	h.waitFor(t, 20*time.Second, "remote Desired advances while un-converged hostnames preserve secret.example.com", func() (bool, error) {
 		tun := h.getTunnel(t, f.tunnelKey)
@@ -339,12 +367,34 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 	}
 
 	// Advance Pod /config to Desired while still withholding Envoy xDS ACK, and
-	// run a full synchronous Reconcile: ConfigVersion.Applied and tunnel.Status.Hostnames
-	// must still preserve secret.example.com until Envoy ACKs the bounded snapshot as well.
+	// trigger a manager reconcile pass: ConfigVersion.Applied and
+	// tunnel.Status.Hostnames must still preserve secret.example.com until Envoy
+	// ACKs the bounded snapshot as well.
 	h.prober.set(true, h.liveConfigVersionFn(f))
-	if _, err := h.gatewayReconciler.Reconcile(h.ctx, ctrl.Request{NamespacedName: f.gatewayKey}); err == nil {
-		t.Fatal("expected ConfigurationError bounds error during synchronous Reconcile while Envoy ACK withheld")
-	}
+	proberEpoch := h.prober.currentEpoch()
+	updateGateway(func(gw *gatewayv1.Gateway) {
+		if gw.Annotations == nil {
+			gw.Annotations = map[string]string{}
+		}
+		gw.Annotations["test.flareway.bhyoo.com/retrigger"] = "2"
+	})
+	h.waitFor(t, 20*time.Second, "manager reconcile completes with Pod /config converged and Envoy ACK withheld", func() (bool, error) {
+		for _, entry := range h.trace.snapshot("gateway") {
+			if !entry.ResultSeen || entry.Result != managerResultRateLimited {
+				continue
+			}
+			probeSeq, ok := h.prober.observedSeqAtLeast(entry.ID, proberEpoch)
+			if !ok || dataObserver.lastSeqForID(entry.ID) <= probeSeq {
+				continue
+			}
+			for _, read := range entry.Reads {
+				if read.Kind == "Gateway" && read.Key == f.gatewayKey {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
+	})
 	preACKTunnel := h.getTunnel(t, f.tunnelKey)
 	if preACKTunnel.Status.ConfigVersion.Applied != baselineVersion {
 		t.Fatalf("ConfigVersion.Applied advanced before Envoy ACK: got %d, want %d", preACKTunnel.Status.ConfigVersion.Applied, baselineVersion)
@@ -357,9 +407,12 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 	// converge, so ConfigVersion.Applied advances and tunnel.Status.Hostnames
 	// updates to omit secret.example.com.
 	h.snapshots.ack(gwKey)
-	if _, err := h.gatewayReconciler.Reconcile(h.ctx, ctrl.Request{NamespacedName: f.gatewayKey}); err == nil {
-		t.Fatal("expected ConfigurationError bounds error during synchronous Reconcile after Envoy ACK")
-	}
+	updateGateway(func(gw *gatewayv1.Gateway) {
+		if gw.Annotations == nil {
+			gw.Annotations = map[string]string{}
+		}
+		gw.Annotations["test.flareway.bhyoo.com/retrigger"] = "3"
+	})
 
 	h.waitFor(t, 20*time.Second, "bounded status written once remote push, Envoy, and cloudflared converge", func() (bool, error) {
 		tun := h.getTunnel(t, f.tunnelKey)
@@ -372,4 +425,46 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 		cfg := meta.FindStatusCondition(tun.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
 		return cfg != nil && cfg.Status == metav1.ConditionFalse && cfg.Reason == "ConfigurationError", nil
 	})
+}
+
+type tunnelDataApplyObserver struct {
+	client.Client
+	prober         *managerProber
+	mu             sync.Mutex
+	lastAppliedSeq map[types.UID]int64
+}
+
+func (c *tunnelDataApplyObserver) Status() client.SubResourceWriter {
+	return &tunnelDataApplyStatusWriter{SubResourceWriter: c.Client.Status(), observer: c}
+}
+
+func (c *tunnelDataApplyObserver) lastSeqForID(id types.UID) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastAppliedSeq[id]
+}
+
+type tunnelDataApplyStatusWriter struct {
+	client.SubResourceWriter
+	observer *tunnelDataApplyObserver
+}
+
+func (w *tunnelDataApplyStatusWriter) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+	err := w.SubResourceWriter.Apply(ctx, obj, opts...)
+	if err == nil {
+		var applyOpts client.SubResourceApplyOptions
+		applyOpts.ApplyOpts(opts)
+		if applyOpts.FieldManager == gatewayFieldManager && w.observer.prober != nil {
+			if id := controller.ReconcileIDFromContext(ctx); id != "" {
+				seq := w.observer.prober.nextOrder()
+				w.observer.mu.Lock()
+				if w.observer.lastAppliedSeq == nil {
+					w.observer.lastAppliedSeq = map[types.UID]int64{}
+				}
+				w.observer.lastAppliedSeq[id] = seq
+				w.observer.mu.Unlock()
+			}
+		}
+	}
+	return err
 }

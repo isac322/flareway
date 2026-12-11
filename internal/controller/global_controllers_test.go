@@ -1092,6 +1092,7 @@ var _ = ginkgo.Describe("M5 global controllers", ginkgo.Ordered, func() {
 			g.Expect(testClient.Get(testContext, client.ObjectKeyFromObject(list), &current)).To(gomega.Succeed())
 			g.Expect(metaConditionTrue(current.Status.Conditions, v1alpha1.ZeroTrustListConditionAccepted)).To(gomega.BeTrue())
 			g.Expect(current.Status.OwnershipVerified).To(gomega.BeTrue())
+			g.Expect(current.Status.Observed).NotTo(gomega.BeNil())
 			g.Expect(current.Status.Observed.Items).To(gomega.Equal([]string{"198.51.100.0/24", "203.0.113.0/24"}))
 			listID = current.Status.ListID
 		}).WithTimeout(15 * time.Second).WithPolling(25 * time.Millisecond).Should(gomega.Succeed())
@@ -1389,29 +1390,19 @@ func createGlobalAliasAccount(namespace, accountName string, namespaceLabels, al
 }
 
 func cleanupGlobalAliasAccount(namespace, accountName string) {
-	var account v1alpha1.CloudflareAccount
-	if err := testClient.Get(testContext, client.ObjectKey{Name: accountName}, &account); err == nil {
-		clearFinalizers(testContext, &account)
-		_ = testClient.Delete(testContext, &account)
-	}
-	var namespaceObject corev1.Namespace
-	if err := testClient.Get(testContext, client.ObjectKey{Name: namespace}, &namespaceObject); err == nil {
-		_ = testClient.Delete(testContext, &namespaceObject)
-	}
+	forceDeleteObjectAndWait(&v1alpha1.CloudflareAccount{ObjectMeta: metav1.ObjectMeta{Name: accountName}})
+	forceDeleteNamespaceResources(
+		namespace,
+		func() client.ObjectList { return &v1alpha1.DeviceSettingsList{} },
+		func() client.ObjectList { return &v1alpha1.ZeroTrustOrganizationList{} },
+		func() client.ObjectList { return &v1alpha1.ZeroTrustListList{} },
+		func() client.ObjectList { return &v1alpha1.ZeroTrustGatewayPolicyList{} },
+		func() client.ObjectList { return &corev1.SecretList{} },
+	)
 }
 
 func cleanupGlobalFixture(fixture deviceProfileFixture) {
-	var namespace corev1.Namespace
-	if err := testClient.Get(testContext, client.ObjectKey{Name: fixture.namespace}, &namespace); err == nil {
-		_ = testClient.Delete(testContext, &namespace)
-	}
-	var account v1alpha1.CloudflareAccount
-	if err := testClient.Get(testContext, client.ObjectKey{Name: fixture.accountName}, &account); err == nil {
-		clearFinalizers(testContext, &account)
-		_ = testClient.Delete(testContext, &account)
-	} else if !apierrors.IsNotFound(err) {
-		ginkgo.Fail(err.Error())
-	}
+	cleanupGlobalAliasAccount(fixture.namespace, fixture.accountName)
 }
 
 var _ = ginkgo.Describe("CRD CEL and singleton admission validation", func() {

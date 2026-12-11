@@ -1467,6 +1467,8 @@ func TestDNSSweepRecoveryAfterPartial(t *testing.T) {
 		objects: []client.Object{probeTunnel("gw", checkpoint)},
 	})
 	lastBefore := sweepLastSuccess(t, "DNSRecord")
+	nextUnix := max(time.Now().Unix(), int64(lastBefore)) + 2
+	f.sweeper.now = func() time.Time { return time.Unix(nextUnix, 0) }
 
 	_, result, err := f.sweeper.RunTargetOnce(context.Background(), dnsTarget())
 	if result != observability.SweepResultPartial {

@@ -449,8 +449,9 @@ var _ = ginkgo.Describe("Gateway tunnel status consistency (issue 92)", func() {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 		gomega.Expect(preWrite).NotTo(gomega.BeNil())
-		gomega.Expect(meta.FindStatusCondition(preWrite.conditions, v1alpha1.CloudflareTunnelConditionConfigApplied).Status).
-			To(gomega.Equal(metav1.ConditionFalse))
+		preWriteCfg := meta.FindStatusCondition(preWrite.conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(preWriteCfg).NotTo(gomega.BeNil())
+		gomega.Expect(preWriteCfg.Status).To(gomega.Equal(metav1.ConditionFalse))
 		gomega.Expect(preWrite.config.Applied).To(gomega.Equal(oldVersion))
 		gomega.Expect(preWrite.config.DesiredHash).To(gomega.Equal(oldHash),
 			"the last-successful desired hash must persist until the remote write commits")
@@ -460,8 +461,9 @@ var _ = ginkgo.Describe("Gateway tunnel status consistency (issue 92)", func() {
 		gomega.Expect(atGate.config.DesiredHash).NotTo(gomega.Equal(oldHash),
 			"the checkpoint must record the hash of the configuration just written")
 		gomega.Expect(atGate.config.Applied).To(gomega.Equal(oldVersion))
-		gomega.Expect(meta.FindStatusCondition(atGate.conditions, v1alpha1.CloudflareTunnelConditionConfigApplied).Status).
-			To(gomega.Equal(metav1.ConditionFalse))
+		atGateCfg := meta.FindStatusCondition(atGate.conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
+		gomega.Expect(atGateCfg).NotTo(gomega.BeNil())
+		gomega.Expect(atGateCfg.Status).To(gomega.Equal(metav1.ConditionFalse))
 
 		final := f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied)
 		gomega.Expect(final.Status).To(gomega.Equal(metav1.ConditionTrue))
