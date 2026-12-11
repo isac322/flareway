@@ -19,6 +19,7 @@ package gatewayapi
 import (
 	"crypto/x509"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -90,6 +91,9 @@ func compileBackendObjectRef(in Inputs, route *gatewayv1.HTTPRoute, ref gatewayv
 	servicePort := findServicePort(service, result.Port)
 	if servicePort == nil {
 		return invalidBackend(result, gatewayv1.RouteReasonBackendNotFound, fmt.Sprintf("backend Service %s/%s has no port %d", namespace, ref.Name, result.Port))
+	}
+	if servicePort.Protocol != "" && servicePort.Protocol != corev1.ProtocolTCP {
+		return invalidBackend(result, gatewayv1.RouteReasonUnsupportedProtocol, fmt.Sprintf("backend Service %s/%s port %d uses unsupported protocol %q", namespace, ref.Name, result.Port, servicePort.Protocol))
 	}
 	if servicePort.AppProtocol != nil && !supportedAppProtocol(*servicePort.AppProtocol) {
 		return invalidBackend(result, gatewayv1.RouteReasonUnsupportedProtocol, fmt.Sprintf("backend Service %s/%s uses unsupported appProtocol %q", namespace, ref.Name, *servicePort.AppProtocol))
@@ -207,12 +211,19 @@ func findService(services []corev1.Service, namespace, name string) *corev1.Serv
 }
 
 func findServicePort(service *corev1.Service, port int32) *corev1.ServicePort {
+	var nonTCPMatch *corev1.ServicePort
 	for i := range service.Spec.Ports {
-		if service.Spec.Ports[i].Port == port {
+		if service.Spec.Ports[i].Port != port {
+			continue
+		}
+		if service.Spec.Ports[i].Protocol == "" || service.Spec.Ports[i].Protocol == corev1.ProtocolTCP {
 			return &service.Spec.Ports[i]
 		}
+		if nonTCPMatch == nil {
+			nonTCPMatch = &service.Spec.Ports[i]
+		}
 	}
-	return nil
+	return nonTCPMatch
 }
 
 func supportedAppProtocol(protocol string) bool {
@@ -233,6 +244,9 @@ func extractEndpoints(endpointSlices []discoveryv1.EndpointSlice, service *corev
 		if slice.Namespace != service.Namespace || slice.Labels[discoveryv1.LabelServiceName] != service.Name {
 			continue
 		}
+		if slice.AddressType != "" && slice.AddressType != discoveryv1.AddressTypeIPv4 && slice.AddressType != discoveryv1.AddressTypeIPv6 {
+			continue
+		}
 		port := endpointPort(slice, servicePort)
 		if port == 0 {
 			continue
@@ -245,7 +259,15 @@ func extractEndpoints(endpointSlices []discoveryv1.EndpointSlice, service *corev
 				continue
 			}
 			for _, address := range endpoint.Addresses {
-				resolved := ir.Endpoint{Address: address, Port: port}
+				addr, err := netip.ParseAddr(address)
+				if err != nil {
+					continue
+				}
+				if (slice.AddressType == discoveryv1.AddressTypeIPv4 && !addr.Is4()) ||
+					(slice.AddressType == discoveryv1.AddressTypeIPv6 && !addr.Is6()) {
+					continue
+				}
+				resolved := ir.Endpoint{Address: addr.Unmap().String(), Port: port}
 				if _, exists := seen[resolved]; exists {
 					continue
 				}
@@ -264,17 +286,37 @@ func extractEndpoints(endpointSlices []discoveryv1.EndpointSlice, service *corev
 }
 
 func endpointPort(slice *discoveryv1.EndpointSlice, servicePort *corev1.ServicePort) int32 {
+	wantProto := servicePort.Protocol
+	if wantProto == "" {
+		wantProto = corev1.ProtocolTCP
+	}
+	portMatchesProto := func(port discoveryv1.EndpointPort) (int32, bool) {
+		if port.Port == nil || *port.Port <= 0 {
+			return 0, false
+		}
+		gotProto := corev1.ProtocolTCP
+		if port.Protocol != nil && *port.Protocol != "" {
+			gotProto = *port.Protocol
+		}
+		if gotProto != wantProto {
+			return 0, false
+		}
+		return *port.Port, true
+	}
 	for _, port := range slice.Ports {
-		if port.Port == nil {
+		value, ok := portMatchesProto(port)
+		if !ok {
 			continue
 		}
 		if servicePort.Name != "" && port.Name != nil && *port.Name == servicePort.Name {
-			return *port.Port
+			return value
 		}
 	}
-	if len(slice.Ports) == 1 && slice.Ports[0].Port != nil &&
-		(servicePort.Name == "" || slice.Ports[0].Name == nil || *slice.Ports[0].Name == "") {
-		return *slice.Ports[0].Port
+	if len(slice.Ports) == 1 {
+		if value, ok := portMatchesProto(slice.Ports[0]); ok &&
+			(servicePort.Name == "" || slice.Ports[0].Name == nil || *slice.Ports[0].Name == "") {
+			return value
+		}
 	}
 	return 0
 }

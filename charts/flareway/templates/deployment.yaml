@@ -53,6 +53,7 @@ spec:
             - --webhook-port=-1
             - --xds-bind-address=:{{ .Values.xds.service.port }}
             - --operator-namespace={{ include "flareway.namespace" . }}
+            - --cluster-domain={{ .Values.clusterDomain }}
             {{- include "flareway.controllerArgs" . | nindent 12 }}
             {{- include "flareway.reconcileArgs" . | nindent 12 }}
             {{- if .Values.metrics.enabled }}

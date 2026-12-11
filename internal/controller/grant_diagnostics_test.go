@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -253,6 +254,40 @@ func TestIssue273AccessApplicationCrossNamespacePolicyAndBypassDiagnostics(t *te
 	_, err = r.resolvePolicies(ctx, application, account, nil, &remoteReferenceChecks{})
 	if err == nil || !strings.Contains(err.Error(), "platformObjects") {
 		t.Fatalf("resolvePolicies with rejected policy err = %v, want underlying platformObjects denial reason propagated", err)
+	}
+
+	// 4. Bypass PolicyRef on Gateway-targeted AccessApplication with originJWT=Required emits Warning Event while staying Accepted.
+	rec := events.NewFakeRecorder(8)
+	bypassReady := bypassPolicy.DeepCopy()
+	bypassReady.Name = "shared-bypass-ready"
+	bypassReady.Status = v1alpha1.AccessPolicyStatus{
+		PolicyID:           "pol-bypass-id",
+		ObservedGeneration: 1,
+		AppliedGeneration:  1,
+		AppliedAccountID:   account.Spec.AccountID,
+		Conditions:         []metav1.Condition{{Type: accessApplicationConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1, LastTransitionTime: metav1.NewTime(now)}},
+	}
+	appBypass := application.DeepCopy()
+	appBypass.Spec.TargetRefs = []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+		Group: gatewayv1.GroupName, Kind: "Gateway", Name: "gw",
+	}}
+	appBypass.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{
+		PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Namespace: "platform-ns", Name: "shared-bypass-ready"},
+	}}
+	kubeBypass := accessApplicationTestClientBuilder(scheme).
+		WithStatusSubresource(&v1alpha1.AccessApplication{}).
+		WithObjects(tenantNS, platformNS, account, bypassReady, secret, gateway, appBypass).
+		Build()
+	recBypass := &AccessApplicationReconciler{
+		Client: kubeBypass, APIReader: kubeBypass, Scheme: scheme, Recorder: rec, Now: func() time.Time { return now },
+	}
+	policyIDs, bypassErr := recBypass.resolvePolicies(ctx, appBypass, account, nil, &remoteReferenceChecks{})
+	if bypassErr != nil || len(policyIDs) != 1 || policyIDs[0] != "pol-bypass-id" {
+		t.Fatalf("resolvePolicies(Bypass) = %v / err=%v, want [pol-bypass-id] with nil err", policyIDs, bypassErr)
+	}
+	evts := drainFakeEvents(rec)
+	if len(evts) == 0 || !strings.Contains(evts[0], "BypassPolicyWithOriginJWTRequired") {
+		t.Fatalf("expected BypassPolicyWithOriginJWTRequired warning event, got %#v", evts)
 	}
 }
 

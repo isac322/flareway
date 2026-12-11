@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"regexp"
 	"slices"
 	"sort"
@@ -418,7 +419,7 @@ func bindCollisionError(occupant bindOccupant, name string, tls bool, bindKey st
 
 func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*listenerv3.Listener, []*routev3.RouteConfiguration, []*clusterv3.Cluster, error) {
 	listenersByBind := make(map[string]*listenerv3.Listener)
-	portAddresses := make(map[int32]string)
+	portAddresses := make(map[int32][]string)
 	// occupants records the first group placed on each bind. A cleartext group
 	// only lands on an empty bind, so a cleartext occupant is the bind's only
 	// chain.
@@ -534,10 +535,20 @@ func buildListeners(groups []routeGroup, streamIdleTimeout time.Duration) ([]*li
 		}
 
 		bindKey := net.JoinHostPort(group.address, strconv.Itoa(int(group.port)))
-		if existingAddr, seen := portAddresses[group.port]; seen && existingAddr != group.address && (existingAddr == "0.0.0.0" || group.address == "0.0.0.0") {
-			return nil, nil, nil, fmt.Errorf("protection domain %q on %s conflicts with existing listener on %s:%d (EADDRINUSE)", group.name, bindKey, existingAddr, group.port)
+		groupAddr, err := netip.ParseAddr(group.address)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("protection domain %q bind address %q: %w", group.name, group.address, err)
 		}
-		portAddresses[group.port] = group.address
+		for _, existingStr := range portAddresses[group.port] {
+			existingAddr, parseErr := netip.ParseAddr(existingStr)
+			if parseErr != nil {
+				continue
+			}
+			if existingAddr != groupAddr && (existingAddr.IsUnspecified() || groupAddr.IsUnspecified()) {
+				return nil, nil, nil, fmt.Errorf("protection domain %q on %s conflicts with existing listener on %s:%d (EADDRINUSE)", group.name, bindKey, existingStr, group.port)
+			}
+		}
+		portAddresses[group.port] = append(portAddresses[group.port], group.address)
 		listener := listenersByBind[bindKey]
 		if listener == nil {
 			listener = &listenerv3.Listener{
@@ -868,10 +879,7 @@ func newCORSPreflightRoute(route *routev3.Route, addMethodMatcher, setPerRouteDi
 	}
 	for _, header := range []string{"origin", "access-control-request-method"} {
 		if !routeHasHeaderMatcher(preflight.Match, header) {
-			preflight.Match.Headers = append(preflight.Match.Headers, &routev3.HeaderMatcher{
-				Name:                 header,
-				HeaderMatchSpecifier: &routev3.HeaderMatcher_PresentMatch{PresentMatch: true},
-			})
+			preflight.Match.Headers = append(preflight.Match.Headers, nonEmptyHeaderMatcher(header))
 		}
 	}
 	for _, header := range ir.ReservedAccessHeaders {
@@ -904,13 +912,20 @@ func corsPreflightJWTHeaders() []*routev3.HeaderMatcher {
 			Name:                 ":method",
 			HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{StringMatch: exactStringMatcher("OPTIONS")},
 		},
-		{
-			Name:                 "origin",
-			HeaderMatchSpecifier: &routev3.HeaderMatcher_PresentMatch{PresentMatch: true},
-		},
-		{
-			Name:                 "access-control-request-method",
-			HeaderMatchSpecifier: &routev3.HeaderMatcher_PresentMatch{PresentMatch: true},
+		nonEmptyHeaderMatcher("origin"),
+		nonEmptyHeaderMatcher("access-control-request-method"),
+	}
+}
+
+func nonEmptyHeaderMatcher(name string) *routev3.HeaderMatcher {
+	return &routev3.HeaderMatcher{
+		Name: name,
+		HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{
+			StringMatch: &matcherv3.StringMatcher{
+				MatchPattern: &matcherv3.StringMatcher_SafeRegex{
+					SafeRegex: &matcherv3.RegexMatcher{Regex: ".+"},
+				},
+			},
 		},
 	}
 }

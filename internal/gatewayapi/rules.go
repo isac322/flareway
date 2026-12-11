@@ -206,8 +206,14 @@ func compileMatch(match gatewayv1.HTTPRouteMatch) (compiledMatch, *ir.Reason) {
 			if value == "" {
 				value = "/"
 			}
+			if err := validateHTTPPath(value); err != nil {
+				return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: err.Error()}
+			}
 			result.path = ir.PathMatch{Type: string(pathType), Value: value}
 		case gatewayv1.PathMatchPathPrefix:
+			if err := validateHTTPPath(value); err != nil {
+				return result, &ir.Reason{Code: string(gatewayv1.RouteReasonUnsupportedValue), Message: err.Error()}
+			}
 			if value != "/" {
 				value = strings.TrimRight(value, "/")
 			}
@@ -756,4 +762,27 @@ func compileRetry(retry *gatewayv1.HTTPRouteRetry) (*ir.Retry, *ir.Reason) {
 	slices.Sort(codes)
 	codes = slices.Compact(codes)
 	return &ir.Retry{Attempts: attempts, Codes: codes, Backoff: backoff}, nil
+}
+
+func validateHTTPPath(value string) error {
+	if value == "" {
+		return nil
+	}
+	if !strings.HasPrefix(value, "/") {
+		return fmt.Errorf("path %q must start with '/'", value)
+	}
+	if strings.Contains(value, "//") {
+		return fmt.Errorf("path %q must not contain empty segments ('//')", value)
+	}
+	if strings.Contains(value, "/./") || strings.HasSuffix(value, "/.") ||
+		strings.Contains(value, "/../") || strings.HasSuffix(value, "/..") {
+		return fmt.Errorf("path %q must not contain dot segments", value)
+	}
+	if strings.ContainsAny(value, "#?") {
+		return fmt.Errorf("path %q must not contain query or fragment delimiters", value)
+	}
+	if strings.Contains(strings.ToLower(value), "%2f") {
+		return fmt.Errorf("path %q must not contain percent-encoded slash '%%2f'", value)
+	}
+	return nil
 }

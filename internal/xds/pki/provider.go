@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -76,6 +77,16 @@ func WithLogger(logger logr.Logger) ServerTLSProviderOption {
 	}
 }
 
+// WithClusterDomain overrides the Kubernetes cluster DNS suffix included in the
+// xDS server certificate SANs. Empty uses "cluster.local".
+func WithClusterDomain(domain string) ServerTLSProviderOption {
+	return func(p *ServerTLSProvider) {
+		if trimmed := strings.TrimSuffix(strings.TrimSpace(domain), "."); trimmed != "" {
+			p.clusterDomain = trimmed
+		}
+	}
+}
+
 type serverTLSState struct {
 	tlsConfig *tls.Config
 	leaf      *x509.Certificate
@@ -87,6 +98,7 @@ type serverTLSState struct {
 type ServerTLSProvider struct {
 	client            client.Client
 	operatorNamespace string
+	clusterDomain     string
 	now               func() time.Time
 	renewInterval     time.Duration
 	retryInterval     time.Duration
@@ -166,7 +178,7 @@ func (p *ServerTLSProvider) Refresh(ctx context.Context) error {
 	if cur != nil && bytes.Equal(cur.caRaw, caCert.Raw) && !NeedsRotation(cur.leaf, now) {
 		return nil
 	}
-	cfg, leaf, caRaw, err := mintServerTLSConfig(caSecret, p.operatorNamespace, now)
+	cfg, leaf, caRaw, err := mintServerTLSConfigWithDomain(caSecret, p.operatorNamespace, p.clusterDomain, now)
 	if err != nil {
 		return err
 	}

@@ -957,9 +957,12 @@ func partitionAccessVirtualHost(
 				}
 			}
 			containers = uniqueStrings(containers)
-			if rejectedOverlap || partialOverlap || (hasContainedParent && len(containers) != 1) {
+			switch {
+			case rejectedOverlap || partialOverlap || (hasContainedParent && len(containers) != 1):
 				message = "split hostname: use separate hostnames"
-			} else if len(containers) == 1 {
+			case len(containers) == 1 && q.kind == accessRegionExact:
+				message = "split hostname: public carve-outs beneath a protected AccessApplication must use PathPrefix matches because Cloudflare Access Bypass rules match prefixes"
+			case len(containers) == 1:
 				key := parseNamespacedName(containers[0])
 				compiled := statuses.AccessApplications[key]
 				compiled.Bypass = appendUniqueBypass(compiled.Bypass, AccessBypass{Hostname: host.Hostname, Path: q.path})

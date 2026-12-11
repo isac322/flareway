@@ -22,8 +22,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -111,6 +114,7 @@ func main() {
 	var enableHTTP2 bool
 	var xdsAddr string
 	var operatorNamespace string
+	var clusterDomain string
 	var enableGatewayControllers bool
 	var enableAccessControllers bool
 	var enablePrivateNetworkControllers bool
@@ -128,6 +132,8 @@ func main() {
 	flag.StringVar(&xdsAddr, "xds-bind-address", xdsserver.DefaultAddress, "The address the Delta ADS and SDS server binds to.")
 	flag.StringVar(&operatorNamespace, "operator-namespace", defaultOperatorNamespace(),
 		"The Kubernetes namespace where Flareway manages operator-owned Secrets, the xDS CA, and platform HostnameRoutes.")
+	flag.StringVar(&clusterDomain, "cluster-domain", dataplane.DefaultClusterDomain,
+		"The Kubernetes cluster DNS domain suffix used for Envoy xDS service discovery and xDS server TLS SANs.")
 	flag.BoolVar(&enableGatewayControllers, "enable-gateway-controllers", true,
 		"Enable GatewayClass, Gateway, and CloudflareTunnel controllers. The shared CloudflareAccount controller runs while any controller group is enabled.")
 	flag.BoolVar(&enableAccessControllers, "enable-access-controllers", true,
@@ -325,9 +331,11 @@ func main() {
 			setupLog.Error(err, "Failed to create startup Kubernetes client")
 			os.Exit(1)
 		}
+		xdsPort := parseBindPort(xdsAddr, dataplane.XDSPort)
 		tlsProvider = pki.NewServerTLSProvider(
 			bootstrapClient,
 			operatorNamespace,
+			pki.WithClusterDomain(clusterDomain),
 			pki.WithLogger(ctrl.Log.WithName("xds-pki")),
 		)
 		startupCtx, cancelStartup := context.WithTimeout(context.Background(), 30*time.Second)
@@ -380,6 +388,11 @@ func main() {
 			Scheme:            mgr.GetScheme(),
 			Snapshots:         xdsServer,
 			OperatorNamespace: operatorNamespace,
+			ClusterOptions: dataplane.ClusterOptions{
+				OperatorNamespace: operatorNamespace,
+				ClusterDomain:     clusterDomain,
+				XDSPort:           xdsPort,
+			},
 			CloudflareFactory: cloudflareFactory,
 			Prober:            dataplane.NewHTTPProber(5 * time.Second),
 			DriftPolicy:       driftPolicy,
@@ -763,4 +776,20 @@ func defaultOperatorNamespace() string {
 		}
 	}
 	return dataplane.DefaultOperatorNamespace
+}
+
+func parseBindPort(bindAddr string, fallback int32) int32 {
+	trimmed := strings.TrimSpace(bindAddr)
+	if trimmed == "" {
+		return fallback
+	}
+	_, portStr, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return fallback
+	}
+	port, err := strconv.ParseInt(portStr, 10, 32)
+	if err != nil || port <= 0 || port > 65535 {
+		return fallback
+	}
+	return int32(port)
 }

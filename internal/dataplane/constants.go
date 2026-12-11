@@ -29,6 +29,7 @@ import (
 // Dataplane defaults and labels shared by the resource builders.
 const (
 	DefaultOperatorNamespace = "flareway-system"
+	DefaultClusterDomain     = "cluster.local"
 	XDSServiceHost           = "flareway-xds.flareway-system.svc.cluster.local"
 	XDSPort                  = int32(18000)
 	EnvoyAdminPort           = int32(19000)
@@ -82,12 +83,45 @@ func TunnelTokenSecretName(gw *ir.Gateway) string {
 }
 
 
-// XDSServiceHostForNamespace returns the xDS service DNS host in operatorNamespace.
-func XDSServiceHostForNamespace(operatorNamespace string) string {
-	if operatorNamespace == "" || operatorNamespace == DefaultOperatorNamespace {
+// ClusterOptions parameterizes cluster-specific addresses and ports used by
+// Gateway dataplane ConfigMaps and NetworkPolicies. Zero fields default to
+// DefaultOperatorNamespace, DefaultClusterDomain, XDSPort, and ports {53, 5353}.
+type ClusterOptions struct {
+	OperatorNamespace string
+	ClusterDomain     string
+	XDSPort           int32
+	DNSPorts          []int32
+}
+
+func (o ClusterOptions) withDefaults() ClusterOptions {
+	if o.OperatorNamespace == "" {
+		o.OperatorNamespace = DefaultOperatorNamespace
+	}
+	o.ClusterDomain = strings.TrimSuffix(strings.TrimSpace(o.ClusterDomain), ".")
+	if o.ClusterDomain == "" {
+		o.ClusterDomain = DefaultClusterDomain
+	}
+	if o.XDSPort <= 0 {
+		o.XDSPort = XDSPort
+	}
+	if len(o.DNSPorts) == 0 {
+		o.DNSPorts = []int32{53, 5353}
+	}
+	return o
+}
+
+// XDSServiceHostFor returns the xDS service FQDN for opts.
+func XDSServiceHostFor(opts ClusterOptions) string {
+	opts = opts.withDefaults()
+	if opts.OperatorNamespace == DefaultOperatorNamespace && opts.ClusterDomain == DefaultClusterDomain {
 		return XDSServiceHost
 	}
-	return "flareway-xds." + operatorNamespace + ".svc.cluster.local"
+	return "flareway-xds." + opts.OperatorNamespace + ".svc." + opts.ClusterDomain
+}
+
+// XDSServiceHostForNamespace returns the xDS service DNS host in operatorNamespace.
+func XDSServiceHostForNamespace(operatorNamespace string) string {
+	return XDSServiceHostFor(ClusterOptions{OperatorNamespace: operatorNamespace})
 }
 
 // StandardGatewayLabelValue returns a Gateway name safe for a Kubernetes label value.

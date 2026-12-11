@@ -309,6 +309,9 @@ func (r *AccessGroupReconciler) ensureManaged(ctx context.Context, api flareclou
 			if object.Status.CreateAttemptName != input.Name || object.Status.CreateAttemptAccountID != accountID {
 				return recovered, false, fmt.Sprintf("remote Access group %q (%s) already exists without a prior create attempt checkpoint; set adoption.mode=AdoptById to adopt it", input.Name, recovered.ID), false, nil
 			}
+			if recovered.Undecodable {
+				return recovered, false, "", false, fmt.Errorf("remote Access group %q (%s) could not be decoded during create recovery", input.Name, recovered.ID)
+			}
 			id, remote = recovered.ID, recovered
 			if persistErr := r.persistIdentity(ctx, object, scope, accountID, id, true); persistErr != nil {
 				return remote, false, "", false, persistErr
@@ -419,6 +422,8 @@ func accessGroupRulesEqual(left, right []flarecloudflare.ResolvedAccessRule) boo
 
 func accessGroupInputConflict(remote flarecloudflare.AccessGroup, input flarecloudflare.AccessGroupInput) string {
 	switch {
+	case remote.Undecodable:
+		return "remote Access group has an undecodable configuration"
 	case remote.Name != input.Name:
 		return fmt.Sprintf("remote Access group name %q does not match desired %q", remote.Name, input.Name)
 	case !accessGroupRulesEqual(remote.Include, input.Include):

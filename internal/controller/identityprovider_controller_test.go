@@ -20,9 +20,14 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -385,5 +390,76 @@ func TestIdentityProviderDeletionFailureReportsCleanupBlocked(t *testing.T) {
 	var gone v1alpha1.IdentityProvider
 	if err := world.kube.Get(ctx, world.request.NamespacedName, &gone); !apierrors.IsNotFound(err) {
 		t.Fatalf("IdentityProvider still exists after successful remote deletion: %v", err)
+	}
+}
+
+func TestIdentityProviderSCIMRecoveryStopsOnUndecodableMatchingStub(t *testing.T) {
+	ctx := context.Background()
+	const pendingMarker = "flareway-idp-pending-undecodable"
+	var postCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/access/identity_providers") {
+			postCalls.Add(1)
+			t.Fatalf("unexpected duplicate POST %s", r.URL.Path)
+		}
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/access/identity_providers") {
+			_, _ = w.Write([]byte(`{
+				"success": true,
+				"result": [
+					{"id":"idp-undecodable","name":"` + pendingMarker + `","type":"future_idp","config":{}}
+				],
+				"result_info":{"page":1,"per_page":100,"total_pages":1}
+			}`))
+			return
+		}
+		t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+	}))
+	defer srv.Close()
+
+	clientCF := flarecloudflare.New("test-token", "0123456789abcdef0123456789abcdef", logr.Discard(),
+		flarecloudflare.WithBaseURL(srv.URL),
+		flarecloudflare.WithLimiter(rate.NewLimiter(rate.Inf, 0)),
+	)
+	world := newIdentityProviderWorld(t, &identityProviderFakeAPI{providers: map[string]flarecloudflare.IdentityProvider{}}, time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC), v1alpha1.ManagementPolicyManaged, "")
+	world.reconciler.NewCloudflareClient = func(string, string) (flarecloudflare.AccessAPI, error) { return clientCF, nil }
+
+	var provider v1alpha1.IdentityProvider
+	if err := world.kube.Get(ctx, world.request.NamespacedName, &provider); err != nil {
+		t.Fatal(err)
+	}
+	provider.Spec.Type = v1alpha1.IdentityProviderTypeAzureAD
+	provider.Spec.Config = v1alpha1.IdentityProviderConfig{ClientID: "client"}
+	provider.Spec.SCIMConfig = &v1alpha1.IdentityProviderSCIMConfig{SecretRef: &corev1.LocalObjectReference{Name: "scim-secret"}}
+	if err := world.kube.Update(ctx, &provider); err != nil {
+		t.Fatal(err)
+	}
+	if err := world.kube.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "tenant",
+			Name:      "scim-secret",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         v1alpha1.GroupVersion.String(),
+				Kind:               "IdentityProvider",
+				Name:               provider.Name,
+				UID:                provider.UID,
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+			}},
+			Annotations: map[string]string{
+				identityProviderSCIMCreateIntentAnnotation: pendingMarker,
+				identityProviderSCIMCreateStateAnnotation:  identityProviderSCIMCreateIssued,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := world.reconciler.Reconcile(ctx, world.request)
+	if err == nil || !strings.Contains(err.Error(), "non-matching remote identity provider") {
+		t.Fatalf("expected recovery collision error on undecodable matching stub, got %v", err)
+	}
+	if postCalls.Load() != 0 {
+		t.Fatalf("postCalls = %d, want 0 duplicate POSTs", postCalls.Load())
 	}
 }

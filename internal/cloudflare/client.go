@@ -136,6 +136,7 @@ type Client struct {
 	limiter     *rate.Limiter
 	locks       *tunnelLockSet
 	listLimiter *rate.Limiter
+	logger      logr.Logger
 }
 
 // DefaultFactory shares rate limiters and tunnel locks across clients for an account.
@@ -232,6 +233,7 @@ func New(token, accountID string, logger logr.Logger, opts ...ClientOption) *Cli
 		limiter:     options.limiter,
 		listLimiter: options.listLimiter,
 		locks:       options.locks,
+		logger:      logger,
 	}
 }
 

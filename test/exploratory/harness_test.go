@@ -47,6 +47,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	controllerconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -55,6 +56,7 @@ import (
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/controller"
 	"github.com/isac322/flareway/internal/dataplane"
+	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/xds/translator"
 	"github.com/isac322/flareway/test/cfstub"
 )
@@ -92,6 +94,16 @@ type explorationHarness struct {
 	// It cannot see a reconcile parked between requests (SDK retry backoff,
 	// Kubernetes writes); activeReconciles covers those.
 	inflight atomic.Int64
+	options  explorationHarnessOptions
+}
+
+type explorationHarnessOptions struct {
+	driftPolicy         controller.DriftPolicy
+	freshness           freshness.Policy
+	invalidator         *freshness.Latch
+	sweepEvents         <-chan event.GenericEvent
+	now                 func() time.Time
+	includeAccessPolicy bool
 }
 
 // stabilityExpectation observes one aspect of the system. The returned string
@@ -103,6 +115,10 @@ type stabilityExpectation func(ctx context.Context, h *explorationHarness) (stri
 // standard CRDs, starts cfstub, wires the production client factory at the
 // stub URL, registers the minimal controller set, and starts the manager.
 func newExplorationHarness(t *testing.T) *explorationHarness {
+	return newExplorationHarnessWithOptions(t, explorationHarnessOptions{})
+}
+
+func newExplorationHarnessWithOptions(t *testing.T, opts explorationHarnessOptions) *explorationHarness {
 	t.Helper()
 	ctrl.SetLogger(logr.Discard())
 
@@ -116,6 +132,7 @@ func newExplorationHarness(t *testing.T) *explorationHarness {
 			ErrorIfCRDPathMissing: true,
 		},
 		snapshots: newSnapshotPublisher(),
+		options:   opts,
 	}
 
 	config, err := h.env.Start()
@@ -363,12 +380,34 @@ func (h *explorationHarness) registerControllers(t *testing.T, manager ctrl.Mana
 		Scheme:              scheme,
 		NewCloudflareClient: controller.AccessApplicationClientFromFactory(h.factory),
 		OperatorNamespace:   dataplane.DefaultOperatorNamespace,
+		DriftPolicy:         h.options.driftPolicy,
+		Freshness:           h.options.freshness,
+		Invalidator:         h.options.invalidator,
+		Now:                 h.options.now,
 	}).SetupWithManager(manager), "setup AccessApplication controller")
+
+	if h.options.includeAccessPolicy {
+		must(t, (&controller.AccessPolicyReconciler{
+			Client:              kube,
+			Scheme:              scheme,
+			NewCloudflareClient: controller.AccessClientFromFactory(h.factory),
+			DriftPolicy:         h.options.driftPolicy,
+			Freshness:           h.options.freshness,
+			Invalidator:         h.options.invalidator,
+			SweepEvents:         h.options.sweepEvents,
+			Now:                 h.options.now,
+		}).SetupWithManager(manager), "setup AccessPolicy controller")
+	}
 
 	must(t, (&controller.ServiceTokenReconciler{
 		Client:              kube,
+		APIReader:           apiReader,
 		Scheme:              scheme,
 		NewCloudflareClient: controller.AccessClientFromFactory(h.factory),
+		DriftPolicy:         h.options.driftPolicy,
+		Freshness:           h.options.freshness,
+		Invalidator:         h.options.invalidator,
+		Now:                 h.options.now,
 	}).SetupWithManager(manager), "setup ServiceToken controller")
 
 	must(t, (&controller.VirtualNetworkReconciler{

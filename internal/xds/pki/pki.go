@@ -54,15 +54,19 @@ const (
 	certificateClockSkew      = 5 * time.Minute
 )
 
-func serverDNSNamesForNamespace(operatorNamespace string) []string {
+func serverDNSNames(operatorNamespace, clusterDomain string) []string {
 	if operatorNamespace == "" {
 		operatorNamespace = SystemNamespace
+	}
+	clusterDomain = strings.TrimSuffix(clusterDomain, ".")
+	if clusterDomain == "" {
+		clusterDomain = "cluster.local"
 	}
 	return []string{
 		"flareway-xds",
 		"flareway-xds." + operatorNamespace,
 		"flareway-xds." + operatorNamespace + ".svc",
-		"flareway-xds." + operatorNamespace + ".svc.cluster.local",
+		"flareway-xds." + operatorNamespace + ".svc." + clusterDomain,
 	}
 }
 
@@ -312,6 +316,10 @@ func ServerTLSConfigInNamespace(caSecret *corev1.Secret, operatorNamespace strin
 }
 
 func mintServerTLSConfig(caSecret *corev1.Secret, operatorNamespace string, now time.Time) (*tls.Config, *x509.Certificate, []byte, error) {
+	return mintServerTLSConfigWithDomain(caSecret, operatorNamespace, "cluster.local", now)
+}
+
+func mintServerTLSConfigWithDomain(caSecret *corev1.Secret, operatorNamespace, clusterDomain string, now time.Time) (*tls.Config, *x509.Certificate, []byte, error) {
 	caCert, caKey, err := parseCA(caSecret)
 	if err != nil {
 		return nil, nil, nil, err
@@ -319,7 +327,7 @@ func mintServerTLSConfig(caSecret *corev1.Secret, operatorNamespace string, now 
 	if !caCert.NotAfter.After(now) {
 		return nil, nil, nil, errors.New("xDS CA certificate is expired")
 	}
-	dnsNames := serverDNSNamesForNamespace(operatorNamespace)
+	dnsNames := serverDNSNames(operatorNamespace, clusterDomain)
 	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("generate xDS server key: %w", err)

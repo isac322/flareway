@@ -165,6 +165,29 @@ func buildRoutesWithScheme(in ir.Route, defaultRedirectScheme string) ([]*routev
 		return []*routev3.Route{base}, nil
 	}
 	if in.Filters.Redirect != nil {
+		if replace, ok := needsRootPrefixSplit(in.Match, in.Filters.Redirect.Path); ok {
+			exact := proto.Clone(base).(*routev3.Route)
+			exact.Name += "-root-exact"
+			exact.Match.PathSpecifier = &routev3.RouteMatch_Path{Path: "/"}
+			exactRedirectInput := *in.Filters.Redirect
+			exactRedirectInput.Path = &ir.PathModifier{Type: ir.PathModifierReplaceFullPath, Replace: replace}
+			exactRedirect, err := buildRedirectWithScheme(&exactRedirectInput, in.Match, defaultRedirectScheme)
+			if err != nil {
+				return nil, err
+			}
+			exact.Action = &routev3.Route_Redirect{Redirect: exactRedirect}
+
+			prefixRegex, err := rootPrefixNonEmptyRegexRewrite(replace)
+			if err != nil {
+				return nil, err
+			}
+			prefixRedirect, err := buildRedirectWithSchemeAndPrefixRegex(in.Filters.Redirect, in.Match, defaultRedirectScheme, prefixRegex, nil)
+			if err != nil {
+				return nil, err
+			}
+			base.Action = &routev3.Route_Redirect{Redirect: prefixRedirect}
+			return []*routev3.Route{exact, base}, nil
+		}
 		redirect, err := buildRedirectWithScheme(in.Filters.Redirect, in.Match, defaultRedirectScheme)
 		if err != nil {
 			return nil, err
@@ -193,21 +216,58 @@ func buildRoutesWithScheme(in ir.Route, defaultRedirectScheme string) ([]*routev
 		return []*routev3.Route{base}, nil
 	}
 
-	action, err := buildRouteAction(in, valid)
-	if err != nil {
-		return nil, err
+	var compiled []*routev3.Route
+	var rewritePath *ir.PathModifier
+	if in.Filters.URLRewrite != nil {
+		rewritePath = in.Filters.URLRewrite.Path
+	} else if len(valid) == 1 && valid[0].Filters.URLRewrite != nil {
+		rewritePath = valid[0].Filters.URLRewrite.Path
 	}
-	base.Action = &routev3.Route_Route{Route: action}
-	if invalidWeight == 0 {
-		return []*routev3.Route{base}, nil
-	}
+	if replace, ok := needsRootPrefixSplit(in.Match, rewritePath); ok {
+		exactRewrite, err := rootExactRegexRewrite(replace)
+		if err != nil {
+			return nil, err
+		}
+		exactAction, err := buildRouteActionWithPathOverride(in, valid, exactRewrite)
+		if err != nil {
+			return nil, err
+		}
+		exact := proto.Clone(base).(*routev3.Route)
+		exact.Name += "-root-exact"
+		exact.Match.PathSpecifier = &routev3.RouteMatch_Path{Path: "/"}
+		exact.Action = &routev3.Route_Route{Route: exactAction}
 
-	failure := proto.Clone(base).(*routev3.Route)
-	failure.Name += "-invalid-backend"
-	failure.Action = directResponse(500)
-	failure.Match.RuntimeFraction = fractionalPercent(float64(invalidWeight) * 100 / float64(totalWeight))
-	base.Name += "-valid-backend"
-	return []*routev3.Route{failure, base}, nil
+		prefixRewrite, err := rootPrefixNonEmptyRegexRewrite(replace)
+		if err != nil {
+			return nil, err
+		}
+		prefixAction, err := buildRouteActionWithPathOverride(in, valid, prefixRewrite)
+		if err != nil {
+			return nil, err
+		}
+		base.Action = &routev3.Route_Route{Route: prefixAction}
+		compiled = []*routev3.Route{exact, base}
+	} else {
+		action, err := buildRouteAction(in, valid)
+		if err != nil {
+			return nil, err
+		}
+		base.Action = &routev3.Route_Route{Route: action}
+		compiled = []*routev3.Route{base}
+	}
+	if invalidWeight == 0 {
+		return compiled, nil
+	}
+	out := make([]*routev3.Route, 0, len(compiled)*2)
+	for _, route := range compiled {
+		failure := proto.Clone(route).(*routev3.Route)
+		failure.Name += "-invalid-backend"
+		failure.Action = directResponse(500)
+		failure.Match.RuntimeFraction = fractionalPercent(float64(invalidWeight) * 100 / float64(totalWeight))
+		route.Name += "-valid-backend"
+		out = append(out, failure, route)
+	}
+	return out, nil
 }
 
 func buildRouteMatch(in ir.Route) (*routev3.RouteMatch, error) {
@@ -267,6 +327,10 @@ func buildRouteMatch(in ir.Route) (*routev3.RouteMatch, error) {
 }
 
 func buildRouteAction(in ir.Route, valid []ir.BackendRef) (*routev3.RouteAction, error) {
+	return buildRouteActionWithPathOverride(in, valid, nil)
+}
+
+func buildRouteActionWithPathOverride(in ir.Route, valid []ir.BackendRef, overrideRegexRewrite *matcherv3.RegexMatchAndSubstitute) (*routev3.RouteAction, error) {
 	if in.Filters.URLRewrite != nil {
 		for _, backend := range valid {
 			if backend.Filters.URLRewrite != nil {
@@ -313,10 +377,21 @@ func buildRouteAction(in ir.Route, valid []ir.BackendRef) (*routev3.RouteAction,
 			return nil, err
 		}
 	}
+	if overrideRegexRewrite != nil {
+		action.PrefixRewrite = ""
+		action.RegexRewrite = overrideRegexRewrite
+	}
 	return action, nil
 }
 
 func buildRedirectWithScheme(in *ir.Redirect, match ir.PathMatch, defaultScheme string) (*routev3.RedirectAction, error) {
+	return buildRedirectWithSchemeAndPrefixRegex(in, match, defaultScheme, nil, nil)
+}
+
+func buildRedirectWithSchemeAndPrefixRegex(in *ir.Redirect, match ir.PathMatch, defaultScheme string, overrideRegexRewrite *matcherv3.RegexMatchAndSubstitute, overrideErr error) (*routev3.RedirectAction, error) {
+	if overrideErr != nil {
+		return nil, overrideErr
+	}
 	out := &routev3.RedirectAction{
 		HostRedirect: in.Hostname,
 		ResponseCode: redirectCode(in.StatusCode),
@@ -330,6 +405,17 @@ func buildRedirectWithScheme(in *ir.Redirect, match ir.PathMatch, defaultScheme 
 	}
 	if in.Port != nil {
 		out.PortRedirect = uint32(*in.Port)
+	} else if scheme != "" {
+		switch strings.ToLower(scheme) {
+		case "https":
+			out.PortRedirect = 443
+		case "http":
+			out.PortRedirect = 80
+		}
+	}
+	if overrideRegexRewrite != nil {
+		out.PathRewriteSpecifier = &routev3.RedirectAction_RegexRewrite{RegexRewrite: overrideRegexRewrite}
+		return out, nil
 	}
 	if in.Path != nil {
 		switch in.Path.Type {
@@ -448,6 +534,52 @@ func buildPrefixRewriteSpec(match ir.PathMatch, replace string) (*matcherv3.Rege
 		}, "", nil
 	}
 	return nil, replace, nil
+}
+
+func needsRootPrefixSplit(match ir.PathMatch, pathMod *ir.PathModifier) (string, bool) {
+	if pathMod == nil || pathMod.Type != ir.PathModifierReplacePrefixMatch {
+		return "", false
+	}
+	if match.Type != ir.PathMatchPathPrefix && match.Type != "" {
+		return "", false
+	}
+	prefix := strings.TrimRight(match.Value, "/")
+	if prefix == "" {
+		prefix = "/"
+	}
+	if prefix != "/" {
+		return "", false
+	}
+	replace := pathMod.Replace
+	if replace == "" {
+		replace = "/"
+	}
+	if replace == "/" || strings.HasSuffix(replace, "/") {
+		return "", false
+	}
+	return replace, true
+}
+
+func rootExactRegexRewrite(replace string) (*matcherv3.RegexMatchAndSubstitute, error) {
+	pattern, err := regexMatcher("^/$")
+	if err != nil {
+		return nil, err
+	}
+	return &matcherv3.RegexMatchAndSubstitute{
+		Pattern:      pattern,
+		Substitution: strings.ReplaceAll(replace, "\\", "\\\\"),
+	}, nil
+}
+
+func rootPrefixNonEmptyRegexRewrite(replace string) (*matcherv3.RegexMatchAndSubstitute, error) {
+	pattern, err := regexMatcher("^/(.+)$")
+	if err != nil {
+		return nil, err
+	}
+	return &matcherv3.RegexMatchAndSubstitute{
+		Pattern:      pattern,
+		Substitution: strings.ReplaceAll(replace, "\\", "\\\\") + "/\\1",
+	}, nil
 }
 
 func buildMirrors(in []ir.Mirror) []*routev3.RouteAction_RequestMirrorPolicy {

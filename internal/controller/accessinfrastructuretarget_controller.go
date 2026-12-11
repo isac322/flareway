@@ -283,7 +283,7 @@ func (r *AccessInfrastructureTargetReconciler) resolveVirtualNetwork(ctx context
 }
 
 func infrastructureTargetMatches(input flarecloudflare.AccessInfrastructureTargetInput, remote flarecloudflare.AccessInfrastructureTarget) bool {
-	return strings.EqualFold(input.Hostname, remote.Hostname) && infrastructureTargetAddressMatches(input.IPV4, remote.IPV4) && infrastructureTargetAddressMatches(input.IPV6, remote.IPV6)
+	return !remote.Undecodable && strings.EqualFold(input.Hostname, remote.Hostname) && infrastructureTargetAddressMatches(input.IPV4, remote.IPV4) && infrastructureTargetAddressMatches(input.IPV6, remote.IPV6)
 }
 
 func infrastructureTargetAddressMatches(left, right *flarecloudflare.AccessInfrastructureTargetAddress) bool {

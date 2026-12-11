@@ -186,6 +186,20 @@ func (r *GatewayReconciler) reconcilePrivatePrerequisites(
 			}
 			state.Pending += message
 			blockPrivateListenerDomains(gateway, listener.Name)
+		} else if offendingDomains := privateOriginJWTNonStandardPortDomains(gateway, inputs.AccessApplications, listener.Name); len(offendingDomains) > 0 {
+			var firstApp string
+			for index, application := range offendingDomains {
+				blockDomain(&gateway.Domains[index], ir.BlockReasonPrivatePrerequisite)
+				if firstApp == "" || application < firstApp {
+					firstApp = application
+				}
+			}
+			portMessage := fmt.Sprintf("Private AccessApplication %s on non-standard %s listener port %d requires spec.originJWT.mode=Disabled (Cloudflare Access only injects origin JWTs on ports 80/443)", firstApp, listener.Protocol, listener.Port)
+			state.Listeners[listener.Name] = portMessage
+			if state.Pending != "" {
+				state.Pending += "; "
+			}
+			state.Pending += portMessage
 		} else if offendingDomains := privateOriginJWTWithoutTLSContractDomains(gateway, inputs.AccessApplications, listener.Name); len(offendingDomains) > 0 {
 			var firstApp string
 			for index, application := range offendingDomains {
@@ -942,6 +956,42 @@ func privateOriginJWTWithoutTLSContractDomains(gateway *ir.Gateway, applications
 		if !application.Spec.OriginJWT.AssumeGatewayTLSDecryption {
 			offending[index] = domain.AccessApplication
 		}
+	}
+	return offending
+}
+
+// privateOriginJWTNonStandardPortDomains returns offending domain indices on
+// private HTTP/HTTPS listeners using non-standard ports (Cloudflare Access
+// WARP JWT injection only occurs on standard HTTP :80 and HTTPS :443).
+func privateOriginJWTNonStandardPortDomains(gateway *ir.Gateway, applications []v1alpha1.AccessApplication, listener string) map[int]string {
+	nonStandardListeners := make(map[string]struct{})
+	for _, item := range gateway.Listeners {
+		if item.Exposure != ir.ExposurePrivate || item.RevocationTombstone || item.Port <= 0 {
+			continue
+		}
+		isTLS := item.TLS != nil || strings.EqualFold(item.Protocol, "HTTPS")
+		if (isTLS && item.Port != 443) || (!isTLS && item.Port != 80) {
+			nonStandardListeners[item.Name] = struct{}{}
+		}
+	}
+	byKey := make(map[string]*v1alpha1.AccessApplication, len(applications))
+	for index := range applications {
+		application := &applications[index]
+		byKey[application.Namespace+"/"+application.Name] = application
+	}
+	offending := make(map[int]string)
+	for index, domain := range gateway.Domains {
+		if listener != "" && domain.ListenerName != listener {
+			continue
+		}
+		if _, nonStd := nonStandardListeners[domain.ListenerName]; !nonStd || domain.AccessApplication == "" {
+			continue
+		}
+		application := byKey[domain.AccessApplication]
+		if application == nil || effectivePrivateOriginJWTMode(application) == v1alpha1.AccessOriginJWTModeDisabled {
+			continue
+		}
+		offending[index] = domain.AccessApplication
 	}
 	return offending
 }

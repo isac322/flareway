@@ -38,9 +38,16 @@ func BuildBootstrapConfigMap(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) (
 // BuildBootstrapConfigMapInNamespace renders the static Delta ADS bootstrap
 // addressing the xDS service in operatorNamespace.
 func BuildBootstrapConfigMapInNamespace(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operatorNamespace string) (*corev1.ConfigMap, error) {
+	return BuildBootstrapConfigMapWithOptions(gw, cfg, ClusterOptions{OperatorNamespace: operatorNamespace})
+}
+
+// BuildBootstrapConfigMapWithOptions renders the static Delta ADS bootstrap
+// using the supplied cluster options.
+func BuildBootstrapConfigMapWithOptions(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, opts ClusterOptions) (*corev1.ConfigMap, error) {
+	opts = opts.withDefaults()
 	files, err := bootstrap.Render(bootstrap.Options{
 		NodeCluster:     gw.Key.String(),
-		XDSAddress:      net.JoinHostPort(XDSServiceHostForNamespace(operatorNamespace), strconv.Itoa(int(XDSPort))),
+		XDSAddress:      net.JoinHostPort(XDSServiceHostFor(opts), strconv.Itoa(int(opts.XDSPort))),
 		ConformanceMode: conformanceMode(gw, cfg),
 	})
 	if err != nil {

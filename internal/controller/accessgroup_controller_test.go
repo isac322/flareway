@@ -23,10 +23,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
+	"github.com/go-logr/logr"
+	"golang.org/x/time/rate"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -1068,5 +1071,104 @@ func TestAccessGroupCloudflareErrorAndUncheckpointedHijackBlocked(t *testing.T) 
 	}
 	if rdy := meta.FindStatusCondition(after.Status.Conditions, "Ready"); rdy == nil || rdy.Status != metav1.ConditionFalse || rdy.Reason != "CloudflareError" {
 		t.Fatalf("Ready = %#v, want False/CloudflareError", rdy)
+	}
+}
+
+func TestAccessGroupRecoveryStopsOnUndecodableMatchingStub(t *testing.T) {
+	ctx := context.Background()
+	clock := time.Date(2026, time.June, 1, 12, 0, 0, 0, time.UTC)
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const remoteName = "flareway/cluster-1/tenant/grp-undecodable"
+	var postCalls, putCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodPost:
+			postCalls.Add(1)
+			t.Fatalf("unexpected duplicate POST %s", r.URL.Path)
+		case http.MethodPut:
+			putCalls.Add(1)
+			t.Fatalf("unexpected blind PUT %s", r.URL.Path)
+		case http.MethodGet:
+			if strings.HasSuffix(r.URL.Path, "/access/groups") {
+				_, _ = w.Write([]byte(`{
+					"success": true,
+					"result": [{"id":"grp-undecodable","name":"` + remoteName + `","include":[{"user_risk_score":{"user_risk_score":["critical"]}}]}],
+					"result_info":{"page":1,"per_page":100,"total_pages":1}
+				}`))
+				return
+			}
+		}
+		t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+	}))
+	defer srv.Close()
+
+	cfClient := flarecloudflare.New("test-token", "0123456789abcdef0123456789abcdef", logr.Discard(),
+		flarecloudflare.WithBaseURL(srv.URL), flarecloudflare.WithLimiter(rate.NewLimiter(rate.Inf, 0)),
+	)
+	baseObjects := func(grp *v1alpha1.AccessGroup) client.Client {
+		return fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AccessGroup{}).WithObjects(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}},
+			&v1alpha1.CloudflareAccount{
+				ObjectMeta: metav1.ObjectMeta{Name: "account"},
+				Spec: v1alpha1.CloudflareAccountSpec{
+					AccountID:   "0123456789abcdef0123456789abcdef",
+					Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "tenant", Name: "api-token", Key: "token"}},
+					Grants: []v1alpha1.CloudflareAccountGrant{{
+						NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+						PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+						AccessPolicyRefs:  v1alpha1.GrantPermissionAllowed,
+					}},
+				},
+				Status: v1alpha1.CloudflareAccountStatus{Conditions: []metav1.Condition{
+					{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue},
+					{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue},
+				}},
+			},
+			grp,
+		).Build()
+	}
+
+	// (1) Uncheckpointed collision reports Conflict without POST/PUT.
+	grp1 := &v1alpha1.AccessGroup{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "grp", UID: types.UID("g-u1"), Finalizers: []string{v1alpha1.AccessGroupFinalizer}},
+		Spec: v1alpha1.AccessGroupSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "account"},
+			Name:       "grp-undecodable",
+			Include:    []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+		},
+	}
+	kube1 := baseObjects(grp1)
+	r1 := &AccessGroupReconciler{Client: kube1, APIReader: kube1, Scheme: scheme, NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cfClient, nil }, Now: func() time.Time { return clock }}
+	if _, err := r1.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(grp1)}); err != nil {
+		t.Fatalf("unexpected Conflict err: %v", err)
+	}
+	var after1 v1alpha1.AccessGroup
+	if err := kube1.Get(ctx, client.ObjectKeyFromObject(grp1), &after1); err != nil {
+		t.Fatal(err)
+	}
+	if rdy := meta.FindStatusCondition(after1.Status.Conditions, "Ready"); rdy == nil || rdy.Status != metav1.ConditionFalse || rdy.Reason != "Conflict" {
+		t.Fatalf("Ready = %#v, want False/Conflict", rdy)
+	}
+
+	// (2) With CreateAttemptName checkpoint -> stops recovery without blind PUT or duplicate POST.
+	grp2 := grp1.DeepCopy()
+	grp2.Status.CreateAttemptName = remoteName
+	grp2.Status.CreateAttemptAccountID = "0123456789abcdef0123456789abcdef"
+	kube2 := baseObjects(grp2)
+	r2 := &AccessGroupReconciler{Client: kube2, APIReader: kube2, Scheme: scheme, NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cfClient, nil }, Now: func() time.Time { return clock }}
+	if _, err := r2.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(grp2)}); err == nil {
+		t.Fatal("expected error when recovered matching group is undecodable")
+	}
+	if postCalls.Load() != 0 || putCalls.Load() != 0 {
+		t.Fatalf("unexpected mutations on undecodable recovery: posts=%d puts=%d", postCalls.Load(), putCalls.Load())
 	}
 }

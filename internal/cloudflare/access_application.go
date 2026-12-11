@@ -711,7 +711,7 @@ func (client *Client) UpdateAccessApplication(ctx context.Context, scope AccessS
 	if err != nil {
 		return AccessApplication{}, err
 	}
-	values, err := accessApplicationRequestValues(input)
+	values, err := accessApplicationRequestValuesForMode(input, true)
 	if err != nil {
 		return AccessApplication{}, err
 	}
@@ -794,15 +794,31 @@ func accessApplicationNewBody(input AccessApplicationInput) (zero_trust.AccessAp
 	}
 	switch input.Type {
 	case AccessApplicationTypeSelfHosted:
-		return zero_trust.AccessApplicationNewParamsBodySelfHostedApplication{Domain: cloudflaresdk.F(input.Domain), Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}, nil
+		body := zero_trust.AccessApplicationNewParamsBodySelfHostedApplication{Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}
+		if input.Domain != "" {
+			body.Domain = cloudflaresdk.F(input.Domain)
+		}
+		return body, nil
 	case AccessApplicationTypeSaaS:
 		return zero_trust.AccessApplicationNewParamsBodySaaSApplication{Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}, nil
 	case AccessApplicationTypeSSH:
-		return zero_trust.AccessApplicationNewParamsBodyBrowserSSHApplication{Domain: cloudflaresdk.F(input.Domain), Type: cloudflaresdk.F(zero_trust.AccessApplicationNewParamsBodyBrowserSSHApplicationType(wireType))}, nil
+		body := zero_trust.AccessApplicationNewParamsBodyBrowserSSHApplication{Type: cloudflaresdk.F(zero_trust.AccessApplicationNewParamsBodyBrowserSSHApplicationType(wireType))}
+		if input.Domain != "" {
+			body.Domain = cloudflaresdk.F(input.Domain)
+		}
+		return body, nil
 	case AccessApplicationTypeVNC:
-		return zero_trust.AccessApplicationNewParamsBodyBrowserVNCApplication{Domain: cloudflaresdk.F(input.Domain), Type: cloudflaresdk.F(zero_trust.AccessApplicationNewParamsBodyBrowserVNCApplicationType(wireType))}, nil
+		body := zero_trust.AccessApplicationNewParamsBodyBrowserVNCApplication{Type: cloudflaresdk.F(zero_trust.AccessApplicationNewParamsBodyBrowserVNCApplicationType(wireType))}
+		if input.Domain != "" {
+			body.Domain = cloudflaresdk.F(input.Domain)
+		}
+		return body, nil
 	case AccessApplicationTypeRDP:
-		return zero_trust.AccessApplicationNewParamsBodyBrowserRDPApplication{Domain: cloudflaresdk.F(input.Domain), TargetCriteria: cloudflaresdk.F(newRDPTargetCriteria(input.TargetCriteria)), Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}, nil
+		body := zero_trust.AccessApplicationNewParamsBodyBrowserRDPApplication{TargetCriteria: cloudflaresdk.F(newRDPTargetCriteria(input.TargetCriteria)), Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}
+		if input.Domain != "" {
+			body.Domain = cloudflaresdk.F(input.Domain)
+		}
+		return body, nil
 	case AccessApplicationTypeMCP:
 		return zero_trust.AccessApplicationNewParamsBodyMcpServerApplication{Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}, nil
 	case AccessApplicationTypeMCPPortal:
@@ -831,15 +847,31 @@ func accessApplicationUpdateBody(input AccessApplicationInput) (zero_trust.Acces
 	}
 	switch input.Type {
 	case AccessApplicationTypeSelfHosted:
-		return zero_trust.AccessApplicationUpdateParamsBodySelfHostedApplication{Domain: cloudflaresdk.F(input.Domain), Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}, nil
+		body := zero_trust.AccessApplicationUpdateParamsBodySelfHostedApplication{Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}
+		if input.Domain != "" {
+			body.Domain = cloudflaresdk.F(input.Domain)
+		}
+		return body, nil
 	case AccessApplicationTypeSaaS:
 		return zero_trust.AccessApplicationUpdateParamsBodySaaSApplication{Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}, nil
 	case AccessApplicationTypeSSH:
-		return zero_trust.AccessApplicationUpdateParamsBodyBrowserSSHApplication{Domain: cloudflaresdk.F(input.Domain), Type: cloudflaresdk.F(zero_trust.AccessApplicationUpdateParamsBodyBrowserSSHApplicationType(wireType))}, nil
+		body := zero_trust.AccessApplicationUpdateParamsBodyBrowserSSHApplication{Type: cloudflaresdk.F(zero_trust.AccessApplicationUpdateParamsBodyBrowserSSHApplicationType(wireType))}
+		if input.Domain != "" {
+			body.Domain = cloudflaresdk.F(input.Domain)
+		}
+		return body, nil
 	case AccessApplicationTypeVNC:
-		return zero_trust.AccessApplicationUpdateParamsBodyBrowserVNCApplication{Domain: cloudflaresdk.F(input.Domain), Type: cloudflaresdk.F(zero_trust.AccessApplicationUpdateParamsBodyBrowserVNCApplicationType(wireType))}, nil
+		body := zero_trust.AccessApplicationUpdateParamsBodyBrowserVNCApplication{Type: cloudflaresdk.F(zero_trust.AccessApplicationUpdateParamsBodyBrowserVNCApplicationType(wireType))}
+		if input.Domain != "" {
+			body.Domain = cloudflaresdk.F(input.Domain)
+		}
+		return body, nil
 	case AccessApplicationTypeRDP:
-		return zero_trust.AccessApplicationUpdateParamsBodyBrowserRDPApplication{Domain: cloudflaresdk.F(input.Domain), TargetCriteria: cloudflaresdk.F(updateRDPTargetCriteria(input.TargetCriteria)), Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}, nil
+		body := zero_trust.AccessApplicationUpdateParamsBodyBrowserRDPApplication{TargetCriteria: cloudflaresdk.F(updateRDPTargetCriteria(input.TargetCriteria)), Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}
+		if input.Domain != "" {
+			body.Domain = cloudflaresdk.F(input.Domain)
+		}
+		return body, nil
 	case AccessApplicationTypeMCP:
 		return zero_trust.AccessApplicationUpdateParamsBodyMcpServerApplication{Type: cloudflaresdk.F(zero_trust.ApplicationType(wireType))}, nil
 	case AccessApplicationTypeMCPPortal:
@@ -900,11 +932,19 @@ func updateRDPTargetCriteria(values []AccessApplicationTargetCriterion) []zero_t
 }
 
 func accessApplicationRequestValues(input AccessApplicationInput) (map[string]any, error) {
+	return accessApplicationRequestValuesForMode(input, false)
+}
+
+func accessApplicationRequestValuesForMode(input AccessApplicationInput, forUpdate bool) (map[string]any, error) {
 	values := make(map[string]any)
 	if input.Type != AccessApplicationTypeWARP {
 		setAccessString(values, "name", input.Name)
 	}
-	setAccessSlice(values, "allowed_idps", input.AllowedIDPs)
+	if forUpdate && len(input.AllowedIDPs) == 0 {
+		values["allowed_idps"] = []string{}
+	} else {
+		setAccessSlice(values, "allowed_idps", input.AllowedIDPs)
+	}
 	setAccessString(values, "session_duration", input.SessionDuration)
 	setAccessOptionalBool(values, "allow_authenticate_via_warp", input.AllowAuthenticateViaWARP)
 	setAccessOptionalBool(values, "allow_iframe", input.AllowIframe)
@@ -927,10 +967,21 @@ func accessApplicationRequestValues(input AccessApplicationInput) (map[string]an
 		values["options_preflight_bypass"] = false
 	}
 	setAccessString(values, "read_service_tokens_from_header", input.ReadServiceTokensFromHeader)
-	setAccessString(values, "custom_deny_message", input.CustomDenyMessage)
-	setAccessString(values, "custom_deny_url", input.CustomDenyURL)
-	setAccessString(values, "custom_non_identity_deny_url", input.CustomNonIdentityDenyURL)
-	setAccessSlice(values, "custom_pages", input.CustomPages)
+	if forUpdate {
+		values["custom_deny_message"] = input.CustomDenyMessage
+		values["custom_deny_url"] = input.CustomDenyURL
+		values["custom_non_identity_deny_url"] = input.CustomNonIdentityDenyURL
+		if len(input.CustomPages) == 0 {
+			values["custom_pages"] = []string{}
+		} else {
+			values["custom_pages"] = input.CustomPages
+		}
+	} else {
+		setAccessString(values, "custom_deny_message", input.CustomDenyMessage)
+		setAccessString(values, "custom_deny_url", input.CustomDenyURL)
+		setAccessString(values, "custom_non_identity_deny_url", input.CustomNonIdentityDenyURL)
+		setAccessSlice(values, "custom_pages", input.CustomPages)
+	}
 	if input.Tags != nil {
 		values["tags"] = input.Tags
 	}
@@ -1448,7 +1499,7 @@ func normalizeAccessMFA(value *AccessApplicationMFAConfig) {
 // AccessApplicationMatchesInput compares every desired mutable field while ignoring
 // response-only metadata and write-only credentials.
 func AccessApplicationMatchesInput(observed AccessApplication, input AccessApplicationInput) bool {
-	expected, err := accessApplicationRequestValues(input)
+	expected, err := accessApplicationRequestValuesForMode(input, true)
 	if err != nil {
 		return false
 	}
@@ -1474,9 +1525,18 @@ func AccessApplicationMatchesInput(observed AccessApplication, input AccessAppli
 	normalizeAccessApplicationWireMap(actual)
 	normalizeAccessApplicationSetValues(expectedValues)
 	normalizeAccessApplicationSetValues(actual)
-	if expectedTags, hasTags := expectedValues["tags"].([]string); hasTags && len(expectedTags) == 0 {
-		if _, actualHasTags := actual["tags"]; !actualHasTags {
-			actual["tags"] = []string{}
+	for _, key := range []string{"tags", "allowed_idps", "custom_pages"} {
+		if expectedSlice, hasSlice := expectedValues[key].([]string); hasSlice && len(expectedSlice) == 0 {
+			if _, actualHasSlice := actual[key]; !actualHasSlice {
+				actual[key] = []string{}
+			}
+		}
+	}
+	for _, key := range []string{"custom_deny_message", "custom_deny_url", "custom_non_identity_deny_url"} {
+		if expectedStr, hasStr := expectedValues[key].(string); hasStr && expectedStr == "" {
+			if _, actualHasStr := actual[key]; !actualHasStr {
+				actual[key] = ""
+			}
 		}
 	}
 	if _, hasPreflight := expectedValues["options_preflight_bypass"]; hasPreflight {
@@ -1547,7 +1607,7 @@ func normalizeAccessApplicationWireMap(value map[string]any) {
 }
 
 func normalizeAccessApplicationSetValues(value map[string]any) {
-	for _, key := range []string{"allowed_idps", "tags", "self_hosted_domains"} {
+	for _, key := range []string{"allowed_idps", "custom_pages", "tags", "self_hosted_domains"} {
 		normalizeAccessStringSet(value, key)
 	}
 	if cors, ok := value["cors_headers"].(map[string]any); ok {
