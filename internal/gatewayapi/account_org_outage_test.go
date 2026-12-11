@@ -132,7 +132,8 @@ func TestAccessHandoffOrganizationObservationOutage(t *testing.T) {
 
 // P2 #5: an organization outage cannot prove that a candidate-only handoff
 // was ever applied, so it stays blocked while a committed handoff for the
-// same account keeps forwarding its LKG.
+// same account keeps forwarding its LKG. Only this application's applied
+// Forwarding entry for the candidate generation proves prior application.
 func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T) {
 	appKey := types.NamespacedName{Namespace: "apps", Name: "app"}
 	committed := &CommittedAccessHandoff{Generation: 1, AccountRefName: "acct"}
@@ -155,20 +156,58 @@ func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T
 		t.Fatal("committed account-matching handoff must preserve LKG during an organization outage")
 	}
 
-	// Another application's applied forwarding entry does not prove that
-	// this application's candidate was ever applied.
-	mixed := testOutageGatewayInputs(outage, nil, nil)
-	mixed.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{{
-		Hostname: "other.example.com", AccessApplication: "apps/other-app", AppliedVersion: 1,
-	}}
-	if accessHandoffMatchesAccount(mixed, appKey, candidateOnly) {
-		t.Fatal("candidate-only handoff must stay rejected when only another application has an applied entry")
+	forwardingProof := v1alpha1.CloudflareTunnelHostnameStatus{
+		Hostname: "app.example.com", AccessApplication: appKey.String(), Guard: v1alpha1.HostnameGuardForwarding,
+		AppliedVersion: 1, AccessBinding: "binding", AccessApplicationGeneration: 2,
 	}
-	mixed.CloudflareTunnel.Status.Hostnames = append(mixed.CloudflareTunnel.Status.Hostnames, v1alpha1.CloudflareTunnelHostnameStatus{
-		Hostname: "app.example.com", AccessApplication: appKey.String(), AppliedVersion: 1,
-	})
-	if !accessHandoffMatchesAccount(mixed, appKey, candidateOnly) {
-		t.Fatal("candidate-only handoff with its own applied entry must retain LKG")
+	for _, tc := range []struct {
+		name   string
+		mutate func(*v1alpha1.CloudflareTunnelHostnameStatus)
+		admit  bool
+	}{
+		{name: "another-app-forwarding", mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) {
+			e.Hostname, e.AccessApplication = "other.example.com", "apps/other-app"
+		}},
+		{name: "own-blocked-applied", mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.Guard = v1alpha1.HostnameGuardBlocked }},
+		{name: "own-forwarding-older-generation", mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.AccessApplicationGeneration = 1 }},
+		{name: "own-forwarding-unapplied", mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.AppliedVersion = 0 }},
+		{name: "own-forwarding-without-binding", mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.AccessBinding = "" }},
+		{name: "own-forwarding-for-candidate", mutate: func(*v1alpha1.CloudflareTunnelHostnameStatus) {}, admit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := forwardingProof
+			tc.mutate(&entry)
+			mixed := testOutageGatewayInputs(outage, nil, nil)
+			mixed.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{entry}
+			if got := accessHandoffMatchesAccount(mixed, appKey, candidateOnly); got != tc.admit {
+				t.Fatalf("candidate-only handoff admitted = %v, want %v for tunnel entry %+v", got, tc.admit, entry)
+			}
+		})
+	}
+
+	// The organization cannot be (re-)observed while Access controllers are
+	// disabled or while the True observation predates the account's current
+	// generation, so a candidate without forwarding proof stays rejected.
+	controllersDisabled := orgOutageAccount(&metav1.Condition{Status: metav1.ConditionUnknown, Reason: "ControllersDisabled"}, true)
+	staleObserved := orgOutageAccount(&metav1.Condition{Status: metav1.ConditionTrue, Reason: "Observed"}, true)
+	staleObserved.Generation = 2
+	for name, acct := range map[string]*v1alpha1.CloudflareAccount{
+		"controllers-disabled": controllersDisabled,
+		"stale-observed-true":  staleObserved,
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := testOutageGatewayInputs(acct, nil, nil)
+			if accessHandoffMatchesAccount(in, appKey, candidateOnly) {
+				t.Fatal("candidate-only handoff without forwarding proof must be rejected")
+			}
+			if !accessHandoffMatchesAccount(in, appKey, committedLKG) {
+				t.Fatal("committed account-matching handoff must preserve LKG")
+			}
+			in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{forwardingProof}
+			if !accessHandoffMatchesAccount(in, appKey, candidateOnly) {
+				t.Fatal("candidate-only handoff already forwarding for its generation must preserve LKG")
+			}
+		})
 	}
 
 	for _, h := range []struct {

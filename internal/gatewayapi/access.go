@@ -1304,7 +1304,7 @@ func accessHandoffMatchesAccount(in Inputs, applicationKey types.NamespacedName,
 	}
 	accountOutage := conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
 		conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) ||
-		organizationObservationOutage(in.CloudflareAccount.Status.Conditions)
+		organizationObservationOutage(in.CloudflareAccount)
 	if accountOutage {
 		if accountID == "" || handoff.AccountID != accountID {
 			return false
@@ -1312,25 +1312,37 @@ func accessHandoffMatchesAccount(in Inputs, applicationKey types.NamespacedName,
 		if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.AccountID != accountID {
 			return false
 		}
-		// A candidate-only handoff that has neither been committed nor
-		// applied to the tunnel's forwarding state cannot be admitted for
-		// the first time during an outage. Committed handoffs, legacy
-		// handoffs without a candidate, and already-applied forwarding
-		// handoffs retain LKG. Only this application's applied entry
-		// counts; another application's forwarding proves nothing.
-		if handoff.Committed == nil && handoff.Candidate != nil && !tunnelHasAppliedAccessEntry(in.CloudflareTunnel, applicationKey) {
-			return false
-		}
+	}
+	// A candidate-only handoff that has neither been committed nor applied to
+	// this application's forwarding state cannot be admitted for the first
+	// time while the organization cannot be observed: during an outage, or
+	// while Access controllers are disabled and nothing can re-verify it.
+	// Committed handoffs, legacy handoffs without a candidate, and candidates
+	// already forwarding for this exact generation retain LKG.
+	if (accountOutage || organizationControllersDisabled(in.CloudflareAccount)) &&
+		handoff.Committed == nil && handoff.Candidate != nil &&
+		!tunnelHasAppliedForwardingForCandidate(in.CloudflareTunnel, applicationKey, handoff.Candidate) {
+		return false
 	}
 	return true
 }
 
-func tunnelHasAppliedAccessEntry(tunnel *v1alpha1.CloudflareTunnel, applicationKey types.NamespacedName) bool {
-	if tunnel == nil {
+// tunnelHasAppliedForwardingForCandidate reports whether the tunnel status
+// proves that this application's candidate generation was applied as a
+// forwarding Access binding. Another application's entry, a Blocked entry,
+// an unapplied entry, or an entry for a different generation proves nothing.
+func tunnelHasAppliedForwardingForCandidate(tunnel *v1alpha1.CloudflareTunnel, applicationKey types.NamespacedName, candidate *CommittedAccessHandoff) bool {
+	if tunnel == nil || candidate == nil {
 		return false
 	}
+	key := applicationKey.String()
 	for i := range tunnel.Status.Hostnames {
-		if tunnel.Status.Hostnames[i].AccessApplication == applicationKey.String() && tunnel.Status.Hostnames[i].AppliedVersion > 0 {
+		entry := &tunnel.Status.Hostnames[i]
+		if entry.AccessApplication == key &&
+			entry.Guard == v1alpha1.HostnameGuardForwarding &&
+			entry.AppliedVersion > 0 &&
+			entry.AccessBinding != "" &&
+			(candidate.Generation <= 0 || entry.AccessApplicationGeneration == candidate.Generation) {
 			return true
 		}
 	}
@@ -2073,15 +2085,44 @@ func partitionCrossNamespaceUnprotectedRoutes(
 }
 
 // organizationObservationOutage reports whether the CloudflareAccount's
-// independent Zero Trust organization probe marks the organization unusable.
-// An absent condition and ControllersDisabled are not outages.
-func organizationObservationOutage(conditions []metav1.Condition) bool {
-	for _, condition := range conditions {
-		if condition.Type != v1alpha1.CloudflareAccountConditionOrganizationObserved {
-			continue
-		}
-		return condition.Status == metav1.ConditionFalse ||
-			(condition.Status == metav1.ConditionUnknown && condition.Reason != "ControllersDisabled")
+// independent Zero Trust organization probe marks the organization unusable:
+// False, Unknown for any reason other than ControllersDisabled, or a True
+// observation left over from an earlier account generation. An absent
+// condition (legacy status) is not an outage.
+func organizationObservationOutage(account *v1alpha1.CloudflareAccount) bool {
+	condition := organizationObservedCondition(account)
+	if condition == nil {
+		return false
+	}
+	switch condition.Status {
+	case metav1.ConditionFalse:
+		return true
+	case metav1.ConditionUnknown:
+		return condition.Reason != organizationReasonControllersDisabled
+	case metav1.ConditionTrue:
+		return account.Generation > 0 && condition.ObservedGeneration != account.Generation
 	}
 	return false
+}
+
+// organizationControllersDisabled reports whether the organization probe is
+// not running because Access controllers are disabled.
+func organizationControllersDisabled(account *v1alpha1.CloudflareAccount) bool {
+	condition := organizationObservedCondition(account)
+	return condition != nil && condition.Status == metav1.ConditionUnknown &&
+		condition.Reason == organizationReasonControllersDisabled
+}
+
+const organizationReasonControllersDisabled = "ControllersDisabled"
+
+func organizationObservedCondition(account *v1alpha1.CloudflareAccount) *metav1.Condition {
+	if account == nil {
+		return nil
+	}
+	for i := range account.Status.Conditions {
+		if account.Status.Conditions[i].Type == v1alpha1.CloudflareAccountConditionOrganizationObserved {
+			return &account.Status.Conditions[i]
+		}
+	}
+	return nil
 }
