@@ -278,6 +278,53 @@ func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T
 		}
 	})
 
+	// Hostname-scoped committed owner must keep forwarding during an
+	// organization outage without admitting an unapplied candidate-only
+	// sibling's AUD.
+	t.Run("committed-hostname-owner-excludes-unapplied-candidate-sibling-aud", func(t *testing.T) {
+		ownerApp := liveApp
+		ownerApp.Spec.OriginJWT.AudienceScope = v1alpha1.AccessOriginJWTAudienceScopeHostname
+		siblingKey := types.NamespacedName{Namespace: "apps", Name: "sibling"}
+		siblingApp := liveApp
+		siblingApp.Name = "sibling"
+		siblingApp.UID = "sibling-uid"
+		siblingApp.Spec.PathScope = &v1alpha1.AccessTargetPath{Type: gatewayv1.PathMatchPathPrefix, Value: "/admin"}
+		siblingHandoff := AUDSecret{
+			AUD: "aud-sibling-unapplied", ApplicationID: "cf-app-sibling", AccountID: orgOutageAccountID, Ready: true,
+			Candidate: &CommittedAccessHandoff{Generation: 2},
+		}
+		in := testOutageGatewayInputs(outage, []v1alpha1.AccessApplication{ownerApp, siblingApp}, map[types.NamespacedName]AUDSecret{
+			appKey:     committedLKG,
+			siblingKey: siblingHandoff,
+		})
+		in.CloudflareTunnel.Status.ConfigVersion.Applied = 2
+		in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{{
+			Hostname:                    "app.example.com",
+			ProtectionDomain:            "web-access-apps-app-" + accessHostSuffix(appKey.String(), "app.example.com"),
+			AccessApplication:           appKey.String(),
+			Guard:                       v1alpha1.HostnameGuardForwarding,
+			AppliedVersion:              2,
+			AccessBinding:               AccessBindingDigest(ir.ProtectionDomain{AccessApplication: appKey.String(), Access: &ir.AccessGuard{AUDs: []string{"aud-1"}, TeamName: "team", AuthDomain: "team.cloudflareaccess.com"}}),
+			AccessApplicationGeneration: 2,
+		}}
+		gw, _ := Translate(in)
+		foundOwner := false
+		for _, d := range gw.Domains {
+			if d.AccessApplication == appKey.String() {
+				foundOwner = true
+				if d.Guard != ir.GuardForwarding || d.Access == nil {
+					t.Fatalf("committed owner must keep LKG forwarding, got %+v", d)
+				}
+				if len(d.Access.AUDs) != 1 || d.Access.AUDs[0] != "aud-1" {
+					t.Fatalf("unapplied candidate sibling AUD must not be admitted, got AUDs=%v", d.Access.AUDs)
+				}
+			}
+		}
+		if !foundOwner {
+			t.Fatalf("expected committed owner domain in %+v", gw.Domains)
+		}
+	})
+
 	for _, h := range []struct {
 		name    string
 		handoff AUDSecret

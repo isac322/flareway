@@ -1434,6 +1434,11 @@ func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey type
 		return nil, false
 	}
 	audiences := []string{ownHandoff.AUD}
+	outageOrDisabled := in.CloudflareAccount != nil &&
+		(conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) ||
+			conditionFalse(in.CloudflareAccount.Status.Conditions, v1alpha1.CloudflareAccountConditionCredentialsValid) ||
+			organizationObservationOutage(in.CloudflareAccount) ||
+			organizationControllersDisabled(in.CloudflareAccount))
 	for key, compilation := range statuses.AccessApplications {
 		if !compilation.Accepted || !compilationClaimsHostname(compilation, listener, hostname) {
 			continue
@@ -1442,11 +1447,43 @@ func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey type
 		if !accessApplicationReadyForDomain(in, key, hostname, "", "") || handoff.AUD == "" {
 			continue
 		}
+		if key != applicationKey && outageOrDisabled && handoff.Committed == nil && handoff.Candidate != nil &&
+			!tunnelAppliedBindingIncludesAUD(in.CloudflareTunnel, applicationKey, hostname, protectionDomain, handoff.AUD) {
+			continue
+		}
 		audiences = append(audiences, handoff.AUD)
 	}
 	slices.Sort(audiences)
 	audiences = slices.Compact(audiences)
 	return audiences, len(audiences) > 0
+}
+
+// tunnelAppliedBindingIncludesAUD reports whether the owner's applied
+// forwarding binding for (applicationKey, hostname, protectionDomain) already
+// contains the given AUD hash at the tunnel's current applied config version.
+func tunnelAppliedBindingIncludesAUD(tunnel *v1alpha1.CloudflareTunnel, ownerKey types.NamespacedName, hostname, protectionDomain, aud string) bool {
+	if tunnel == nil || tunnel.Status.ConfigVersion.Applied <= 0 || aud == "" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(aud))
+	audHash := fmt.Sprintf("%x", sum[:6])
+	owner := ownerKey.String()
+	wantHost := ir.NormalizeHostname(hostname)
+	for i := range tunnel.Status.Hostnames {
+		entry := &tunnel.Status.Hostnames[i]
+		if entry.AccessApplication != owner ||
+			entry.Guard != v1alpha1.HostnameGuardForwarding ||
+			entry.AppliedVersion != tunnel.Status.ConfigVersion.Applied ||
+			ir.NormalizeHostname(entry.Hostname) != wantHost ||
+			(protectionDomain != "" && entry.ProtectionDomain != protectionDomain) {
+			continue
+		}
+		parts := strings.SplitN(entry.AccessBinding, ":", 5)
+		if len(parts) == 5 && slices.Contains(strings.Split(parts[4], ","), audHash) {
+			return true
+		}
+	}
+	return false
 }
 
 func claimCoveredByAccepted(acceptedClaims map[string][]accessClaim, gateway *ir.Gateway, claim accessClaim) bool {
