@@ -120,6 +120,7 @@ type GatewayReconciler struct {
 	Snapshots         SnapshotPublisher
 	BuildSnapshot     SnapshotBuilder
 	OperatorNamespace string
+	ClusterOptions    dataplane.ClusterOptions
 	Now               func() time.Time
 	CloudflareFactory flarecloudflare.ClientFactory
 	Prober            dataplane.Prober
@@ -1615,8 +1616,17 @@ func minPositiveDuration(a, b time.Duration) time.Duration {
 	}
 }
 
+func (r *GatewayReconciler) clusterOptions() dataplane.ClusterOptions {
+	opts := r.ClusterOptions
+	if opts.OperatorNamespace == "" {
+		opts.OperatorNamespace = r.operatorNamespace()
+	}
+	return opts
+}
+
 func (r *GatewayReconciler) desiredResources(gateway *ir.Gateway, cfg *v1alpha1.GatewayClassConfig) ([]client.Object, error) {
-	bootstrap, err := dataplane.BuildBootstrapConfigMapInNamespace(gateway, cfg, r.operatorNamespace())
+	opts := r.clusterOptions()
+	bootstrap, err := dataplane.BuildBootstrapConfigMapWithOptions(gateway, cfg, opts)
 	if err != nil {
 		return nil, fmt.Errorf("build Envoy bootstrap ConfigMap: %w", err)
 	}
@@ -1630,7 +1640,7 @@ func (r *GatewayReconciler) desiredResources(gateway *ir.Gateway, cfg *v1alpha1.
 		resources = append(resources, service)
 	}
 	pdb := dataplane.BuildPDB(gateway, cfg)
-	networkPolicy := dataplane.BuildNetworkPolicy(gateway, cfg, r.operatorNamespace())
+	networkPolicy := dataplane.BuildNetworkPolicyWithOptions(gateway, cfg, opts)
 	resources = append(resources, pdb, networkPolicy)
 	if privateDNS := dataplane.BuildPrivateDNSConfigMap(gateway); privateDNS != nil {
 		resources = append(resources, privateDNS)

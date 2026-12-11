@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	"github.com/cloudflare/cloudflare-go/v7/packages/pagination"
+	"github.com/go-logr/logr"
 )
 
 const maxPaginationPages int64 = 1000
@@ -78,6 +79,23 @@ func paginateV4Pages[T, R any](
 	identity func(T) string,
 	decode func(T) (R, bool, error),
 ) ([]R, error) {
+	return paginateV4PagesWithMode(ctx, opName, startPage, fetch, identity, decode, true, logr.Discard())
+}
+
+// paginateV4PagesWithMode fetches every page of a Cloudflare V4 page-numbered
+// endpoint. When strict is true, the first item decode failure aborts and
+// returns an error; when strict is false, undecodable items are logged and
+// skipped while retaining raw page identities for stall detection.
+func paginateV4PagesWithMode[T, R any](
+	ctx context.Context,
+	opName string,
+	startPage int64,
+	fetch func(ctx context.Context, page int64) (*pagination.V4PagePaginationArray[T], error),
+	identity func(T) string,
+	decode func(T) (R, bool, error),
+	strict bool,
+	logger logr.Logger,
+) ([]R, error) {
 	if startPage <= 0 {
 		startPage = 1
 	}
@@ -105,7 +123,15 @@ func paginateV4Pages[T, R any](
 			item := page.Result[i]
 			decoded, keep, decodeErr := decode(item)
 			if decodeErr != nil {
-				return nil, fmt.Errorf("%s: %w", opName, decodeErr)
+				if strict {
+					return nil, fmt.Errorf("%s: %w", opName, decodeErr)
+				}
+				itemID := ""
+				if identity != nil {
+					itemID = identity(item)
+				}
+				logger.Info("skipping undecodable Cloudflare list item", "operation", opName, "item", itemID, "error", decodeErr.Error())
+				continue
 			}
 			if keep {
 				out = append(out, decoded)

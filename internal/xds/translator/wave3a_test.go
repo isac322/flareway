@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -316,6 +317,72 @@ func TestWave3A_TranslatorHardening(t *testing.T) {
 		}
 		if len(wholeHCM.HttpFilters) != 3 {
 			t.Fatalf("whole-host protected domain should keep 3 HTTP filters, got %d", len(wholeHCM.HttpFilters))
+		}
+	})
+
+	t.Run("root PathPrefix ReplacePrefixMatch /api splits Exact / and Prefix /", func(t *testing.T) {
+		rwRoutes, err := buildRoutes(ir.Route{
+			Name:     "root-rw",
+			Match:    ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"},
+			Filters:  ir.Filters{URLRewrite: &ir.URLRewrite{Path: &ir.PathModifier{Type: ir.PathModifierReplacePrefixMatch, Replace: "/api"}}},
+			Backends: []ir.BackendRef{{ClusterName: "backend", Weight: 1}},
+		})
+		if err != nil {
+			t.Fatalf("URLRewrite buildRoutes error = %v", err)
+		}
+		if len(rwRoutes) != 2 ||
+			rwRoutes[0].GetMatch().GetPath() != "/" ||
+			rwRoutes[0].GetRoute().GetRegexRewrite().GetPattern().GetRegex() != "^/$" ||
+			rwRoutes[0].GetRoute().GetRegexRewrite().GetSubstitution() != "/api" ||
+			rwRoutes[1].GetRoute().GetRegexRewrite().GetPattern().GetRegex() != "^/(.+)$" ||
+			rwRoutes[1].GetRoute().GetRegexRewrite().GetSubstitution() != `/api/\1` {
+			t.Fatalf("root URLRewrite split = %+v", rwRoutes)
+		}
+
+		rdRoutes, err := buildRoutesWithScheme(ir.Route{
+			Name:  "root-rd",
+			Match: ir.PathMatch{Type: ir.PathMatchPathPrefix, Value: "/"},
+			Filters: ir.Filters{Redirect: &ir.Redirect{
+				Scheme:     "https",
+				StatusCode: 302,
+				Path:       &ir.PathModifier{Type: ir.PathModifierReplacePrefixMatch, Replace: "/api"},
+			}},
+		}, "")
+		if err != nil {
+			t.Fatalf("Redirect buildRoutesWithScheme error = %v", err)
+		}
+		if len(rdRoutes) != 2 ||
+			rdRoutes[0].GetMatch().GetPath() != "/" ||
+			rdRoutes[0].GetRedirect().GetPathRedirect() != "/api" ||
+			rdRoutes[0].GetRedirect().GetPortRedirect() != 443 ||
+			rdRoutes[1].GetRedirect().GetRegexRewrite().GetPattern().GetRegex() != "^/(.+)$" ||
+			rdRoutes[1].GetRedirect().GetRegexRewrite().GetSubstitution() != `/api/\1` ||
+			rdRoutes[1].GetRedirect().GetPortRedirect() != 443 {
+			t.Fatalf("root Redirect split = %+v", rdRoutes)
+		}
+	})
+
+	t.Run("IPv6 wildcard :: bind on same port is rejected", func(t *testing.T) {
+		gw := &ir.Gateway{
+			Listeners: []ir.Listener{
+				{Name: "priv-loop", Hostname: "a.example.com", Port: 8443, Protocol: "HTTPS", Exposure: ir.ExposurePrivate, Binding: ir.ListenerBindingLoopback, TLS: &ir.TLSRef{Secret: "tls-a"}},
+			},
+			Domains: []ir.ProtectionDomain{
+				{Name: "dom-v6-wild", ListenerName: "priv-loop", EnvoyPort: 8443, Guard: ir.GuardUnprotected, VirtualHosts: []ir.VirtualHost{{Name: "a", Hostname: "a.example.com"}}},
+				{Name: "dom-v4-loop", ListenerName: "priv-loop", EnvoyPort: 8443, Guard: ir.GuardUnprotected, VirtualHosts: []ir.VirtualHost{{Name: "b", Hostname: "b.example.com"}}},
+			},
+			Secrets: []ir.TLSSecret{
+				{Name: "tls-a", Certificate: []byte("cert"), PrivateKey: []byte("key")},
+			},
+		}
+		// Force distinct addresses via group list by setting first listener PodIP -> AddressType/bind address directly:
+		_ = gw
+		_, _, _, err := buildListeners([]routeGroup{
+			{name: "g1", address: "::", port: 8443, routeName: "r1"},
+			{name: "g2", address: "127.0.0.1", port: 8443, routeName: "r2"},
+		}, time.Hour)
+		if err == nil || !strings.Contains(err.Error(), "EADDRINUSE") {
+			t.Fatalf("expected EADDRINUSE conflict between :: and 127.0.0.1, got %v", err)
 		}
 	})
 }

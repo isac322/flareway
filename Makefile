@@ -128,7 +128,7 @@ test-exploratory: setup-envtest ## Run bounded state-machine exploration against
 		repository_root="$$(pwd)"; \
 		cd "$$artifact_dir"; \
 		rm -rf "$$artifact_dir/testdata"; \
-		for test_name in TestAccessStateMachine TestGatewayStateMachine TestNetworkRouteStateMachine TestSmokeAccountVerificationRoundTrip; do \
+		for test_name in TestAccessStateMachine TestGatewayStateMachine TestNetworkRouteStateMachine TestSmokeAccountVerificationRoundTrip TestDriftAndFreshnessStateMachine TestServiceTokenRotationStateMachine; do \
 			KUBEBUILDER_ASSETS="$$assets" \
 			FLAREWAY_REPOSITORY_ROOT="$$repository_root" \
 			FLAREWAY_EXPLORATORY_ARTIFACT_DIR="$$artifact_dir" \

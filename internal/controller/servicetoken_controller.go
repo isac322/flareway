@@ -311,29 +311,51 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	if !object.Status.OwnershipVerified {
 		return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", "remote service token ID is not verified as owned or adopted", serviceTokenStatusUpdate{})
 	}
-	if !serviceTokenMatchesInput(remote, input) {
-		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
-			r.DriftPolicy, r.Recorder, r.Invalidator, "ServiceToken", object, "ReconcileServiceToken",
-			fmt.Sprintf("Service token %s", id),
-			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID,
-			object.Status.Conditions, "Ready",
-		)
-		if shouldHold {
-			requeueAfter := r.Freshness.TTL(freshness.GradeAuthz)
-			if alreadyHeld {
-				return ctrl.Result{RequeueAfter: requeueAfter}, nil
-			}
-			if patchErr := r.patchReadyError(ctx, object, "DriftHold", holdMessage); patchErr != nil {
-				return ctrl.Result{}, patchErr
-			}
-			return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	// Capture leaked/disabled remote state before UpdateServiceToken so a
+	// disabled token still rotates immediately without overlapping grace and
+	// without re-enabling the leaked secret beforehand.
+	emergencyRotation := !remote.Enabled
+	manualRotationPending := false
+	if object.Spec.Rotation.Mode == v1alpha1.ServiceTokenRotationManual && rotationRequested(object) && scope.ZoneID == "" {
+		applied, _, appliedErr := r.rotationApplied(ctx, object)
+		if appliedErr != nil && !apierrors.IsNotFound(appliedErr) {
+			return ctrl.Result{}, appliedErr
 		}
-		remote, err = api.UpdateServiceToken(ctx, scope, id, input)
-		if err != nil {
-			return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
+		requestedAtStr := object.Spec.Rotation.RequestedAt.UTC().Format(time.RFC3339Nano)
+		recovering := rotatingJournal != nil && rotatingJournal.rotationRequestedAt == requestedAtStr
+		manualRotationPending = !applied && !recovering
+	}
+	syncToken := func() (ctrl.Result, bool, error) {
+		if !serviceTokenMatchesInput(remote, input) {
+			shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+				r.DriftPolicy, r.Recorder, r.Invalidator, "ServiceToken", object, "ReconcileServiceToken",
+				fmt.Sprintf("Service token %s", id),
+				object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID,
+				object.Status.Conditions, "Ready",
+			)
+			if shouldHold {
+				requeueAfter := r.Freshness.TTL(freshness.GradeAuthz)
+				if alreadyHeld {
+					return ctrl.Result{RequeueAfter: requeueAfter}, true, nil
+				}
+				if patchErr := r.patchReadyError(ctx, object, "DriftHold", holdMessage); patchErr != nil {
+					return ctrl.Result{}, true, patchErr
+				}
+				return ctrl.Result{RequeueAfter: requeueAfter}, true, nil
+			}
+			remote, err = api.UpdateServiceToken(ctx, scope, id, input)
+			if err != nil {
+				return ctrl.Result{}, true, r.finishRemoteError(ctx, object, err)
+			}
+			if err = r.clearRefreshExpiry(ctx, object); err != nil && !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, true, err
+			}
 		}
-		if err = r.clearRefreshExpiry(ctx, object); err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, err
+		return ctrl.Result{}, false, nil
+	}
+	if !emergencyRotation || !manualRotationPending {
+		if res, done, syncErr := syncToken(); done {
+			return res, syncErr
 		}
 	}
 
@@ -383,7 +405,7 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			if rejected, rejectErr := r.rejectServiceTokenSecretCollision(ctx, object, scope, remote); rejected || rejectErr != nil {
 				return ctrl.Result{}, rejectErr
 			}
-			if previousExpiry != nil && previousExpiry.After(r.now()) && grace > 0 {
+			if previousExpiry != nil && previousExpiry.After(r.now()) && grace > 0 && !emergencyRotation {
 				msg := fmt.Sprintf("deferring ServiceToken rotation until previous credential grace period expires at %s", previousExpiry.UTC().Format(time.RFC3339))
 				if r.Recorder != nil {
 					r.Recorder.Eventf(object, nil, corev1.EventTypeNormal, "RotationDeferred", "ReconcileServiceToken", "%s", msg)
@@ -407,7 +429,7 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				return ctrl.Result{}, err
 			}
 			previousExpiryAt := time.Time{}
-			if grace > 0 {
+			if grace > 0 && !emergencyRotation {
 				previousExpiryAt = r.now().Add(grace)
 			}
 			issued, rotateErr := api.RotateServiceToken(ctx, id, previousExpiryAt)
@@ -429,12 +451,19 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 			if refreshed, getErr := api.GetServiceToken(ctx, scope, id); getErr == nil {
 				remote = refreshed
 			}
-			if grace > 0 {
+			if !previousExpiryAt.IsZero() {
 				previousExpiry = &previousExpiryAt
+			} else {
+				previousExpiry = nil
 			}
 			stamp := metav1.NewTime(rotatedAt)
 			update.RotatedAt = &stamp
 			update.ObserveRotationRequest = true
+			if emergencyRotation {
+				if res, done, syncErr := syncToken(); done {
+					return res, syncErr
+				}
+			}
 		}
 	} else if rotatingJournalSecret != nil {
 		if err := r.deleteServiceTokenJournalSecret(ctx, rotatingJournalSecret); err != nil {

@@ -268,3 +268,32 @@ func TestDeviceSettingsDefaultRecordsObservedCacheAndPreservesLKGOnPendingEdit(t
 		t.Fatalf("expected deleted DeviceSettings/default during outage to fail closed, got msg=%q err=%v", msg, err)
 	}
 }
+
+func TestPrivateOriginJWTRejectsNonStandardPortsUnlessDisabled(t *testing.T) {
+	gw := &ir.Gateway{
+		Listeners: []ir.Listener{
+			{Name: "priv-http-bad", Exposure: ir.ExposurePrivate, Protocol: "HTTP", Port: 8080},
+			{Name: "priv-https-bad", Exposure: ir.ExposurePrivate, Protocol: "HTTPS", Port: 8443, TLS: &ir.TLSRef{Secret: "tls"}},
+			{Name: "priv-http-ok", Exposure: ir.ExposurePrivate, Protocol: "HTTP", Port: 80},
+			{Name: "priv-https-ok", Exposure: ir.ExposurePrivate, Protocol: "HTTPS", Port: 443, TLS: &ir.TLSRef{Secret: "tls"}},
+		},
+		Domains: []ir.ProtectionDomain{
+			{ListenerName: "priv-http-bad", AccessApplication: "tenant/req"},
+			{ListenerName: "priv-https-bad", AccessApplication: "tenant/req"},
+			{ListenerName: "priv-http-ok", AccessApplication: "tenant/req"},
+			{ListenerName: "priv-https-ok", AccessApplication: "tenant/req"},
+		},
+	}
+	apps := []v1alpha1.AccessApplication{{
+		ObjectMeta: metav1.ObjectMeta{Name: "req", Namespace: "tenant"},
+		Spec:       v1alpha1.AccessApplicationSpec{OriginJWT: v1alpha1.AccessOriginJWTSpec{Mode: v1alpha1.AccessOriginJWTModeRequired, AssumeGatewayTLSDecryption: true}},
+	}}
+	violations := privateOriginJWTNonStandardPortDomains(gw, apps, "")
+	if len(violations) != 2 || violations[0] != "tenant/req" || violations[1] != "tenant/req" {
+		t.Fatalf("privateOriginJWTNonStandardPortDomains = %#v, want indices 0 and 1 flagged", violations)
+	}
+	apps[0].Spec.OriginJWT.Mode = v1alpha1.AccessOriginJWTModeDisabled
+	if got := privateOriginJWTNonStandardPortDomains(gw, apps, ""); len(got) != 0 {
+		t.Fatalf("Disabled originJWT still flagged non-standard ports: %#v", got)
+	}
+}

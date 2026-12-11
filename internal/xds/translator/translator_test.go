@@ -646,8 +646,8 @@ func TestBuildAccessIsolationJWTAndPublicHeaderStripping(t *testing.T) {
 	preflightHeaders := jwt.Rules[0].GetMatch().GetHeaders()
 	if len(jwt.Rules) != 2 || len(preflightHeaders) != 3 ||
 		preflightHeaders[0].Name != ":method" || preflightHeaders[0].GetStringMatch().GetExact() != "OPTIONS" ||
-		preflightHeaders[1].Name != "origin" || !preflightHeaders[1].GetPresentMatch() ||
-		preflightHeaders[2].Name != "access-control-request-method" || !preflightHeaders[2].GetPresentMatch() ||
+		preflightHeaders[1].Name != "origin" || preflightHeaders[1].GetStringMatch().GetSafeRegex().GetRegex() != ".+" ||
+		preflightHeaders[2].Name != "access-control-request-method" || preflightHeaders[2].GetStringMatch().GetSafeRegex().GetRegex() != ".+" ||
 		jwt.Rules[0].GetRequires() != nil ||
 		len(requiresAny) != 2 ||
 		requiresAny[0].GetProviderName() != "cloudflare-access" ||
@@ -1147,8 +1147,8 @@ func TestBuildSharedPrivateChainEnforcesEachHostGuard(t *testing.T) {
 			return false
 		}
 		if !hasHeader(":method", func(h *routev3.HeaderMatcher) bool { return h.GetStringMatch().GetExact() == "OPTIONS" }) ||
-			!hasHeader("origin", func(h *routev3.HeaderMatcher) bool { return h.GetPresentMatch() }) ||
-			!hasHeader("access-control-request-method", func(h *routev3.HeaderMatcher) bool { return h.GetPresentMatch() }) ||
+			!hasHeader("origin", func(h *routev3.HeaderMatcher) bool { return h.GetStringMatch().GetSafeRegex().GetRegex() == ".+" }) ||
+			!hasHeader("access-control-request-method", func(h *routev3.HeaderMatcher) bool { return h.GetStringMatch().GetSafeRegex().GetRegex() == ".+" }) ||
 			!jwtPerRoute(t, preflight.TypedPerFilterConfig).GetDisabled() {
 			t.Fatalf("c.example.com route %d = %#v, want an OPTIONS+Origin+ACRM preflight bypass", index, preflight)
 		}

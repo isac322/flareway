@@ -162,7 +162,7 @@ func (client *Client) GetIdentityProvider(ctx context.Context, id string) (Ident
 
 // ListIdentityProviders is part of the Flareway API.
 func (client *Client) ListIdentityProviders(ctx context.Context) ([]IdentityProvider, error) {
-	return paginateV4Pages[zero_trust.IdentityProviderListResponse, IdentityProvider](
+	return paginateV4PagesWithMode[zero_trust.IdentityProviderListResponse, IdentityProvider](
 		ctx,
 		"list Access identity providers",
 		1,
@@ -183,6 +183,8 @@ func (client *Client) ListIdentityProviders(ctx context.Context) ([]IdentityProv
 			}
 			return provider, true, nil
 		},
+		false,
+		client.logger,
 	)
 }
 

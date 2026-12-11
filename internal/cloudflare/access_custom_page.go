@@ -137,7 +137,7 @@ func (client *Client) GetAccessCustomPage(ctx context.Context, id string) (Acces
 
 // ListAccessCustomPages is part of the Flareway API.
 func (client *Client) ListAccessCustomPages(ctx context.Context) ([]AccessCustomPageSummary, error) {
-	return paginateV4Pages[zero_trust.CustomPageWithoutHTML, AccessCustomPageSummary](
+	return paginateV4PagesWithMode[zero_trust.CustomPageWithoutHTML, AccessCustomPageSummary](
 		ctx,
 		"list Access custom pages",
 		1,
@@ -158,6 +158,8 @@ func (client *Client) ListAccessCustomPages(ctx context.Context) ([]AccessCustom
 			}
 			return summary, true, nil
 		},
+		false,
+		client.logger,
 	)
 }
 

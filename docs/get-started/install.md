@@ -47,7 +47,7 @@ kubectl apply --server-side \
 
 ## Install the chart
 
-The chart installs Flareway's CRDs, the controller, its RBAC, and the xDS Service into the Helm release namespace (`flareway-system` below; override with `--namespace` or `namespace.name`, which sets `--operator-namespace`):
+The chart installs Flareway's CRDs, the controller, its RBAC, and the xDS Service into the Helm release namespace (`flareway-system` below; override with `--namespace` or `namespace.name`, which sets `--operator-namespace`; custom cluster DNS suffixes can be configured with `clusterDomain` / `--cluster-domain`, defaulting to `cluster.local`):
 
 ```sh
 helm upgrade --install flareway oci://ghcr.io/isac322/charts/flareway \

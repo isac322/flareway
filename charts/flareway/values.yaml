@@ -12,6 +12,8 @@ namespace:
 
 nameOverride: ""
 fullnameOverride: ""
+# Kubernetes cluster DNS domain suffix used for Envoy xDS discovery and TLS SANs.
+clusterDomain: cluster.local
 
 image:
   repository: ghcr.io/isac322/flareway

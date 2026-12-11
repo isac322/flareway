@@ -89,7 +89,9 @@ The chart therefore does not expose global Direct-mode or management-token value
 | `leaderElection.enabled` | `true` | Enable controller-manager leader election. |
 | `metrics.enabled` | `true` | Expose the metrics port and Service. |
 | `metrics.secure` | `true` | Serve metrics over HTTPS with Kubernetes authorization. |
-| `xds.service.port` | `18000` | Delta ADS and SDS service port. |
+| `fullnameOverride` | `""` | Override the full release resource prefix. |
+| `clusterDomain` | `cluster.local` | Kubernetes cluster DNS domain suffix used for Envoy xDS service discovery and TLS SANs (`--cluster-domain`). |
+| `xds.service.port` | `18000` | Delta ADS and SDS service port (`--xds-bind-address`). |
 | `networkPolicy.enabled` | `true` | Render controller ingress NetworkPolicies. |
 | `gatewayClass.create` | `false` | Create the chart-managed `GatewayClass` and `GatewayClassConfig`. |
 | `gatewayClass.config.accountRefName` | `""` | Default cluster-scoped `CloudflareAccount` reference. |

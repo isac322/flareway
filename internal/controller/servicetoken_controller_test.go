@@ -913,3 +913,112 @@ func TestServiceTokenRecordedZoneDelete(t *testing.T) {
 		}
 	})
 }
+
+func TestServiceTokenEmergencyRotationBypassesGraceAndRotatesFirst(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	api := &serviceTokenFakeAPI{
+		now:     func() time.Time { return now },
+		tokens:  make(map[string]flarecloudflare.ServiceToken),
+		secrets: make(map[string]string),
+	}
+	world := newServiceTokenWorld(t, api, now)
+
+	const remoteID = "tok-leaked-1"
+	api.tokens[remoteID] = flarecloudflare.ServiceToken{
+		ID:       remoteID,
+		Name:     "token",
+		ClientID: "cid-1",
+		Duration: "8760h",
+		Enabled:  true,
+	}
+	api.secrets[remoteID] = "initial-secret"
+
+	// Converge generation 1 with Secret containing initial credentials.
+	var stored v1alpha1.ServiceToken
+	if err := world.kube.Get(ctx, world.request.NamespacedName, &stored); err != nil {
+		t.Fatal(err)
+	}
+	stored.Status.TokenID = remoteID
+	stored.Status.OwnershipVerified = true
+	stored.Status.ObservedGeneration = 1
+	stored.Status.AppliedGeneration = 1
+	stored.Status.AppliedAccountID = world.account.Spec.AccountID
+	if err := world.kube.Status().Update(ctx, &stored); err != nil {
+		t.Fatal(err)
+	}
+	activeGrace := now.Add(30 * time.Minute)
+	if err := world.kube.Create(ctx, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "tenant",
+			Name:      "token-credentials",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         v1alpha1.GroupVersion.String(),
+				Kind:               "ServiceToken",
+				Name:               stored.Name,
+				UID:                stored.UID,
+				Controller:         new(true),
+				BlockOwnerDeletion: new(true),
+			}},
+			Annotations: map[string]string{
+				v1alpha1.ServiceTokenIDAnnotation:                              remoteID,
+				v1alpha1.ServiceTokenPreviousClientSecretExpiresAtAnnotation: activeGrace.UTC().Format(time.RFC3339Nano),
+			},
+		},
+		Data: map[string][]byte{
+			v1alpha1.ServiceTokenClientIDKey:              []byte("cid-1"),
+			v1alpha1.ServiceTokenClientSecretKey:          []byte("initial-secret"),
+			v1alpha1.ServiceTokenPreviousClientIDKey:      []byte("cid-0"),
+			v1alpha1.ServiceTokenPreviousClientSecretKey:  []byte("older-secret"),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Cloudflare disabling the leaked remote token while operator requests rotation
+	// even though an earlier previous-credential grace window is still active and graceDuration=1h.
+	rem := api.tokens[remoteID]
+	rem.Enabled = false
+	api.tokens[remoteID] = rem
+	requestedAt := metav1.NewTime(now)
+	stored.Generation = 2
+	stored.Spec.Rotation.RequestedAt = &requestedAt
+	if err := world.kube.Update(ctx, &stored); err != nil {
+		t.Fatal(err)
+	}
+
+	api.calls = nil
+	world.restart(nil)
+	if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+		t.Fatalf("emergency Reconcile error = %v", err)
+	}
+	if api.rotates != 1 {
+		t.Fatalf("expected immediate emergency RotateServiceToken without waiting for grace, got rotates=%d calls=%v", api.rotates, api.calls)
+	}
+	if !api.rotateExpiries[0].IsZero() {
+		t.Fatalf("expected zero previousExpiresAt on emergency rotation, got %v", api.rotateExpiries[0])
+	}
+	rotateIdx, updateIdx := -1, -1
+	for i, call := range api.calls {
+		if call == "rotate:"+remoteID && rotateIdx == -1 {
+			rotateIdx = i
+		}
+		if call == "update:"+remoteID && updateIdx == -1 {
+			updateIdx = i
+		}
+	}
+	if rotateIdx < 0 || updateIdx < 0 || rotateIdx > updateIdx {
+		t.Fatalf("expected RotateServiceToken before UpdateServiceToken so leaked secret is never re-enabled first; calls=%v", api.calls)
+	}
+
+	var rotatedSecret corev1.Secret
+	if err := world.kube.Get(ctx, types.NamespacedName{Namespace: "tenant", Name: "token-credentials"}, &rotatedSecret); err != nil {
+		t.Fatal(err)
+	}
+	if _, found := rotatedSecret.Data[v1alpha1.ServiceTokenPreviousClientIDKey]; found {
+		t.Fatalf("unexpected previous client ID retained on emergency rotation")
+	}
+	if _, found := rotatedSecret.Annotations[v1alpha1.ServiceTokenPreviousClientSecretExpiresAtAnnotation]; found {
+		t.Fatalf("unexpected previous secret expiry annotation retained on emergency rotation")
+	}
+}

@@ -121,7 +121,7 @@ func (client *Client) GetServiceToken(ctx context.Context, scope AccessScope, id
 func (client *Client) ListServiceTokens(ctx context.Context, scope AccessScope) ([]ServiceToken, error) {
 	params := zero_trust.AccessServiceTokenListParams{PerPage: cloudflaresdk.F(int64(accessListPerPage))}
 	applyAccessScope(client.accountID, scope, func(value string) { params.AccountID = cloudflaresdk.F(value) }, func(value string) { params.ZoneID = cloudflaresdk.F(value) })
-	return paginateV4Pages[zero_trust.ServiceToken, ServiceToken](
+	return paginateV4PagesWithMode[zero_trust.ServiceToken, ServiceToken](
 		ctx,
 		"list Access service tokens",
 		1,
@@ -134,6 +134,8 @@ func (client *Client) ListServiceTokens(ctx context.Context, scope AccessScope) 
 		func(value zero_trust.ServiceToken) (ServiceToken, bool, error) {
 			return serviceTokenFromSDK(&value), true, nil
 		},
+		false,
+		client.logger,
 	)
 }
 

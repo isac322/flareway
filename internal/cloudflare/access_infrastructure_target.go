@@ -107,7 +107,7 @@ func (client *Client) GetAccessInfrastructureTarget(ctx context.Context, id stri
 
 // ListAccessInfrastructureTargets returns every account-scoped infrastructure target.
 func (client *Client) ListAccessInfrastructureTargets(ctx context.Context) ([]AccessInfrastructureTarget, error) {
-	return paginateV4Pages[zero_trust.AccessInfrastructureTargetListResponse, AccessInfrastructureTarget](
+	return paginateV4PagesWithMode[zero_trust.AccessInfrastructureTargetListResponse, AccessInfrastructureTarget](
 		ctx,
 		"list Access infrastructure targets",
 		1,
@@ -126,6 +126,8 @@ func (client *Client) ListAccessInfrastructureTargets(ctx context.Context) ([]Ac
 			}
 			return target, true, nil
 		},
+		false,
+		client.logger,
 	)
 }
 

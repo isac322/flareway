@@ -22,6 +22,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -640,4 +641,51 @@ func containsStringFold(values []string, wanted string) bool {
 		}
 	}
 	return false
+}
+
+func TestExactPublicCarveOutBeneathProtectedParentRejected(t *testing.T) {
+	t.Parallel()
+
+	in := accessInputs(true)
+	exactRule := namedRouteRule("health-exact", "/health", "backend")
+	exactType := gatewayv1.PathMatchExact
+	exactRule.Matches[0].Path.Type = &exactType
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{{
+		ObjectMeta: metav1.ObjectMeta{Name: "routes", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: "gateway"}}},
+			Rules:           []gatewayv1.HTTPRouteRule{namedRouteRule("dashboard", "/", "backend"), exactRule},
+		},
+	}}
+	in.AccessApplications = []v1alpha1.AccessApplication{accessApplication("access", "HTTPRoute", "routes", "dashboard")}
+	in.AUDSecrets = map[types.NamespacedName]AUDSecret{{Namespace: "default", Name: "access"}: {AUD: "aud-access", ApplicationID: "app-access", Ready: true}}
+	_, statuses := Translate(in)
+	compiled := statuses.AccessApplications[types.NamespacedName{Namespace: "default", Name: "access"}]
+	if len(compiled.Bypass) != 0 {
+		t.Fatalf("Exact carve-out unexpectedly produced Bypass child %+v", compiled.Bypass)
+	}
+	routeStatus := statuses.HTTPRoutes[types.NamespacedName{Namespace: "default", Name: "routes"}]
+	cond := meta.FindStatusCondition(routeStatus.Parents[0].Conditions, string(gatewayv1.RouteConditionPartiallyInvalid))
+	if cond == nil || cond.Status != metav1.ConditionTrue || !strings.Contains(cond.Message, "PathPrefix") {
+		t.Fatalf("expected PartiallyInvalid PathPrefix rejection diagnostic on Exact carve-out, got condition = %+v (all=%+v)", cond, routeStatus.Parents[0].Conditions)
+	}
+}
+
+func TestValidateHTTPPathRejectsUnsafePathPatterns(t *testing.T) {
+	t.Parallel()
+
+	for _, bad := range []string{"relative", "/a//b", "/a/./b", "/a/../b", "/a/.", "/a/..", "/a?q=1", "/a#frag", "/a%2Fb", "/a%2fb"} {
+		in := accessInputs(false)
+		in.AccessApplications = nil
+		in.HTTPRoutes = []gatewayv1.HTTPRoute{routeWithBackend("routes", "backend", 8080)}
+		pt := gatewayv1.PathMatchPathPrefix
+		val := bad
+		in.HTTPRoutes[0].Spec.Rules[0].Matches = []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pt, Value: &val}}}
+		_, statuses := Translate(in)
+		rs := statuses.HTTPRoutes[types.NamespacedName{Namespace: "default", Name: "routes"}]
+		cond := meta.FindStatusCondition(rs.Parents[0].Conditions, string(gatewayv1.RouteConditionAccepted))
+		if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != string(gatewayv1.RouteReasonUnsupportedValue) {
+			t.Fatalf("unsafe path %q condition = %+v, want False/%s", bad, cond, gatewayv1.RouteReasonUnsupportedValue)
+		}
+	}
 }

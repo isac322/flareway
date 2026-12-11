@@ -69,7 +69,7 @@ func (client *Client) GetAccessTag(ctx context.Context, name string) (AccessTag,
 
 // ListAccessTags is part of the Flareway API.
 func (client *Client) ListAccessTags(ctx context.Context) ([]AccessTag, error) {
-	result, err := paginateV4Pages[zero_trust.Tag, AccessTag](
+	result, err := paginateV4PagesWithMode[zero_trust.Tag, AccessTag](
 		ctx,
 		"list Access tags",
 		1,
@@ -84,6 +84,8 @@ func (client *Client) ListAccessTags(ctx context.Context) ([]AccessTag, error) {
 		func(tag zero_trust.Tag) (AccessTag, bool, error) {
 			return AccessTag{Name: tag.Name}, true, nil
 		},
+		false,
+		client.logger,
 	)
 	if err != nil {
 		return nil, err

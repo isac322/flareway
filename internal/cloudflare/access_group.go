@@ -135,7 +135,7 @@ func (client *Client) ListAccessGroups(ctx context.Context, options AccessGroupL
 	if options.Search != "" {
 		params.Search = cloudflaresdk.F(options.Search)
 	}
-	return paginateV4Pages[zero_trust.AccessGroupListResponse, AccessGroup](
+	return paginateV4PagesWithMode[zero_trust.AccessGroupListResponse, AccessGroup](
 		ctx,
 		"list Access groups",
 		1,
@@ -153,6 +153,8 @@ func (client *Client) ListAccessGroups(ctx context.Context, options AccessGroupL
 			}
 			return group, true, nil
 		},
+		false,
+		client.logger,
 	)
 }
 

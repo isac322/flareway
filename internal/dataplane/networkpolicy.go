@@ -31,9 +31,13 @@ import (
 // BuildNetworkPolicy isolates the dataplane while allowing listener traffic,
 // node-origin health probes, operator metrics probes, xDS, DNS, and backends.
 func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operatorNamespace string) *networkingv1.NetworkPolicy {
-	if operatorNamespace == "" {
-		operatorNamespace = DefaultOperatorNamespace
-	}
+	return BuildNetworkPolicyWithOptions(gw, cfg, ClusterOptions{OperatorNamespace: operatorNamespace})
+}
+
+// BuildNetworkPolicyWithOptions isolates the dataplane using the supplied cluster options.
+func BuildNetworkPolicyWithOptions(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, opts ClusterOptions) *networkingv1.NetworkPolicy {
+	opts = opts.withDefaults()
+	operatorNamespace := opts.OperatorNamespace
 
 	ingress := make([]networkingv1.NetworkPolicyIngressRule, 0, 3)
 	if conformanceMode(gw, cfg) {
@@ -65,9 +69,9 @@ func BuildNetworkPolicy(gw *ir.Gateway, cfg *v1alpha1.GatewayClassConfig, operat
 			To: []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
 				"kubernetes.io/metadata.name": operatorNamespace,
 			}}}},
-			Ports: networkPorts([]int32{XDSPort}, corev1.ProtocolTCP),
+			Ports: networkPorts([]int32{opts.XDSPort}, corev1.ProtocolTCP),
 		},
-		{Ports: append(networkPorts([]int32{53, 5353}, corev1.ProtocolUDP), networkPorts([]int32{53, 5353}, corev1.ProtocolTCP)...)},
+		{Ports: append(networkPorts(opts.DNSPorts, corev1.ProtocolUDP), networkPorts(opts.DNSPorts, corev1.ProtocolTCP)...)},
 	}
 	if backendPorts := clusterPorts(gw); len(backendPorts) > 0 {
 		egress = append(egress, networkingv1.NetworkPolicyEgressRule{Ports: networkPorts(backendPorts, corev1.ProtocolTCP)})

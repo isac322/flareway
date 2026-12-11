@@ -160,7 +160,7 @@ func (client *Client) GetAccessPolicy(ctx context.Context, id string) (AccessPol
 
 // ListAccessPolicies lists account-level reusable policies.
 func (client *Client) ListAccessPolicies(ctx context.Context) ([]AccessPolicy, error) {
-	return paginateV4Pages[zero_trust.AccessPolicyListResponse, AccessPolicy](
+	return paginateV4PagesWithMode[zero_trust.AccessPolicyListResponse, AccessPolicy](
 		ctx,
 		"list Access policies",
 		1,
@@ -179,6 +179,8 @@ func (client *Client) ListAccessPolicies(ctx context.Context) ([]AccessPolicy, e
 			}
 			return policy, true, nil
 		},
+		false,
+		client.logger,
 	)
 }
 
@@ -436,6 +438,8 @@ func accessPolicyUpdateParams(accountID string, input AccessPolicyInput) (zero_t
 	params.Exclude = cloudflaresdk.F(exclude)
 	if input.SessionDuration != "" {
 		params.SessionDuration = cloudflaresdk.F(input.SessionDuration)
+	} else {
+		params.SessionDuration = cloudflaresdk.Null[string]()
 	}
 	purposeRequired := input.PurposeJustificationRequired != nil && *input.PurposeJustificationRequired
 	params.PurposeJustificationRequired = cloudflaresdk.F(purposeRequired)

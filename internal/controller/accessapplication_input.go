@@ -635,7 +635,17 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 						}
 						return fmt.Errorf("resolve external Access policy %q: %w", policyID, err)
 					}
-					return confirmResolvedID("external Access policy", policyID, policy.ID)
+					if err := confirmResolvedID("external Access policy", policyID, policy.ID); err != nil {
+						return err
+					}
+					if len(application.Spec.TargetRefs) > 0 &&
+						application.Spec.OriginJWT.Mode != v1alpha1.AccessOriginJWTModeDisabled &&
+						strings.EqualFold(policy.Decision, string(v1alpha1.AccessPolicyDecisionBypass)) &&
+						r.Recorder != nil {
+						r.Recorder.Eventf(application, nil, corev1.EventTypeWarning, "BypassPolicyWithOriginJWTRequired", "ReconcileAccessApplication",
+							"External Access policy %q has decision Bypass while spec.originJWT.mode is Required; Cloudflare Edge Bypass requests carry no Cf-Access-Jwt-Assertion header and fail closed with 401 at Envoy unless spec.originJWT.mode=Disabled", policyID)
+					}
+					return nil
 				})
 			}
 			ids = append(ids, policyID)
@@ -719,6 +729,13 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 		}
 		if statusErr != nil || ruleErr != nil {
 			continue
+		}
+		if len(application.Spec.TargetRefs) > 0 &&
+			application.Spec.OriginJWT.Mode != v1alpha1.AccessOriginJWTModeDisabled &&
+			policy.Spec.Decision == v1alpha1.AccessPolicyDecisionBypass &&
+			r.Recorder != nil {
+			r.Recorder.Eventf(application, nil, corev1.EventTypeWarning, "BypassPolicyWithOriginJWTRequired", "ReconcileAccessApplication",
+				"AccessPolicy %s/%s has decision Bypass while spec.originJWT.mode is Required; Cloudflare Edge Bypass requests carry no Cf-Access-Jwt-Assertion header and fail closed with 401 at Envoy unless spec.originJWT.mode=Disabled", policyNamespace, policy.Name)
 		}
 		ids = append(ids, policyID)
 	}

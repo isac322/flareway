@@ -515,6 +515,206 @@ func TestEnvoyPathNormalizationAndUnprotectedHeaderStripping(t *testing.T) {
 	if err != nil || st != http.StatusOK || body != "/admin" {
 		t.Fatalf("authenticated /public/../admin = status %d body %q (err=%v), want 200 /admin", st, body, err)
 	}
+
+	// Empty Origin or empty Access-Control-Request-Method on OPTIONS must NOT bypass jwt_authn (requires ".+").
+	for _, hdrs := range []http.Header{
+		{"Origin": {""}, "Access-Control-Request-Method": {http.MethodGet}},
+		{"Origin": {"https://app.example.com"}, "Access-Control-Request-Method": {""}},
+	} {
+		st, _, _, err = doHostRequest(http.MethodOptions, adminAddr+"/admin", "admin.example.com", hdrs)
+		if err != nil || st != http.StatusUnauthorized {
+			t.Fatalf("OPTIONS with empty CORS header %v = %d (err=%v), want 401", hdrs, st, err)
+		}
+	}
+}
+
+// TestEnvoyWave5CSpecScenarios verifies:
+// 1. Cloudflare Edge Bypass policy traffic (no Cf-Access-Jwt-Assertion) fails closed (401) under originJWT: Required.
+// 2. Prefix public carve-out /health returns 200 with Cf-Access-* stripped, while protected sibling /health/sub fails 401 without JWT and passes with valid parent JWT.
+// 3. Root PathPrefix ReplacePrefixMatch /api rewrites / -> /api (never /api/) and /foo -> /api/foo.
+func TestEnvoyWave5CSpecScenarios(t *testing.T) {
+	t.Parallel()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var observedMu sync.Mutex
+	var observedPath string
+	observedHeaders := make(http.Header)
+
+	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/jwks" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(mustJWKS(t, &key.PublicKey))
+				return
+			}
+			observedMu.Lock()
+			observedPath = r.URL.Path
+			observedHeaders = r.Header.Clone()
+			observedMu.Unlock()
+			_, _ = io.WriteString(w, r.URL.Path)
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	originPort := ln.Addr().(*net.TCPAddr).Port
+
+	in := wildcardAccessInputs([]string{"app.example.com", "rw.example.com"}, types.NamespacedName{Namespace: "demo", Name: "wave5c"})
+	backendPort := gatewayv1.PortNumber(8080)
+	// Protected root "/" + unprotected carve-out "/health" (note "/health-other" or protected "/health/sub" stays protected when routed on app.example.com).
+	rootRule := gatewayv1.HTTPRouteRule{
+		Name:        ptrVal(gatewayv1.SectionName("root")),
+		Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: ptrVal(gatewayv1.PathMatchPathPrefix), Value: ptrVal("/")}}},
+		BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &backendPort}}}},
+	}
+	healthRule := gatewayv1.HTTPRouteRule{
+		Name:        ptrVal(gatewayv1.SectionName("health")),
+		Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: ptrVal(gatewayv1.PathMatchPathPrefix), Value: ptrVal("/health")}}},
+		BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &backendPort}}}},
+	}
+	protectedSubRule := gatewayv1.HTTPRouteRule{
+		Name:        ptrVal(gatewayv1.SectionName("protected-sub")),
+		Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: ptrVal(gatewayv1.PathMatchPathPrefix), Value: ptrVal("/protected")}}},
+		BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &backendPort}}}},
+	}
+	appRoute := in.HTTPRoutes[0]
+	appRoute.Name = "app-route"
+	appRoute.Spec.Hostnames = []gatewayv1.Hostname{"app.example.com"}
+	appRoute.Spec.Rules = []gatewayv1.HTTPRouteRule{rootRule, healthRule, protectedSubRule}
+
+	replacePrefix := "/api"
+	rwRoute := gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "demo", Name: "rw-route", Generation: 1, CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+		Spec: gatewayv1.HTTPRouteSpec{
+			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{Name: gatewayv1.ObjectName(in.Gateway.Name)}}},
+			Hostnames:       []gatewayv1.Hostname{"rw.example.com"},
+			Rules: []gatewayv1.HTTPRouteRule{{
+				Matches: []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: ptrVal(gatewayv1.PathMatchPathPrefix), Value: ptrVal("/")}}},
+				Filters: []gatewayv1.HTTPRouteFilter{{
+					Type: gatewayv1.HTTPRouteFilterURLRewrite,
+					URLRewrite: &gatewayv1.HTTPURLRewriteFilter{
+						Path: &gatewayv1.HTTPPathModifier{Type: gatewayv1.PrefixMatchHTTPPathModifier, ReplacePrefixMatch: &replacePrefix},
+					},
+				}},
+				BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: gatewayv1.BackendRef{BackendObjectReference: gatewayv1.BackendObjectReference{Name: "backend", Port: &backendPort}}}},
+			}},
+		},
+	}
+	in.HTTPRoutes = []gatewayv1.HTTPRoute{appRoute, rwRoute}
+	in.CloudflareAccount.Spec.Grants[0].UnprotectedHostnames = []string{"*.example.com", "app.example.com", "rw.example.com"}
+	in.AccessApplications[0].Spec.TargetRefs = []gatewayv1.LocalPolicyTargetReferenceWithSectionName{
+		{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "app-route", SectionName: ptrVal(gatewayv1.SectionName("root"))},
+		{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Name: "app-route", SectionName: ptrVal(gatewayv1.SectionName("protected-sub"))},
+	}
+
+	gateway, _ := gatewayapi.Translate(in)
+	var protectedPort, appPublicPort, rwPublicPort int
+	for _, domain := range gateway.Domains {
+		for _, vh := range domain.VirtualHosts {
+			if vh.Hostname == "app.example.com" && domain.Protected {
+				protectedPort = int(domain.EnvoyPort)
+			}
+			if vh.Hostname == "app.example.com" && !domain.Protected && domain.Guard == ir.GuardUnprotected {
+				appPublicPort = int(domain.EnvoyPort)
+			}
+			if vh.Hostname == "rw.example.com" && !domain.Protected && domain.Guard == ir.GuardUnprotected {
+				rwPublicPort = int(domain.EnvoyPort)
+			}
+		}
+	}
+	if protectedPort == 0 || appPublicPort == 0 || rwPublicPort == 0 {
+		t.Fatalf("missing translated ports: protected=%d appPublic=%d rwPublic=%d (domains=%+v)", protectedPort, appPublicPort, rwPublicPort, gateway.Domains)
+	}
+
+	snapshot, err := translator.Build(gateway, nil)
+	if err != nil {
+		t.Fatalf("translator.Build: %v", err)
+	}
+	bootstrap, err := staticBootstrap(snapshot)
+	if err != nil {
+		t.Fatalf("staticBootstrap: %v", err)
+	}
+	uri := localOriginURI(originPort)
+	for _, listener := range bootstrap.StaticResources.Listeners {
+		listener.GetAddress().GetSocketAddress().Address = "0.0.0.0"
+		_ = rewriteJWTFilter(listener, uri)
+	}
+	for _, cluster := range bootstrap.StaticResources.Clusters {
+		setClusterEndpoint(cluster, "host.docker.internal", originPort)
+		if strings.HasPrefix(cluster.Name, "flareway-jwks-") {
+			cluster.TransportSocket = nil
+		}
+	}
+
+	extraPorts := []int{appPublicPort}
+	if rwPublicPort != appPublicPort && rwPublicPort != protectedPort {
+		extraPorts = append(extraPorts, rwPublicPort)
+	}
+	envoy := startEnvoy(t, writeBootstrap(t, bootstrap), protectedPort, extraPorts...)
+	protAddr := envoy.listenerURLs[protectedPort]
+	appPubAddr := envoy.listenerURLs[appPublicPort]
+	rwPubAddr := envoy.listenerURLs[rwPublicPort]
+
+	readyCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	if err := waitForHTTP(readyCtx, 250*time.Millisecond, func() (int, string, error) {
+		st, _, body, reqErr := doHostRequest(http.MethodGet, appPubAddr+"/health", "app.example.com", nil)
+		return st, body, reqErr
+	}, http.StatusOK); err != nil {
+		t.Fatalf("public listener readiness failed: %v", err)
+	}
+
+	// 1. ReplacePrefixMatch Prefix "/" -> "/api" on rw.example.com.
+	for _, tc := range []struct {
+		reqPath  string
+		wantBody string
+	}{
+		{reqPath: "/", wantBody: "/api"},
+		{reqPath: "/foo", wantBody: "/api/foo"},
+		{reqPath: "/foo/", wantBody: "/api/foo/"},
+	} {
+		st, _, body, reqErr := doHostRequest(http.MethodGet, rwPubAddr+tc.reqPath, "rw.example.com", nil)
+		if reqErr != nil || st != http.StatusOK || body != tc.wantBody {
+			t.Fatalf("ReplacePrefixMatch %s = status %d body %q (err=%v), want 200 %q", tc.reqPath, st, body, reqErr, tc.wantBody)
+		}
+	}
+
+	// 2. Public carve-out /health strips spoofed Cf-Access-* headers.
+	st, _, _, reqErr := doHostRequest(http.MethodGet, appPubAddr+"/health", "app.example.com", http.Header{
+		"Cf-Access-Jwt-Assertion": {"spoofed"},
+	})
+	if reqErr != nil || st != http.StatusOK {
+		t.Fatalf("/health carve-out = %d (err=%v), want 200", st, reqErr)
+	}
+	observedMu.Lock()
+	gotPath := observedPath
+	gotHdr := observedHeaders
+	observedMu.Unlock()
+	if gotPath != "/health" || gotHdr.Get("Cf-Access-Jwt-Assertion") != "" {
+		t.Fatalf("/health carve-out leaked header or path: path=%q hdr=%v", gotPath, gotHdr)
+	}
+
+	// 3. Bypass-without-JWT request to protected originJWT: Required listener fails closed (401); valid JWT passes (200).
+	st, _, _, reqErr = doHostRequest(http.MethodGet, protAddr+"/protected/item", "app.example.com", nil)
+	if reqErr != nil || st != http.StatusUnauthorized {
+		t.Fatalf("JWT-less protected request = %d (err=%v), want 401", st, reqErr)
+	}
+	valid := signJWT(t, key, jwtAudience, time.Now().Add(5*time.Minute))
+	st, _, body, reqErr := doHostRequest(http.MethodGet, protAddr+"/protected/item", "app.example.com", http.Header{"Cf-Access-Jwt-Assertion": {valid}})
+	if reqErr != nil || st != http.StatusOK || body != "/protected/item" {
+		t.Fatalf("authenticated /protected/item = status %d body %q (err=%v), want 200 /protected/item", st, body, reqErr)
+	}
 }
 
 func ptrVal[T any](v T) *T {

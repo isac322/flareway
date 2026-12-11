@@ -379,6 +379,9 @@ func (m *accessMachine) CreateAccount(rt *rapid.T) {
 	}
 	w := m.world
 	ctx := context.Background()
+	if err := w.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, &v1alpha1.CloudflareAccount{}); err == nil {
+		rt.Skip("account still exists or is terminating")
+	}
 	m.granted = rapid.Bool().Draw(rt, "granted")
 	m.platformOK = rapid.Bool().Draw(rt, "platformObjects")
 	m.policyRefsOK = rapid.Bool().Draw(rt, "accessPolicyRefs")

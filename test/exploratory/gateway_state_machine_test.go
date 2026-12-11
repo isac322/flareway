@@ -216,9 +216,12 @@ func (m *gatewayMachine) CreateAccount(rt *rapid.T) {
 	if m.accountCreated {
 		rt.Skip("account already exists")
 	}
+	ctx := context.Background()
+	if err := m.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, &v1alpha1.CloudflareAccount{}); err == nil {
+		rt.Skip("account still exists or is terminating")
+	}
 	m.ensureNamespace(rt)
 	m.waitForStable(rt)
-	ctx := context.Background()
 	m.accountUnverifiedMark = len(m.h.stub.Journal())
 	must2(rt, m.h.client.Create(ctx, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: m.namespace, Name: m.secret},
