@@ -37,6 +37,8 @@ import (
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/faults"
+	"github.com/isac322/flareway/internal/gatewayapi"
 )
 
 func testCloudflareStatusError(status int) error {
@@ -816,6 +818,227 @@ func TestLookupErrorDispositionModeCObserveOnlyMissingPolls30s(t *testing.T) {
 		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(profile)})
 		if err != nil || res.RequeueAfter != externalRefNotFoundRequeue {
 			t.Fatalf("res=%+v err=%v, want RequeueAfter=%v nil", res, err, externalRefNotFoundRequeue)
+		}
+	})
+}
+
+type observeNotFoundWARPConnectorAPI struct {
+	*fakeWARPConnectorCloudflare
+	getErr error
+}
+
+func (f *observeNotFoundWARPConnectorAPI) GetWARPConnector(ctx context.Context, tunnelID string) (flarecloudflare.WARPConnector, error) {
+	if f.getErr != nil {
+		return flarecloudflare.WARPConnector{}, f.getErr
+	}
+	return f.fakeWARPConnectorCloudflare.GetWARPConnector(ctx, tunnelID)
+}
+
+func TestResolveAccessRuleMultipleFieldsAndBypassExternal404Disposition(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	scheme := dispositionScheme(t)
+
+	t.Run("resolveAccessRule empty or multi-field rule is terminal Invalid", func(t *testing.T) {
+		t.Parallel()
+		_, err := resolveAccessRule(ctx, nil, "apps", nil, nil, v1alpha1.AccessRule{
+			Everyone:    &v1alpha1.AccessEveryoneRule{},
+			Certificate: &v1alpha1.AccessCertificateRule{},
+		})
+		if err == nil {
+			t.Fatal("expected error for multiple AccessRule fields")
+		}
+		reason, disp, poll := classifyReconcileError(err, "Pending")
+		if reason != "Invalid" || disp != dispositionTerminal || poll != 0 {
+			t.Fatalf("got (%q, %v, %v), want (Invalid, dispositionTerminal, 0)", reason, disp, poll)
+		}
+	})
+
+	t.Run("bypass ObserveOnly, AdoptById, and external policy 404 poll every 30s", func(t *testing.T) {
+		t.Parallel()
+		remote := newFakeAccessApplicationCloudflare()
+		reconciler := &AccessApplicationReconciler{}
+
+		obsApp := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "obs-app", Namespace: "apps", Generation: 2},
+			Spec: v1alpha1.AccessApplicationSpec{
+				ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+				Bypass: v1alpha1.AccessBypassSpec{
+					Children: []v1alpha1.AccessBypassChildSpec{{
+						Hostname:    "api.example.test",
+						Path:        "/public",
+						ExternalRef: &v1alpha1.AccessApplicationExternalReference{ApplicationID: "missing-child"},
+					}},
+				},
+			},
+			Status: v1alpha1.AccessApplicationStatus{ObservedGeneration: 1},
+		}
+		_, _, err := reconciler.reconcileBypassApplications(ctx, remote, flarecloudflare.AccessScope{}, obsApp,
+			[]gatewayapi.AccessBypass{{Hostname: "api.example.test", Path: "/public"}}, "owner", "cluster")
+		if reason, disp, poll := classifyReconcileError(err, ""); reason != "TargetNotFound" || disp != dispositionWaitPoll || poll != externalRefNotFoundRequeue {
+			t.Fatalf("ObserveOnly bypass 404 got (%q, %v, %v), err=%v", reason, disp, poll, err)
+		}
+		if cls := faults.ClassOf(err); cls != faults.ClassInvalid {
+			t.Fatalf("unbound ObserveOnly bypass 404 class = %v, want %v", cls, faults.ClassInvalid)
+		}
+
+		adoptApp := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "adopt-app", Namespace: "apps", Generation: 1},
+			Spec: v1alpha1.AccessApplicationSpec{
+				Bypass: v1alpha1.AccessBypassSpec{
+					Children: []v1alpha1.AccessBypassChildSpec{{
+						Hostname:    "api.example.test",
+						Path:        "/public",
+						ExternalRef: &v1alpha1.AccessApplicationExternalReference{ApplicationID: "missing-adopted"},
+						Adoption: v1alpha1.AdoptionSpec{
+							Mode:   v1alpha1.AdoptionModeAdoptByID,
+							Expect: v1alpha1.AdoptionExpect{Name: "legacy"},
+						},
+					}},
+				},
+			},
+		}
+		_, _, err = reconciler.reconcileBypassApplications(ctx, remote, flarecloudflare.AccessScope{}, adoptApp,
+			[]gatewayapi.AccessBypass{{Hostname: "api.example.test", Path: "/public"}}, "owner", "cluster")
+		if reason, disp, poll := classifyReconcileError(err, ""); reason != "TargetNotFound" || disp != dispositionWaitPoll || poll != externalRefNotFoundRequeue || !faults.ClassOf(err).IsSecurity() {
+			t.Fatalf("AdoptById bypass 404 got (%q, %v, %v, class=%v), err=%v", reason, disp, poll, faults.ClassOf(err), err)
+		}
+
+		polApp := &v1alpha1.AccessApplication{ObjectMeta: metav1.ObjectMeta{Name: "pol-app", Namespace: "apps"}}
+		_, err = (&AccessApplicationReconciler{Client: fakeclient.NewClientBuilder().WithScheme(scheme).Build()}).
+			resolveBypassPolicyReference(ctx, polApp, nil, true, remote, v1alpha1.AccessApplicationPolicyReference{
+				ExternalRef: &v1alpha1.AccessApplicationPolicyExternalReference{PolicyID: "missing-bypass-policy"},
+			})
+		if reason, disp, poll := classifyReconcileError(err, ""); reason != "TargetNotFound" || disp != dispositionWaitPoll || poll != externalRefNotFoundRequeue || !faults.ClassOf(err).IsSecurity() {
+			t.Fatalf("external bypass policy 404 got (%q, %v, %v, class=%v), err=%v", reason, disp, poll, faults.ClassOf(err), err)
+		}
+	})
+
+	t.Run("non-LKG AccessApplication TargetNotFound polls at 30s without revocation delay", func(t *testing.T) {
+		t.Parallel()
+		app := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "unbound-app", Namespace: "apps", Generation: 1},
+		}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AccessApplication{}).WithObjects(app).Build()
+		r := &AccessApplicationReconciler{Client: kube, Scheme: scheme}
+		pollErr := newPollWaitFault(faults.ClassInvalid, "TargetNotFound", externalRefNotFoundRequeue, testCloudflareStatusError(http.StatusNotFound), "missing ext")
+		res, err := r.finishAccessApplicationDependencyFailure(ctx, app, accessApplicationContext{}, pollErr, lkgEvaluationOptions{}, false)
+		if err != nil || res.RequeueAfter != externalRefNotFoundRequeue {
+			t.Fatalf("got res=%+v err=%v, want RequeueAfter=%v nil", res, err, externalRefNotFoundRequeue)
+		}
+	})
+}
+
+func TestDeviceSettingsAndWARPConnectorDispositionConsistency(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, time.September, 14, 15, 0, 0, 0, time.UTC)
+	scheme := dispositionScheme(t)
+
+	t.Run("DeviceSettings unready account is watch-wait while unverified secret polls at 5s", func(t *testing.T) {
+		t.Parallel()
+		unreadyAcct := dispositionAccount("account", "10", false, v1alpha1.GrantPermissionAllowed)
+		tokenSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "api-token", Namespace: "tenant-a", ResourceVersion: "10"},
+			Data:       map[string][]byte{"token": []byte("api-token")},
+		}
+		ds := &v1alpha1.DeviceSettings{
+			ObjectMeta: metav1.ObjectMeta{Name: "ds", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.DeviceSettingsFinalizer}},
+			Spec:       v1alpha1.DeviceSettingsSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}},
+		}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.DeviceSettings{}, &v1alpha1.CloudflareAccount{}).
+			WithObjects(append(dispositionBaseObjects(unreadyAcct, tokenSecret), ds)...).Build()
+		r := &DeviceSettingsReconciler{
+			Client: kube, APIReader: kube, Scheme: scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.DeviceSettingsAPI, error) {
+				return nil, errors.New("unexpected CF client")
+			},
+			Now: func() time.Time { return now },
+		}
+		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+		if err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("unready account got res=%+v err=%v, want zero watch-wait", res, err)
+		}
+
+		// Verified account with unverified Secret revision polls at privateNetworkRequeue (5s).
+		if err := kube.Get(ctx, types.NamespacedName{Name: "account"}, unreadyAcct); err != nil {
+			t.Fatal(err)
+		}
+		unreadyAcct.Status = dispositionAccount("account", "stale", true, v1alpha1.GrantPermissionAllowed).Status
+		if err := kube.Status().Update(ctx, unreadyAcct); err != nil {
+			t.Fatal(err)
+		}
+		res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ds)})
+		if err != nil || res.RequeueAfter != privateNetworkRequeue {
+			t.Fatalf("unverified secret got res=%+v err=%v, want RequeueAfter=%v nil", res, err, privateNetworkRequeue)
+		}
+	})
+
+	t.Run("WARPConnector ObserveOnly 404 polls 30s and unready account is watch-wait", func(t *testing.T) {
+		t.Parallel()
+		unreadyAcct := dispositionAccount("account", "10", false, v1alpha1.GrantPermissionAllowed)
+		tokenSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "api-token", Namespace: "tenant-a", ResourceVersion: "10"},
+			Data:       map[string][]byte{"token": []byte("api-token")},
+		}
+		wc := &v1alpha1.WARPConnector{
+			ObjectMeta: metav1.ObjectMeta{Name: "wc", Namespace: "tenant-a", Generation: 1, Finalizers: []string{v1alpha1.WARPConnectorFinalizer}},
+			Spec: v1alpha1.WARPConnectorSpec{
+				AccountRef:       corev1.LocalObjectReference{Name: "account"},
+				Name:             "wc",
+				ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+				ExternalRef:      &v1alpha1.WARPConnectorExternalReference{TunnelID: "missing-wc"},
+			},
+		}
+		kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.WARPConnector{}, &v1alpha1.CloudflareAccount{}).
+			WithObjects(append(dispositionBaseObjects(unreadyAcct, tokenSecret), wc)...).Build()
+		r := &WARPConnectorReconciler{
+			Client: kube, Scheme: scheme,
+			NewCloudflareClient: func(string, string) (flarecloudflare.WARPConnectorAPI, error) {
+				return &observeNotFoundWARPConnectorAPI{
+					fakeWARPConnectorCloudflare: newFakeWARPConnectorCloudflare(),
+					getErr:                      testCloudflareStatusError(http.StatusNotFound),
+				}, nil
+			},
+			Now: func() time.Time { return now },
+		}
+		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(wc)})
+		if err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("unready account got res=%+v err=%v, want zero watch-wait", res, err)
+		}
+
+		if err := kube.Get(ctx, types.NamespacedName{Name: "account"}, unreadyAcct); err != nil {
+			t.Fatal(err)
+		}
+		unreadyAcct.Status = dispositionAccount("account", tokenSecret.ResourceVersion, true, v1alpha1.GrantPermissionAllowed).Status
+		if err := kube.Status().Update(ctx, unreadyAcct); err != nil {
+			t.Fatal(err)
+		}
+		res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(wc)})
+		if err != nil || res.RequeueAfter != externalRefNotFoundRequeue {
+			t.Fatalf("ObserveOnly 404 got res=%+v err=%v, want RequeueAfter=%v nil", res, err, externalRefNotFoundRequeue)
+		}
+		var latest v1alpha1.WARPConnector
+		if err := kube.Get(ctx, client.ObjectKeyFromObject(wc), &latest); err != nil {
+			t.Fatal(err)
+		}
+		acc := meta.FindStatusCondition(latest.Status.Conditions, v1alpha1.WARPConnectorConditionAccepted)
+		if acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != "TargetNotFound" {
+			t.Fatalf("ObserveOnly 404 Accepted condition = %#v, want TargetNotFound", acc)
+		}
+	})
+
+	t.Run("WARPConnector missing failover client polls at warpConnectorRequeue", func(t *testing.T) {
+		t.Parallel()
+		r := &WARPConnectorReconciler{Now: func() time.Time { return now }}
+		_, err := r.ensureFailover(ctx, nil, &v1alpha1.WARPConnector{
+			Spec: v1alpha1.WARPConnectorSpec{
+				Failover: &v1alpha1.WARPConnectorFailoverRequest{ClientID: "c-1", RequestID: "req-1"},
+			},
+		}, "t-1", nil)
+		reason, disp, poll := classifyReconcileError(err, "")
+		if reason != "Pending" || disp != dispositionWaitPoll || poll != warpConnectorRequeue {
+			t.Fatalf("missing failover client got (%q, %v, %v), err=%v", reason, disp, poll, err)
 		}
 	})
 }

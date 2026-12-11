@@ -42,6 +42,7 @@ import (
 	flarewayv1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/authz"
 	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
+	"github.com/isac322/flareway/internal/faults"
 	"github.com/isac322/flareway/internal/freshness"
 )
 
@@ -333,6 +334,9 @@ func (r *WARPConnectorReconciler) ensureRemote(ctx context.Context, api flareclo
 			return remote, false, privateInvalid("Invalid", "management policy ObserveOnly requires externalRef.tunnelId")
 		}
 		remote, err = api.GetWARPConnector(ctx, object.Spec.ExternalRef.TunnelID)
+		if err != nil {
+			err = classifyRemoteRefError(err, "TargetNotFound", externalRefNotFoundRequeue, fmt.Sprintf("observe WARP Connector %q", object.Spec.ExternalRef.TunnelID))
+		}
 		owned = false
 	case object.Status.TunnelID != "":
 		if !object.Status.OwnershipVerified {
@@ -627,7 +631,7 @@ func (r *WARPConnectorReconciler) ensureFailover(ctx context.Context, api flarec
 		}
 	}
 	if !targetFound {
-		return object.Status.Failover, privateInvalid("Pending", "failover client %q is not linked to WARP Connector %q", object.Spec.Failover.ClientID, tunnelID)
+		return object.Status.Failover, newPollWaitFault(faults.ClassPending, "Pending", warpConnectorRequeue, nil, "failover client %q is not linked to WARP Connector %q", object.Spec.Failover.ClientID, tunnelID)
 	}
 	if object.Status.Failover != nil && object.Status.Failover.RequestID == object.Spec.Failover.RequestID && object.Status.Failover.ClientID == object.Spec.Failover.ClientID {
 		failoverCopy := new(*object.Status.Failover)
@@ -901,11 +905,11 @@ func (r *WARPConnectorReconciler) patchReadyStatus(ctx context.Context, object *
 
 func (r *WARPConnectorReconciler) finishError(ctx context.Context, object *flarewayv1alpha1.WARPConnector, err error) (ctrl.Result, error) {
 	forgetGate(r.Invalidator, "WARPConnector", client.ObjectKeyFromObject(object))
-	reason := privateErrorReason(err)
-	message := privateErrorMessage(err)
+	reason, disp, pollInterval := classifyReconcileError(err, "Pending")
+	message := err.Error()
 	base := client.MergeFrom(object.DeepCopy())
 	object.Status.ObservedGeneration = object.Generation
-	if !privateIsValidationError(err) && flarecloudflare.IsTransient(err) && metaConditionTrue(object.Status.Conditions, flarewayv1alpha1.WARPConnectorConditionAccepted) {
+	if disp == dispositionRetry && flarecloudflare.IsTransient(err) && metaConditionTrue(object.Status.Conditions, flarewayv1alpha1.WARPConnectorConditionAccepted) {
 		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, flarewayv1alpha1.WARPConnectorConditionAccepted, flarewayv1alpha1.WARPConnectorConditionReady, "CloudflareError", message, err, r.now())
 	} else {
 		object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
@@ -914,15 +918,12 @@ func (r *WARPConnectorReconciler) finishError(ctx context.Context, object *flare
 		)
 	}
 	if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
-		return ctrl.Result{}, errors.Join(err, patchErr)
-	}
-	if privateIsValidationError(err) {
-		if reason == "Pending" {
-			return ctrl.Result{RequeueAfter: warpConnectorRequeue}, nil
+		if disp == dispositionRetry {
+			return ctrl.Result{}, errors.Join(err, patchErr)
 		}
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, patchErr
 	}
-	return ctrl.Result{}, err
+	return disp.reconcileResult(err, pollInterval)
 }
 
 func warpConfigurationStatus(value flarecloudflare.WARPConnectorConfiguration) flarewayv1alpha1.WARPConnectorHAConfigurationStatus {

@@ -237,16 +237,9 @@ func (r *DeviceSettingsReconciler) reconcileDelete(ctx context.Context, object *
 }
 
 func (r *DeviceSettingsReconciler) finishError(ctx context.Context, object *v1alpha1.DeviceSettings, err error) (ctrl.Result, error) {
-	if patchErr := r.patchStatus(ctx, object, "", flarecloudflare.DeviceSettings{}, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err)); patchErr != nil {
-		return ctrl.Result{}, patchErr
-	}
-	if privateIsValidationError(err) {
-		if privateErrorReason(err) == "Pending" {
-			return ctrl.Result{RequeueAfter: globalRequeue}, nil
-		}
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{}, err
+	return finishClassifiedError(err, "Pending", func(reason, message string) error {
+		return r.patchStatus(ctx, object, "", flarecloudflare.DeviceSettings{}, nil, metav1.ConditionFalse, reason, message)
+	})
 }
 
 func (r *DeviceSettingsReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.DeviceSettings, err error) (ctrl.Result, error) {

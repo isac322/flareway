@@ -27,6 +27,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1048,8 +1049,7 @@ func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1
 	if status != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
 	}
-	beforeStatus := object.Status
-	base := client.MergeFrom(object.DeepCopy())
+	before := object.DeepCopy()
 	if status == metav1.ConditionTrue {
 		object.Status.IDPID = remote.ID
 		object.Status.OwnershipVerified = object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && !remote.ReadOnly
@@ -1073,10 +1073,10 @@ func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1
 	}
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), accessCondition(object.Generation, "Accepted", status, reason, message), accessCondition(object.Generation, "Ready", status, reason, message))
-	if reflect.DeepEqual(beforeStatus, object.Status) {
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
 		return nil
 	}
-	return r.Status().Patch(ctx, object, base)
+	return r.Status().Patch(ctx, object, client.MergeFrom(before))
 }
 
 // finishRemoteError reports a failed remote call on the object's conditions.
@@ -1085,7 +1085,7 @@ func (r *IdentityProviderReconciler) patchStatus(ctx context.Context, object *v1
 // remote identifiers are preserved while Ready flips to False.
 func (r *IdentityProviderReconciler) patchRemoteError(ctx context.Context, object *v1alpha1.IdentityProvider, err error) error {
 	forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
-	beforeStatus := object.Status
+	before := object.DeepCopy()
 	conditions := []metav1.Condition{
 		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "RemoteError", err.Error()),
 	}
@@ -1095,13 +1095,12 @@ func (r *IdentityProviderReconciler) patchRemoteError(ctx context.Context, objec
 			accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "RemoteMissing", err.Error()),
 		}
 	}
-	base := client.MergeFrom(object.DeepCopy())
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), conditions...)
-	if reflect.DeepEqual(beforeStatus, object.Status) {
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
 		return nil
 	}
-	if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+	if patchErr := r.Status().Patch(ctx, object, client.MergeFrom(before)); patchErr != nil {
 		return errors.Join(err, patchErr)
 	}
 	return nil
@@ -1125,17 +1124,16 @@ func (r *IdentityProviderReconciler) finishRemoteError(ctx context.Context, obje
 
 func (r *IdentityProviderReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.IdentityProvider, reason, message string) error {
 	forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
-	beforeStatus := object.Status
-	base := client.MergeFrom(object.DeepCopy())
+	before := object.DeepCopy()
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
 		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
 		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
 	)
-	if reflect.DeepEqual(beforeStatus, object.Status) {
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
 		return nil
 	}
-	return r.Status().Patch(ctx, object, base)
+	return r.Status().Patch(ctx, object, client.MergeFrom(before))
 }
 
 func identityProviderSAMLCertificateStatus(value *flarecloudflare.IdentityProviderSAMLCertificateSet) *v1alpha1.IdentityProviderSAMLCertificateSetStatus {

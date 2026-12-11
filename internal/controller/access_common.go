@@ -480,7 +480,7 @@ func resolveAccessRule(ctx context.Context, kube client.Client, namespace string
 		}
 	}
 	if set != 1 {
-		return flarecloudflare.ResolvedAccessRule{}, fmt.Errorf("expected exactly one rule field, got %d", set)
+		return flarecloudflare.ResolvedAccessRule{}, privateInvalid("Invalid", "expected exactly one rule field, got %d", set)
 	}
 	switch {
 	case rule.Email != nil:

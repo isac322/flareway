@@ -605,6 +605,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 		if errors.Is(err, errAccessApplicationStaleGeneration) {
 			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 		}
+		_, disp, pollInterval := classifyReconcileError(err, "")
 		if !faults.ClassOf(err).IsSecurity() {
 			lkgEligible, lkgErr := r.evaluateAccessApplicationLKG(ctx, application, resolved, lkgEvaluationOptions{})
 			if lkgErr != nil {
@@ -613,9 +614,13 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 			if lkgEligible {
 				reason := "CloudflareError"
 				var requeue time.Duration
-				if flarecloudflare.IsDefiniteNonCreationClientError(err) {
+				switch {
+				case flarecloudflare.IsDefiniteNonCreationClientError(err):
 					reason = "Invalid"
-				} else if faults.IsTransient(err) {
+				case disp == dispositionWaitPoll && pollInterval > 0:
+					reason = accessValidationReason(err)
+					requeue = pollInterval
+				case faults.IsTransient(err):
 					requeue = accessApplicationRequeue
 				}
 				var requeueErr error
@@ -626,7 +631,23 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 				return r.preserveAccessApplicationLKG(ctx, application, reason, "Remote bypass application reconciliation failed: "+err.Error(), resolved.compilation, requeue)
 			}
 		}
-		return r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, "Pending", "Remote bypass application reconciliation failed: "+err.Error()))
+		invalidReason := "Pending"
+		if disp == dispositionWaitPoll && pollInterval > 0 {
+			invalidReason = accessValidationReason(err)
+		}
+		res, invErr := r.reconcileInvalidation(ctx, application, rejectedFrom(resolved.compilation, invalidReason, "Remote bypass application reconciliation failed: "+err.Error()))
+		if invErr != nil {
+			return res, invErr
+		}
+		if disp == dispositionWaitPoll && pollInterval > 0 {
+			noActiveRevocation := application.Status.ApplicationID == "" &&
+				len(application.Status.BypassApplications) == 0 &&
+				!applicationProgrammed(application)
+			if res.RequeueAfter == 0 || noActiveRevocation {
+				res.RequeueAfter = pollInterval
+			}
+		}
+		return res, nil
 	}
 	if err := r.commitPrivateTunnelLedger(ctx, application, desiredPrivateTunnels); err != nil {
 		return ctrl.Result{}, err
@@ -990,7 +1011,7 @@ func (r *AccessApplicationReconciler) auditAccessDependencies(
 			return
 		}
 		if f, ok := faults.Classify(depErr); ok && f.Class != faults.ClassNone {
-			if isPolicy && isCurrentGenerationBound(application) && f.Class == faults.ClassInvalid && isAccessDependencyDeleted(depErr) {
+			if isPolicy && accessApplicationGenerationBound(application) && f.Class == faults.ClassInvalid && isAccessDependencyDeleted(depErr) {
 				cause := f.Cause
 				if cause == nil {
 					cause = f
