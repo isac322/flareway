@@ -642,6 +642,7 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 	status := r.desiredStatus(application, resolved.compilation, observed.ID, children, programmed)
 	applyObservedApplicationStatus(&status, application, resolved.scope, observed, ownerTags)
+	status.AppliedPolicies = canonicalAccessPolicyRefs(application.Namespace, application.Spec.Policies)
 	if programmed {
 		// AppliedHash/AppliedAt advance only when converged in Managed mode;
 		// ObserveOnly skips freshness gate hashing while still recording
@@ -901,9 +902,11 @@ func classifyAccessCompilationFault(application *v1alpha1.AccessApplication, res
 		return faults.New(faults.ClassInvalid, resolved.compilation.Reason, resolved.compilation.Message)
 	}
 	if resolved.compilation.NoTargetsResolved &&
-		(accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0) {
+		(accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 || resolved.recordedTargetLost) {
 		// B8: all targets resolving to zero remaining targets on an already-bound
-		// generation (for example, deleting the last HTTPRoute) fails closed.
+		// generation or when the previously recorded bound target was deleted
+		// (for example, deleting the last HTTPRoute while a new generation is pending)
+		// fails closed.
 		return faults.New(faults.ClassTargetLoss, resolved.compilation.Reason, resolved.compilation.Message)
 	}
 	if resolved.account == nil {
@@ -1258,7 +1261,8 @@ func (r *AccessApplicationReconciler) resolveApplicationTargets(
 		}
 	}
 	checkRecordedAncestors := func() error {
-		if !targetInfrastructureUnavailable(result.compilation) || accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+		if (!targetInfrastructureUnavailable(result.compilation) && !result.compilation.NoTargetsResolved) ||
+			accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
 			return nil
 		}
 		lost, lostErr := r.recordedAncestorsLost(ctx, application)
@@ -1291,12 +1295,18 @@ func (r *AccessApplicationReconciler) resolveApplicationTargets(
 						compiled.TargetLoss = gatewayapi.AccessTargetLossNone
 					}
 					result.compilation = compiled
+					if err := checkRecordedAncestors(); err != nil {
+						return accessApplicationContext{}, err
+					}
 					return result, nil
 				}
 			}
 			failure := rejectedCompilation("TargetNotFound", fmt.Sprintf("the HTTPRoute %s was not found", targetRes.missingRoutes[0]))
 			failure.NoTargetsResolved = len(application.Spec.Destinations) == 0 && !targetRes.unattachedRoute
 			result.compilation = failure
+			if err := checkRecordedAncestors(); err != nil {
+				return accessApplicationContext{}, err
+			}
 			return result, nil
 		}
 		if targetRes.unattachedRoute {
@@ -1306,6 +1316,9 @@ func (r *AccessApplicationReconciler) resolveApplicationTargets(
 					compiled.NoTargetsResolved = false
 					compiled.TargetLoss = gatewayapi.AccessTargetLossNone
 					result.compilation = compiled
+					if err := checkRecordedAncestors(); err != nil {
+						return accessApplicationContext{}, err
+					}
 					return result, nil
 				}
 			}
@@ -1462,18 +1475,27 @@ func (r *AccessApplicationReconciler) resolveApplicationTargets(
 		failure := rejectedCompilation("TargetNotFound", fmt.Sprintf("the HTTPRoute %s was not found", targetRes.missingRoutes[0]))
 		failure.NoTargetsResolved = !anyResolvedTargets && !targetRes.unattachedRoute
 		result.compilation = failure
+		if err := checkRecordedAncestors(); err != nil {
+			return accessApplicationContext{}, err
+		}
 		return result, nil
 	}
 	if emptyFailure != nil {
 		failure := *emptyFailure
 		failure.NoTargetsResolved = !anyResolvedTargets && !targetRes.unattachedRoute
 		result.compilation = failure
+		if err := checkRecordedAncestors(); err != nil {
+			return accessApplicationContext{}, err
+		}
 		return result, nil
 	}
 	if len(result.compilation.Destinations) == 0 && result.compilation.Accepted {
 		failure := rejectedCompilation("TargetNotFound", "no targetRef or destination resolves to an Access destination")
 		failure.NoTargetsResolved = !anyResolvedTargets && !targetRes.unattachedRoute
 		result.compilation = failure
+		if err := checkRecordedAncestors(); err != nil {
+			return accessApplicationContext{}, err
+		}
 	}
 	return result, nil
 }
@@ -2998,7 +3020,11 @@ func (r *AccessApplicationReconciler) audHandoffsPresentForAccount(ctx context.C
 		if listErr != nil {
 			return false, fmt.Errorf("list Access AUD Secrets: %w", listErr)
 		}
-		recordedGateways = recordedBoundGatewayKeys(application, secrets)
+		var recErr error
+		recordedGateways, recErr = r.recordedBoundGatewayKeys(ctx, application, secrets)
+		if recErr != nil {
+			return false, recErr
+		}
 	} else {
 		recordedGateways = recordedGatewayKeys(application)
 	}
@@ -5454,6 +5480,7 @@ func (r *AccessApplicationReconciler) desiredStatus(application *v1alpha1.Access
 			status.ZoneID = ""
 		}
 		status.Tags = nil
+		status.AppliedPolicies = nil
 	}
 	status.ObservedGeneration = application.Generation
 	status.Destinations = accessDestinationStatuses(compilation.Destinations)

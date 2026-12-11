@@ -71,11 +71,52 @@ func accessApplicationGenerationBound(application *v1alpha1.AccessApplication) b
 	return acc.Reason == "AccountUnavailable" || acc.Reason == "Pending"
 }
 
-func recordedBoundGatewayKeys(application *v1alpha1.AccessApplication, secrets []corev1.Secret) []types.NamespacedName {
+func (r *AccessApplicationReconciler) recordedBoundGatewayKeys(ctx context.Context, application *v1alpha1.AccessApplication, secrets []corev1.Secret) ([]types.NamespacedName, error) {
 	keys := recordedGatewayKeys(application)
 	seen := make(map[types.NamespacedName]struct{}, len(keys)+len(secrets))
 	for _, k := range keys {
 		seen[k] = struct{}{}
+	}
+	addKey := func(ns, name string) {
+		if ns == "" || name == "" {
+			return
+		}
+		key := types.NamespacedName{Namespace: ns, Name: name}
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	if application != nil && r.Client != nil {
+		for _, ancestor := range application.Status.Ancestors {
+			if ancestor.AncestorRef.Kind == nil || string(*ancestor.AncestorRef.Kind) != "HTTPRoute" {
+				continue
+			}
+			ns := application.Namespace
+			if ancestor.AncestorRef.Namespace != nil && *ancestor.AncestorRef.Namespace != "" {
+				ns = string(*ancestor.AncestorRef.Namespace)
+			}
+			routeKey := types.NamespacedName{Namespace: ns, Name: string(ancestor.AncestorRef.Name)}
+			var route gatewayv1.HTTPRoute
+			if err := r.Get(ctx, routeKey, &route); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return nil, fmt.Errorf("get recorded ancestor HTTPRoute %s: %w", routeKey, err)
+			}
+			for _, parent := range route.Spec.ParentRefs {
+				if (parent.Group != nil && string(*parent.Group) != gatewayv1.GroupName) ||
+					(parent.Kind != nil && string(*parent.Kind) != "Gateway") {
+					continue
+				}
+				gwNS := route.Namespace
+				if parent.Namespace != nil && *parent.Namespace != "" {
+					gwNS = string(*parent.Namespace)
+				}
+				addKey(gwNS, string(parent.Name))
+			}
+		}
 	}
 	for i := range secrets {
 		secret := &secrets[i]
@@ -85,17 +126,12 @@ func recordedBoundGatewayKeys(application *v1alpha1.AccessApplication, secrets [
 		}
 		rawGW := string(secret.Data[v1alpha1.AccessApplicationGatewayNamespacedNameSecretKey])
 		ns, name, ok := strings.Cut(rawGW, "/")
-		if !ok || ns == "" || name == "" {
+		if !ok {
 			continue
 		}
-		key := types.NamespacedName{Namespace: ns, Name: name}
-		if _, exists := seen[key]; exists {
-			continue
-		}
-		seen[key] = struct{}{}
-		keys = append(keys, key)
+		addKey(ns, name)
 	}
-	return keys
+	return keys, nil
 }
 
 func recordedGatewayKeys(application *v1alpha1.AccessApplication) []types.NamespacedName {
@@ -183,11 +219,13 @@ func (r *AccessApplicationReconciler) recordedAncestorsLost(ctx context.Context,
 			if !route.DeletionTimestamp.IsZero() {
 				return true, nil
 			}
+			hasGatewayParent := false
 			for _, parent := range route.Spec.ParentRefs {
 				if (parent.Group != nil && string(*parent.Group) != gatewayv1.GroupName) ||
 					(parent.Kind != nil && string(*parent.Kind) != "Gateway") {
 					continue
 				}
+				hasGatewayParent = true
 				gwNS := route.Namespace
 				if parent.Namespace != nil && *parent.Namespace != "" {
 					gwNS = string(*parent.Namespace)
@@ -203,6 +241,16 @@ func (r *AccessApplicationReconciler) recordedAncestorsLost(ctx context.Context,
 				if !gateway.DeletionTimestamp.IsZero() {
 					return true, nil
 				}
+				var gatewayClass gatewayv1.GatewayClass
+				if err := r.Get(ctx, types.NamespacedName{Name: string(gateway.Spec.GatewayClassName)}, &gatewayClass); err != nil {
+					if apierrors.IsNotFound(err) {
+						return true, nil
+					}
+					return false, fmt.Errorf("get HTTPRoute ancestor GatewayClass %q: %w", gateway.Spec.GatewayClassName, err)
+				}
+				if gatewayClass.Spec.ControllerName != gatewayapi.ControllerName {
+					return true, nil
+				}
 				tunnel, err := r.gatewayTunnel(ctx, &gateway)
 				if err != nil {
 					return false, err
@@ -210,6 +258,9 @@ func (r *AccessApplicationReconciler) recordedAncestorsLost(ctx context.Context,
 				if tunnel == nil || !tunnel.DeletionTimestamp.IsZero() {
 					return true, nil
 				}
+			}
+			if !hasGatewayParent {
+				return true, nil
 			}
 		case "NetworkRoute":
 			var route v1alpha1.NetworkRoute
@@ -286,19 +337,25 @@ func (r *AccessApplicationReconciler) evaluateAccessApplicationLKG(
 			}
 			if len(application.Status.DataPlanes) > 0 {
 				handoffGateways := resolved.gateways
-				if !accessApplicationGenerationBound(application) {
-					if recorded := recordedBoundGatewayKeys(application, secrets); len(recorded) > 0 {
-						handoffGateways = recorded
+				if !accessApplicationGenerationBound(application) || len(handoffGateways) == 0 {
+					recorded, recErr := r.recordedBoundGatewayKeys(ctx, application, secrets)
+					if recErr != nil {
+						return false, recErr
 					}
+					handoffGateways = recorded
 				}
-				if len(handoffGateways) > 0 {
-					handoffReady, handoffErr := r.audHandoffsPresentForAccount(ctx, application, handoffGateways, resolved.account.Spec.AccountID, opts.requireAccountID)
-					if handoffErr != nil {
-						return false, handoffErr
-					}
-					if !handoffReady {
-						return false, nil
-					}
+				// B6 fail-closed: an app with active DataPlanes must retain verifiable
+				// AUD handoff targets; zero resolvable gateways means all AUD handoffs
+				// disappeared or became unreachable.
+				if len(handoffGateways) == 0 {
+					return false, nil
+				}
+				handoffReady, handoffErr := r.audHandoffsPresentForAccount(ctx, application, handoffGateways, resolved.account.Spec.AccountID, opts.requireAccountID)
+				if handoffErr != nil {
+					return false, handoffErr
+				}
+				if !handoffReady {
+					return false, nil
 				}
 			}
 		}

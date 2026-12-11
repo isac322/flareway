@@ -388,4 +388,132 @@ func TestWave5AAccessLKGAndTypedAuthz(t *testing.T) {
 			t.Fatalf("expected unauthorized earlier peer to be skipped by live authz check, got %v", err)
 		}
 	})
+
+	t.Run("Reviewer B6 empty resolved gateways with deleted AUD Secret fails closed for HTTPRoute apps", func(t *testing.T) {
+		world := newBlacklistWorld(t)
+		app := world.converge(t)
+		if !hasActiveAUDSecret(t, world.reconciler, &app) {
+			t.Fatal("expected initial active AUD secret")
+		}
+		// Delete all AUD secrets (B6) while editing targetRefs to a missing HTTPRoute (resolved.gateways == nil).
+		secrets, err := world.reconciler.listApplicationAUDSecrets(ctx, &app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range secrets {
+			if err := world.kube.Delete(ctx, &secrets[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		world.updateSpec(t, func(spec *v1alpha1.AccessApplicationSpec) {
+			spec.TargetRefs = []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+				LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{
+					Group: gatewayv1.Group(gatewayv1.GroupName),
+					Kind:  "HTTPRoute",
+					Name:  "typo-missing-route",
+				},
+			}}
+		})
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatalf("reconcile B6 deleted AUD Secret + gen-2 HTTPRoute typo: %v", err)
+		}
+		updated := world.stored(t)
+		if updated.Annotations[accessApplicationRevocationAnnotation] == "" {
+			t.Fatal("expected B6 fail-closed revocation latch when AUD Secret vanished on HTTPRoute-targeted app")
+		}
+	})
+
+	t.Run("haechibot R1-1 retained applied policy deletion triggers B7 even while gen-2 is pending", func(t *testing.T) {
+		boundPol := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "bound-pol", Namespace: "tenant", UID: "bound-pol-uid", Generation: 1},
+			Spec: v1alpha1.AccessPolicySpec{
+				AccountRef: corev1.LocalObjectReference{Name: "account"},
+				Name:       "bound-pol",
+				Decision:   v1alpha1.AccessPolicyDecisionAllow,
+				Include:    []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+			},
+			Status: v1alpha1.AccessPolicyStatus{
+				PolicyID:           "pol-bound-1",
+				AppliedGeneration:  1,
+				AppliedAccountID:   "0123456789abcdef0123456789abcdef",
+				ObservedGeneration: 1,
+				Conditions:         []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+			},
+		}
+		world := newBlacklistWorld(t, func(app *v1alpha1.AccessApplication, acct *v1alpha1.CloudflareAccount) {
+			acct.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+			acct.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionAllowed
+			app.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{
+				PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "bound-pol"},
+			}}
+		})
+		world.remote.mu.Lock()
+		world.remote.policies["pol-bound-1"] = flarecloudflare.AccessPolicy{ID: "pol-bound-1", Name: "bound-pol", Decision: "allow"}
+		world.remote.mu.Unlock()
+		if err := world.kube.Create(ctx, boundPol); err != nil {
+			t.Fatal(err)
+		}
+		app := world.converge(t)
+		if len(app.Status.AppliedPolicies) != 1 || app.Status.AppliedPolicies[0] != "ref:tenant/bound-pol" {
+			t.Fatalf("AppliedPolicies = %#v, want [ref:tenant/bound-pol]", app.Status.AppliedPolicies)
+		}
+
+		// Edit Gen 2 to add a typo policy (unapplied Gen 2 -> LKG stays alive first),
+		// then delete the STILL-BOUND bound-pol -> B7 must fail closed!
+		world.updateSpec(t, func(spec *v1alpha1.AccessApplicationSpec) {
+			spec.Policies = append(spec.Policies, v1alpha1.AccessApplicationPolicyReference{
+				PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "gen2-typo-pol"},
+			})
+		})
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		if !hasActiveAUDSecret(t, world.reconciler, &app) {
+			t.Fatal("gen-2 typo with healthy bound-pol should keep LKG")
+		}
+		if err := world.kube.Delete(ctx, boundPol); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		updated := world.stored(t)
+		if updated.Annotations[accessApplicationRevocationAnnotation] == "" || hasActiveAUDSecret(t, world.reconciler, &updated) {
+			t.Fatal("deleting retained applied policy while Gen-2 is pending must fail closed (B7)")
+		}
+	})
+
+	t.Run("haechibot R1-2 deleted recorded HTTPRoute triggers B8 even while gen-2 is pending", func(t *testing.T) {
+		world := newBlacklistWorld(t)
+		app := world.converge(t)
+
+		// Bump generation with a non-converged policy typo so Gen 2 is Pending while Gen 1 HTTPRoute is bound.
+		world.updateSpec(t, func(spec *v1alpha1.AccessApplicationSpec) {
+			spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{
+				PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "gen2-typo-pol"},
+			}}
+		})
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		if !hasActiveAUDSecret(t, world.reconciler, &app) {
+			t.Fatal("gen-2 policy typo should keep LKG while bound HTTPRoute exists")
+		}
+
+		// Delete the recorded bound HTTPRoute -> NoTargetsResolved must still fire B8 TargetLoss!
+		var route gatewayv1.HTTPRoute
+		if err := world.kube.Get(ctx, world.routeKey, &route); err != nil {
+			t.Fatal(err)
+		}
+		if err := world.kube.Delete(ctx, &route); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		updated := world.stored(t)
+		if updated.Annotations[accessApplicationRevocationAnnotation] == "" || hasActiveAUDSecret(t, world.reconciler, &updated) {
+			t.Fatal("deleting last recorded HTTPRoute while Gen-2 is pending must fail closed (B8)")
+		}
+	})
 }

@@ -533,6 +533,49 @@ func recordAuditDependencyError(audit *faults.Audit, bound bool, err error) {
 	audit.RecordError(err, faults.ClassInvalid, accessValidationReason(err))
 }
 
+func canonicalAccessPolicyRefKey(defaultNamespace string, reference v1alpha1.AccessApplicationPolicyReference) string {
+	switch {
+	case reference.ExternalRef != nil && reference.ExternalRef.PolicyID != "":
+		return "ext:" + reference.ExternalRef.PolicyID
+	case reference.PolicyRef != nil && reference.PolicyRef.Name != "":
+		ns := reference.PolicyRef.Namespace
+		if ns == "" {
+			ns = defaultNamespace
+		}
+		return "ref:" + ns + "/" + reference.PolicyRef.Name
+	default:
+		return ""
+	}
+}
+
+func canonicalAccessPolicyRefs(defaultNamespace string, refs []v1alpha1.AccessApplicationPolicyReference) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(refs))
+	keys := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		key := canonicalAccessPolicyRefKey(defaultNamespace, ref)
+		if key == "" {
+			continue
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func isAppliedPolicyReference(application *v1alpha1.AccessApplication, reference v1alpha1.AccessApplicationPolicyReference) bool {
+	if application == nil || len(application.Status.AppliedPolicies) == 0 {
+		return false
+	}
+	key := canonicalAccessPolicyRefKey(application.Namespace, reference)
+	return key != "" && slices.Contains(application.Status.AppliedPolicies, key)
+}
+
 func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, application *v1alpha1.AccessApplication, account *v1alpha1.CloudflareAccount, remote AccessApplicationCloudflareClient, checks *remoteReferenceChecks) ([]string, error) {
 	ids := make([]string, 0, len(application.Spec.Policies))
 	var namespace corev1.Namespace
@@ -541,10 +584,15 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 	}
 	var policyAudit faults.Audit
 	bound := accessApplicationGenerationBound(application)
-	recordPolicyErr := func(err error) {
-		recordAuditDependencyError(&policyAudit, bound, err)
-	}
+	specPolicyKeys := make(map[string]struct{}, len(application.Spec.Policies))
 	for _, reference := range application.Spec.Policies {
+		entryBound := bound || isAppliedPolicyReference(application, reference)
+		if key := canonicalAccessPolicyRefKey(application.Namespace, reference); key != "" {
+			specPolicyKeys[key] = struct{}{}
+		}
+		recordPolicyErr := func(err error) {
+			recordAuditDependencyError(&policyAudit, entryBound, err)
+		}
 		if reference.ExternalRef != nil {
 			if decision := authz.Evaluate(account, &namespace, authz.Request{PlatformObject: true}); !decision.Allowed {
 				recordPolicyErr(faults.WrapMessage(faults.ClassGrantDenied, decision.Reason,
@@ -553,7 +601,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 				continue
 			}
 			policyID := reference.ExternalRef.PolicyID
-			boundOrInitial := accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0
+			boundOrInitial := entryBound || application.Status.ObservedGeneration == 0
 			if remote != nil {
 				checks.add(func(ctx context.Context) error {
 					policy, err := remote.GetAccessPolicy(ctx, policyID)
@@ -618,7 +666,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 		}
 		if policy.Status.PolicyID == "" {
 			recordPolicyErr(unacceptedDependencyFault(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", policyNamespace, policy.Name), policy.Status.Conditions, "Pending"))
-			recordPolicyErr(r.validateLocalAccessPolicyRules(ctx, policyNamespace, account, remote != nil, bound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude))
+			recordPolicyErr(r.validateLocalAccessPolicyRules(ctx, policyNamespace, account, remote != nil, entryBound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude))
 			continue
 		}
 		statusErr := r.verifyAccessDependencyStatus(
@@ -629,7 +677,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 			remote != nil,
 		)
 		recordPolicyErr(statusErr)
-		ruleErr := r.validateLocalAccessPolicyRules(ctx, policyNamespace, account, remote != nil, bound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude)
+		ruleErr := r.validateLocalAccessPolicyRules(ctx, policyNamespace, account, remote != nil, entryBound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude)
 		recordPolicyErr(ruleErr)
 		if statusErr != nil || ruleErr != nil {
 			continue
@@ -637,7 +685,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 		policyID := policy.Status.PolicyID
 		if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 			policyName := policy.Name
-			boundOrInitial := accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0
+			boundOrInitial := entryBound || application.Status.ObservedGeneration == 0
 			checks.add(func(ctx context.Context) error {
 				observed, err := remote.GetAccessPolicy(ctx, policyID)
 				if err != nil {
@@ -656,6 +704,56 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 			})
 		}
 		ids = append(ids, policyID)
+	}
+	if !bound {
+		for _, appliedKey := range application.Status.AppliedPolicies {
+			if _, stillInSpec := specPolicyKeys[appliedKey]; stillInSpec {
+				continue
+			}
+			switch {
+			case strings.HasPrefix(appliedKey, "ext:"):
+				if remote == nil {
+					continue
+				}
+				policyID := strings.TrimPrefix(appliedKey, "ext:")
+				checks.add(func(ctx context.Context) error {
+					policy, err := remote.GetAccessPolicy(ctx, policyID)
+					if err != nil {
+						if isRemoteNotFound(err) {
+							return faults.WrapMessage(faults.ClassBoundDepDeleted, "TargetNotFound",
+								fmt.Sprintf("applied external Access policy %q could not be resolved: %v", policyID, err),
+								accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("applied external Access policy %q could not be resolved: %v", policyID, err)})
+						}
+						return fmt.Errorf("resolve applied external Access policy %q: %w", policyID, err)
+					}
+					return confirmResolvedID("applied external Access policy", policyID, policy.ID)
+				})
+			case strings.HasPrefix(appliedKey, "ref:"):
+				rest := strings.TrimPrefix(appliedKey, "ref:")
+				policyNS, policyName, ok := strings.Cut(rest, "/")
+				if !ok || policyNS == "" || policyName == "" {
+					continue
+				}
+				var appliedPolicy v1alpha1.AccessPolicy
+				if err := r.Get(ctx, types.NamespacedName{Namespace: policyNS, Name: policyName}, &appliedPolicy); err != nil {
+					if apierrors.IsNotFound(err) {
+						recordAuditDependencyError(&policyAudit, true, accessDependencyDeletedError{
+							err: accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("applied AccessPolicy %s/%s was not found", policyNS, policyName)},
+						})
+						continue
+					}
+					recordAuditDependencyError(&policyAudit, true, fmt.Errorf("get applied AccessPolicy %s/%s: %w", policyNS, policyName, err))
+					continue
+				}
+				if !appliedPolicy.DeletionTimestamp.IsZero() {
+					recordAuditDependencyError(&policyAudit, true, accessDependencyDeletedError{
+						err: fmt.Errorf("applied AccessPolicy %s/%s is deleting", policyNS, policyName),
+					})
+					continue
+				}
+				recordAuditDependencyError(&policyAudit, true, r.validateLocalAccessPolicyRules(ctx, policyNS, account, remote != nil, true, nil, appliedPolicy.Spec.Include, appliedPolicy.Spec.Require, appliedPolicy.Spec.Exclude))
+			}
+		}
 	}
 	if dominant, ok := policyAudit.Dominant(); ok {
 		return nil, dominant

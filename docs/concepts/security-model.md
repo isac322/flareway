@@ -99,8 +99,8 @@ Flareway uses an explicit **security blacklist (B1–B10)** for fail-closed revo
   4. **B4**: Cross-account `AccountID` mismatch across Account, Tunnel, AUD Secret, verified attempt annotation, ProxyEndpoint checkpoint, or IdP.
   5. **B5**: Ownership tampering or hijack (`flareway-managed`/owner tag removed remotely, foreign owner markers, tampered ProxyEndpoint checkpoint, malformed `access-revocation` annotation, AUD Secret wrong owner).
   6. **B6**: Active converged Gateway's published AUD Secret removed or corrupted (scoped to Gateways already in `status.dataPlanes`; adding a new Gateway or adding a first Gateway to a Private-only/Worker-only app does not trigger B6).
-  7. **B7**: Confirmed permanent deletion (`NotFound`/`Deleting` CR or remote `404`) of an `ObserveOnly`/`AdoptById` target or an already-bound `AccessPolicy` (or its nested `AccessGroup`/dependency rule chain) at the current generation.
-  8. **B8**: Confirmed deletion of all bound targets leaving zero targets (`NoTargetsResolved` at the current bound generation) or `TargetLoss`.
+  7. **B7**: Confirmed permanent deletion (`NotFound`/`Deleting` CR or remote `404`) of an `ObserveOnly`/`AdoptById` target or an already-bound `AccessPolicy` (tracked at the current generation or in `status.appliedPolicies`, including its nested `AccessGroup`/dependency rule chain) even while a newer generation is pending.
+  8. **B8**: Confirmed deletion of all bound targets leaving zero targets (`NoTargetsResolved` at the current bound generation or when previously recorded `status.ancestors` are deleted while a newer generation is pending) or `TargetLoss`.
   9. **B9**: Losing hostname collision precedence, initial unprovisioned protected hostnames, or security-weakening `AccessBinding` transitions (`Required -> Disabled` or disjoint AUD replacement where `old ∩ new == ∅`).
   10. **B10**: Completing an already-persisted valid `access-revocation` latch.
 

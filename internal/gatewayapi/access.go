@@ -554,6 +554,7 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 		if !compiled.Accepted && compiled.Reason == "TargetNotFound" {
 			if msg := targetGrantDenialMessage(in, application); msg != "" {
 				compiled = rejectedAccessCompilation(compiled, authz.ReasonRefNotPermitted, msg)
+				compiled.GrantDenied = true
 			}
 		}
 		rejectedClaims = append(rejectedClaims, compiled.rejectedClaims...)
@@ -1989,7 +1990,7 @@ func authorizePlatformDestination(in Inputs, namespace string) *AccessApplicatio
 	}
 	decision := authz.Evaluate(in.CloudflareAccount, ns, authz.Request{PlatformObject: true})
 	if !decision.Allowed {
-		failure := accessFailure(decision.Reason, decision.Message)
+		failure := accessGrantFailure(decision.Reason, decision.Message)
 		return &failure
 	}
 	return nil

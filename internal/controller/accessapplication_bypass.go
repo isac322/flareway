@@ -359,6 +359,9 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 	prune := make(map[string]v1alpha1.AccessBypassApplicationStatus)
 	if !crossZoneCleared {
 		for _, status := range application.Status.BypassApplications {
+			if _, retained := chosenIDs[status.ApplicationID]; retained {
+				continue
+			}
 			if _, retained := desiredKeys[bypassStatusKey(status.Hostname, status.Path)]; retained || status.ApplicationID == "" {
 				continue
 			}
