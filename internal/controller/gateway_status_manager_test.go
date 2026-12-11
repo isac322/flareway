@@ -1540,14 +1540,22 @@ func (f managerGatewayFactory) Client(token, accountID string) flarecloudflare.A
 // managerProber is the dataplane prober the gate consumes. Its answers are
 // mutable so tests can flip Pod readiness and reported config versions.
 type managerProber struct {
-	mu        sync.Mutex
-	ready     bool
-	versionFn func() int64
+	mu           sync.Mutex
+	ready        bool
+	versionFn    func() int64
+	epoch        int64
+	observedByID map[types.UID]int64
 }
 
-func (p *managerProber) ConfigVersion(context.Context, string) (int64, error) {
+func (p *managerProber) ConfigVersion(ctx context.Context, _ string) (int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if id := controller.ReconcileIDFromContext(ctx); id != "" {
+		if p.observedByID == nil {
+			p.observedByID = map[types.UID]int64{}
+		}
+		p.observedByID[id] = p.epoch
+	}
 	if p.versionFn != nil {
 		return p.versionFn(), nil
 	}
@@ -1568,6 +1576,19 @@ func (p *managerProber) set(ready bool, versionFn func() int64) {
 	defer p.mu.Unlock()
 	p.ready = ready
 	p.versionFn = versionFn
+	p.epoch++
+}
+
+func (p *managerProber) currentEpoch() int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.epoch
+}
+
+func (p *managerProber) observedAtLeast(id types.UID, epoch int64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.observedByID[id] >= epoch
 }
 
 // managerSnapshotPublisher is a self-contained SnapshotPublisher with explicit

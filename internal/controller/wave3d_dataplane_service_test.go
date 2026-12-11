@@ -363,7 +363,7 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 	// tunnel.Status.Hostnames must still preserve secret.example.com until Envoy
 	// ACKs the bounded snapshot as well.
 	h.prober.set(true, h.liveConfigVersionFn(f))
-	afterProber := time.Now()
+	proberEpoch := h.prober.currentEpoch()
 	updateGateway(func(gw *gatewayv1.Gateway) {
 		if gw.Annotations == nil {
 			gw.Annotations = map[string]string{}
@@ -372,8 +372,13 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 	})
 	h.waitFor(t, 20*time.Second, "manager reconcile completes with Pod /config converged and Envoy ACK withheld", func() (bool, error) {
 		for _, entry := range h.trace.snapshot("gateway") {
-			if entry.beginAt().After(afterProber) && entry.ResultSeen {
-				return true, nil
+			if !entry.ResultSeen || entry.Result != managerResultRateLimited || !h.prober.observedAtLeast(entry.ID, proberEpoch) {
+				continue
+			}
+			for _, read := range entry.Reads {
+				if read.Kind == "Gateway" && read.Key == f.gatewayKey {
+					return true, nil
+				}
 			}
 		}
 		return false, nil

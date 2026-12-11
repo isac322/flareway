@@ -352,13 +352,19 @@ func forceDeleteNamespaceResources(namespace string, listBuilders ...func() clie
 	ctx := context.Background()
 	gomega.Eventually(func() bool {
 		remaining := 0
+		listFailed := false
 		for _, newList := range listBuilders {
 			list := newList()
 			if err := testAPIReader.List(ctx, list, client.InNamespace(namespace)); err != nil {
+				listFailed = true
 				continue
 			}
 			items, err := apimeta.ExtractList(list)
-			if err != nil || len(items) == 0 {
+			if err != nil {
+				listFailed = true
+				continue
+			}
+			if len(items) == 0 {
 				continue
 			}
 			for _, raw := range items {
@@ -377,7 +383,7 @@ func forceDeleteNamespaceResources(namespace string, listBuilders ...func() clie
 				}
 			}
 		}
-		return remaining == 0
+		return !listFailed && remaining == 0
 	}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
 	_ = client.IgnoreNotFound(testClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}))
 }

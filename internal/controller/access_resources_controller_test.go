@@ -93,8 +93,9 @@ var _ = ginkgo.Describe("Access resource controllers", ginkgo.Ordered, func() {
 		gomega.Expect(privateErrorReason(err)).To(gomega.Equal(authz.ReasonRefNotPermitted))
 		gomega.Expect(err.Error()).To(gomega.ContainSubstring("spec.grants[].unprotectedHostnames"))
 		testResourceAccessCloudflare.mu.Lock()
-		gomega.Expect(testResourceAccessCloudflare.clientCalls).To(gomega.Equal(clientCallsBeforeDenial))
+		clientCallsAfterDenial := testResourceAccessCloudflare.clientCalls
 		testResourceAccessCloudflare.mu.Unlock()
+		gomega.Expect(clientCallsAfterDenial).To(gomega.Equal(clientCallsBeforeDenial))
 
 		deniedCrossNamespace := readyAccount.DeepCopy()
 		deniedCrossNamespace.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionDenied
