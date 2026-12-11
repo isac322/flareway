@@ -17,7 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,11 +28,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -206,8 +210,11 @@ func TestWave3D_GatewayExceedingStatusBoundsPreservesLKG(t *testing.T) {
 }
 
 func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreservesDefer(t *testing.T) {
+	dataObserver := &tunnelDataApplyObserver{}
 	h := newManagerHarnessWith(t, func(gw *GatewayReconciler, _ *CloudflareTunnelReconciler) {
 		gw.DriftPolicy = DriftPolicyHold
+		dataObserver.Client = gw.Client
+		gw.Client = dataObserver
 	})
 	f := h.buildFixture(t, managerFixtureSpec{
 		dnsMode:     v1alpha1.DNSModeExternal,
@@ -372,7 +379,7 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 	})
 	h.waitFor(t, 20*time.Second, "manager reconcile completes with Pod /config converged and Envoy ACK withheld", func() (bool, error) {
 		for _, entry := range h.trace.snapshot("gateway") {
-			if !entry.ResultSeen || entry.Result != managerResultRateLimited || !h.prober.observedAtLeast(entry.ID, proberEpoch) {
+			if !entry.ResultSeen || entry.Result != managerResultRateLimited || !h.prober.observedAtLeast(entry.ID, proberEpoch) || !dataObserver.hasAppliedID(entry.ID) {
 				continue
 			}
 			for _, read := range entry.Reads {
@@ -413,4 +420,45 @@ func TestWave3D_OversizedGatewayWithRevokedHostPublishesBoundedBlockAndPreserves
 		cfg := meta.FindStatusCondition(tun.Status.Conditions, v1alpha1.CloudflareTunnelConditionConfigApplied)
 		return cfg != nil && cfg.Status == metav1.ConditionFalse && cfg.Reason == "ConfigurationError", nil
 	})
+}
+
+type tunnelDataApplyObserver struct {
+	client.Client
+	mu         sync.Mutex
+	appliedIDs map[types.UID]struct{}
+}
+
+func (c *tunnelDataApplyObserver) Status() client.SubResourceWriter {
+	return &tunnelDataApplyStatusWriter{SubResourceWriter: c.Client.Status(), observer: c}
+}
+
+func (c *tunnelDataApplyObserver) hasAppliedID(id types.UID) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.appliedIDs[id]
+	return ok
+}
+
+type tunnelDataApplyStatusWriter struct {
+	client.SubResourceWriter
+	observer *tunnelDataApplyObserver
+}
+
+func (w *tunnelDataApplyStatusWriter) Apply(ctx context.Context, obj runtime.ApplyConfiguration, opts ...client.SubResourceApplyOption) error {
+	err := w.SubResourceWriter.Apply(ctx, obj, opts...)
+	if err == nil {
+		var applyOpts client.SubResourceApplyOptions
+		applyOpts.ApplyOpts(opts)
+		if applyOpts.FieldManager == gatewayFieldManager {
+			if id := controller.ReconcileIDFromContext(ctx); id != "" {
+				w.observer.mu.Lock()
+				if w.observer.appliedIDs == nil {
+					w.observer.appliedIDs = map[types.UID]struct{}{}
+				}
+				w.observer.appliedIDs[id] = struct{}{}
+				w.observer.mu.Unlock()
+			}
+		}
+	}
+	return err
 }
