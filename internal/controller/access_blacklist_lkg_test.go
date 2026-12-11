@@ -93,7 +93,31 @@ func hasActiveAUDSecret(t *testing.T, r *AccessApplicationReconciler, app *v1alp
 // API errors) preserve the AUD Secret and LKG enforcement without 403s or revocations.
 func TestAccessApplicationNonSecurityEditsAndOutagesPreserveLKG(t *testing.T) {
 	t.Run("#272 policyRef typo edit preserves AUD Secret, emits Warning event, and avoids 403/revoke", func(t *testing.T) {
-		world := newBlacklistWorld(t)
+		managedPol := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "managed-allow", Namespace: "tenant", UID: "managed-allow-uid", Generation: 1},
+			Spec: v1alpha1.AccessPolicySpec{
+				AccountRef: corev1.LocalObjectReference{Name: "account"},
+				Name:       "managed-allow",
+				Decision:   v1alpha1.AccessPolicyDecisionAllow,
+				Include:    []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+			},
+			Status: v1alpha1.AccessPolicyStatus{
+				PolicyID:           "policy-allow",
+				AppliedGeneration:  1,
+				AppliedAccountID:   "0123456789abcdef0123456789abcdef",
+				ObservedGeneration: 1,
+				Conditions:         []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+			},
+		}
+		world := newBlacklistWorld(t, func(spec *v1alpha1.AccessApplication, acct *v1alpha1.CloudflareAccount) {
+			acct.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionAllowed
+			spec.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{
+				PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "managed-allow"},
+			}}
+		})
+		if err := world.kube.Create(context.Background(), managedPol); err != nil {
+			t.Fatal(err)
+		}
 		recorder := events.NewFakeRecorder(16)
 		world.reconciler.Recorder = recorder
 		app := world.converge(t)
@@ -845,12 +869,13 @@ func TestSecurityBlacklistB1ThroughB8AndB10FailClosed(t *testing.T) {
 		_ = world.kube.Update(ctx, &latest)
 
 		world.reconciler.Freshness = freshness.Policy{}
-		if world.reconciler.canPreserveAccessApplicationLKG(ctx, &latest, accessApplicationContext{
+		eligible, lkgErr := world.reconciler.evaluateAccessApplicationLKG(ctx, &latest, accessApplicationContext{
 			account:             &v1alpha1.CloudflareAccount{Spec: v1alpha1.CloudflareAccountSpec{AccountID: "0123456789abcdef0123456789abcdef"}},
 			tunnelAccountsMatch: true,
 			scopeOK:             true,
-		}, false) {
-			t.Fatal("B10 persisted access-revocation annotation must prevent LKG preservation")
+		}, lkgEvaluationOptions{})
+		if lkgErr != nil || eligible {
+			t.Fatalf("B10 persisted access-revocation annotation must prevent LKG preservation, got (%t, %v)", eligible, lkgErr)
 		}
 		_ = app
 	})
@@ -900,8 +925,8 @@ func TestSecurityBlacklistB1ThroughB8AndB10FailClosed(t *testing.T) {
 			Spec:   v1alpha1.CloudflareAccountSpec{AccountID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 			Status: v1alpha1.CloudflareAccountStatus{Verified: v1alpha1.CloudflareAccountVerifiedStatus{AccountID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
 		}
-		if world.reconciler.canPreserveAccessApplicationLKG(ctx, privApp, accessApplicationContext{account: b4Acct, tunnelAccountsMatch: true, scopeOK: true}, true) {
-			t.Fatal("B4 Verified.AccountID != Spec.AccountID must refuse LKG preservation")
+		if eligible, lkgErr := world.reconciler.evaluateAccessApplicationLKG(ctx, privApp, accessApplicationContext{account: b4Acct, tunnelAccountsMatch: true, scopeOK: true}, lkgEvaluationOptions{allowZoneMismatch: true}); lkgErr != nil || eligible {
+			t.Fatalf("B4 Verified.AccountID != Spec.AccountID must refuse LKG preservation, got (%t, %v)", eligible, lkgErr)
 		}
 	})
 }

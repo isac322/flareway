@@ -268,7 +268,7 @@ func TestSecurityFailClosedExtendedAndDeletionDuringOutage(t *testing.T) {
 		t.Fatalf("unprovisioned app delete did not complete, err=%v", err)
 	}
 
-	// 3. Generation bump (spec change) during outage prevents LKG freeze and revokes AUD.
+	// 3. Generation bump (non-security spec change) during outage preserves LKG when account identity and AUD handoffs remain valid.
 	h3 := newAccountOutageHarness(t)
 	h3.convergeHealthy(t)
 	h3.acctCF.mu.Lock()
@@ -278,12 +278,21 @@ func TestSecurityFailClosedExtendedAndDeletionDuringOutage(t *testing.T) {
 	var genApp v1alpha1.AccessApplication
 	_ = h3.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "app"}, &genApp)
 	genApp.Generation++
+	genApp.Spec.Application.SessionDuration = "12h"
 	_ = h3.kube.Update(ctx, &genApp)
-	if _, err := h3.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
-		t.Fatal(err)
+	res3, err3 := h3.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}})
+	if err3 != nil {
+		t.Fatal(err3)
 	}
-	if len(listAppAUDSecrets(t, h3.kube)) != 0 {
-		t.Fatal("spec Generation != ObservedGeneration during outage must revoke AUD fail-closed")
+	if res3.RequeueAfter <= 0 {
+		t.Fatal("spec Generation != ObservedGeneration during outage should requeue while preserving LKG")
+	}
+	if len(listAppAUDSecrets(t, h3.kube)) != 1 {
+		t.Fatal("non-security spec edit during outage with valid accountId AUD handoff should preserve LKG")
+	}
+	_ = h3.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "app"}, &genApp)
+	if acc := conditionByType(genApp.Status.Conditions, accessApplicationConditionAccepted); acc == nil || acc.Status != metav1.ConditionFalse || acc.Reason != "AccountUnavailable" {
+		t.Fatalf("expected Accepted=False(AccountUnavailable) on outage LKG fallback, got %+v", acc)
 	}
 }
 

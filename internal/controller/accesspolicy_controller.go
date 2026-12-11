@@ -699,6 +699,16 @@ func accessApplicationReferencesPolicy(app *v1alpha1.AccessApplication, policy *
 			return true
 		}
 	}
+	appliedRefKey := "ref:" + policy.Namespace + "/" + policy.Name
+	appliedExtKey := ""
+	if policy.Status.PolicyID != "" {
+		appliedExtKey = "ext:" + policy.Status.PolicyID
+	}
+	for _, appliedKey := range app.Status.AppliedPolicies {
+		if appliedKey == appliedRefKey || (appliedExtKey != "" && appliedKey == appliedExtKey) {
+			return true
+		}
+	}
 	return false
 }
 

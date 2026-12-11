@@ -713,6 +713,11 @@ type AccessApplicationStatus struct {
 	// AppliedAccountID is the Cloudflare account ID that last converged this AccessApplication.
 	// +optional
 	AppliedAccountID string `json:"appliedAccountId,omitempty"`
+	// AppliedPolicies records the canonical policy references converged on Cloudflare
+	// so deletion of an applied policy still fails closed while a newer generation is pending.
+	// +listType=set
+	// +optional
+	AppliedPolicies []string `json:"appliedPolicies,omitempty"`
 	// AppliedHash is the desired-state hash recorded after the last successful remote convergence.
 	// +optional
 	AppliedHash string `json:"appliedHash,omitempty"`

@@ -1505,6 +1505,14 @@ spec:
                 description: AppliedHash is the desired-state hash recorded after
                   the last successful remote convergence.
                 type: string
+              appliedPolicies:
+                description: |-
+                  AppliedPolicies records the canonical policy references converged on Cloudflare
+                  so deletion of an applied policy still fails closed while a newer generation is pending.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
               bypassApplications:
                 items:
                   description: AccessBypassApplicationStatus records an operator-owned

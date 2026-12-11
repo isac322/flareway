@@ -387,18 +387,18 @@ func TestWave1AuthzRegressions(t *testing.T) {
 	t.Run("review fixes: UnsupportedValue B2, bypass policyRef.externalRef PlatformObjects, SCIM ReferenceGrant watch, RefNotPermitted->ClassGrantDenied, peer & collision checks", func(t *testing.T) {
 		epoch := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 
-		// Blocking #2: UnsupportedValue("not granted") for zone/exposure deprivation maps to ClassGrantDenied unless scopeUnverified.
+		// Blocking #2: GrantDenied UnsupportedValue for zone/exposure deprivation maps to ClassGrantDenied unless scopeUnverified.
 		dummyAcct := &v1alpha1.CloudflareAccount{ObjectMeta: metav1.ObjectMeta{Name: "acct"}}
 		if f := classifyAccessCompilationFault(&v1alpha1.AccessApplication{}, accessApplicationContext{
 			account:     dummyAcct,
-			compilation: rejectedCompilation(authz.ReasonUnsupportedValue, `spec.zone "other.example" is not granted in CloudflareAccount`),
+			compilation: rejectedCompilationGrantDenied(authz.ReasonUnsupportedValue, `spec.zone "other.example" is not granted in CloudflareAccount`),
 		}); f.Class != faults.ClassGrantDenied {
 			t.Fatalf("zone grant denial fault = %s, want ClassGrantDenied", f.Class)
 		}
 		if f := classifyAccessCompilationFault(&v1alpha1.AccessApplication{}, accessApplicationContext{
 			account:         dummyAcct,
 			scopeUnverified: true,
-			compilation:     rejectedCompilation(authz.ReasonUnsupportedValue, `spec.zone "typo.example" is not granted`),
+			compilation:     rejectedCompilationGrantDenied(authz.ReasonUnsupportedValue, `spec.zone "typo.example" is not granted`),
 		}); f.Class != faults.ClassInvalid {
 			t.Fatalf("scopeUnverified fault = %s, want ClassInvalid", f.Class)
 		}
@@ -524,13 +524,7 @@ func TestWave1AuthzRegressions(t *testing.T) {
 			t.Fatalf("resolvePolicies unaccepted RefNotPermitted err = %v, want security ClassGrantDenied", err)
 		}
 
-		// Non-blocking #2 & #3: privateRouteUnauthorizedPeer UnsupportedValue("not granted") & converged/zone collision checks.
-		if !privateRouteUnauthorizedPeer([]metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: authz.ReasonUnsupportedValue, Message: "exposure is not granted"}}) {
-			t.Fatal("privateRouteUnauthorizedPeer = false for UnsupportedValue not granted")
-		}
-		if privateRouteUnauthorizedPeer([]metav1.Condition{{Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: authz.ReasonUnsupportedValue, Message: "invalid CIDR"}}) {
-			t.Fatal("privateRouteUnauthorizedPeer = true for non-grant UnsupportedValue")
-		}
+		// Non-blocking #2 & #3: converged/zone collision checks.
 		older := accessNamedCandidate{key: types.NamespacedName{Namespace: "tenant", Name: "a"}, uid: "u1", account: "acct", zone: "Example.Test.", remoteID: "r1", remoteName: "same", created: epoch}
 		newer := accessNamedCandidate{key: types.NamespacedName{Namespace: "tenant", Name: "b"}, uid: "u2", account: "acct", zone: "example.test", remoteID: "r2", remoteName: "same", created: metav1.NewTime(epoch.Add(time.Minute))}
 		if _, collided := hasSameNamespaceAccessNameCollision(newer, []accessNamedCandidate{older, newer}); !collided {

@@ -128,6 +128,11 @@ type AccessApplicationCompilation struct {
 	// compilation.
 	HasResolvedTargets bool
 
+	// GrantDenied records that compilation failed because a CloudflareAccount
+	// grant (or namespace disable-JWT opt-in) denied access, distinguishing B2
+	// security denials from non-security UnsupportedValue configuration errors.
+	GrantDenied bool
+
 	claims         []accessClaim
 	rejectedClaims []accessClaim
 }
@@ -191,7 +196,7 @@ func CompileAccessApplication(in Inputs, application *v1alpha1.AccessApplication
 	compiled := compileAccessApplicationAgainstIR(in, gateway, application)
 	if !compiled.Accepted && compiled.Reason == "TargetNotFound" {
 		if msg := targetGrantDenialMessage(in, application); msg != "" {
-			return accessFailure(authz.ReasonRefNotPermitted, msg)
+			return accessGrantFailure(authz.ReasonRefNotPermitted, msg)
 		}
 	}
 	if compiled.NoTargetsResolved && targetAttachmentRejected(in, gateway, &baseStatuses, application) {
@@ -231,15 +236,15 @@ func compileAccessApplicationAgainstIR(in Inputs, gateway *ir.Gateway, applicati
 		Message:  "Access application targets are valid",
 	}
 	if application.Namespace != gateway.Key.Namespace {
-		return accessFailure("RefNotPermitted", "AccessApplication targets must be in the Gateway namespace")
+		return accessGrantFailure("RefNotPermitted", "AccessApplication targets must be in the Gateway namespace")
 	}
 	if in.CloudflareAccount != nil && application.Spec.AccountRef.Name != in.CloudflareAccount.Name {
-		return accessFailure("RefNotPermitted", fmt.Sprintf("AccessApplication accountRef %q does not match Gateway account %q", application.Spec.AccountRef.Name, in.CloudflareAccount.Name))
+		return accessGrantFailure("RefNotPermitted", fmt.Sprintf("AccessApplication accountRef %q does not match Gateway account %q", application.Spec.AccountRef.Name, in.CloudflareAccount.Name))
 	}
 	if effectiveOriginJWTMode(application) == v1alpha1.AccessOriginJWTModeDisabled {
 		namespace := namespaceByName(in.Namespaces, application.Namespace)
 		if namespace == nil || namespace.Labels[allowOriginJWTDisableLabel] != "true" {
-			return accessFailure("RefNotPermitted", "originJWT Disabled requires namespace label flareway.bhyoo.com/allow-origin-jwt-disable=true")
+			return accessGrantFailure("RefNotPermitted", "originJWT Disabled requires namespace label flareway.bhyoo.com/allow-origin-jwt-disable=true")
 		}
 	}
 
@@ -549,6 +554,7 @@ func applyAccessApplications(in Inputs, gateway *ir.Gateway, statuses *Statuses,
 		if !compiled.Accepted && compiled.Reason == "TargetNotFound" {
 			if msg := targetGrantDenialMessage(in, application); msg != "" {
 				compiled = rejectedAccessCompilation(compiled, authz.ReasonRefNotPermitted, msg)
+				compiled.GrantDenied = true
 			}
 		}
 		rejectedClaims = append(rejectedClaims, compiled.rejectedClaims...)
@@ -1643,6 +1649,10 @@ func accessFailure(reason, message string) AccessApplicationCompilation {
 	return AccessApplicationCompilation{Accepted: false, Reason: reason, Message: message}
 }
 
+func accessGrantFailure(reason, message string) AccessApplicationCompilation {
+	return AccessApplicationCompilation{Accepted: false, Reason: reason, Message: message, GrantDenied: true}
+}
+
 // accessLossFailure rejects because a platform target object is gone or
 // permanently unusable; TargetLoss carries the structured discriminator.
 func accessLossFailure(message string, loss AccessTargetLoss) AccessApplicationCompilation {
@@ -1980,7 +1990,7 @@ func authorizePlatformDestination(in Inputs, namespace string) *AccessApplicatio
 	}
 	decision := authz.Evaluate(in.CloudflareAccount, ns, authz.Request{PlatformObject: true})
 	if !decision.Allowed {
-		failure := accessFailure(decision.Reason, decision.Message)
+		failure := accessGrantFailure(decision.Reason, decision.Message)
 		return &failure
 	}
 	return nil

@@ -109,7 +109,7 @@ func (r *NetworkRouteReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		}
 		virtualNetworkID = virtualNetwork.Status.VirtualNetworkID
 	}
-	if err = r.checkOverlap(ctx, object, prefix, virtualNetworkID); err != nil {
+	if err = r.checkOverlap(ctx, account, object, prefix, virtualNetworkID); err != nil {
 		return r.finishError(ctx, object, err)
 	}
 	ownerComment, err := privateOwnerComment(ctx, r.Client, object, object.Spec.Comment)
@@ -337,7 +337,7 @@ func networkRouteNeedsUpdate(input flarecloudflare.NetworkRouteInput, remote fla
 		remote.Comment != input.Comment
 }
 
-func (r *NetworkRouteReconciler) checkOverlap(ctx context.Context, object *v1alpha1.NetworkRoute, prefix netip.Prefix, virtualNetworkID string) error {
+func (r *NetworkRouteReconciler) checkOverlap(ctx context.Context, account *v1alpha1.CloudflareAccount, object *v1alpha1.NetworkRoute, prefix netip.Prefix, virtualNetworkID string) error {
 	var list v1alpha1.NetworkRouteList
 	if err := r.List(ctx, &list); err != nil {
 		return err
@@ -378,9 +378,24 @@ func (r *NetworkRouteReconciler) checkOverlap(ctx context.Context, object *v1alp
 			continue
 		}
 		if !other.DeletionTimestamp.IsZero() || object.Status.RouteID != "" ||
-			effectivePrivateManagementPolicy(other.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly ||
-			privateRouteUnauthorizedPeer(other.Status.Conditions) {
+			effectivePrivateManagementPolicy(other.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 			continue
+		}
+		if account != nil {
+			if _, authErr := authorizePrivateNamespace(ctx, r.Client, account, other.Namespace, authz.PlatformObjectRequest()); authErr != nil {
+				if privateIsValidationError(authErr) {
+					continue
+				}
+				return authErr
+			}
+			if _, _, authErr := authorizePrivateTunnelTarget(ctx, r.Client, account, other.Namespace, other.Spec.TunnelRef, other.Spec.AllowedNamespaces, authz.PrivateRouteNetwork, other.Labels, ""); authErr != nil {
+				if reason := privateErrorReason(authErr); reason == authz.ReasonRefNotPermitted || reason == authz.ReasonUnsupportedValue {
+					continue
+				}
+				if !privateIsValidationError(authErr) {
+					return authErr
+				}
+			}
 		}
 		if privateVirtualNetworkReferenceName(other.Spec.VirtualNetworkRef) != privateVirtualNetworkReferenceName(object.Spec.VirtualNetworkRef) {
 			continue

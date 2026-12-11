@@ -73,7 +73,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 		if err != nil {
 			if isRemoteNotFound(err) {
 				class := faults.ClassInvalid
-				if isCurrentGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+				if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
 					class = faults.ClassBoundDepDeleted
 				}
 				return flarecloudflare.AccessApplication{}, faults.Wrap(class, "TargetNotFound", err)
@@ -131,7 +131,7 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 		if err != nil {
 			if isRemoteNotFound(err) {
 				class := faults.ClassInvalid
-				if isCurrentGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+				if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
 					class = faults.ClassBoundDepDeleted
 				}
 				return flarecloudflare.AccessApplication{}, faults.Wrap(class, "TargetNotFound", err)
@@ -1098,7 +1098,7 @@ func (r *AccessApplicationReconciler) reconcileProxyEndpointApplication(
 		if err != nil {
 			if isRemoteNotFound(err) {
 				class := faults.ClassInvalid
-				if isCurrentGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+				if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
 					class = faults.ClassBoundDepDeleted
 				}
 				return flarecloudflare.AccessApplication{}, faults.Wrap(class, "TargetNotFound", err)
