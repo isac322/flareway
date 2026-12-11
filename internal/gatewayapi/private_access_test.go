@@ -267,3 +267,38 @@ func TestPrivateLKGPersistsAcrossMinorCommentEditAndNonSecurityPending(t *testin
 		t.Fatal("HostnameRoute LKG dropped on gen-2 non-security Invalid condition")
 	}
 }
+
+func TestHostnameRouteLKGAuthorizesAppliedHostnameNotUnappliedSpec(t *testing.T) {
+	inputs := privateAccessInputs()
+	inputs.CloudflareAccount.Spec.AccountID = "acct-1"
+	inputs.CloudflareAccount.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+	inputs.CloudflareAccount.Spec.Grants[0].Hostnames = []string{"allowed.internal.example"}
+	inputs.CloudflareAccount.Status.Verified = v1alpha1.CloudflareAccountVerifiedStatus{AccountID: "acct-1"}
+	inputs.CloudflareAccount.Status.Conditions = []metav1.Condition{
+		{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+	}
+	inputs.CloudflareTunnel = &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "tenant"},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			AccountRef: corev1.LocalObjectReference{Name: "account"},
+		},
+		Status: v1alpha1.CloudflareTunnelStatus{TunnelID: "tunnel", AccountID: "acct-1", OwnershipVerified: true},
+	}
+	inputs.CloudflareTunnels = []v1alpha1.CloudflareTunnel{*inputs.CloudflareTunnel}
+	inputs.HostnameRoutes[0].Generation = 2
+	inputs.HostnameRoutes[0].Labels = map[string]string{
+		"flareway.bhyoo.com/platform-object":  "true",
+		"flareway.bhyoo.com/source-namespace": "tenant",
+	}
+	inputs.HostnameRoutes[0].Spec.Hostname = "allowed.internal.example"
+	inputs.HostnameRoutes[0].Spec.TunnelRef = v1alpha1.TunnelReference{Name: "edge"}
+	inputs.HostnameRoutes[0].Status.Applied.AccountID = "acct-1"
+	inputs.HostnameRoutes[0].Status.Applied.Hostname = "revoked.internal.example"
+	inputs.HostnameRoutes[0].Status.Conditions = []metav1.Condition{{
+		Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 2,
+	}}
+
+	if hostnameRouteAppliedCurrentForInputs(&inputs.HostnameRoutes[0], inputs, true) {
+		t.Fatal("HostnameRoute LKG authorized unapplied spec hostname while applied hostname was revoked")
+	}
+}

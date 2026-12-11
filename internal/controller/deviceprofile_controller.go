@@ -217,8 +217,9 @@ func (r *DeviceProfileReconciler) Reconcile(ctx context.Context, request ctrl.Re
 			object.Status.Conditions, v1alpha1.DeviceProfileConditionReady,
 		)
 		if shouldHold {
+			requeueAfter := r.Freshness.TTL(freshness.GradeIndirect)
 			if alreadyHeld {
-				return ctrl.Result{}, nil
+				return ctrl.Result{RequeueAfter: requeueAfter}, nil
 			}
 			status := deviceProfileStatus(object, profileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, &wouldApply, metav1.ConditionFalse, "DriftHold", holdMessage)
 			status.AppliedGeneration = object.Status.AppliedGeneration
@@ -226,7 +227,7 @@ func (r *DeviceProfileReconciler) Reconcile(ctx context.Context, request ctrl.Re
 			status.AppliedHash = object.Status.AppliedHash
 			status.AppliedAt = object.Status.AppliedAt
 			status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, v1alpha1.DeviceProfileConditionAccepted, v1alpha1.DeviceProfileConditionReady, "DriftHold", holdMessage, nil, time.Now())
-			return ctrl.Result{}, r.patchStatus(ctx, object, status)
+			return ctrl.Result{RequeueAfter: requeueAfter}, r.patchStatus(ctx, object, status)
 		}
 	}
 	if err := syncDeviceProfile(ctx, api, ref, object.Spec.SplitTunnel.Mode, input, include, exclude, fallback, desired, wouldApply); err != nil {
@@ -1280,7 +1281,7 @@ func privateConditionAdmissibleForSplitTunnel(conditions []metav1.Condition, con
 		return false
 	}
 	switch cond.Reason {
-	case authz.ReasonRefNotPermitted, authz.ReasonUnsupportedValue, "Conflict", "Conflicted", "RemoteMissing", "TargetLost":
+	case authz.ReasonRefNotPermitted, authz.ReasonUnsupportedValue, "Conflict", "Conflicted", "RemoteMissing", "TargetLost", "TargetNotFound", "InvalidAccountRef":
 		return false
 	default:
 		return true

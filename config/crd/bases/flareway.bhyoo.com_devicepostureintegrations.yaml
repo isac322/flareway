@@ -102,6 +102,7 @@ spec:
                     type: string
                 type: object
               config:
+                default: {}
                 description: |-
                   DevicePostureIntegrationConfig contains provider-specific settings.
                   Secret values are always read from the referenced Kubernetes Secrets.
@@ -190,8 +191,7 @@ spec:
                 - integrationId
                 type: object
               interval:
-                minLength: 1
-                pattern: ^[1-9][0-9]*[mh]$
+                pattern: ^$|^[1-9][0-9]*[mh]$
                 type: string
               managementPolicy:
                 default: Managed
@@ -219,8 +219,6 @@ spec:
                 type: string
             required:
             - accountRef
-            - config
-            - interval
             - name
             - type
             type: object
@@ -229,42 +227,48 @@ spec:
               rule: self.managementPolicy != 'ObserveOnly' || has(self.externalRef)
             - message: AdoptById requires externalRef
               rule: self.adoption.mode != 'AdoptById' || has(self.externalRef)
+            - message: Managed integrations require an interval matching ^[1-9][0-9]*[mh]$
+              rule: self.managementPolicy == 'ObserveOnly' || (has(self.interval)
+                && size(self.interval) > 0 && self.interval.matches('^[1-9][0-9]*[mh]$'))
             - message: WorkspaceOne requires apiUrl, authUrl, clientId, and clientSecretRef
               rule: self.managementPolicy == 'ObserveOnly' || self.type != 'WorkspaceOne'
-                || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.authUrl)
-                && size(self.config.authUrl) > 0 && has(self.config.clientId) && size(self.config.clientId)
-                > 0 && has(self.config.clientSecretRef))
+                || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl)
+                > 0 && has(self.config.authUrl) && size(self.config.authUrl) > 0 &&
+                has(self.config.clientId) && size(self.config.clientId) > 0 && has(self.config.clientSecretRef))
             - message: CrowdstrikeS2S requires apiUrl, clientId, customerId, and clientSecretRef
               rule: self.managementPolicy == 'ObserveOnly' || self.type != 'CrowdstrikeS2S'
-                || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.clientId)
-                && size(self.config.clientId) > 0 && has(self.config.customerId) &&
-                size(self.config.customerId) > 0 && has(self.config.clientSecretRef))
+                || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl)
+                > 0 && has(self.config.clientId) && size(self.config.clientId) > 0
+                && has(self.config.customerId) && size(self.config.customerId) > 0
+                && has(self.config.clientSecretRef))
             - message: Uptycs requires apiUrl, customerId, clientKeyRef, and clientSecretRef
               rule: self.managementPolicy == 'ObserveOnly' || self.type != 'Uptycs'
-                || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.customerId)
-                && size(self.config.customerId) > 0 && has(self.config.clientKeyRef)
-                && has(self.config.clientSecretRef))
+                || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl)
+                > 0 && has(self.config.customerId) && size(self.config.customerId)
+                > 0 && has(self.config.clientKeyRef) && has(self.config.clientSecretRef))
             - message: Intune requires clientId, customerId, and clientSecretRef
               rule: self.managementPolicy == 'ObserveOnly' || self.type != 'Intune'
-                || (has(self.config.clientId) && size(self.config.clientId) > 0 &&
-                has(self.config.customerId) && size(self.config.customerId) > 0 &&
-                has(self.config.clientSecretRef))
+                || (has(self.config) && has(self.config.clientId) && size(self.config.clientId)
+                > 0 && has(self.config.customerId) && size(self.config.customerId)
+                > 0 && has(self.config.clientSecretRef))
             - message: Kolide requires clientId and clientSecretRef
               rule: self.managementPolicy == 'ObserveOnly' || self.type != 'Kolide'
-                || (has(self.config.clientId) && size(self.config.clientId) > 0 &&
-                has(self.config.clientSecretRef))
+                || (has(self.config) && has(self.config.clientId) && size(self.config.clientId)
+                > 0 && has(self.config.clientSecretRef))
             - message: TaniumS2S requires apiUrl and clientSecretRef; Access credentials
                 must be supplied together
               rule: self.managementPolicy == 'ObserveOnly' || self.type != 'TaniumS2S'
-                || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.clientSecretRef)
-                && (has(self.config.accessClientIdRef) == has(self.config.accessClientSecretRef)))
+                || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl)
+                > 0 && has(self.config.clientSecretRef) && (has(self.config.accessClientIdRef)
+                == has(self.config.accessClientSecretRef)))
             - message: SentinelOneS2S requires apiUrl and clientSecretRef
               rule: self.managementPolicy == 'ObserveOnly' || self.type != 'SentinelOneS2S'
-                || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.clientSecretRef))
+                || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl)
+                > 0 && has(self.config.clientSecretRef))
             - message: CustomS2S requires apiUrl and Access client credential references
               rule: self.managementPolicy == 'ObserveOnly' || self.type != 'CustomS2S'
-                || (has(self.config.apiUrl) && size(self.config.apiUrl) > 0 && has(self.config.accessClientIdRef)
-                && has(self.config.accessClientSecretRef))
+                || (has(self.config) && has(self.config.apiUrl) && size(self.config.apiUrl)
+                > 0 && has(self.config.accessClientIdRef) && has(self.config.accessClientSecretRef))
           status:
             description: DevicePostureIntegrationStatus defines the observed state
               without credentials.

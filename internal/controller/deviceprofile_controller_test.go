@@ -322,7 +322,30 @@ func TestAggregateSecurityDenylistPreservesAppliedRoutesAndRejectsRevoked(t *tes
 		},
 	}
 
-	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(namespace, account, keptNet, deniedHost, keptApp, latchedApp, revokedStatusApp).Build()
+	missingTargetNet := &v1alpha1.NetworkRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "missing-target-net", Namespace: "tenant", Generation: 2},
+		Spec:       v1alpha1.NetworkRouteSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, Network: "10.88.0.0/16"},
+		Status: v1alpha1.NetworkRouteStatus{
+			RouteID: "nr-missing",
+			Applied: v1alpha1.NetworkRouteAppliedStatus{Network: "10.88.0.0/16", ObservedGeneration: 1},
+			Conditions: []metav1.Condition{{
+				Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "TargetNotFound", ObservedGeneration: 2,
+			}},
+		},
+	}
+	invalidAcctHost := &v1alpha1.HostnameRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "invalid-acct-host", Namespace: "tenant", Generation: 2},
+		Spec:       v1alpha1.HostnameRouteSpec{AccountRef: corev1.LocalObjectReference{Name: account.Name}, Hostname: "invalid-acct.example.com"},
+		Status: v1alpha1.HostnameRouteStatus{
+			RouteID: "hr-invalid-acct",
+			Applied: v1alpha1.HostnameRouteAppliedStatus{Hostname: "invalid-acct.example.com", ObservedGeneration: 1},
+			Conditions: []metav1.Condition{{
+				Type: v1alpha1.PrivateNetworkConditionAccepted, Status: metav1.ConditionFalse, Reason: "InvalidAccountRef", ObservedGeneration: 2,
+			}},
+		},
+	}
+
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(namespace, account, keptNet, missingTargetNet, deniedHost, invalidAcctHost, keptApp, latchedApp, revokedStatusApp).Build()
 	profile := deviceProfileAggregateProfile(account, v1alpha1.DeviceProfileRouteSources{
 		NetworkRoutes:      &v1alpha1.DeviceProfileRouteSelector{},
 		HostnameRoutes:     &v1alpha1.DeviceProfileRouteSelector{},
@@ -345,10 +368,13 @@ func TestAggregateSecurityDenylistPreservesAppliedRoutesAndRejectsRevoked(t *tes
 	if !slices.Contains(addrs, "10.10.0.0/16") {
 		t.Fatalf("expected Invalid gen-2 NetworkRoute LKG preserved, got %v", addrs)
 	}
+	if slices.Contains(addrs, "10.88.0.0/16") {
+		t.Fatalf("TargetNotFound NetworkRoute leaked into split tunnel: %v", addrs)
+	}
 	if !slices.Contains(hosts, "kept.example.com") {
 		t.Fatalf("expected Invalid gen-2 AccessApplication LKG preserved, got %v", hosts)
 	}
-	for _, forbidden := range []string{"denied.example.com", "latched.example.com", "revoked.example.com"} {
+	for _, forbidden := range []string{"denied.example.com", "invalid-acct.example.com", "latched.example.com", "revoked.example.com"} {
 		if slices.Contains(hosts, forbidden) {
 			t.Fatalf("security-rejected/revoked host %q leaked into split tunnel: %v", forbidden, hosts)
 		}

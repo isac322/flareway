@@ -638,6 +638,28 @@ var _ = ginkgo.Describe("Gateway tunnel status consistency (issue 92)", func() {
 		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Reason).To(gomega.Equal("DriftHold"))
 	})
 
+	ginkgo.It("QA-92-18C releases DriftHold when Kubernetes spec changes after out-of-band drift", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{driftPolicy: DriftPolicyHold})
+		f.converge()
+
+		f.remote.remoteVersion += 5 // out-of-band remote write -> DriftHold
+		updatesBefore := f.remote.updates
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesBefore))
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Reason).To(gomega.Equal("DriftHold"))
+
+		// Editing the Gateway spec changes desiredHash so Hold must release and apply.
+		f.setListenerHostname("edge-b.example.com")
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesBefore + 1))
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Reason).NotTo(gomega.Equal("DriftHold"))
+		f.converge()
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionDriftDetected).Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Status).To(gomega.Equal(metav1.ConditionTrue))
+	})
+
 	// QA-92-19: losing the xDS ACK after convergence demotes ConfigApplied to a
 	// real False transition; re-ACKing reconverges.
 	ginkgo.It("QA-92-19 demotes ConfigApplied when the ACKed snapshot is lost", func() {

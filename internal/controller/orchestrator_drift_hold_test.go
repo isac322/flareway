@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -395,6 +396,15 @@ func TestDeviceProfileDriftHold(t *testing.T) {
 	drainFakeEvents(rec)
 
 	// (1) Out-of-band remote split-tunnel entry added while K8s inputs unchanged -> DriftHold.
+	var convergedProfile v1alpha1.DeviceProfile
+	if err := kube.Get(ctx, req.NamespacedName, &convergedProfile); err != nil {
+		t.Fatal(err)
+	}
+	past := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	convergedProfile.Status.AppliedAt = &past
+	if err := kube.Status().Update(ctx, &convergedProfile); err != nil {
+		t.Fatal(err)
+	}
 	ref := flarecloudflare.DeviceProfileRef{Kind: flarecloudflare.DeviceProfileKindDefault, ID: "default-profile"}
 	fakeCF.mu.Lock()
 	key := deviceProfileRefKey(ref)
@@ -402,8 +412,24 @@ func TestDeviceProfileDriftHold(t *testing.T) {
 	callsBefore := len(fakeCF.calls)
 	fakeCF.mu.Unlock()
 
-	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+	reconciler.Freshness = freshness.Policy{Indirect: time.Minute}
+	res, err := reconciler.Reconcile(ctx, req)
+	if err != nil {
 		t.Fatalf("DriftHold reconcile: %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("initial DriftHold RequeueAfter = %v, want > 0", res.RequeueAfter)
+	}
+	// Repeat while held -> no duplicate event, bounded requeue preserved so repaired Default profiles heal.
+	res2, err := reconciler.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatalf("repeat DriftHold reconcile: %v", err)
+	}
+	if res2.RequeueAfter <= 0 {
+		t.Fatalf("repeat DriftHold RequeueAfter = %v, want > 0", res2.RequeueAfter)
+	}
+	if evs := drainFakeEvents(rec); len(evs) != 1 {
+		t.Fatalf("expected 1 OutOfBandChange event across initial+repeat hold, got %v", evs)
 	}
 	fakeCF.mu.Lock()
 	callsAfter := len(fakeCF.calls)
@@ -562,6 +588,79 @@ func TestAccessApplicationDriftHold(t *testing.T) {
 	appCopy.Annotations[accessApplicationRevocationAnnotation] = `{"reason":"Security"}`
 	if hold, _, _ := world.reconciler.shouldHoldAccessApplicationDrift(&appCopy, "0123456789abcdef0123456789abcdef", appCopy.Status.AppliedHash, "latched"); hold {
 		t.Fatal("revocation-latched AccessApplication must never be held by DriftPolicyHold")
+	}
+}
+
+func TestProxyEndpointAccessApplicationDriftHold(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, v1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	application := &v1alpha1.AccessApplication{
+		ObjectMeta: metav1.ObjectMeta{Name: "proxy-hold", Namespace: "tenant", Generation: 1, UID: types.UID("proxy-hold-uid")},
+		Spec: v1alpha1.AccessApplicationSpec{
+			Type:             v1alpha1.AccessApplicationTypeProxyEndpoint,
+			ProxyEndpoint:    &v1alpha1.AccessProxyEndpointApplicationSpec{},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+		},
+	}
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(application).Build()
+	rec := events.NewFakeRecorder(8)
+	reconciler := &AccessApplicationReconciler{Client: kube, Scheme: scheme, DriftPolicy: DriftPolicyHold, Recorder: rec}
+	remote := newFakeAccessApplicationCloudflare()
+	input := flarecloudflare.AccessApplicationInput{
+		Type:   flarecloudflare.AccessApplicationTypeProxyEndpoint,
+		Name:   "proxy-hold",
+		Domain: "proxy.example.test",
+		Destinations: []flarecloudflare.AccessApplicationDestination{{
+			Type: flarecloudflare.AccessApplicationDestinationTypePublic,
+			URI:  "proxy.example.test",
+		}},
+	}
+	created, err := reconciler.reconcileRemoteApplicationWithDrift(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application, input, "owner", "hash-1")
+	if err != nil {
+		t.Fatalf("initial ProxyEndpoint reconcile: %v", err)
+	}
+	application.Status.ApplicationID = created.ID
+	application.Status.Type = v1alpha1.AccessApplicationTypeProxyEndpoint
+	application.Status.Domain = input.Domain
+	application.Status.AppliedGeneration = application.Generation
+	application.Status.AppliedAccountID = testProxyAccountID
+	application.Status.AppliedHash = "hash-1"
+	application.Status.Conditions = []metav1.Condition{{
+		Type:               accessApplicationConditionProgrammed,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Programmed",
+		ObservedGeneration: application.Generation,
+	}}
+
+	// Out-of-band remote mutation at converged hash must hold instead of updating Cloudflare.
+	drifted := created
+	drifted.Domain = "drifted-oob.example.test"
+	remote.Put(drifted)
+	updatesBefore := countAccessCalls(remote.Calls(), "Update:"+created.ID)
+
+	_, err = reconciler.reconcileRemoteApplicationWithDrift(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application, input, "owner", "hash-1")
+	var heldErr *accessApplicationDriftHeldError
+	if !errors.As(err, &heldErr) {
+		t.Fatalf("expected accessApplicationDriftHeldError on ProxyEndpoint OOB drift, got %v", err)
+	}
+	if got := countAccessCalls(remote.Calls(), "Update:"+created.ID); got != updatesBefore {
+		t.Fatalf("DriftPolicyHold updated ProxyEndpoint application: %d != %d", got, updatesBefore)
+	}
+
+	// Kubernetes-driven desiredHash change releases the hold and writes the updated input.
+	updatedInput := input
+	updatedInput.Domain = "updated.example.test"
+	updated, err := reconciler.reconcileRemoteApplicationWithDrift(ctx, remote, testProxyAccountID, flarecloudflare.AccessScope{}, application, updatedInput, "owner", "hash-2")
+	if err != nil {
+		t.Fatalf("ProxyEndpoint spec edit after DriftHold: %v", err)
+	}
+	if updated.Domain != updatedInput.Domain || countAccessCalls(remote.Calls(), "Update:"+created.ID) != updatesBefore+1 {
+		t.Fatalf("expected ProxyEndpoint spec edit to update remote, got %#v (calls=%v)", updated, remote.Calls())
 	}
 }
 

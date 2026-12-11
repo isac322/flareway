@@ -552,7 +552,7 @@ func hostnameRouteAppliedCurrentForInputs(route *v1alpha1.HostnameRoute, in Inpu
 		privateConditionSecurityRejected(route.Status.Conditions) {
 		return false
 	}
-	hostname := normalizePrivateHostname(route.Spec.Hostname)
+	appliedHostname := normalizePrivateHostname(route.Status.Applied.Hostname)
 	nsName := route.Namespace
 	req := authz.Request{PlatformObject: true}
 	if route.Labels["flareway.bhyoo.com/platform-object"] == "true" {
@@ -562,7 +562,7 @@ func hostnameRouteAppliedCurrentForInputs(route *v1alpha1.HostnameRoute, in Inpu
 		}
 		nsName = sourceNS
 		req = authz.Request{
-			Hostname:       hostname,
+			Hostname:       appliedHostname,
 			Exposure:       v1alpha1.ExposurePrivate,
 			PlatformObject: true,
 			PrivateRoute:   &authz.PrivateRouteRequest{Kind: authz.PrivateRouteHostname, Labels: route.Labels},
@@ -572,7 +572,7 @@ func hostnameRouteAppliedCurrentForInputs(route *v1alpha1.HostnameRoute, in Inpu
 	if ns == nil || !authz.Evaluate(in.CloudflareAccount, ns, req).Allowed {
 		return false
 	}
-	return privateRouteTargetActiveAndAllowed(in, route.Namespace, route.Spec.TunnelRef, route.Spec.AllowedNamespaces, authz.PrivateRouteHostname, route.Labels, hostname, route.Status.Applied.TunnelID)
+	return privateRouteTargetActiveAndAllowed(in, route.Namespace, route.Spec.TunnelRef, route.Spec.AllowedNamespaces, authz.PrivateRouteHostname, route.Labels, appliedHostname, route.Status.Applied.TunnelID)
 }
 
 func privateRoutesRequireWARP(in Inputs) bool {

@@ -1007,7 +1007,10 @@ func (r *GatewayReconciler) reconcileCloudflaredConfiguration(
 			baseline := max(desired, applied)
 			result.drift = true
 			action := "overwriting with desired configuration"
-			if r.DriftPolicy == DriftPolicyHold {
+			desiredCheckpointCurrent := tunnel.Status.ConfigVersion.DesiredHash != "" &&
+				tunnel.Status.ConfigVersion.DesiredHash == hash &&
+				appliedCheckpointCurrent(tunnel.Generation, tunnel.Status.ObservedGeneration, tunnel.Status.AccountID, account.Spec.AccountID)
+			if r.DriftPolicy == DriftPolicyHold && desiredCheckpointCurrent {
 				result.held = true
 				action = "automatic overwrite held by policy"
 			}
