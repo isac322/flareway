@@ -459,9 +459,10 @@ func (m *accessMachine) CreateAccount(rt *rapid.T) {
 // changes the grant object itself; this family never revokes by editing
 // namespace labels alone.
 func (m *accessMachine) MutateAccountGrants(rt *rapid.T) {
-	if !m.accountExists {
+	if !m.accountExists || m.accountDeleting {
 		rt.Skip("no account")
 	}
+	m.drain(rt)
 	ctx := context.Background()
 	var liveAccount v1alpha1.CloudflareAccount
 	if err := m.world.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, &liveAccount); apierrors.IsNotFound(err) {
@@ -471,7 +472,10 @@ func (m *accessMachine) MutateAccountGrants(rt *rapid.T) {
 	} else if err != nil {
 		rt.Fatalf("get CloudflareAccount before grant mutation: %v", err)
 	}
-	m.drain(rt)
+	m.accountDeleting = !liveAccount.DeletionTimestamp.IsZero()
+	if m.accountDeleting {
+		rt.Skip("account is deleting")
+	}
 	wasAccessDenied, wasTokenDenied := m.accessDenied(), m.tokenDenied()
 	choice := rapid.IntRange(0, 2).Draw(rt, "grantMutation")
 	must(rt, retry.RetryOnConflict(retry.DefaultRetry, func() error {
