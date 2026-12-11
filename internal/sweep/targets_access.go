@@ -465,6 +465,11 @@ func sweepAccessStandaloneApplications(ctx context.Context, as *AccountSweeper) 
 		}
 		scope, ok := resolveScope(app.Spec.Zone, byName)
 		if !ok {
+			if inventoryErr != nil {
+				// Zone unresolvable without an inventory: never judge it
+				// missing, but keep its remote name from reading as orphan.
+				siblingRefs = append(siblingRefs, localRef{key: types.NamespacedName{Namespace: app.Namespace, Name: app.Name}, specName: app.Name})
+			}
 			continue
 		}
 		expectedName := app.Spec.Application.Name
@@ -641,6 +646,9 @@ func sweepAccessGroups(ctx context.Context, as *AccountSweeper) ([]DriftItem, er
 		}
 		scope, ok := resolveScope(group.Spec.Zone, byName)
 		if !ok {
+			if inventoryErr != nil {
+				siblingRefs = append(siblingRefs, localRef{key: types.NamespacedName{Namespace: group.Namespace, Name: group.Name}, specName: group.Spec.Name})
+			}
 			continue
 		}
 		refs = append(refs, localRef{
@@ -721,6 +729,9 @@ func sweepServiceTokens(ctx context.Context, as *AccountSweeper) ([]DriftItem, e
 		}
 		scope, ok := resolveScope(token.Spec.Zone, byName)
 		if !ok {
+			if inventoryErr != nil {
+				siblingRefs = append(siblingRefs, localRef{key: types.NamespacedName{Namespace: token.Namespace, Name: token.Name}, specName: token.Spec.Name})
+			}
 			continue
 		}
 		refs = append(refs, localRef{

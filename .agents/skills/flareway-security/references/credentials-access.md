@@ -118,7 +118,12 @@ Procedure:
    the whole outage and delay the first retry after it. A Cloudflare failure
    after recovery is reported as `RemoteError`.
 8. Account control-plane outage LKG freeze (`CloudflareAccount` `Accepted=False`
-   or `CredentialsValid=False`, and transient dependency recovery races):
+   or `CredentialsValid=False`, Access outages where `OrganizationObserved` is
+   `False` or `Unknown`, and transient dependency recovery races). The
+   organization outage boundary matches the credential one: eligible committed
+   handoffs keep LKG forwarding, already-latched revocations and explicit
+   deletion continue, and candidate-only handoffs stay blocked.
+   `InvalidOrganization` clears `authDomain`/`teamName` and fails closed.
    `CloudflareAccountReconciler.patchFailure` retains `status.verified` only while
    `status.verified.accountId` matches `spec.accountId` (or legacy empty
    `accountId` when `Accepted.observedGeneration == account.generation`).

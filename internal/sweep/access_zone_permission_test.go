@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cloudflare/cloudflare-go/v7/option"
 	"github.com/go-logr/logr"
@@ -174,5 +175,72 @@ func TestAccessSweepZoneInventoryTransientFailureAborts(t *testing.T) {
 		if strings.Contains(entry.Path, "/access/") {
 			t.Fatalf("Access listing %s ran despite aborted inventory", entry.Path)
 		}
+	}
+}
+
+// A zone-scoped CR whose zone cannot be resolved without an inventory must
+// stay unjudged as missing, yet its account-scoped remote object (for example
+// after spec.zone moved from account scope) must not read as an orphan.
+func TestAccessSweepZoneInventoryUnavailableSuppressesUnresolvedOrphans(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	stub := cfstub.New(t)
+	stub.State.AddZone(cfstub.Zone{ID: "zone-1", Name: "example.com", AccountID: "account-1"})
+	stub.State.AddAccessServiceToken("account-1", cfstub.AccessServiceToken{
+		ID: "remote-acct-st", Name: accessRemoteNameValue(probeClusterID, "tenant", "acct-st"),
+	}, "secret-acct")
+	stub.State.AddAccessServiceToken("account-1", cfstub.AccessServiceToken{
+		ID: "remote-zone-st", Name: accessRemoteNameValue(probeClusterID, "tenant", "zone-st"),
+	}, "secret-zone")
+	stub.Fault(http.MethodGet, `^/zones$`, cfstub.Fault{Status: http.StatusForbidden, Times: 1})
+	sweeper := newZonePermissionSweeper(t, stub)
+
+	items, result, err := sweeper.RunTargetOnce(ctx, zonePermissionServiceTokenTarget)
+	if result != observability.SweepResultPartial {
+		t.Fatalf("result = %q, want %q (err=%v, items=%v)", result, observability.SweepResultPartial, err, items)
+	}
+	for _, item := range items {
+		if item.Case == DriftCaseOrphan {
+			t.Fatalf("items = %#v, want no orphan while zone-st's zone is unresolvable", items)
+		}
+		if item.NamespacedName == (types.NamespacedName{Namespace: "tenant", Name: "zone-st"}) {
+			t.Fatalf("items = %#v, want zone-st unjudged without a zone inventory", items)
+		}
+	}
+}
+
+// HTTP 429 on ListZones is a rate limit, not a permission gap: the pass
+// aborts without Access listings and the account enters 429 cooldown.
+func TestAccessSweepZoneInventoryRateLimitedAbortsAndCoolsDown(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	stub := cfstub.New(t)
+	stub.State.AddZone(cfstub.Zone{ID: "zone-1", Name: "example.com", AccountID: "account-1"})
+	stub.Fault(http.MethodGet, `^/zones$`, cfstub.Fault{Status: http.StatusTooManyRequests, Times: 1})
+	sweeper := newZonePermissionSweeper(t, stub)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	sweeper.now = func() time.Time { return now }
+
+	sweeper.runTarget(ctx, zonePermissionServiceTokenTarget)
+	for _, entry := range stub.Journal() {
+		if strings.Contains(entry.Path, "/access/") {
+			t.Fatalf("Access listing %s ran despite rate-limited inventory", entry.Path)
+		}
+	}
+	after429 := len(stub.Journal())
+	if after429 == 0 {
+		t.Fatal("ListZones was never called")
+	}
+
+	now = now.Add(10 * time.Second)
+	sweeper.runTarget(ctx, zonePermissionServiceTokenTarget)
+	if n := len(stub.Journal()) - after429; n != 0 {
+		t.Fatalf("runTarget fired %d HTTP call(s) during active 429 cooldown", n)
+	}
+
+	now = now.Add(10 * time.Second)
+	sweeper.runTarget(ctx, zonePermissionServiceTokenTarget)
+	if len(stub.Journal()) == after429 {
+		t.Fatal("runTarget stayed skipped after 429 cooldown expired")
 	}
 }

@@ -1839,6 +1839,11 @@ func tunnelConvergedForGate(tunnel *v1alpha1.CloudflareTunnel, account *v1alpha1
 		dnsReady := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
 		return dnsReady != nil && dnsReady.Status == metav1.ConditionTrue && dnsReady.ObservedGeneration == tunnel.Generation && len(tunnel.Status.DNSRecords) == 0
 	}
+	// Managed DNS requires a current zone observation; a stale zone probe
+	// must reach the DNS switch so DNSReady reports ZonesUnavailable.
+	if (len(hosts) > 0 || len(tunnel.Status.DNSRecords) > 0) && !cloudflareAccountZonesReady(account) {
+		return false
+	}
 	desired := make(map[string]string, len(hosts))
 	for _, host := range hosts {
 		normalized, err := flarecloudflare.NormalizeDNSHostname(host.Hostname)

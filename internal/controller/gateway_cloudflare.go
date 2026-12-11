@@ -1263,7 +1263,7 @@ func normalizeManagedDNSHostname(hostname string) (string, bool) {
 }
 
 func publicDNSReady(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) bool {
-	ready := managedDNSReadiness(tunnel.Status.DNSRecords)
+	ready := tunnelManagedDNSReadiness(tunnel)
 	for _, listener := range gateway.Listeners {
 		if listener.RevocationTombstone {
 			continue
@@ -1276,6 +1276,18 @@ func publicDNSReady(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) bool
 		}
 	}
 	return true
+}
+
+// tunnelManagedDNSReadiness withholds every retained record while the tunnel
+// reports DNSReady other than True (for example ZonesUnavailable): the
+// records stay in status as cleanup checkpoints but no longer prove that the
+// managed DNS is converged (G5).
+func tunnelManagedDNSReadiness(tunnel *v1alpha1.CloudflareTunnel) map[string]bool {
+	if condition := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady); condition != nil &&
+		condition.Status != metav1.ConditionTrue {
+		return map[string]bool{}
+	}
+	return managedDNSReadiness(tunnel.Status.DNSRecords)
 }
 
 // managedDNSReadiness requires an unambiguous, explicitly ready record. A
@@ -1310,7 +1322,7 @@ func cloudflareListenerReadiness(gateway *ir.Gateway, tunnel *v1alpha1.Cloudflar
 	if tunnel.Spec.DNS.Mode == v1alpha1.DNSModeExternal {
 		return ready
 	}
-	readyRecords := managedDNSReadiness(tunnel.Status.DNSRecords)
+	readyRecords := tunnelManagedDNSReadiness(tunnel)
 	for _, listener := range gateway.Listeners {
 		if listener.RevocationTombstone || listener.Exposure != ir.ExposurePublic || listener.Hostname == "" {
 			continue

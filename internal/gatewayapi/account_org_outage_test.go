@@ -130,6 +130,52 @@ func TestAccessHandoffOrganizationObservationOutage(t *testing.T) {
 	}
 }
 
+// P2 #5: an organization outage cannot prove that a candidate-only handoff
+// was ever applied, so it stays blocked while a committed handoff for the
+// same account keeps forwarding its LKG.
+func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T) {
+	appKey := types.NamespacedName{Namespace: "apps", Name: "app"}
+	committed := &CommittedAccessHandoff{Generation: 1, AccountRefName: "acct"}
+	candidateOnly := AUDSecret{AUD: "aud-1", ApplicationID: "cf-app-1", AccountID: orgOutageAccountID, Ready: true,
+		Candidate: &CommittedAccessHandoff{Generation: 2, AccountRefName: "acct"}}
+	committedLKG := AUDSecret{AUD: "aud-1", ApplicationID: "cf-app-1", AccountID: orgOutageAccountID, Ready: true,
+		Committed: committed, Candidate: &CommittedAccessHandoff{Generation: 2, AccountRefName: "acct"}}
+
+	healthy := orgOutageAccount(&metav1.Condition{Status: metav1.ConditionTrue, Reason: "Observed"}, true)
+	if !accessHandoffMatchesAccount(testOutageGatewayInputs(healthy, nil, nil), candidateOnly) {
+		t.Fatal("candidate-only handoff must match while the organization is observed")
+	}
+
+	outage := orgOutageAccount(&metav1.Condition{Status: metav1.ConditionFalse, Reason: "PermissionDenied"}, true)
+	in := testOutageGatewayInputs(outage, nil, nil)
+	if accessHandoffMatchesAccount(in, candidateOnly) {
+		t.Fatal("candidate-only handoff must be rejected during an organization outage")
+	}
+	if !accessHandoffMatchesAccount(in, committedLKG) {
+		t.Fatal("committed account-matching handoff must preserve LKG during an organization outage")
+	}
+
+	for _, h := range []struct {
+		name    string
+		handoff AUDSecret
+		forward bool
+	}{
+		{name: "candidate-only", handoff: candidateOnly, forward: false},
+		{name: "committed", handoff: committedLKG, forward: true},
+	} {
+		gw, _ := Translate(testOutageGatewayInputs(outage, []v1alpha1.AccessApplication{orgOutageApp()},
+			map[types.NamespacedName]AUDSecret{appKey: h.handoff}))
+		if len(gw.Domains) == 0 {
+			t.Fatalf("%s: expected a compiled domain", h.name)
+		}
+		if d := gw.Domains[0]; h.forward && d.Guard != ir.GuardForwarding {
+			t.Fatalf("%s: expected LKG GuardForwarding, got %#v", h.name, d)
+		} else if !h.forward && d.Guard != ir.GuardBlocked {
+			t.Fatalf("%s: expected GuardBlocked, got %#v", h.name, d)
+		}
+	}
+}
+
 // A fresh Gateway-only token never observed an organization: unprotected
 // routes still compile, Access-protected routes fail closed (G3).
 func TestTranslateFreshGatewayOnlyTokenFailsClosedForAccess(t *testing.T) {

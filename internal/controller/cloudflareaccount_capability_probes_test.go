@@ -243,12 +243,25 @@ func TestCloudflareAccountProbeTransientAndMixedErrors(t *testing.T) {
 			t.Fatalf("expected 503 error returned, got %v", err)
 		}
 		expectCond(t, acct, v1alpha1.CloudflareAccountConditionAccepted, metav1.ConditionTrue, "Accepted")
-		expectCond(t, acct, v1alpha1.CloudflareAccountConditionOrganizationObserved, metav1.ConditionFalse, "PermissionDenied")
-		if meta.IsStatusConditionTrue(acct.Status.Conditions, v1alpha1.CloudflareAccountConditionZonesObserved) ||
-			meta.IsStatusConditionFalse(acct.Status.Conditions, v1alpha1.CloudflareAccountConditionZonesObserved) {
-			t.Fatalf("expected ZonesObserved Unknown or absent on transient failure, got %+v", acct.Status.Conditions)
-		}
+		expectCond(t, acct, v1alpha1.CloudflareAccountConditionZonesObserved, metav1.ConditionUnknown, "TransientError")
 	})
+}
+
+// Re-enabling Access must replace a ControllersDisabled placeholder with a
+// transient-error observation instead of preserving the placeholder.
+func TestCloudflareAccountReenabledOrganizationTransientReplacesControllersDisabled(t *testing.T) {
+	h := newProbeHarness(t, newProbeAccount())
+	h.r.SkipOrganizationObservation = true
+	acct := h.mustReconcile(t)
+	expectCond(t, acct, v1alpha1.CloudflareAccountConditionOrganizationObserved, metav1.ConditionUnknown, "ControllersDisabled")
+
+	h.r.SkipOrganizationObservation = false
+	h.set(func(f *fakeAccountCloudflareFactory) { f.orgErr = cfHTTPError(http.StatusServiceUnavailable) })
+	acct, err := h.reconcile(t)
+	if code, ok := flarecloudflare.StatusCode(err); !ok || code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 error returned, got %v", err)
+	}
+	expectCond(t, acct, v1alpha1.CloudflareAccountConditionOrganizationObserved, metav1.ConditionUnknown, "TransientError")
 }
 
 // QA-10: organization reads are skipped entirely when no controller consumes them.

@@ -241,7 +241,15 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	}
 
 	var referenceChecks remoteReferenceChecks
-	if !resolved.accountReady || cloudflareAccountOrganizationOutage(resolved.account) {
+	// An organization outage must not reopen provisioning, but an already
+	// latched revocation still needs its ownership-checked continuation so a
+	// removed grant cannot stay open while the organization is unobservable.
+	organizationOutage := resolved.accountReady && cloudflareAccountOrganizationOutage(resolved.account)
+	revocationLatched := false
+	if rawLatch, latched := application.Annotations[accessApplicationRevocationAnnotation]; latched {
+		_, revocationLatched = gatewayapi.ParseAccessRevocationLatch(rawLatch)
+	}
+	if !resolved.accountReady || (organizationOutage && !revocationLatched) {
 		return r.reconcileAccountOutage(ctx, application, resolved, &referenceChecks, false)
 	}
 	remote, err := r.cloudflareClient(ctx, application.Namespace, resolved.account)
@@ -280,8 +288,10 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 	if err := r.completeProxyEndpointCheckpointCleanup(ctx, application); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.reconcileBypassOrphansOnActiveRecovery(ctx, remote, resolved.scope, resolved.account, application); err != nil {
-		return ctrl.Result{}, err
+	if !organizationOutage {
+		if err := r.reconcileBypassOrphansOnActiveRecovery(ctx, remote, resolved.scope, resolved.account, application); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if rawLatch, latched := application.Annotations[accessApplicationRevocationAnnotation]; latched {
 		if _, validLatch := gatewayapi.ParseAccessRevocationLatch(rawLatch); !validLatch {
@@ -383,6 +393,9 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 			}
 			return ctrl.Result{}, nil
 		}
+	}
+	if organizationOutage {
+		return r.reconcileAccountOutage(ctx, application, resolved, &referenceChecks, false)
 	}
 	handoffReady, err := r.audHandoffsPresentForAccount(ctx, application, resolved.gateways, resolved.account.Spec.AccountID, false)
 	if err != nil {

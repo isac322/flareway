@@ -1312,8 +1312,28 @@ func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
 		if in.CloudflareTunnel != nil && in.CloudflareTunnel.Status.AccountID != accountID {
 			return false
 		}
+		// A candidate-only handoff that has neither been committed nor
+		// applied to the tunnel's forwarding state cannot be admitted for
+		// the first time during an outage. Committed handoffs, legacy
+		// handoffs without a candidate, and already-applied forwarding
+		// handoffs retain LKG.
+		if handoff.Committed == nil && handoff.Candidate != nil && !tunnelHasAppliedAccessEntry(in.CloudflareTunnel) {
+			return false
+		}
 	}
 	return true
+}
+
+func tunnelHasAppliedAccessEntry(tunnel *v1alpha1.CloudflareTunnel) bool {
+	if tunnel == nil {
+		return false
+	}
+	for i := range tunnel.Status.Hostnames {
+		if tunnel.Status.Hostnames[i].AccessApplication != "" && tunnel.Status.Hostnames[i].AppliedVersion > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func accessApplicationReady(in Inputs, applicationKey types.NamespacedName) bool {

@@ -33,6 +33,7 @@ import (
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/freshness"
+	"github.com/isac322/flareway/internal/ir"
 )
 
 func capabilityAccount(generation int64, conds ...metav1.Condition) *v1alpha1.CloudflareAccount {
@@ -155,17 +156,92 @@ func TestAccessApplicationOrganizationOutageFreezesLKG(t *testing.T) {
 	h := newAccountOutageHarness(t)
 	h.convergeHealthy(t)
 	setOrganizationObserved(t, h, "PermissionDenied", false)
+	ctx := context.Background()
 
 	before := len(h.appCF.Calls())
-	if _, err := h.appR.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
+	if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "app"}}); err != nil {
 		t.Fatalf("app reconcile: %v", err)
 	}
 	if writes := accessWriteCalls(h.appCF.Calls()[before:]); len(writes) != 0 {
 		t.Fatalf("organization outage must make 0 Cloudflare writes, got %v", writes)
 	}
 	assertAccessLKGRetained(t, h)
+	// The Gateway must recompile against the outage account and still forward
+	// the committed LKG host rather than reusing a pre-outage snapshot.
+	if _, err := h.gwR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "edge"}}); err != nil {
+		t.Fatalf("gw reconcile during organization outage: %v", err)
+	}
 	if !xdsHasForwardForHost(t, h.snapshots, "apps/edge", "app.example.com") {
-		t.Fatal("expected Envoy xDS to keep LKG forwarding during organization outage")
+		var tun v1alpha1.CloudflareTunnel
+		_ = h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &tun)
+		secs := listAppAUDSecrets(t, h.kube)
+		var committed, candidate bool
+		if len(secs) > 0 {
+			committed = len(secs[0].Data[v1alpha1.AccessApplicationCommittedHandoffSecretKey]) > 0
+			candidate = len(secs[0].Data[v1alpha1.AccessApplicationCandidateHandoffSecretKey]) > 0
+		}
+		t.Fatalf("expected Envoy xDS to keep LKG forwarding during organization outage (committed=%v candidate=%v hostnames=%+v)", committed, candidate, tun.Status.Hostnames)
+	}
+}
+
+// P1 #1: an active revocation latch is not frozen by an organization
+// outage; the ownership-checked revocation continues while Accepted=True.
+func TestAccessApplicationRevocationLatchContinuesDuringOrganizationOutage(t *testing.T) {
+	h := newAccountOutageHarness(t)
+	h.convergeHealthy(t)
+	ctx := context.Background()
+	appKey := types.NamespacedName{Namespace: "apps", Name: "app"}
+	var app v1alpha1.AccessApplication
+	if err := h.kube.Get(ctx, appKey, &app); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.appR.latchRevocation(ctx, &app); err != nil {
+		t.Fatalf("latch revocation: %v", err)
+	}
+	if err := h.appR.deleteAUDSecrets(ctx, &app); err != nil {
+		t.Fatalf("delete AUD secrets for revocation latch: %v", err)
+	}
+	setOrganizationObserved(t, h, "PermissionDenied", false)
+	var acct v1alpha1.CloudflareAccount
+	if err := h.kube.Get(ctx, types.NamespacedName{Name: "acct"}, &acct); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.IsStatusConditionTrue(acct.Status.Conditions, v1alpha1.CloudflareAccountConditionAccepted) {
+		t.Fatalf("precondition: expected Accepted=True, got %+v", acct.Status.Conditions)
+	}
+
+	before := len(h.appCF.Calls())
+	revoked := false
+	for i := range 6 {
+		if _, err := h.appR.Reconcile(ctx, ctrl.Request{NamespacedName: appKey}); err != nil {
+			t.Fatalf("app reconcile %d: %v", i, err)
+		}
+		for _, call := range h.appCF.Calls()[before:] {
+			if strings.HasPrefix(call, "Revoke") {
+				revoked = true
+			}
+		}
+		if revoked {
+			break
+		}
+		if _, err := h.gwR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "apps", Name: "edge"}}); err != nil {
+			t.Fatalf("gw reconcile %d: %v", i, err)
+		}
+		_ = h.snapshots.ACK("apps/edge")
+		var tun v1alpha1.CloudflareTunnel
+		if err := h.kube.Get(ctx, types.NamespacedName{Namespace: "apps", Name: "edge"}, &tun); err == nil {
+			h.gwR.Prober = &staticGatewayProber{version: tun.Status.ConfigVersion.Desired, ready: true}
+		}
+	}
+	if !revoked {
+		t.Fatalf("latched revocation must continue during organization outage, calls=%v", h.appCF.Calls()[before:])
+	}
+	if err := h.kube.Get(ctx, appKey, &app); err != nil {
+		t.Fatal(err)
+	}
+	if acc := conditionByType(app.Status.Conditions, accessApplicationConditionAccepted); acc != nil &&
+		acc.Status == metav1.ConditionFalse && acc.Reason == "AccountUnavailable" {
+		t.Fatalf("latched revocation must not take the account-outage freeze path, got %+v", acc)
 	}
 }
 
@@ -236,10 +312,16 @@ func TestAccessApplicationDeletionCleansUpDuringOrganizationOutage(t *testing.T)
 	}
 }
 
-// QA-17: Accepted account whose zone probe is PermissionDenied keeps its
-// retained zones but managed DNS reconciliation makes no DNS API calls.
-func TestCloudflareTunnelManagedDNSGatedOnZonesObserved(t *testing.T) {
-	ctx := context.Background()
+type zonesGatedTunnelFixture struct {
+	kube       client.Client
+	reconciler *CloudflareTunnelReconciler
+	remote     *fakeTunnelCloudflareFactory
+	key        types.NamespacedName
+	now        *time.Time
+}
+
+func newZonesGatedTunnelFixture(t *testing.T, zones metav1.ConditionStatus, zonesReason string) zonesGatedTunnelFixture {
+	t.Helper()
 	scheme := tunnelFreshnessScheme(t)
 	account := &v1alpha1.CloudflareAccount{
 		ObjectMeta: metav1.ObjectMeta{Name: "account", Generation: 1},
@@ -264,7 +346,7 @@ func TestCloudflareTunnelManagedDNSGatedOnZonesObserved(t *testing.T) {
 			Conditions: []metav1.Condition{
 				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
 				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, Reason: "Valid", ObservedGeneration: 1},
-				{Type: v1alpha1.CloudflareAccountConditionZonesObserved, Status: metav1.ConditionFalse, Reason: "PermissionDenied", ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareAccountConditionZonesObserved, Status: zones, Reason: zonesReason, ObservedGeneration: 1},
 			},
 		},
 	}
@@ -299,28 +381,113 @@ func TestCloudflareTunnelManagedDNSGatedOnZonesObserved(t *testing.T) {
 		Build()
 	remote := newFakeTunnelCloudflareFactory()
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
-	reconciler := &CloudflareTunnelReconciler{
+	f := zonesGatedTunnelFixture{kube: kube, remote: remote, key: client.ObjectKeyFromObject(tunnel), now: &now}
+	f.reconciler = &CloudflareTunnelReconciler{
 		Client: kube, APIReader: kube, Scheme: scheme,
 		NewCloudflareClient: remote.Client,
-		Now:                 func() time.Time { return now },
+		Now:                 func() time.Time { return *f.now },
 		Freshness:           freshness.DefaultPolicy(),
 		Invalidator:         freshness.NewLatch(),
 	}
-	key := client.ObjectKeyFromObject(tunnel)
-	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+	return f
+}
+
+// reconcile runs one pass and returns the Cloudflare calls it made.
+func (f zonesGatedTunnelFixture) reconcile(t *testing.T) []string {
+	t.Helper()
+	before := len(f.remote.Calls())
+	if _, err := f.reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: f.key}); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	for _, call := range remote.Calls() {
-		if strings.Contains(call, "DNS") {
-			t.Fatalf("managed DNS must make 0 DNS API calls while zones are unobserved, got %v", remote.Calls())
-		}
-	}
+	return f.remote.Calls()[before:]
+}
+
+func (f zonesGatedTunnelFixture) stored(t *testing.T) *v1alpha1.CloudflareTunnel {
+	t.Helper()
 	var stored v1alpha1.CloudflareTunnel
-	if err := kube.Get(ctx, key, &stored); err != nil {
+	if err := f.kube.Get(context.Background(), f.key, &stored); err != nil {
 		t.Fatal(err)
 	}
-	dns := meta.FindStatusCondition(stored.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
+	return &stored
+}
+
+func assertNoDNSCalls(t *testing.T, calls []string) {
+	t.Helper()
+	for _, call := range calls {
+		if strings.Contains(call, "DNS") {
+			t.Fatalf("managed DNS must make 0 DNS API calls while zones are unobserved, got %v", calls)
+		}
+	}
+}
+
+func assertDNSZonesUnavailable(t *testing.T, tunnel *v1alpha1.CloudflareTunnel) {
+	t.Helper()
+	dns := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady)
 	if dns == nil || dns.Status != metav1.ConditionFalse || dns.Reason != "ZonesUnavailable" {
 		t.Fatalf("expected DNSReady=False(ZonesUnavailable), got %+v", dns)
+	}
+}
+
+// QA-17: Accepted account whose zone probe is PermissionDenied keeps its
+// retained zones but managed DNS reconciliation makes no DNS API calls.
+func TestCloudflareTunnelManagedDNSGatedOnZonesObserved(t *testing.T) {
+	f := newZonesGatedTunnelFixture(t, metav1.ConditionFalse, "PermissionDenied")
+	assertNoDNSCalls(t, f.reconcile(t))
+	assertDNSZonesUnavailable(t, f.stored(t))
+}
+
+// P1 #4: a converged managed-DNS tunnel whose zone probe turns
+// PermissionDenied must bypass the freshness fast path, report
+// DNSReady=False/ZonesUnavailable, and stop the Gateway and its public
+// listener from trusting the retained Ready DNS checkpoints (G5).
+func TestCloudflareTunnelZonesOutageBypassesFreshnessAndUnreadiesGateway(t *testing.T) {
+	ctx := context.Background()
+	f := newZonesGatedTunnelFixture(t, metav1.ConditionTrue, "Observed")
+	f.reconcile(t)
+	converged := f.stored(t)
+	if !meta.IsStatusConditionTrue(converged.Status.Conditions, v1alpha1.CloudflareTunnelConditionReady) ||
+		!meta.IsStatusConditionTrue(converged.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady) {
+		t.Fatalf("precondition: expected Ready=True and DNSReady=True, got %+v", converged.Status.Conditions)
+	}
+	if len(converged.Status.DNSRecords) != 1 || converged.Status.DNSRecords[0].State != dnsRecordStateReady {
+		t.Fatalf("precondition: expected one Ready DNS record, got %+v", converged.Status.DNSRecords)
+	}
+	gateway := &ir.Gateway{Listeners: []ir.Listener{{Name: "web", Exposure: ir.ExposurePublic, Hostname: "app.example.com"}}}
+	if !publicDNSReady(gateway, converged) || !cloudflareListenerReadiness(gateway, converged, true)["web"] {
+		t.Fatal("precondition: converged managed DNS must report the Gateway and listener ready")
+	}
+
+	var account v1alpha1.CloudflareAccount
+	if err := f.kube.Get(ctx, types.NamespacedName{Name: "account"}, &account); err != nil {
+		t.Fatal(err)
+	}
+	hosts := []publicHostname{{Hostname: "app.example.com", ZoneID: "zone-1"}}
+	if !tunnelConvergedForGate(converged, &account, hosts) {
+		t.Fatal("precondition: converged tunnel must open the freshness gate while zones are observed")
+	}
+	meta.SetStatusCondition(&account.Status.Conditions, metav1.Condition{
+		Type: v1alpha1.CloudflareAccountConditionZonesObserved, Status: metav1.ConditionFalse,
+		Reason: "PermissionDenied", Message: "zones unavailable", ObservedGeneration: account.Generation,
+	})
+	if err := f.kube.Status().Update(ctx, &account); err != nil {
+		t.Fatal(err)
+	}
+	if tunnelConvergedForGate(converged, &account, hosts) {
+		t.Fatal("tunnelConvergedForGate must close while managed DNS zones are unobserved")
+	}
+
+	// Inside the T2 TTL the fast path would otherwise return early.
+	*f.now = f.now.Add(10 * time.Second)
+	assertNoDNSCalls(t, f.reconcile(t))
+	outage := f.stored(t)
+	assertDNSZonesUnavailable(t, outage)
+	if len(outage.Status.DNSRecords) != 1 || outage.Status.DNSRecords[0].State != dnsRecordStateReady {
+		t.Fatalf("retained DNS cleanup checkpoints must stay intact, got %+v", outage.Status.DNSRecords)
+	}
+	if publicDNSReady(gateway, outage) {
+		t.Fatal("Gateway readiness must treat managed DNS as unready while DNSReady=False(ZonesUnavailable)")
+	}
+	if cloudflareListenerReadiness(gateway, outage, true)["web"] {
+		t.Fatal("public listener must be Programmed=False while DNSReady=False(ZonesUnavailable)")
 	}
 }

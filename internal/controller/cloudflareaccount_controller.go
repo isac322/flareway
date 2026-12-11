@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -174,7 +175,7 @@ func (r *CloudflareAccountReconciler) reconcileVerification(ctx context.Context,
 		probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionZonesObserved, metav1.ConditionTrue, "Listed", "Cloudflare zones were listed"))
 	case flarecloudflare.IsTransient(err):
 		transientErr = err
-		if retainPrior && (len(prior.Zones) > 0 || hasAccountCondition(account, v1alpha1.CloudflareAccountConditionZonesObserved)) {
+		if retainPrior {
 			newVerified.Zones = prior.Zones
 		} else {
 			probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionZonesObserved, metav1.ConditionUnknown, "TransientError", "Cloudflare zones could not be listed due to a transient error"))
@@ -211,7 +212,7 @@ func (r *CloudflareAccountReconciler) reconcileVerification(ctx context.Context,
 			if transientErr == nil {
 				transientErr = err
 			}
-			if retainPrior && (prior.AuthDomain != "" || hasAccountCondition(account, v1alpha1.CloudflareAccountConditionOrganizationObserved)) {
+			if retainPrior {
 				newVerified.AuthDomain = prior.AuthDomain
 				newVerified.TeamName = prior.TeamName
 			} else {
@@ -259,10 +260,11 @@ func (r *CloudflareAccountReconciler) reconcileVerification(ctx context.Context,
 	return ctrl.Result{RequeueAfter: cloudflareAccountRefresh}, nil
 }
 
-func hasAccountCondition(account *v1alpha1.CloudflareAccount, conditionType string) bool {
-	return slices.ContainsFunc(account.Status.Conditions, func(condition metav1.Condition) bool {
-		return condition.Type == conditionType
-	})
+// accountConditionObserved reports whether a probe condition records an actual
+// observation (True or False) rather than an Unknown placeholder.
+func accountConditionObserved(account *v1alpha1.CloudflareAccount, conditionType string) bool {
+	condition := meta.FindStatusCondition(account.Status.Conditions, conditionType)
+	return condition != nil && (condition.Status == metav1.ConditionTrue || condition.Status == metav1.ConditionFalse)
 }
 
 // probeFailureReason classifies a definitive domain-metadata probe error.
