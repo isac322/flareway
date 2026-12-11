@@ -297,16 +297,33 @@ func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T
 			appKey:     committedLKG,
 			siblingKey: siblingHandoff,
 		})
+		adminPath := "/admin"
+		adminMatch := gatewayv1.PathMatchPathPrefix
+		adminRoute := in.HTTPRoutes[0].DeepCopy()
+		adminRoute.Name = "route-admin"
+		adminRoute.Spec.Rules[0].Matches = []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &adminMatch, Value: &adminPath}}}
+		in.HTTPRoutes = append(in.HTTPRoutes, *adminRoute)
 		in.CloudflareTunnel.Status.ConfigVersion.Applied = 2
-		in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{{
-			Hostname:                    "app.example.com",
-			ProtectionDomain:            "web-access-apps-app-" + accessHostSuffix(appKey.String(), "app.example.com"),
-			AccessApplication:           appKey.String(),
-			Guard:                       v1alpha1.HostnameGuardForwarding,
-			AppliedVersion:              2,
-			AccessBinding:               AccessBindingDigest(ir.ProtectionDomain{AccessApplication: appKey.String(), Access: &ir.AccessGuard{AUDs: []string{"aud-1"}, TeamName: "team", AuthDomain: "team.cloudflareaccess.com"}}),
-			AccessApplicationGeneration: 2,
-		}}
+		in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{
+			{
+				Hostname:                    "app.example.com",
+				ProtectionDomain:            "web-access-apps-app-" + accessHostSuffix(appKey.String(), "app.example.com"),
+				AccessApplication:           appKey.String(),
+				Guard:                       v1alpha1.HostnameGuardForwarding,
+				AppliedVersion:              2,
+				AccessBinding:               AccessBindingDigest(ir.ProtectionDomain{AccessApplication: appKey.String(), Access: &ir.AccessGuard{AUDs: []string{"aud-1"}, TeamName: "team", AuthDomain: "team.cloudflareaccess.com"}}),
+				AccessApplicationGeneration: 2,
+			},
+			{
+				Hostname:                    "app.example.com",
+				ProtectionDomain:            "web-access-apps-sibling-" + accessHostSuffix(siblingKey.String(), "app.example.com"),
+				AccessApplication:           siblingKey.String(),
+				Guard:                       v1alpha1.HostnameGuardForwarding,
+				AppliedVersion:              2,
+				AccessBinding:               AccessBindingDigest(ir.ProtectionDomain{AccessApplication: siblingKey.String(), Access: &ir.AccessGuard{AUDs: []string{"aud-sibling-unapplied"}, TeamName: "team", AuthDomain: "team.cloudflareaccess.com"}}),
+				AccessApplicationGeneration: 2,
+			},
+		}
 		gw, _ := Translate(in)
 		foundOwner := false
 		for _, d := range gw.Domains {
