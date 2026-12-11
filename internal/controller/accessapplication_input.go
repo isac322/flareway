@@ -680,11 +680,9 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 		recordPolicyErr(statusErr)
 		ruleErr := r.validateLocalAccessPolicyRules(ctx, policyNamespace, account, remote != nil, entryBound, nil, policy.Spec.Include, policy.Spec.Require, policy.Spec.Exclude)
 		recordPolicyErr(ruleErr)
-		if statusErr != nil || ruleErr != nil {
-			continue
-		}
 		policyID := policy.Status.PolicyID
-		if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
+		if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly &&
+			!faults.ClassOf(statusErr).IsSecurity() && !faults.ClassOf(ruleErr).IsSecurity() {
 			policyName := policy.Name
 			boundOrInitial := entryBound || application.Status.ObservedGeneration == 0
 			checks.add(func(ctx context.Context) error {
@@ -703,6 +701,9 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 				}
 				return confirmResolvedID("AccessPolicy "+policyNamespace+"/"+policyName, policyID, observed.ID)
 			})
+		}
+		if statusErr != nil || ruleErr != nil {
+			continue
 		}
 		ids = append(ids, policyID)
 	}

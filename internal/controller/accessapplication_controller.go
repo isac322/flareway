@@ -5736,7 +5736,7 @@ func (r *AccessApplicationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 func accessApplicationIndexTargetKeys(application *v1alpha1.AccessApplication) []string {
 	privateDestinations := accessApplicationPrivateDestinations(application)
-	keys := make([]string, 0, len(application.Spec.TargetRefs)+len(privateDestinations))
+	keys := make([]string, 0, len(application.Spec.TargetRefs)+len(privateDestinations)+len(application.Status.Ancestors))
 	for _, target := range application.Spec.TargetRefs {
 		group := string(target.Group)
 		if group == "" {
@@ -5756,11 +5756,28 @@ func accessApplicationIndexTargetKeys(application *v1alpha1.AccessApplication) [
 			keys = append(keys, strings.Join([]string{v1alpha1.Group, "HostnameRoute", application.Namespace, destination.HostnameRouteRef.Name}, "/"))
 		}
 	}
+	for _, ancestor := range application.Status.Ancestors {
+		group := gatewayv1.GroupName
+		if ancestor.AncestorRef.Group != nil && *ancestor.AncestorRef.Group != "" {
+			group = string(*ancestor.AncestorRef.Group)
+		}
+		kind := "Gateway"
+		if ancestor.AncestorRef.Kind != nil && *ancestor.AncestorRef.Kind != "" {
+			kind = string(*ancestor.AncestorRef.Kind)
+		}
+		ns := application.Namespace
+		if ancestor.AncestorRef.Namespace != nil && *ancestor.AncestorRef.Namespace != "" {
+			ns = string(*ancestor.AncestorRef.Namespace)
+		}
+		if ancestor.AncestorRef.Name != "" {
+			keys = append(keys, strings.Join([]string{group, kind, ns, string(ancestor.AncestorRef.Name)}, "/"))
+		}
+	}
 	return uniqueStrings(keys)
 }
 
 func accessApplicationPolicyKeys(application *v1alpha1.AccessApplication) []string {
-	keys := make([]string, 0, len(application.Spec.Policies)+len(application.Spec.Bypass.Children))
+	keys := make([]string, 0, len(application.Spec.Policies)+len(application.Spec.Bypass.Children)+len(application.Status.AppliedPolicies))
 	appendReference := func(reference *v1alpha1.AccessApplicationPolicyReference) {
 		if reference == nil || reference.PolicyRef == nil {
 			return
@@ -5776,6 +5793,11 @@ func accessApplicationPolicyKeys(application *v1alpha1.AccessApplication) []stri
 	}
 	for index := range application.Spec.Bypass.Children {
 		appendReference(application.Spec.Bypass.Children[index].PolicyRef)
+	}
+	for _, appliedKey := range application.Status.AppliedPolicies {
+		if rest, ok := strings.CutPrefix(appliedKey, "ref:"); ok && rest != "" {
+			keys = append(keys, rest)
+		}
 	}
 	return uniqueStrings(keys)
 }

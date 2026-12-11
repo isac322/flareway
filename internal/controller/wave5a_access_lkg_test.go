@@ -795,4 +795,124 @@ func TestWave5AAccessLKGAndTypedAuthz(t *testing.T) {
 			t.Fatal("deleting ALL recorded ancestors while Gen-2 is pending must fail closed (B8)")
 		}
 	})
+
+	t.Run("R4 haechibot unaccepted ObserveOnly policy edit keeps LKG while still failing closed on remote 404", func(t *testing.T) {
+		obsPol := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "obs-pol", Namespace: "tenant", UID: "obs-pol-uid", Generation: 1},
+			Spec: v1alpha1.AccessPolicySpec{
+				AccountRef:       corev1.LocalObjectReference{Name: "account"},
+				ManagementPolicy: v1alpha1.ManagementPolicyObserveOnly,
+				Name:             "obs-pol",
+				Decision:         v1alpha1.AccessPolicyDecisionAllow,
+				Include:          []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+			},
+			Status: v1alpha1.AccessPolicyStatus{
+				PolicyID:           "cf-obs-pol-1",
+				AppliedGeneration:  1,
+				AppliedAccountID:   "0123456789abcdef0123456789abcdef",
+				ObservedGeneration: 1,
+				Conditions:         []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1}},
+			},
+		}
+		world := newBlacklistWorld(t, func(spec *v1alpha1.AccessApplication, acct *v1alpha1.CloudflareAccount) {
+			acct.Spec.Grants[0].PlatformObjects = v1alpha1.GrantPermissionAllowed
+			acct.Spec.Grants[0].AccessPolicyRefs = v1alpha1.GrantPermissionAllowed
+			spec.Spec.Policies = []v1alpha1.AccessApplicationPolicyReference{{
+				PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "obs-pol"},
+			}}
+		})
+		world.remote.mu.Lock()
+		world.remote.policies["cf-obs-pol-1"] = flarecloudflare.AccessPolicy{ID: "cf-obs-pol-1", Name: "obs-pol", Decision: "allow"}
+		world.remote.mu.Unlock()
+		if err := world.kube.Create(ctx, obsPol); err != nil {
+			t.Fatal(err)
+		}
+		app := world.converge(t)
+
+		// Bump ObserveOnly policy generation with Accepted=False (Pending) while remote cf-obs-pol-1 still exists:
+		// must preserve LKG AND schedule periodic remote audit (RequeueAfter > 0).
+		var curPol v1alpha1.AccessPolicy
+		if err := world.kube.Get(ctx, types.NamespacedName{Namespace: "tenant", Name: "obs-pol"}, &curPol); err != nil {
+			t.Fatal(err)
+		}
+		curPol.Generation = 2
+		curPol.Status.ObservedGeneration = 2
+		meta.SetStatusCondition(&curPol.Status.Conditions, metav1.Condition{
+			Type: "Accepted", Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 2,
+		})
+		if err := world.kube.Update(ctx, &curPol); err != nil {
+			t.Fatal(err)
+		}
+		res, err := world.reconcile(t)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.RequeueAfter <= 0 {
+			t.Fatalf("expected periodic remote audit requeue for unaccepted ObserveOnly policy, got %v", res.RequeueAfter)
+		}
+		if !hasActiveAUDSecret(t, world.reconciler, &app) {
+			t.Fatal("unaccepted ObserveOnly policy edit with live remote policy must keep LKG")
+		}
+
+		// Now delete cf-obs-pol-1 on Cloudflare: next reconcile must still detect 404 and fail closed (B7)!
+		world.remote.mu.Lock()
+		delete(world.remote.policies, "cf-obs-pol-1")
+		world.remote.mu.Unlock()
+		if _, err := world.reconcile(t); err != nil {
+			t.Fatal(err)
+		}
+		revoked := world.stored(t)
+		if revoked.Annotations[accessApplicationRevocationAnnotation] == "" || hasActiveAUDSecret(t, world.reconciler, &revoked) {
+			t.Fatal("remote 404 of unaccepted bound ObserveOnly policy must fail closed (B7)")
+		}
+	})
+
+	t.Run("R4 Watch-index and teardown guard cover replaced Status.AppliedPolicies and Status.Ancestors", func(t *testing.T) {
+		routeKind := gatewayv1.Kind("HTTPRoute")
+		group := gatewayv1.Group(gatewayv1.GroupName)
+		ns := gatewayv1.Namespace("tenant")
+		app := &v1alpha1.AccessApplication{
+			ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "tenant"},
+			Spec: v1alpha1.AccessApplicationSpec{
+				TargetRefs: []gatewayv1.LocalPolicyTargetReferenceWithSectionName{{
+					LocalPolicyTargetReference: gatewayv1.LocalPolicyTargetReference{Group: group, Kind: routeKind, Name: "gen2-typo-route"},
+				}},
+				Policies: []v1alpha1.AccessApplicationPolicyReference{{
+					PolicyRef: &v1alpha1.NamespacedLocalObjectReference{Name: "gen2-typo-pol"},
+				}},
+			},
+			Status: v1alpha1.AccessApplicationStatus{
+				ApplicationID:   "cf-app-1",
+				AppliedPolicies: []string{"ref:tenant/gen1-bound-pol"},
+				Ancestors: []gatewayv1.PolicyAncestorStatus{{
+					AncestorRef: gatewayv1.ParentReference{Group: &group, Kind: &routeKind, Namespace: &ns, Name: "gen1-bound-route"},
+				}},
+			},
+		}
+		targetKeys := accessApplicationIndexTargetKeys(app)
+		wantTarget := "gateway.networking.k8s.io/HTTPRoute/tenant/gen1-bound-route"
+		if !slicesContains(targetKeys, wantTarget) {
+			t.Fatalf("accessApplicationIndexTargetKeys missing recorded ancestor %q: %#v", wantTarget, targetKeys)
+		}
+		polKeys := accessApplicationPolicyKeys(app)
+		wantPolKey := "tenant/gen1-bound-pol"
+		if !slicesContains(polKeys, wantPolKey) {
+			t.Fatalf("accessApplicationPolicyKeys missing retained AppliedPolicies key %q: %#v", wantPolKey, polKeys)
+		}
+		boundPol := &v1alpha1.AccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "gen1-bound-pol", Namespace: "tenant"},
+		}
+		if !accessApplicationReferencesPolicy(app, boundPol) {
+			t.Fatal("accessApplicationReferencesPolicy must keep guarding gen1-bound-pol referenced only via Status.AppliedPolicies")
+		}
+	})
+}
+
+func slicesContains(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
 }
