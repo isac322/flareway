@@ -1321,18 +1321,25 @@ func accessHandoffMatchesAccount(in Inputs, applicationKey types.NamespacedName,
 	// already forwarding for this exact generation retain LKG.
 	if (accountOutage || organizationControllersDisabled(in.CloudflareAccount)) &&
 		handoff.Committed == nil && handoff.Candidate != nil &&
-		!tunnelHasAppliedForwardingForCandidate(in.CloudflareTunnel, applicationKey, handoff.Candidate) {
+		!tunnelHasAppliedForwardingForCandidate(in, applicationKey, handoff.Candidate) {
 		return false
 	}
 	return true
 }
 
 // tunnelHasAppliedForwardingForCandidate reports whether the tunnel status
-// proves that this application's candidate generation was applied as a
-// forwarding Access binding. Another application's entry, a Blocked entry,
-// an unapplied entry, or an entry for a different generation proves nothing.
-func tunnelHasAppliedForwardingForCandidate(tunnel *v1alpha1.CloudflareTunnel, applicationKey types.NamespacedName, candidate *CommittedAccessHandoff) bool {
-	if tunnel == nil || candidate == nil {
+// proves that this application's live spec and candidate generation were
+// applied as a forwarding Access binding at the tunnel's current applied
+// config version. Another application's entry, a Blocked entry, an unapplied
+// or stale entry, or a candidate whose generation no longer matches the live
+// AccessApplication proves nothing.
+func tunnelHasAppliedForwardingForCandidate(in Inputs, applicationKey types.NamespacedName, candidate *CommittedAccessHandoff) bool {
+	tunnel := in.CloudflareTunnel
+	if tunnel == nil || candidate == nil || tunnel.Status.ConfigVersion.Applied <= 0 {
+		return false
+	}
+	if app := accessApplicationByKey(in.AccessApplications, applicationKey); app != nil &&
+		candidate.Generation > 0 && app.Generation > 0 && app.Generation != candidate.Generation {
 		return false
 	}
 	key := applicationKey.String()
@@ -1340,7 +1347,7 @@ func tunnelHasAppliedForwardingForCandidate(tunnel *v1alpha1.CloudflareTunnel, a
 		entry := &tunnel.Status.Hostnames[i]
 		if entry.AccessApplication == key &&
 			entry.Guard == v1alpha1.HostnameGuardForwarding &&
-			entry.AppliedVersion > 0 &&
+			entry.AppliedVersion == tunnel.Status.ConfigVersion.Applied &&
 			entry.AccessBinding != "" &&
 			(candidate.Generation <= 0 || entry.AccessApplicationGeneration == candidate.Generation) {
 			return true

@@ -158,29 +158,39 @@ func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T
 
 	forwardingProof := v1alpha1.CloudflareTunnelHostnameStatus{
 		Hostname: "app.example.com", AccessApplication: appKey.String(), Guard: v1alpha1.HostnameGuardForwarding,
-		AppliedVersion: 1, AccessBinding: "binding", AccessApplicationGeneration: 2,
+		AppliedVersion: 2, AccessBinding: "v2:required:binding-hash", AccessApplicationGeneration: 2,
 	}
+	liveApp := orgOutageApp()
+	liveApp.Generation = 2
 	for _, tc := range []struct {
-		name   string
-		mutate func(*v1alpha1.CloudflareTunnelHostnameStatus)
-		admit  bool
+		name           string
+		appliedVersion int64
+		appGen         int64
+		mutate         func(*v1alpha1.CloudflareTunnelHostnameStatus)
+		admit          bool
 	}{
-		{name: "another-app-forwarding", mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) {
+		{name: "another-app-forwarding", appliedVersion: 2, appGen: 2, mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) {
 			e.Hostname, e.AccessApplication = "other.example.com", "apps/other-app"
 		}},
-		{name: "own-blocked-applied", mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.Guard = v1alpha1.HostnameGuardBlocked }},
-		{name: "own-forwarding-older-generation", mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.AccessApplicationGeneration = 1 }},
-		{name: "own-forwarding-unapplied", mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.AppliedVersion = 0 }},
-		{name: "own-forwarding-without-binding", mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.AccessBinding = "" }},
-		{name: "own-forwarding-for-candidate", mutate: func(*v1alpha1.CloudflareTunnelHostnameStatus) {}, admit: true},
+		{name: "own-blocked-applied", appliedVersion: 2, appGen: 2, mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.Guard = v1alpha1.HostnameGuardBlocked }},
+		{name: "own-forwarding-older-generation", appliedVersion: 2, appGen: 2, mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.AccessApplicationGeneration = 1 }},
+		{name: "live-spec-edited-past-candidate", appliedVersion: 2, appGen: 3, mutate: func(*v1alpha1.CloudflareTunnelHostnameStatus) {}},
+		{name: "tunnel-has-no-applied-version", appliedVersion: 0, appGen: 2, mutate: func(*v1alpha1.CloudflareTunnelHostnameStatus) {}},
+		{name: "entry-stale-applied-version", appliedVersion: 3, appGen: 2, mutate: func(*v1alpha1.CloudflareTunnelHostnameStatus) {}},
+		{name: "own-forwarding-unapplied", appliedVersion: 2, appGen: 2, mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.AppliedVersion = 0 }},
+		{name: "own-forwarding-without-binding", appliedVersion: 2, appGen: 2, mutate: func(e *v1alpha1.CloudflareTunnelHostnameStatus) { e.AccessBinding = "" }},
+		{name: "own-forwarding-for-candidate", appliedVersion: 2, appGen: 2, mutate: func(*v1alpha1.CloudflareTunnelHostnameStatus) {}, admit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			entry := forwardingProof
 			tc.mutate(&entry)
-			mixed := testOutageGatewayInputs(outage, nil, nil)
+			app := liveApp
+			app.Generation = tc.appGen
+			mixed := testOutageGatewayInputs(outage, []v1alpha1.AccessApplication{app}, nil)
+			mixed.CloudflareTunnel.Status.ConfigVersion.Applied = tc.appliedVersion
 			mixed.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{entry}
 			if got := accessHandoffMatchesAccount(mixed, appKey, candidateOnly); got != tc.admit {
-				t.Fatalf("candidate-only handoff admitted = %v, want %v for tunnel entry %+v", got, tc.admit, entry)
+				t.Fatalf("candidate-only handoff admitted = %v, want %v for tunnel entry %+v (applied=%d appGen=%d)", got, tc.admit, entry, tc.appliedVersion, tc.appGen)
 			}
 		})
 	}
@@ -196,13 +206,14 @@ func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T
 		"stale-observed-true":  staleObserved,
 	} {
 		t.Run(name, func(t *testing.T) {
-			in := testOutageGatewayInputs(acct, nil, nil)
+			in := testOutageGatewayInputs(acct, []v1alpha1.AccessApplication{liveApp}, nil)
 			if accessHandoffMatchesAccount(in, appKey, candidateOnly) {
 				t.Fatal("candidate-only handoff without forwarding proof must be rejected")
 			}
 			if !accessHandoffMatchesAccount(in, appKey, committedLKG) {
 				t.Fatal("committed account-matching handoff must preserve LKG")
 			}
+			in.CloudflareTunnel.Status.ConfigVersion.Applied = 2
 			in.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{forwardingProof}
 			if !accessHandoffMatchesAccount(in, appKey, candidateOnly) {
 				t.Fatal("candidate-only handoff already forwarding for its generation must preserve LKG")
