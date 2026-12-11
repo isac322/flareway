@@ -207,7 +207,7 @@ func authorizePrivateRoute(
 		PrivateRoute: &authz.PrivateRouteRequest{Kind: kind, Labels: routeLabels},
 	})
 	if !decision.Allowed {
-		failure := accessFailure(decision.Reason, decision.Message)
+		failure := accessGrantFailure(decision.Reason, decision.Message)
 		return &failure
 	}
 	return nil

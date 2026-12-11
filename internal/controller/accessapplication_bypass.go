@@ -83,7 +83,7 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 			if err != nil {
 				if isRemoteNotFound(err) {
 					class := faults.ClassInvalid
-					if isCurrentGenerationBound(application) || application.Status.ObservedGeneration == 0 {
+					if accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0 {
 						class = faults.ClassBoundDepDeleted
 					}
 					return nil, nil, faults.WrapMessage(class, "TargetNotFound",
@@ -235,7 +235,13 @@ func (r *AccessApplicationReconciler) reconcileBypassApplicationsForAccount(
 			if previous.ApplicationID != "" {
 				child, err = remote.GetAccessApplication(ctx, scope, previous.ApplicationID)
 				if err == nil {
-					if !ownedBypassApplication(child, ownerTags, bypassMarkers, childName) {
+					ownedCurrent := ownedBypassApplication(child, ownerTags, bypassMarkers, childName)
+					ownedPrevious := false
+					if !ownedCurrent && previous.Name != "" {
+						previousMarkers := accessBypassMarkersForOwners(signingKey, ownerTags, previous.Name)
+						ownedPrevious = ownedBypassApplication(child, ownerTags, previousMarkers, previous.Name)
+					}
+					if !ownedCurrent && !ownedPrevious {
 						return nil, nil, faults.New(faults.ClassOwnershipConflict, "Conflict", fmt.Sprintf("ownership conflict: bypass Access application %q is not owned by this resource", previous.ApplicationID))
 					}
 					origin = previous.Origin
@@ -603,7 +609,7 @@ func (r *AccessApplicationReconciler) validateLocalBypassPolicyReferences(
 	accountReady bool,
 ) error {
 	var audit faults.Audit
-	bound := isCurrentGenerationBound(application)
+	bound := accessApplicationGenerationBound(application)
 	for _, child := range application.Spec.Bypass.Children {
 		if child.PolicyRef == nil {
 			continue
@@ -697,7 +703,7 @@ func (r *AccessApplicationReconciler) resolveBypassPolicyReference(
 	if !policy.DeletionTimestamp.IsZero() {
 		return "", accessDependencyDeletedError{err: accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("the AccessPolicy %s/%s is deleting", namespace, policy.Name)}}
 	}
-	bound := isCurrentGenerationBound(application)
+	bound := accessApplicationGenerationBound(application)
 	var bypassAudit faults.Audit
 	if policy.Status.PolicyID == "" {
 		recordAuditDependencyError(&bypassAudit, bound, unacceptedDependencyFault(fmt.Sprintf("the AccessPolicy %s/%s is not accepted", namespace, policy.Name), policy.Status.Conditions, "TargetNotFound"))

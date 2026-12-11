@@ -264,8 +264,12 @@ verify-kustomize: kustomize ## Render every supported Kustomize surface.
 verify-runtime-defaults: helm kustomize ## Verify rendered runtime defaults for both packaging surfaces.
 	HELM="$(HELM)" KUSTOMIZE="$(KUSTOMIZE)" CHART_DIR="$(CHART_DIR)" CHART_RELEASE_NAME="$(CHART_RELEASE_NAME)" CHART_NAMESPACE="$(CHART_NAMESPACE)" hack/verify-runtime-defaults.sh
 
+.PHONY: verify-no-string-fault-matching
+verify-no-string-fault-matching: ## Reject untyped "not granted" string matching in production code.
+	hack/verify-no-string-fault-matching.sh
+
 .PHONY: verify-artifacts
-verify-artifacts: parity verify-go-build verify-helm verify-kustomize verify-runtime-defaults ## Verify schema parity, Go compilation, Helm, and Kustomize output.
+verify-artifacts: parity verify-go-build verify-helm verify-kustomize verify-runtime-defaults verify-no-string-fault-matching ## Verify schema parity, Go compilation, Helm, and Kustomize output.
 
 ##@ Build
 

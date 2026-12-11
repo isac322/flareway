@@ -540,7 +540,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 		return nil, fmt.Errorf("get AccessApplication namespace: %w", err)
 	}
 	var policyAudit faults.Audit
-	bound := isCurrentGenerationBound(application)
+	bound := accessApplicationGenerationBound(application)
 	recordPolicyErr := func(err error) {
 		recordAuditDependencyError(&policyAudit, bound, err)
 	}
@@ -553,7 +553,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 				continue
 			}
 			policyID := reference.ExternalRef.PolicyID
-			boundOrInitial := isCurrentGenerationBound(application) || application.Status.ObservedGeneration == 0
+			boundOrInitial := accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0
 			if remote != nil {
 				checks.add(func(ctx context.Context) error {
 					policy, err := remote.GetAccessPolicy(ctx, policyID)
@@ -637,7 +637,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 		policyID := policy.Status.PolicyID
 		if remote != nil && effectiveManagementPolicy(policy.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 			policyName := policy.Name
-			boundOrInitial := isCurrentGenerationBound(application) || application.Status.ObservedGeneration == 0
+			boundOrInitial := accessApplicationGenerationBound(application) || application.Status.ObservedGeneration == 0
 			checks.add(func(ctx context.Context) error {
 				observed, err := remote.GetAccessPolicy(ctx, policyID)
 				if err != nil {
@@ -665,7 +665,7 @@ func (r *AccessApplicationReconciler) resolvePolicies(ctx context.Context, appli
 func (r *AccessApplicationReconciler) resolveIdentityProviders(ctx context.Context, application *v1alpha1.AccessApplication, account *v1alpha1.CloudflareAccount, remote AccessApplicationCloudflareClient, checks *remoteReferenceChecks) ([]string, error) {
 	ids := make([]string, 0, len(application.Spec.Application.AllowedIDPRefs))
 	var idpAudit faults.Audit
-	bound := isCurrentGenerationBound(application)
+	bound := accessApplicationGenerationBound(application)
 	boundOrInitial := bound || application.Status.ObservedGeneration == 0
 	for _, reference := range application.Spec.Application.AllowedIDPRefs {
 		id, err := r.resolveIdentityProviderReference(ctx, application.Namespace, reference, account, remote, checks, boundOrInitial)
@@ -1177,6 +1177,7 @@ func mergeAccessCompilation(target *gatewayapi.AccessApplicationCompilation, sou
 	target.Bypass = append(target.Bypass, source.Bypass...)
 	target.Ancestors = append(target.Ancestors, source.Ancestors...)
 	target.OriginJWTEnforced = target.OriginJWTEnforced || source.OriginJWTEnforced
+	target.GrantDenied = target.GrantDenied || source.GrantDenied
 	if !source.Accepted {
 		target.Accepted = false
 		target.Reason = source.Reason

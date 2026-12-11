@@ -103,7 +103,7 @@ func (r *HostnameRouteReconciler) Reconcile(ctx context.Context, request ctrl.Re
 	if err != nil {
 		return r.finishError(ctx, object, err)
 	}
-	if err = r.checkOverlap(ctx, object, hostname); err != nil {
+	if err = r.checkOverlap(ctx, account, object, hostname); err != nil {
 		return r.finishError(ctx, object, err)
 	}
 	ownerComment, err := privateOwnerComment(ctx, r.Client, object, object.Spec.Comment)
@@ -428,7 +428,7 @@ func hostnameRouteNeedsUpdate(input flarecloudflare.HostnameRouteInput, remote f
 	return remote.Hostname != input.Hostname || remote.TunnelID != input.TunnelID || remote.Comment != input.Comment
 }
 
-func (r *HostnameRouteReconciler) checkOverlap(ctx context.Context, object *v1alpha1.HostnameRoute, hostname string) error {
+func (r *HostnameRouteReconciler) checkOverlap(ctx context.Context, account *v1alpha1.CloudflareAccount, object *v1alpha1.HostnameRoute, hostname string) error {
 	var list v1alpha1.HostnameRouteList
 	if err := r.List(ctx, &list); err != nil {
 		return err
@@ -464,13 +464,20 @@ func (r *HostnameRouteReconciler) checkOverlap(ctx context.Context, object *v1al
 			continue
 		}
 		if !other.DeletionTimestamp.IsZero() || object.Status.RouteID != "" ||
-			effectivePrivateManagementPolicy(other.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly ||
-			privateRouteUnauthorizedPeer(other.Status.Conditions) {
+			effectivePrivateManagementPolicy(other.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyObserveOnly {
 			continue
 		}
 		otherHostname, err := normalizedPrivateHostname(other.Spec.Hostname)
 		if err != nil || !privateHostnamesOverlap(hostname, otherHostname) {
 			continue
+		}
+		if account != nil {
+			if authErr := r.authorizeManagement(ctx, other, account, otherHostname); authErr != nil {
+				if privateIsValidationError(authErr) {
+					continue
+				}
+				return authErr
+			}
 		}
 		if privateObjectPrecedes(other.CreationTimestamp, otherKey, object.CreationTimestamp, thisKey) {
 			return privateInvalid("Invalid", "hostname %s overlaps earlier unprogrammed HostnameRoute %s hostname %s", hostname, otherKey, otherHostname)

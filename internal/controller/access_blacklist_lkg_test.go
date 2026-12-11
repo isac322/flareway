@@ -845,12 +845,13 @@ func TestSecurityBlacklistB1ThroughB8AndB10FailClosed(t *testing.T) {
 		_ = world.kube.Update(ctx, &latest)
 
 		world.reconciler.Freshness = freshness.Policy{}
-		if world.reconciler.canPreserveAccessApplicationLKG(ctx, &latest, accessApplicationContext{
+		eligible, lkgErr := world.reconciler.evaluateAccessApplicationLKG(ctx, &latest, accessApplicationContext{
 			account:             &v1alpha1.CloudflareAccount{Spec: v1alpha1.CloudflareAccountSpec{AccountID: "0123456789abcdef0123456789abcdef"}},
 			tunnelAccountsMatch: true,
 			scopeOK:             true,
-		}, false) {
-			t.Fatal("B10 persisted access-revocation annotation must prevent LKG preservation")
+		}, lkgEvaluationOptions{})
+		if lkgErr != nil || eligible {
+			t.Fatalf("B10 persisted access-revocation annotation must prevent LKG preservation, got (%t, %v)", eligible, lkgErr)
 		}
 		_ = app
 	})
@@ -900,8 +901,8 @@ func TestSecurityBlacklistB1ThroughB8AndB10FailClosed(t *testing.T) {
 			Spec:   v1alpha1.CloudflareAccountSpec{AccountID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 			Status: v1alpha1.CloudflareAccountStatus{Verified: v1alpha1.CloudflareAccountVerifiedStatus{AccountID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
 		}
-		if world.reconciler.canPreserveAccessApplicationLKG(ctx, privApp, accessApplicationContext{account: b4Acct, tunnelAccountsMatch: true, scopeOK: true}, true) {
-			t.Fatal("B4 Verified.AccountID != Spec.AccountID must refuse LKG preservation")
+		if eligible, lkgErr := world.reconciler.evaluateAccessApplicationLKG(ctx, privApp, accessApplicationContext{account: b4Acct, tunnelAccountsMatch: true, scopeOK: true}, lkgEvaluationOptions{allowZoneMismatch: true}); lkgErr != nil || eligible {
+			t.Fatalf("B4 Verified.AccountID != Spec.AccountID must refuse LKG preservation, got (%t, %v)", eligible, lkgErr)
 		}
 	})
 }

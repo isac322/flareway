@@ -68,7 +68,7 @@ func runNetworkRouteOverlapCheck(t *testing.T, object *v1alpha1.NetworkRoute, vi
 	if err != nil {
 		t.Fatalf("parse object network %q: %v", object.Spec.Network, err)
 	}
-	return reconciler.checkOverlap(context.Background(), object, prefix, virtualNetworkID)
+	return reconciler.checkOverlap(context.Background(), nil, object, prefix, virtualNetworkID)
 }
 
 // Routes that omit spec.virtualNetworkRef all claim the single account-wide

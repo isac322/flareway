@@ -57,6 +57,47 @@ type BackendRequest struct {
 	Kind      v1alpha1.BackendKind
 }
 
+// Capability identifies a specific authorization gate evaluated on a CloudflareAccount grant.
+type Capability uint16
+
+// Capability bits enforced by CloudflareAccount grant rules.
+const (
+	CapabilityHostname Capability = 1 << iota
+	CapabilityZone
+	CapabilityExposure
+	CapabilityUnprotected
+	CapabilityAccessPolicyRef
+	CapabilityAccessCustomPageRef
+	CapabilityDevicePostureIntegrationRef
+	CapabilityPlatformObject
+	CapabilityPrivateRoute
+	CapabilityBackend
+)
+
+// Has reports whether c contains every capability bit in required.
+func (c Capability) Has(required Capability) bool {
+	return c&required == required
+}
+
+// Grant is an unforgeable authorization token emitted by Evaluate only when the
+// requested capabilities are permitted by a single account grant.
+type Grant struct {
+	allowed    bool
+	grantIndex int
+	granted    Capability
+}
+
+// Allowed reports whether authorization succeeded.
+func (g Grant) Allowed() bool { return g.allowed }
+
+// GrantIndex returns the matched spec.grants index when Allowed is true.
+func (g Grant) GrantIndex() int { return g.grantIndex }
+
+// Permits reports whether g authorizes every bit in required.
+func (g Grant) Permits(required Capability) bool {
+	return g.allowed && g.granted.Has(required)
+}
+
 // Request describes every grant gate needed for one proposed operation. Empty
 // scalar fields and nil nested requests do not activate their corresponding gate.
 type Request struct {
@@ -73,12 +114,91 @@ type Request struct {
 	Backend                     *BackendRequest
 }
 
+// Capabilities returns the exact Capability mask activated by r.
+func (r Request) Capabilities() Capability {
+	var caps Capability
+	if r.Hostname != "" {
+		caps |= CapabilityHostname
+	}
+	if r.Zone != "" {
+		caps |= CapabilityZone
+	}
+	if r.Exposure != "" {
+		caps |= CapabilityExposure
+	}
+	if r.Unprotected {
+		caps |= CapabilityUnprotected
+	}
+	if r.AccessPolicyRef {
+		caps |= CapabilityAccessPolicyRef
+	}
+	if r.AccessCustomPageRef {
+		caps |= CapabilityAccessCustomPageRef
+	}
+	if r.DevicePostureIntegrationRef {
+		caps |= CapabilityDevicePostureIntegrationRef
+	}
+	if r.PlatformObject {
+		caps |= CapabilityPlatformObject
+	}
+	if r.PrivateRoute != nil {
+		caps |= CapabilityPrivateRoute
+	}
+	if r.Backend != nil {
+		caps |= CapabilityBackend
+	}
+	return caps
+}
+
+// PlatformObjectRequest constructs an authorization request for managing
+// platform-scoped Cloudflare resources in a namespace.
+func PlatformObjectRequest() Request {
+	return Request{PlatformObject: true}
+}
+
+// AccessPolicyRefRequest constructs an authorization request for referencing a
+// platform AccessPolicy across namespaces.
+func AccessPolicyRefRequest() Request {
+	return Request{AccessPolicyRef: true}
+}
+
+// AccessCustomPageRefRequest constructs an authorization request for
+// referencing a platform AccessCustomPage across namespaces.
+func AccessCustomPageRefRequest() Request {
+	return Request{AccessCustomPageRef: true}
+}
+
+// DevicePostureIntegrationRefRequest constructs an authorization request for
+// referencing a platform DevicePostureIntegration across namespaces.
+func DevicePostureIntegrationRefRequest() Request {
+	return Request{DevicePostureIntegrationRef: true}
+}
+
+// UnprotectedRequest constructs an authorization request for serving traffic
+// without a managing AccessApplication on a given hostname and exposure.
+func UnprotectedRequest(hostname string, exposure v1alpha1.Exposure) Request {
+	return Request{Hostname: hostname, Exposure: exposure, Unprotected: true}
+}
+
 // Decision is the deterministic result of evaluating account grants.
 type Decision struct {
 	Allowed    bool
 	Reason     string
 	Message    string
 	GrantIndex int
+	granted    Capability
+}
+
+// Capability returns the verified Grant token associated with this decision.
+func (d Decision) Capability() Grant {
+	if !d.Allowed {
+		return Grant{}
+	}
+	return Grant{
+		allowed:    true,
+		grantIndex: d.GrantIndex,
+		granted:    d.granted,
+	}
 }
 
 type gateFailure struct {
@@ -110,7 +230,13 @@ func Evaluate(account *v1alpha1.CloudflareAccount, namespace *corev1.Namespace, 
 
 		failures := evaluateGrant(grant, namespace, request)
 		if len(failures) == 0 {
-			return Decision{Allowed: true, Reason: ReasonAllowed, Message: "request is allowed", GrantIndex: index}
+			return Decision{
+				Allowed:    true,
+				Reason:     ReasonAllowed,
+				Message:    "request is allowed",
+				GrantIndex: index,
+				granted:    request.Capabilities(),
+			}
 		}
 		matchedFailures = append(matchedFailures, failures)
 	}
