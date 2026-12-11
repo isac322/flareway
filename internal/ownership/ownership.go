@@ -61,8 +61,12 @@ func (p *SecretKeyProvider) GetOrCreateKey(ctx context.Context) ([]byte, error) 
 	key := types.NamespacedName{Namespace: p.OperatorNamespace, Name: SecretName}
 	current := &corev1.Secret{}
 	if err := p.Client.Get(ctx, key, current); err == nil {
-		if len(current.Data[SecretKey]) == KeyLengthBytes {
-			return current.Data[SecretKey], nil
+		existing := current.Data[SecretKey]
+		if len(existing) == KeyLengthBytes {
+			return existing, nil
+		}
+		if len(existing) > 0 {
+			return nil, fmt.Errorf("ownership key Secret %s has invalid key length %d, want %d; refusing to overwrite existing key material", key, len(existing), KeyLengthBytes)
 		}
 		material, err := newKeyMaterial()
 		if err != nil {

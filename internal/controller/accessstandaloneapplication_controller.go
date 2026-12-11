@@ -59,7 +59,6 @@ const (
 	accessStandaloneApplicationSecretID                = "flareway.bhyoo.com/access-standalone-application-id"
 	accessStandaloneApplicationDeleteAccountAnnotation = "flareway.bhyoo.com/delete-account-binding"
 	accessStandaloneDeleteBindingDomain                = "flareway.bhyoo.com/access-standalone-delete-binding/v1"
-	standaloneSCIMDigestAnnotation                     = "flareway.bhyoo.com/scim-credential-digest"
 	accessStandaloneApplicationRequeue                 = 2 * time.Second
 )
 
@@ -131,7 +130,7 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 	if err != nil {
 		var pendingErr accessReferencePendingError
 		if errors.As(err, &pendingErr) || isAccessDependencyPendingError(err) || faults.ClassOf(err) == faults.ClassPending {
-			if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, "Pending", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, ""); patchErr != nil {
+			if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, "Pending", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, "", object.Status.AppliedSCIMCredentialDigest); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
 			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
@@ -207,12 +206,9 @@ func (r *AccessStandaloneApplicationReconciler) Reconcile(ctx context.Context, r
 		return ctrl.Result{}, nil
 	}
 	if !flarecloudflare.AccessApplicationMatchesInput(remote, input) {
-		return ctrl.Result{RequeueAfter: accessStandaloneApplicationRequeue}, r.patchStatus(ctx, object, remote, scope, true, secretRef, metav1.ConditionTrue, metav1.ConditionFalse, "Updating", "Waiting for the updated standalone Access application to be observed", object.Status.AppliedHash, object.Status.AppliedAt, account.Spec.AccountID)
+		return ctrl.Result{RequeueAfter: accessStandaloneApplicationRequeue}, r.patchStatus(ctx, object, remote, scope, true, secretRef, metav1.ConditionTrue, metav1.ConditionFalse, "Updating", "Waiting for the updated standalone Access application to be observed", object.Status.AppliedHash, object.Status.AppliedAt, account.Spec.AccountID, object.Status.AppliedSCIMCredentialDigest)
 	}
-	if err := r.patchStatus(ctx, object, remote, scope, true, secretRef, metav1.ConditionTrue, metav1.ConditionTrue, "Ready", "Standalone Access application is synchronized", object.Status.AppliedHash, object.Status.AppliedAt, account.Spec.AccountID); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.syncStandaloneSCIMDigestAnnotation(ctx, object, scimDigest); err != nil {
+	if err := r.patchStatus(ctx, object, remote, scope, true, secretRef, metav1.ConditionTrue, metav1.ConditionTrue, "Ready", "Standalone Access application is synchronized", object.Status.AppliedHash, object.Status.AppliedAt, account.Spec.AccountID, scimDigest); err != nil {
 		return ctrl.Result{}, err
 	}
 	stamp := newGateStamp(decision.DesiredHash, r.now())
@@ -335,7 +331,7 @@ func (r *AccessStandaloneApplicationReconciler) ensureManaged(ctx context.Contex
 		return remote, secretRef, false, standaloneApplicationInvalid("Conflict", "remote application type %q does not match immutable desired type %q", remote.Type, input.Type)
 	}
 	remoteMatches := flarecloudflare.AccessApplicationMatchesInput(remote, input)
-	recordedDigest := object.Annotations[standaloneSCIMDigestAnnotation]
+	recordedDigest := object.Status.AppliedSCIMCredentialDigest
 	scimCredentialRotated := scimDigest != "" &&
 		((recordedDigest != "" && recordedDigest != scimDigest) ||
 			(recordedDigest == "" && appliedHashChanged))
@@ -1206,7 +1202,7 @@ func (r *AccessStandaloneApplicationReconciler) finishError(ctx context.Context,
 		r.clearStandaloneApplicationUpdate(object)
 	}
 	remote := standaloneApplicationFromStatus(object.Status)
-	if patchErr := r.patchStatus(ctx, object, remote, flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, reason, err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, ""); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, remote, flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), metav1.ConditionFalse, metav1.ConditionFalse, reason, err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, "", object.Status.AppliedSCIMCredentialDigest); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	if terminal {
@@ -1220,7 +1216,7 @@ func (r *AccessStandaloneApplicationReconciler) finishRemoteError(ctx context.Co
 	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, "Accepted") {
 		accepted = metav1.ConditionTrue
 	}
-	if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), accepted, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, ""); patchErr != nil {
+	if patchErr := r.patchStatus(ctx, object, standaloneApplicationFromStatus(object.Status), flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}, object.Status.OwnershipVerified, standaloneStatusSecretRef(object.Status), accepted, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt, "", object.Status.AppliedSCIMCredentialDigest); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}
 	return ctrl.Result{}, err
@@ -1228,10 +1224,10 @@ func (r *AccessStandaloneApplicationReconciler) finishRemoteError(ctx context.Co
 
 func (r *AccessStandaloneApplicationReconciler) finishObserved(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, remote flarecloudflare.AccessApplication, scope flarecloudflare.AccessScope, ready metav1.ConditionStatus, reason, message string) (ctrl.Result, error) {
 	owned := object.Status.OwnershipVerified && object.Status.ApplicationID == remote.ID
-	return ctrl.Result{}, r.patchStatus(ctx, object, remote, scope, owned, standaloneStatusSecretRef(object.Status), metav1.ConditionTrue, ready, reason, message, object.Status.AppliedHash, object.Status.AppliedAt, "")
+	return ctrl.Result{}, r.patchStatus(ctx, object, remote, scope, owned, standaloneStatusSecretRef(object.Status), metav1.ConditionTrue, ready, reason, message, object.Status.AppliedHash, object.Status.AppliedAt, "", object.Status.AppliedSCIMCredentialDigest)
 }
 
-func (r *AccessStandaloneApplicationReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, remote flarecloudflare.AccessApplication, scope flarecloudflare.AccessScope, owned bool, secretRef *corev1.LocalObjectReference, accepted, ready metav1.ConditionStatus, reason, message, appliedHash string, appliedAt *metav1.Time, appliedAccountID string) error {
+func (r *AccessStandaloneApplicationReconciler) patchStatus(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, remote flarecloudflare.AccessApplication, scope flarecloudflare.AccessScope, owned bool, secretRef *corev1.LocalObjectReference, accepted, ready metav1.ConditionStatus, reason, message, appliedHash string, appliedAt *metav1.Time, appliedAccountID, appliedSCIMCredentialDigest string) error {
 	if accepted != metav1.ConditionTrue || ready != metav1.ConditionTrue {
 		forgetGate(r.Invalidator, "AccessStandaloneApplication", client.ObjectKeyFromObject(object))
 	}
@@ -1243,6 +1239,7 @@ func (r *AccessStandaloneApplicationReconciler) patchStatus(ctx context.Context,
 		if appliedAccountID != "" {
 			object.Status.AppliedAccountID = appliedAccountID
 		}
+		object.Status.AppliedSCIMCredentialDigest = appliedSCIMCredentialDigest
 	}
 	if remote.ID != "" {
 		object.Status.ApplicationID = remote.ID
@@ -1450,29 +1447,6 @@ func standaloneSCIMCredentialDigest(cfg *flarecloudflare.AccessSCIMConfigInput) 
 	}
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
-}
-
-func (r *AccessStandaloneApplicationReconciler) syncStandaloneSCIMDigestAnnotation(ctx context.Context, object *v1alpha1.AccessStandaloneApplication, digest string) error {
-	if object == nil {
-		return nil
-	}
-	current := ""
-	if object.Annotations != nil {
-		current = object.Annotations[standaloneSCIMDigestAnnotation]
-	}
-	if current == digest {
-		return nil
-	}
-	before := object.DeepCopy()
-	if digest == "" {
-		delete(object.Annotations, standaloneSCIMDigestAnnotation)
-	} else {
-		if object.Annotations == nil {
-			object.Annotations = make(map[string]string, 1)
-		}
-		object.Annotations[standaloneSCIMDigestAnnotation] = digest
-	}
-	return r.Patch(ctx, object, client.MergeFrom(before))
 }
 
 func effectiveStandaloneDeletionPolicy(policy v1alpha1.DeletionPolicy) v1alpha1.DeletionPolicy {

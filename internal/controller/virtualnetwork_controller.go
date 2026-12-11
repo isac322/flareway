@@ -110,10 +110,11 @@ func (r *VirtualNetworkReconciler) Reconcile(ctx context.Context, request ctrl.R
 		if getErr != nil {
 			return r.finishRemoteError(ctx, object, getErr)
 		}
+		owned := object.Status.OwnershipVerified && object.Status.VirtualNetworkID == remote.ID
 		if conflict := validateObservedVirtualNetwork(object, remote); conflict != "" {
-			return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, false, metav1.ConditionFalse, "Conflict", conflict)
+			return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, owned, metav1.ConditionFalse, "Conflict", conflict)
 		}
-		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, false, metav1.ConditionTrue, "Observed", "Virtual network is observed without mutation")
+		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, remote, owned, metav1.ConditionTrue, "Observed", "Virtual network is observed without mutation")
 	}
 
 	input := flarecloudflare.VirtualNetworkInput{Name: object.Spec.Name, IsDefault: object.Spec.IsDefault, Comment: ownerComment}

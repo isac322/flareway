@@ -56,8 +56,9 @@ type Inputs struct {
 // keyed by namespaced name. HTTPRoute entries preserve parent statuses owned by
 // other controllers and replace only ControllerName entries.
 type Statuses struct {
-	Gateway            gatewayv1.GatewayStatus
-	HTTPRoutes         map[types.NamespacedName]gatewayv1.HTTPRouteStatus
-	BackendTLSPolicies map[types.NamespacedName]gatewayv1.PolicyStatus
-	AccessApplications map[types.NamespacedName]AccessApplicationCompilation
+	Gateway                      gatewayv1.GatewayStatus
+	HTTPRoutes                   map[types.NamespacedName]gatewayv1.HTTPRouteStatus
+	BackendTLSPolicies           map[types.NamespacedName]gatewayv1.PolicyStatus
+	AccessApplications           map[types.NamespacedName]AccessApplicationCompilation
+	HasSecurityListenerRejection bool
 }

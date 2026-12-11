@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -162,4 +163,104 @@ func findZeroTrustCondition(conditions []metav1.Condition, conditionType string)
 		}
 	}
 	return nil
+}
+
+func TestZeroTrustListDeletionBlockedByReferencingConsumers(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account"},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID:   "0123456789abcdef0123456789abcdef",
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "platform", Name: "api-token", Key: "token"}},
+			Grants:      []v1alpha1.CloudflareAccountGrant{{NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"platform": "true"}}, PlatformObjects: v1alpha1.GrantPermissionAllowed}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{Conditions: []metav1.Condition{
+			{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue},
+			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue},
+		}},
+	}
+	makeList := func(name, listID string) *v1alpha1.ZeroTrustList {
+		return &v1alpha1.ZeroTrustList{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "platform", Finalizers: []string{v1alpha1.ZeroTrustListFinalizer}},
+			Spec:       v1alpha1.ZeroTrustListSpec{AccountRef: corev1.LocalObjectReference{Name: "account"}, Name: name, Type: v1alpha1.ZeroTrustListTypeIP, ManagementPolicy: v1alpha1.ManagementPolicyManaged, DeletionPolicy: v1alpha1.DeletionPolicyDelete},
+			Status:     v1alpha1.ZeroTrustListStatus{ListID: listID, OwnershipVerified: true},
+		}
+	}
+	consumers := []struct {
+		name     string
+		consumer client.Object
+		wantRef  string
+	}{
+		{
+			name:     "gateway-policy",
+			consumer: &v1alpha1.ZeroTrustGatewayPolicy{ObjectMeta: metav1.ObjectMeta{Name: "gwp", Namespace: "platform"}, Spec: v1alpha1.ZeroTrustGatewayPolicySpec{ListRefs: []v1alpha1.ZeroTrustGatewayListReference{{Name: "target-list"}}}},
+			wantRef:  "ZeroTrustGatewayPolicy/platform/gwp",
+		},
+		{
+			name:     "access-policy",
+			consumer: &v1alpha1.AccessPolicy{ObjectMeta: metav1.ObjectMeta{Name: "ap", Namespace: "platform"}, Spec: v1alpha1.AccessPolicySpec{Include: []v1alpha1.AccessRule{{IPList: &v1alpha1.AccessListRule{ListRef: &v1alpha1.AccessObjectReference{Name: "target-list"}}}}}},
+			wantRef:  "AccessPolicy/platform/ap",
+		},
+		{
+			name:     "access-group",
+			consumer: &v1alpha1.AccessGroup{ObjectMeta: metav1.ObjectMeta{Name: "ag", Namespace: "platform"}, Spec: v1alpha1.AccessGroupSpec{Exclude: []v1alpha1.AccessRule{{EmailList: &v1alpha1.AccessListRule{ListRef: &v1alpha1.AccessObjectReference{Name: "target-list"}}}}}},
+			wantRef:  "AccessGroup/platform/ag",
+		},
+		{
+			name:     "access-standalone-infra",
+			consumer: &v1alpha1.AccessStandaloneApplication{ObjectMeta: metav1.ObjectMeta{Name: "asa", Namespace: "platform"}, Spec: v1alpha1.AccessStandaloneApplicationSpec{Infrastructure: &v1alpha1.AccessInfrastructureApplicationSpec{Policies: []v1alpha1.AccessInfrastructureApplicationPolicy{{Include: []v1alpha1.AccessRule{{IPList: &v1alpha1.AccessListRule{ListID: "list-target"}}}}}}}},
+			wantRef:  "AccessStandaloneApplication/platform/asa",
+		},
+	}
+
+	for _, tc := range consumers {
+		t.Run(tc.name, func(t *testing.T) {
+			list := makeList("target-list", "list-target")
+			kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.ZeroTrustList{}).WithObjects(
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-id")}},
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "platform", Labels: map[string]string{"platform": "true"}}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "platform", Name: "api-token"}, Data: map[string][]byte{"token": []byte("api-token")}},
+				account, list, tc.consumer,
+			).Build()
+			remote := newFakeGlobalGatewayCloudflare()
+			remote.putList(flarecloudflare.GatewayList{ID: "list-target", Name: "target-list", Type: flarecloudflare.GatewayListTypeIP})
+			reconciler := &ZeroTrustListReconciler{Client: kube, Scheme: scheme, APIReader: kube, NewCloudflareClient: remote.Client}
+
+			key := client.ObjectKeyFromObject(list)
+			if err := kube.Delete(ctx, list); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err == nil {
+				t.Fatal("expected deletion blocked while consumer references ZeroTrustList")
+			}
+			var current v1alpha1.ZeroTrustList
+			if err := kube.Get(ctx, key, &current); err != nil {
+				t.Fatal(err)
+			}
+			blocked := findZeroTrustCondition(current.Status.Conditions, "CleanupBlocked")
+			if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Referenced" || !strings.Contains(blocked.Message, tc.wantRef) {
+				t.Fatalf("CleanupBlocked = %#v, want Referenced mentioning %q", blocked, tc.wantRef)
+			}
+			if len(remote.lists) == 0 {
+				t.Fatal("remote list deleted despite referencing consumer")
+			}
+
+			if err := kube.Delete(ctx, tc.consumer); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatalf("expected deletion to succeed once consumer deleted, got %v", err)
+			}
+			if _, exists := remote.lists["list-target"]; exists {
+				t.Fatal("remote list still exists after unreferenced deletion")
+			}
+		})
+	}
 }

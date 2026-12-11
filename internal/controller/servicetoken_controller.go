@@ -60,6 +60,7 @@ type ServiceTokenReconciler struct {
 	APIReader           client.Reader
 	Scheme              *runtime.Scheme
 	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	NewCloudflareClient NewAccessCloudflareClient
 	Now                 func() time.Time
 	Freshness           freshness.Policy
@@ -305,6 +306,21 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		return ctrl.Result{}, r.patchStatus(ctx, object, scope, remote, metav1.ConditionFalse, "Conflict", "remote service token ID is not verified as owned or adopted", serviceTokenStatusUpdate{})
 	}
 	if !serviceTokenMatchesInput(remote, input) {
+		shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+			r.DriftPolicy, r.Recorder, r.Invalidator, "ServiceToken", object, "ReconcileServiceToken",
+			fmt.Sprintf("Service token %s", id),
+			object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID,
+			object.Status.Conditions, "Ready",
+		)
+		if shouldHold {
+			if alreadyHeld {
+				return ctrl.Result{}, nil
+			}
+			if patchErr := r.patchReadyError(ctx, object, "DriftHold", holdMessage); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+			return ctrl.Result{}, nil
+		}
 		remote, err = api.UpdateServiceToken(ctx, scope, id, input)
 		if err != nil {
 			return ctrl.Result{}, r.finishRemoteError(ctx, object, err)
@@ -950,6 +966,14 @@ func (r *ServiceTokenReconciler) patchRemoteErrorForAttempt(ctx context.Context,
 		*object = *current
 		return nil
 	})
+}
+
+func (r *ServiceTokenReconciler) patchReadyError(ctx context.Context, object *v1alpha1.ServiceToken, reason, message string) error {
+	forgetGate(r.Invalidator, "ServiceToken", client.ObjectKeyFromObject(object))
+	base := client.MergeFrom(object.DeepCopy())
+	object.Status.ObservedGeneration = object.Generation
+	object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", reason, message, nil, r.now())
+	return r.Status().Patch(ctx, object, base)
 }
 
 func (r *ServiceTokenReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.ServiceToken, err error) error {

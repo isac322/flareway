@@ -1624,6 +1624,15 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              createAttemptAccountId:
+                description: CreateAttemptAccountID records the Cloudflare account
+                  ID for CreateAttemptName.
+                type: string
+              createAttemptName:
+                description: |-
+                  CreateAttemptName records the remote policy name attempted before CreateAccessPolicy
+                  so crash recovery only adopts policies initiated by this resource.
+                type: string
               observed:
                 description: AccessPolicyObservedState records mutable Cloudflare
                   policy fields.

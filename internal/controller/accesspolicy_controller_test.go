@@ -19,9 +19,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
+	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -106,10 +108,18 @@ func accessPolicyTestObject(name string) *v1alpha1.AccessPolicy {
 // makes an orphaned policy observable.
 type accessPolicyFakeCloudflare struct {
 	flarecloudflare.AccessAPI
-	policies map[string]flarecloudflare.AccessPolicy
-	creates  int
-	updates  int
-	next     int
+	policies    map[string]flarecloudflare.AccessPolicy
+	getGroupErr error
+	creates     int
+	updates     int
+	next        int
+}
+
+func (f *accessPolicyFakeCloudflare) GetAccessGroup(_ context.Context, _ flarecloudflare.AccessScope, id string) (flarecloudflare.AccessGroup, error) {
+	if f.getGroupErr != nil {
+		return flarecloudflare.AccessGroup{}, f.getGroupErr
+	}
+	return flarecloudflare.AccessGroup{ID: id, Name: "ext-grp"}, nil
 }
 
 func (f *accessPolicyFakeCloudflare) CreateAccessPolicy(_ context.Context, input flarecloudflare.AccessPolicyInput) (flarecloudflare.AccessPolicy, error) {
@@ -323,5 +333,78 @@ func TestAccessPolicyDependencyWatchEnqueuesCrossNamespaceDependents(t *testing.
 	requests = reconciler.policiesForDependency(ctx, localDep)
 	if len(requests) != 1 || requests[0].NamespacedName != want {
 		t.Fatalf("policiesForDependency(same-namespace dependency) = %v, want [%v]", requests, want)
+	}
+}
+
+func TestAccessPolicyCloudflareErrorRequeuesUncheckpointedHijackBlockedAndPeerWatch(t *testing.T) {
+	ctx := context.Background()
+
+	// (1) Uncheckpointed pre-existing remote name must Conflict instead of silently hijacking without AdoptById.
+	hijackPolicy := accessPolicyTestObject("preexisting")
+	kube, scheme := accessPolicyTestFixture(t, v1alpha1.GrantPermissionAllowed, hijackPolicy)
+	marker := "flareway/cluster-id/tenant-a/preexisting"
+	api := &accessPolicyFakeCloudflare{policies: map[string]flarecloudflare.AccessPolicy{
+		"foreign-1": {ID: "foreign-1", Name: marker, Decision: string(v1alpha1.AccessPolicyDecisionAllow), Include: []flarecloudflare.ResolvedAccessRule{{Kind: "everyone"}}},
+	}}
+	reconciler := &AccessPolicyReconciler{
+		Client: kube, Scheme: scheme,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return api, nil },
+	}
+	key := client.ObjectKeyFromObject(hijackPolicy)
+	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("unexpected error on uncheckpointed hijack check: %v", err)
+	}
+	if api.updates != 0 || api.creates != 0 {
+		t.Fatalf("uncheckpointed remote policy was mutated: creates=%d updates=%d", api.creates, api.updates)
+	}
+	var current v1alpha1.AccessPolicy
+	if err := kube.Get(ctx, key, &current); err != nil {
+		t.Fatal(err)
+	}
+	if ready := meta.FindStatusCondition(current.Status.Conditions, "Ready"); ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "Conflict" {
+		t.Fatalf("Ready = %#v, want False/Conflict", ready)
+	}
+
+	// (2) Transient 503 during external rule resolution preserves Accepted=True and returns error for retry.
+	convPolicy := accessPolicyTestObject("transient-rule")
+	convPolicy.Spec.Include = []v1alpha1.AccessRule{{Group: &v1alpha1.AccessGroupRule{GroupRef: v1alpha1.AccessObjectReference{ExternalID: "ext-grp"}}}}
+	convPolicy.Status.PolicyID = "conv-id"
+	convPolicy.Status.OwnershipVerified = true
+	convPolicy.Status.AppliedGeneration = 1
+	convPolicy.Generation = 1
+	convPolicy.Status.Conditions = []metav1.Condition{
+		{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+		{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+	}
+	kube2, scheme2 := accessPolicyTestFixture(t, v1alpha1.GrantPermissionAllowed, convPolicy)
+	api2 := &accessPolicyFakeCloudflare{
+		policies:    map[string]flarecloudflare.AccessPolicy{},
+		getGroupErr: &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable},
+	}
+	reconciler2 := &AccessPolicyReconciler{
+		Client: kube2, Scheme: scheme2,
+		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return api2, nil },
+	}
+	if _, err := reconciler2.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(convPolicy)}); err == nil {
+		t.Fatal("expected error return for transient CloudflareError rule resolution")
+	}
+	var afterTransient v1alpha1.AccessPolicy
+	if err := kube2.Get(ctx, client.ObjectKeyFromObject(convPolicy), &afterTransient); err != nil {
+		t.Fatal(err)
+	}
+	if acc := meta.FindStatusCondition(afterTransient.Status.Conditions, "Accepted"); acc == nil || acc.Status != metav1.ConditionTrue {
+		t.Fatalf("transient rule error demoted Accepted: %#v", acc)
+	}
+	if rdy := meta.FindStatusCondition(afterTransient.Status.Conditions, "Ready"); rdy == nil || rdy.Status != metav1.ConditionFalse || rdy.Reason != "CloudflareError" {
+		t.Fatalf("Ready = %#v, want False/CloudflareError", rdy)
+	}
+
+	// (3) policiesForPeer wakes same-namespace peers without enqueueing self.
+	sibling := accessPolicyTestObject("sibling")
+	kube3, scheme3 := accessPolicyTestFixture(t, v1alpha1.GrantPermissionAllowed, hijackPolicy, sibling)
+	r3 := &AccessPolicyReconciler{Client: kube3, Scheme: scheme3}
+	reqs := r3.policiesForPeer(ctx, hijackPolicy)
+	if len(reqs) != 1 || reqs[0].NamespacedName != client.ObjectKeyFromObject(sibling) {
+		t.Fatalf("policiesForPeer = %v, want [%v]", reqs, client.ObjectKeyFromObject(sibling))
 	}
 }

@@ -214,6 +214,48 @@ func TestWARPConnectorObserveOnlyReportsDriftWithoutSecretsOrMutation(t *testing
 	}
 }
 
+func TestWARPConnectorObserveOnlyPreservesExistingTokenSecret(t *testing.T) {
+	ctx := context.Background()
+	clock := time.Date(2026, time.September, 14, 13, 0, 0, 0, time.UTC)
+	remote := newFakeWARPConnectorCloudflare()
+	kube, reconciler, object := newWARPConnectorTestReconciler(t, remote, clock)
+	if err := kube.Create(ctx, object); err != nil {
+		t.Fatal(err)
+	}
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(object)}
+	reconcileWARPConnector(ctx, t, reconciler, request, "add finalizer")
+	reconcileWARPConnector(ctx, t, reconciler, request, "prepare create recovery")
+	reconcileWARPConnector(ctx, t, reconciler, request, "converge managed connector")
+
+	var current flarewayv1alpha1.WARPConnector
+	if err := kube.Get(ctx, request.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	if current.Status.TokenSecretRef == nil || current.Status.TokenSecretRef.Name == "" {
+		t.Fatalf("managed connector Status.TokenSecretRef is nil: %#v", current.Status)
+	}
+	secretKey := types.NamespacedName{Namespace: object.Namespace, Name: current.Status.TokenSecretRef.Name}
+	var secretBefore corev1.Secret
+	if err := kube.Get(ctx, secretKey, &secretBefore); err != nil {
+		t.Fatalf("managed connector token Secret missing: %v", err)
+	}
+	tunnelID := current.Status.TunnelID
+	current.Spec.ManagementPolicy = flarewayv1alpha1.ManagementPolicyObserveOnly
+	current.Spec.ExternalRef = &flarewayv1alpha1.WARPConnectorExternalReference{TunnelID: tunnelID}
+	if err := kube.Update(ctx, &current); err != nil {
+		t.Fatal(err)
+	}
+
+	reconcileWARPConnector(ctx, t, reconciler, request, "transition Managed -> ObserveOnly")
+	var secretAfter corev1.Secret
+	if err := kube.Get(ctx, secretKey, &secretAfter); err != nil {
+		t.Fatalf("ObserveOnly deleted existing WARP connector token Secret: %v", err)
+	}
+	if string(secretAfter.Data[flarewayv1alpha1.WARPConnectorTokenSecretKey]) != string(secretBefore.Data[flarewayv1alpha1.WARPConnectorTokenSecretKey]) {
+		t.Fatalf("ObserveOnly modified token Secret contents")
+	}
+}
+
 func TestWARPConnectorAdoptionVerifiesExpectedNameBeforeMutation(t *testing.T) {
 	ctx := context.Background()
 	clock := time.Date(2026, time.September, 14, 14, 0, 0, 0, time.UTC)

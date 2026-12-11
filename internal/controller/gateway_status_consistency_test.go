@@ -605,6 +605,39 @@ var _ = ginkgo.Describe("Gateway tunnel status consistency (issue 92)", func() {
 		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesBefore), "Hold must not write the remote")
 	})
 
+	ginkgo.It("QA-92-18B allows consecutive spec edits under DriftPolicy=Hold while Desired exceeds Applied", func() {
+		f := newQA92Fixture(ginkgo.GinkgoT(), qa92FixtureOptions{driftPolicy: DriftPolicyHold})
+		f.converge()
+
+		var current gatewayv1.Gateway
+		gomega.Expect(f.direct.Get(f.ctx, f.gatewayKey, &current)).To(gomega.Succeed())
+		initialHost := string(*current.Spec.Listeners[0].Hostname)
+
+		appliedVersion := f.tunnel().Status.ConfigVersion.Applied
+		updatesBefore := f.remote.updates
+
+		f.setListenerHostname("edge-b.example.com")
+		_, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesBefore + 1))
+		gomega.Expect(f.tunnel().Status.ConfigVersion.Desired).To(gomega.Equal(appliedVersion + 1))
+		gomega.Expect(f.tunnel().Status.ConfigVersion.Applied).To(gomega.Equal(appliedVersion))
+
+		f.setListenerHostname(initialHost)
+		_, err = f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(f.remote.updates).To(gomega.Equal(updatesBefore + 2))
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionDriftDetected).Status).To(gomega.Equal(metav1.ConditionFalse))
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Reason).NotTo(gomega.Equal("DriftHold"))
+
+		f.remote.remoteVersion += 5
+		result, err := f.reconciler.Reconcile(f.ctx, f.request)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(result.RequeueAfter).To(gomega.BeNumerically(">", 0))
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionDriftDetected).Status).To(gomega.Equal(metav1.ConditionTrue))
+		gomega.Expect(f.condition(v1alpha1.CloudflareTunnelConditionConfigApplied).Reason).To(gomega.Equal("DriftHold"))
+	})
+
 	// QA-92-19: losing the xDS ACK after convergence demotes ConfigApplied to a
 	// real False transition; re-ACKing reconverges.
 	ginkgo.It("QA-92-19 demotes ConfigApplied when the ACKed snapshot is lost", func() {

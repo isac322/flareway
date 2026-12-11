@@ -23,6 +23,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
 	"github.com/isac322/flareway/internal/ir"
@@ -172,5 +174,97 @@ func TestGatewayRouteWatchIgnoresWARPConnectorReferences(t *testing.T) {
 	}
 	if requests := (&GatewayReconciler{}).mapPrivateRouteToGateways(context.Background(), route); len(requests) != 0 {
 		t.Fatalf("WARPConnector route enqueued Gateway reconciles: %#v", requests)
+	}
+}
+
+func TestDeviceSettingsDefaultRecordsObservedCacheAndPreservesLKGOnPendingEdit(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	trueVal := true
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "acct", Generation: 1},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID: "acct-1",
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{
+			Verified: v1alpha1.CloudflareAccountVerifiedStatus{AccountID: "acct-1"},
+			Conditions: []metav1.Condition{
+				{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+				{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+			},
+		},
+	}
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "tenant"},
+		Spec:       v1alpha1.CloudflareTunnelSpec{AccountRef: corev1.LocalObjectReference{Name: "acct"}},
+		Status:     v1alpha1.CloudflareTunnelStatus{AccountID: "acct-1", OwnershipVerified: true},
+	}
+	ds := &v1alpha1.DeviceSettings{
+		ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "tenant", Generation: 1},
+		Spec: v1alpha1.DeviceSettingsSpec{
+			AccountRef:       corev1.LocalObjectReference{Name: "acct"},
+			ManagementPolicy: v1alpha1.ManagementPolicyManaged,
+		},
+		Status: v1alpha1.DeviceSettingsStatus{
+			ObservedGeneration: 1,
+			AppliedGeneration:  1,
+			AppliedAccountID:   "acct-1",
+			Observed:           v1alpha1.DeviceSettingsValues{GatewayProxyEnabled: &trueVal, GatewayUDPProxyEnabled: &trueVal},
+			Conditions:         []metav1.Condition{{Type: v1alpha1.DeviceSettingsConditionAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 1}},
+		},
+	}
+
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(ns, account, tunnel, ds).Build()
+	r := &GatewayReconciler{Client: kube}
+	observed, msg, fallback, fromCache, err := r.privateDeviceSettingsForTunnel(ctx, account, tunnel)
+	if err != nil || msg != "" || fallback || fromCache || !observed.GatewayProxyEnabled || !observed.GatewayUDPProxyEnabled {
+		t.Fatalf("unexpected DeviceSettings/default read: obs=%+v msg=%q fallback=%v cache=%v err=%v", observed, msg, fallback, fromCache, err)
+	}
+	// Reading a CR must not seed the CR-less API fallback cache (so deleting DeviceSettings/default fails closed).
+	if _, ok := r.cachedObservedDeviceSettings(account.Name, account.Spec.AccountID); ok {
+		t.Fatalf("did not expect DeviceSettings/default CR read to populate CR-less outage cache")
+	}
+
+	// Converged gen-1 transient error on DeviceSettings/default preserves gen-1 LKG instead of blocking.
+	ds.Status.Conditions[0] = metav1.Condition{Type: v1alpha1.DeviceSettingsConditionAccepted, Status: metav1.ConditionFalse, Reason: "CloudflareError", ObservedGeneration: 1}
+	if err := kube.Update(ctx, ds); err != nil {
+		t.Fatal(err)
+	}
+	observed, msg, _, _, err = r.privateDeviceSettingsForTunnel(ctx, account, tunnel)
+	if err != nil || msg != "" || !observed.GatewayProxyEnabled || !observed.GatewayUDPProxyEnabled {
+		t.Fatalf("expected LKG preserved during converged gen-1 CloudflareError on DeviceSettings/default: obs=%+v msg=%q err=%v", observed, msg, err)
+	}
+
+	// Simulate account outage alongside unapplied gen-2 edit (AppliedGeneration=1 != Generation=2): must fail closed.
+	account.Status.Conditions[1] = metav1.Condition{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionFalse, Reason: "CloudflareError", ObservedGeneration: 1}
+	ds.Generation = 2
+	ds.Status.ObservedGeneration = 2
+	ds.Status.Conditions[0] = metav1.Condition{Type: v1alpha1.DeviceSettingsConditionAccepted, Status: metav1.ConditionFalse, Reason: "Pending", ObservedGeneration: 2}
+	if err := kube.Update(ctx, ds); err != nil {
+		t.Fatal(err)
+	}
+	_, msg, _, _, err = r.privateDeviceSettingsForTunnel(ctx, account, tunnel)
+	if err != nil || msg == "" {
+		t.Fatalf("expected unapplied gen-2 Pending DeviceSettings/default during outage to fail closed, got msg=%q err=%v", msg, err)
+	}
+
+	// Deleted DeviceSettings/default during account outage must also fail closed.
+	if err := kube.Delete(ctx, ds); err != nil {
+		t.Fatal(err)
+	}
+	_, msg, _, _, err = r.privateDeviceSettingsForTunnel(ctx, account, tunnel)
+	if err != nil || msg == "" {
+		t.Fatalf("expected deleted DeviceSettings/default during outage to fail closed, got msg=%q err=%v", msg, err)
 	}
 }

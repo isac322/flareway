@@ -56,12 +56,12 @@ func TestParseMaskedPrefix(t *testing.T) {
 }
 
 func TestPrivateHostnameValidationAndOverlap(t *testing.T) {
-	for _, valid := range []string{"admin.example.internal", "*.example.internal"} {
+	for _, valid := range []string{"admin.example.internal", "*.example.internal", "localhost", "*.local", "*.internal"} {
 		if got, err := normalizedPrivateHostname(valid); err != nil || got != valid {
 			t.Fatalf("normalizedPrivateHostname(%q) = %q, %v", valid, got, err)
 		}
 	}
-	for _, invalid := range []string{"*.*.example.internal", "api.*.internal", "partial*.example.internal", "example", "Example.Internal", "example.internal.", "*.internal", "a..example.internal", "-bad.example.internal", "bad-.example.internal", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.internal"} {
+	for _, invalid := range []string{"*.*.example.internal", "api.*.internal", "partial*.example.internal", "*", "*.", "Example.Internal", "example.internal.", "a..example.internal", "-bad.example.internal", "bad-.example.internal", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.internal"} {
 		if _, err := normalizedPrivateHostname(invalid); err == nil {
 			t.Fatalf("normalizedPrivateHostname(%q) succeeded, want error", invalid)
 		}

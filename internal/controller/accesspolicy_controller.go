@@ -105,10 +105,16 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	}
 	include, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Include)
 	if hardErr := captureRuleErr(err); hardErr != nil {
+		if reason := accessReferenceErrorReason(hardErr); reason == "CloudflareError" {
+			return r.finishAccessPolicyError(ctx, object, reason, hardErr)
+		}
 		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
 	}
 	require, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Require)
 	if hardErr := captureRuleErr(err); hardErr != nil {
+		if reason := accessReferenceErrorReason(hardErr); reason == "CloudflareError" {
+			return r.finishAccessPolicyError(ctx, object, reason, hardErr)
+		}
 		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
 	}
 	if object.Spec.Require == nil {
@@ -116,6 +122,9 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 	}
 	exclude, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Exclude)
 	if hardErr := captureRuleErr(err); hardErr != nil {
+		if reason := accessReferenceErrorReason(hardErr); reason == "CloudflareError" {
+			return r.finishAccessPolicyError(ctx, object, reason, hardErr)
+		}
 		return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, object.Status.OwnershipVerified, nil, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
 	}
 	if pendingRuleErr != nil {
@@ -244,6 +253,9 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 				return r.finishAccessPolicyError(ctx, object, accessPolicyErrorReason(err), err)
 			}
 			if found {
+				if object.Status.CreateAttemptName != input.Name || object.Status.CreateAttemptAccountID != account.Spec.AccountID {
+					return ctrl.Result{}, r.patchAccessPolicyStatus(ctx, object, "", nil, false, nil, metav1.ConditionFalse, "Conflict", fmt.Sprintf("remote Access policy %q (%s) already exists without a prior create attempt checkpoint; set adoption.mode=AdoptById to adopt it", input.Name, recovered.ID))
+				}
 				remote = recovered
 				policyID = remote.ID
 				owned = true
@@ -257,6 +269,9 @@ func (r *AccessPolicyReconciler) Reconcile(ctx context.Context, request ctrl.Req
 					}
 				}
 			} else {
+				if err = r.persistAccessPolicyCreateAttempt(ctx, object, account.Spec.AccountID, input.Name); err != nil {
+					return ctrl.Result{}, err
+				}
 				remote, err = api.CreateAccessPolicy(ctx, input)
 				if err != nil {
 					return r.finishAccessPolicyError(ctx, object, accessPolicyErrorReason(err), err)
@@ -808,6 +823,35 @@ func (r *AccessPolicyReconciler) persistAccessPolicyIdentity(ctx context.Context
 	})
 }
 
+func (r *AccessPolicyReconciler) persistAccessPolicyCreateAttempt(ctx context.Context, object *v1alpha1.AccessPolicy, accountID, name string) error {
+	if object.Status.CreateAttemptName == name && object.Status.CreateAttemptAccountID == accountID {
+		return nil
+	}
+	if r.Client == nil {
+		object.Status.CreateAttemptName = name
+		object.Status.CreateAttemptAccountID = accountID
+		return nil
+	}
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		current := new(v1alpha1.AccessPolicy)
+		if err := r.Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+			return err
+		}
+		if current.Status.CreateAttemptName == name && current.Status.CreateAttemptAccountID == accountID {
+			*object = *current
+			return nil
+		}
+		base := client.MergeFrom(current.DeepCopy())
+		current.Status.CreateAttemptName = name
+		current.Status.CreateAttemptAccountID = accountID
+		if err := r.Status().Patch(ctx, current, base); err != nil {
+			return err
+		}
+		*object = *current
+		return nil
+	})
+}
+
 func findAccessPolicyByName(ctx context.Context, api flarecloudflare.AccessPolicyAPI, name string) (flarecloudflare.AccessPolicy, bool, error) {
 	remotes, err := api.ListAccessPolicies(ctx)
 	if err != nil {
@@ -839,11 +883,25 @@ func (r *AccessPolicyReconciler) SetupWithManager(manager ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index AccessPolicy accounts: %w", err)
 	}
-	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessPolicy{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.policiesForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConsumer)).Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConsumer)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.policiesForNamespace))
+	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessPolicy{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.policiesForPeer)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.policiesForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.policiesForDependency)).Watches(&v1alpha1.AccessApplication{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConsumer)).Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.policiesForConsumer)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.policiesForNamespace))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
 	return b.Complete(observedReconciler("access-policy", r))
+}
+func (r *AccessPolicyReconciler) policiesForPeer(ctx context.Context, object client.Object) []reconcile.Request {
+	var list v1alpha1.AccessPolicyList
+	if err := r.List(ctx, &list, client.InNamespace(object.GetNamespace())); err != nil {
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		if list.Items[i].Name == object.GetName() && list.Items[i].Namespace == object.GetNamespace() {
+			continue
+		}
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+	}
+	return requests
 }
 func (r *AccessPolicyReconciler) policiesForAccount(ctx context.Context, object client.Object) []reconcile.Request {
 	var list v1alpha1.AccessPolicyList

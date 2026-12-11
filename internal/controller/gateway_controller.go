@@ -201,11 +201,23 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	var gatewayClass gatewayv1.GatewayClass
 	if err := r.Get(ctx, types.NamespacedName{Name: string(gateway.Spec.GatewayClassName)}, &gatewayClass); err != nil {
 		if apierrors.IsNotFound(err) {
-			r.clearSnapshot(req.NamespacedName)
-			if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
-				return ctrl.Result{}, err
+			hasLiveDeployment, depErr := r.gatewayHasLiveDeployment(ctx, &gateway)
+			if depErr != nil {
+				return ctrl.Result{}, depErr
 			}
-			if err := r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", "Owning GatewayClass was not found"); err != nil {
+			secBlocked, secErr := r.gatewaySecurityBlockedOnMissingConfig(ctx, &gateway)
+			if secErr != nil {
+				return ctrl.Result{}, secErr
+			}
+			if !hasLiveDeployment || secBlocked {
+				r.clearSnapshot(req.NamespacedName)
+				if err := r.retractGatewayDataplane(ctx, &gateway); err != nil {
+					return ctrl.Result{}, err
+				}
+				if err := r.demoteRetractedGatewayTunnel(ctx, &gateway, "Pending", "Owning GatewayClass was not found"); err != nil {
+					return ctrl.Result{}, err
+				}
+			} else if err := r.rejectGatewayAdmission(ctx, &gateway, string(gatewayv1.GatewayReasonPending), "Owning GatewayClass was not found", "Owning GatewayClass was not found"); err != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{}, nil
@@ -233,52 +245,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			if depErr != nil {
 				return ctrl.Result{}, depErr
 			}
-			// H4-1: Evaluate security-critical B1/B2/B3/B6/B8 prerequisites even
-			// when GatewayClass parametersRef is invalid so broken config cannot
-			// preserve LKG across account/tunnel loss or grant denial.
-			secBlocked := false
-			tunnelName, explicit, supported := referencedTunnelName(&gateway)
-			if supported {
-				if tunnelName == "" {
-					tunnelName = gateway.Name
-				}
-				tKey := types.NamespacedName{Namespace: gateway.Namespace, Name: tunnelName}
-				var existingTunnel v1alpha1.CloudflareTunnel
-				if tErr := r.Get(ctx, tKey, &existingTunnel); tErr != nil {
-					if !apierrors.IsNotFound(tErr) {
-						return ctrl.Result{}, tErr
-					}
-					if explicit {
-						forgetGate(r.Invalidator, "CloudflareTunnelConfig", tKey)
-						forgetGate(r.Invalidator, "CloudflareTunnel", tKey)
-						secBlocked = true
-					}
-				} else {
-					if _, account, _, block, ctxErr := r.resolveCloudflareContextWithOptions(ctx, &gateway, cfgOrDefault(nil), false); ctxErr != nil {
-						var missingTunnel *missingExplicitTunnelError
-						var missingAccount *missingCloudflareAccountError
-						switch {
-						case errors.As(ctxErr, &missingTunnel):
-							forgetGate(r.Invalidator, "CloudflareTunnelConfig", missingTunnel.key)
-							forgetGate(r.Invalidator, "CloudflareTunnel", missingTunnel.key)
-							secBlocked = true
-						case errors.As(ctxErr, &missingAccount):
-							secBlocked = true
-						default:
-							return ctrl.Result{}, ctxErr
-						}
-					} else if block != nil && block.retractDataplane {
-						secBlocked = true
-					} else if account != nil {
-						var ns corev1.Namespace
-						if nsErr := r.Get(ctx, types.NamespacedName{Name: gateway.Namespace}, &ns); nsErr != nil {
-							return ctrl.Result{}, nsErr
-						}
-						if decision := authz.Evaluate(account, &ns, authz.Request{}); !decision.Allowed {
-							secBlocked = true
-						}
-					}
-				}
+			secBlocked, secErr := r.gatewaySecurityBlockedOnMissingConfig(ctx, &gateway)
+			if secErr != nil {
+				return ctrl.Result{}, secErr
 			}
 			retracted := !hasLiveDeployment || secBlocked
 			if retracted {
@@ -408,7 +377,9 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, depErr
 		}
 		preserveLiveConfigError := !compiled.ConformanceMode && hasLiveDeployment &&
-			(topLevelInvalid || accepted.Reason == string(gatewayv1.GatewayReasonInvalidParameters)) &&
+			(topLevelInvalid ||
+				accepted.Reason == string(gatewayv1.GatewayReasonInvalidParameters) ||
+				(accepted.Reason == string(gatewayv1.GatewayReasonListenersNotValid) && !statuses.HasSecurityListenerRejection)) &&
 			(block == nil || !block.retractDataplane)
 		retractDataplane := !preserveLiveConfigError
 		if retractDataplane {
@@ -934,6 +905,60 @@ func directTunnelRejection(tunnelKey types.NamespacedName) (reason, acceptedMess
 	return gatewayReasonUnsupportedValue,
 		fmt.Sprintf("CloudflareTunnel %s uses Direct configuration mode and cannot be attached to a Gateway", tunnelKey),
 		"Gateway configuration references a Direct-mode CloudflareTunnel"
+}
+
+// gatewaySecurityBlockedOnMissingConfig evaluates B1/B2/B3/B6/B8 prerequisites
+// when GatewayClass or GatewayClassConfig cannot be resolved so broken config
+// cannot preserve LKG across account/tunnel loss or grant denial.
+func (r *GatewayReconciler) gatewaySecurityBlockedOnMissingConfig(ctx context.Context, gateway *gatewayv1.Gateway) (bool, error) {
+	tunnelName, explicit, supported := referencedTunnelName(gateway)
+	if !supported {
+		return false, nil
+	}
+	if tunnelName == "" {
+		tunnelName = gateway.Name
+	}
+	tKey := types.NamespacedName{Namespace: gateway.Namespace, Name: tunnelName}
+	var existingTunnel v1alpha1.CloudflareTunnel
+	if tErr := r.Get(ctx, tKey, &existingTunnel); tErr != nil {
+		if !apierrors.IsNotFound(tErr) {
+			return false, tErr
+		}
+		if explicit {
+			forgetGate(r.Invalidator, "CloudflareTunnelConfig", tKey)
+			forgetGate(r.Invalidator, "CloudflareTunnel", tKey)
+			return true, nil
+		}
+		return false, nil
+	}
+	_, account, _, block, ctxErr := r.resolveCloudflareContextWithOptions(ctx, gateway, cfgOrDefault(nil), false)
+	if ctxErr != nil {
+		var missingTunnel *missingExplicitTunnelError
+		var missingAccount *missingCloudflareAccountError
+		switch {
+		case errors.As(ctxErr, &missingTunnel):
+			forgetGate(r.Invalidator, "CloudflareTunnelConfig", missingTunnel.key)
+			forgetGate(r.Invalidator, "CloudflareTunnel", missingTunnel.key)
+			return true, nil
+		case errors.As(ctxErr, &missingAccount):
+			return true, nil
+		default:
+			return false, ctxErr
+		}
+	}
+	if block != nil && block.retractDataplane {
+		return true, nil
+	}
+	if account != nil {
+		var ns corev1.Namespace
+		if nsErr := r.Get(ctx, types.NamespacedName{Name: gateway.Namespace}, &ns); nsErr != nil {
+			return false, nsErr
+		}
+		if decision := authz.Evaluate(account, &ns, authz.Request{}); !decision.Allowed {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // rejectGatewayAdmission terminally rejects a Gateway whose referenced

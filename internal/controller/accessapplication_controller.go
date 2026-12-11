@@ -124,6 +124,7 @@ type AccessApplicationReconciler struct {
 	OperatorNamespace   string
 	Now                 func() time.Time
 	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	Freshness           freshness.Policy
 	Invalidator         *freshness.Latch
 	SweepEvents         <-chan event.GenericEvent
@@ -547,8 +548,18 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 			return ctrl.Result{}, err
 		}
 	}
-	observed, err := r.reconcileRemoteApplication(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application, input, ownerTag)
+	observed, err := r.reconcileRemoteApplicationWithDrift(ctx, remote, resolved.account.Spec.AccountID, resolved.scope, application, input, ownerTag, desiredHash)
 	if err != nil {
+		var heldErr *accessApplicationDriftHeldError
+		if errors.As(err, &heldErr) {
+			if heldErr.alreadyHeld {
+				return ctrl.Result{}, nil
+			}
+			status := *application.Status.DeepCopy()
+			status.ObservedGeneration = application.Generation
+			setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "DriftHold", heldErr.message, r.now())
+			return ctrl.Result{}, r.patchStatus(ctx, application, status)
+		}
 		if !faults.ClassOf(err).IsSecurity() {
 			lkgEligible, lkgErr := r.evaluateAccessApplicationLKG(ctx, application, resolved, lkgEvaluationOptions{})
 			if lkgErr != nil {
@@ -620,8 +631,18 @@ func (r *AccessApplicationReconciler) reconcileActive(ctx context.Context, appli
 			return ctrl.Result{}, err
 		}
 	}
-	children, bypassState, err := r.reconcileBypassApplicationsForAccount(ctx, remote, resolved.scope, resolved.account, application, resolved.compilation.Bypass, ownerTag, clusterID)
+	children, bypassState, err := r.reconcileBypassApplicationsForAccountWithDrift(ctx, remote, resolved.scope, resolved.account, application, resolved.compilation.Bypass, ownerTag, clusterID, desiredHash)
 	if err != nil {
+		var heldErr *accessApplicationDriftHeldError
+		if errors.As(err, &heldErr) {
+			if heldErr.alreadyHeld {
+				return ctrl.Result{}, nil
+			}
+			status := *application.Status.DeepCopy()
+			status.ObservedGeneration = application.Generation
+			setApplicationStatusCondition(&status, application, accessApplicationConditionProgrammed, metav1.ConditionFalse, "DriftHold", heldErr.message, r.now())
+			return ctrl.Result{}, r.patchStatus(ctx, application, status)
+		}
 		if errors.Is(err, errAccessApplicationStaleGeneration) {
 			return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
 		}

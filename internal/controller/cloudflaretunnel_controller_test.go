@@ -1045,6 +1045,75 @@ func TestPreserveTunnelStatusFieldsReadsLiveOnlyOnOmission(t *testing.T) {
 	g.Expect(noReader.preserveTunnelStatusFields(ctx, tunnel, omitted, tunnelStatusClear{})).To(gomega.MatchError(gomega.ContainSubstring("APIReader")))
 }
 
+func TestEnsureTokenSecretsRefreshWhenTunnelIDAnnotationDiffers(t *testing.T) {
+	g := gomega.NewWithT(t)
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	g.Expect(corev1.AddToScheme(scheme)).To(gomega.Succeed())
+	g.Expect(v1alpha1.AddToScheme(scheme)).To(gomega.Succeed())
+
+	tunnel := &v1alpha1.CloudflareTunnel{
+		ObjectMeta: metav1.ObjectMeta{Name: "edge", Namespace: "tenant", UID: types.UID("tunnel-uid")},
+		Spec: v1alpha1.CloudflareTunnelSpec{
+			ManagementToken: &v1alpha1.CloudflareTunnelManagementTokenRequest{
+				Resources: []v1alpha1.CloudflareTunnelManagementResource{v1alpha1.CloudflareTunnelManagementResourceLogs},
+			},
+		},
+	}
+	connName := dataplane.BoundedSecretName("flareway-tunnel-", tunnel.Name, "")
+	mgmtName := dataplane.BoundedSecretName("flareway-tunnel-", tunnel.Name, "-management")
+	staleConn := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        connName,
+			Namespace:   tunnel.Namespace,
+			Annotations: map[string]string{tunnelTokenTunnelIDAnnotation: "tunnel-a"},
+		},
+		Data: map[string][]byte{v1alpha1.CloudflareTunnelConnectorTokenSecretKey: []byte("stale-conn-token")},
+	}
+	staleMgmt := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        mgmtName,
+			Namespace:   tunnel.Namespace,
+			Annotations: map[string]string{tunnelTokenTunnelIDAnnotation: "tunnel-a"},
+		},
+		Data: map[string][]byte{v1alpha1.CloudflareTunnelManagementTokenSecretKey: []byte("stale-mgmt-token")},
+	}
+	ownerRef := *metav1.NewControllerRef(tunnel, v1alpha1.GroupVersion.WithKind("CloudflareTunnel"))
+	staleConn.OwnerReferences = []metav1.OwnerReference{ownerRef}
+	staleMgmt.OwnerReferences = []metav1.OwnerReference{ownerRef}
+
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithObjects(tunnel, staleConn, staleMgmt).Build()
+	reconciler := &CloudflareTunnelReconciler{Client: kube, Scheme: scheme}
+	cf := newFakeTunnelCloudflareFactory()
+	cf.PutTunnel(RemoteTunnel{ID: "tunnel-b", Name: "edge"})
+
+	// Mismatched tunnel-id annotation must refresh both tokens for tunnel-b.
+	connRef, err := reconciler.ensureTokenSecret(ctx, cf, tunnel, "tunnel-b")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(connRef.Name).To(gomega.Equal(connName))
+	mgmtRef, err := reconciler.ensureManagementTokenSecret(ctx, cf, tunnel, "tunnel-b")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(mgmtRef.Name).To(gomega.Equal(mgmtName))
+	g.Expect(countCall(cf.Calls(), "GetTunnelToken")).To(gomega.Equal(1))
+	g.Expect(countCall(cf.Calls(), "IssueTunnelManagementToken")).To(gomega.Equal(1))
+
+	var updatedConn, updatedMgmt corev1.Secret
+	g.Expect(kube.Get(ctx, types.NamespacedName{Namespace: tunnel.Namespace, Name: connName}, &updatedConn)).To(gomega.Succeed())
+	g.Expect(updatedConn.Annotations[tunnelTokenTunnelIDAnnotation]).To(gomega.Equal("tunnel-b"))
+	g.Expect(string(updatedConn.Data[v1alpha1.CloudflareTunnelConnectorTokenSecretKey])).To(gomega.Equal("token-tunnel-b"))
+	g.Expect(kube.Get(ctx, types.NamespacedName{Namespace: tunnel.Namespace, Name: mgmtName}, &updatedMgmt)).To(gomega.Succeed())
+	g.Expect(updatedMgmt.Annotations[tunnelTokenTunnelIDAnnotation]).To(gomega.Equal("tunnel-b"))
+	g.Expect(string(updatedMgmt.Data[v1alpha1.CloudflareTunnelManagementTokenSecretKey])).To(gomega.Equal("management-token-tunnel-b"))
+
+	// Re-running for the same tunnel-b must reuse the Secrets without remote token calls.
+	_, err = reconciler.ensureTokenSecret(ctx, cf, tunnel, "tunnel-b")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	_, err = reconciler.ensureManagementTokenSecret(ctx, cf, tunnel, "tunnel-b")
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(countCall(cf.Calls(), "GetTunnelToken")).To(gomega.Equal(1))
+	g.Expect(countCall(cf.Calls(), "IssueTunnelManagementToken")).To(gomega.Equal(1))
+}
+
 var _ = ginkgo.Describe("CloudflareTunnel reconciler", ginkgo.Ordered, func() {
 	ginkgo.BeforeAll(func() {
 		ensureSystemNamespace("kube-system")

@@ -1526,6 +1526,15 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              createAttemptAccountId:
+                description: CreateAttemptAccountID records the Cloudflare account
+                  ID for CreateAttemptName.
+                type: string
+              createAttemptName:
+                description: |-
+                  CreateAttemptName records the remote group name attempted before CreateAccessGroup
+                  so crash recovery only adopts groups initiated by this resource.
+                type: string
               groupId:
                 type: string
               observed:

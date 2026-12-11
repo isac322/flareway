@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ import (
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -44,6 +46,20 @@ import (
 )
 
 var _ = ginkgo.Describe("CloudflareAccount controller", func() {
+	cleanupObject := func(obj client.Object) {
+		key := client.ObjectKeyFromObject(obj)
+		ginkgo.DeferCleanup(func() {
+			_ = client.IgnoreNotFound(testClient.Delete(testContext, obj))
+			gomega.Eventually(func() bool {
+				copyObj, ok := obj.DeepCopyObject().(client.Object)
+				if !ok {
+					return true
+				}
+				return apierrors.IsNotFound(testAPIReader.Get(testContext, key, copyObj))
+			}, 10*time.Second, 25*time.Millisecond).Should(gomega.BeTrue())
+		})
+	}
+
 	ginkgo.BeforeEach(func() {
 		testAccountCloudflare.reset()
 	})
@@ -63,6 +79,7 @@ var _ = ginkgo.Describe("CloudflareAccount controller", func() {
 			Data:       map[string][]byte{"token": []byte("sensitive-token")},
 		}
 		gomega.Expect(testClient.Create(testContext, secret)).To(gomega.Succeed())
+		cleanupObject(secret)
 		account := &v1alpha1.CloudflareAccount{
 			ObjectMeta: metav1.ObjectMeta{Name: "account-success"},
 			Spec: v1alpha1.CloudflareAccountSpec{
@@ -73,6 +90,7 @@ var _ = ginkgo.Describe("CloudflareAccount controller", func() {
 			},
 		}
 		gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
+		cleanupObject(account)
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			observed := new(v1alpha1.CloudflareAccount)
@@ -103,6 +121,7 @@ var _ = ginkgo.Describe("CloudflareAccount controller", func() {
 			},
 		}
 		gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
+		cleanupObject(account)
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			observed := new(v1alpha1.CloudflareAccount)
@@ -118,13 +137,16 @@ var _ = ginkgo.Describe("CloudflareAccount controller", func() {
 		}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
 
 		testAccountCloudflare.mu.Lock()
-		gomega.Expect(testAccountCloudflare.tokens).To(gomega.BeEmpty())
+		tokens := slices.Clone(testAccountCloudflare.tokens)
 		testAccountCloudflare.mu.Unlock()
+		gomega.Expect(tokens).To(gomega.BeEmpty())
 
-		gomega.Expect(testClient.Create(testContext, &corev1.Secret{
+		presentSecret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "does-not-exist", Namespace: "default"},
 			StringData: map[string]string{"token": "now-present"},
-		})).To(gomega.Succeed())
+		}
+		gomega.Expect(testClient.Create(testContext, presentSecret)).To(gomega.Succeed())
+		cleanupObject(presentSecret)
 		gomega.Eventually(func(g gomega.Gomega) {
 			observed := new(v1alpha1.CloudflareAccount)
 			g.Expect(testClient.Get(testContext, types.NamespacedName{Name: account.Name}, observed)).To(gomega.Succeed())
@@ -143,6 +165,7 @@ var _ = ginkgo.Describe("CloudflareAccount controller", func() {
 			StringData: map[string]string{"token": "disabled-token"},
 		}
 		gomega.Expect(testClient.Create(testContext, secret)).To(gomega.Succeed())
+		cleanupObject(secret)
 		account := &v1alpha1.CloudflareAccount{
 			ObjectMeta: metav1.ObjectMeta{Name: "account-disabled"},
 			Spec: v1alpha1.CloudflareAccountSpec{
@@ -153,6 +176,7 @@ var _ = ginkgo.Describe("CloudflareAccount controller", func() {
 			},
 		}
 		gomega.Expect(testClient.Create(testContext, account)).To(gomega.Succeed())
+		cleanupObject(account)
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			observed := new(v1alpha1.CloudflareAccount)

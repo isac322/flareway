@@ -408,6 +408,16 @@ func tunnelUnreadyReasonAndMessage(merged []metav1.Condition) (string, string) {
 	if accepted != nil && accepted.Status == metav1.ConditionFalse && accepted.Reason != "" {
 		return accepted.Reason, accepted.Message
 	}
+	for _, condType := range []string{
+		v1alpha1.CloudflareTunnelConditionTunnelReady,
+		v1alpha1.CloudflareTunnelConditionConfigApplied,
+		v1alpha1.CloudflareTunnelConditionDNSReady,
+	} {
+		cond := gatewaystatus.FindCondition(merged, condType)
+		if cond != nil && cond.Status == metav1.ConditionFalse && cond.Reason == "DriftHold" {
+			return cond.Reason, cond.Message
+		}
+	}
 	return "Pending", "TunnelReady, ConfigApplied, and DNSReady must all be True"
 }
 

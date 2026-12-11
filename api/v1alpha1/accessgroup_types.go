@@ -106,6 +106,13 @@ type AccessGroupStatus struct {
 	// AppliedAt is when AppliedHash was last recorded; nil means never applied.
 	// +optional
 	AppliedAt *metav1.Time `json:"appliedAt,omitempty"`
+	// CreateAttemptName records the remote group name attempted before CreateAccessGroup
+	// so crash recovery only adopts groups initiated by this resource.
+	// +optional
+	CreateAttemptName string `json:"createAttemptName,omitempty"`
+	// CreateAttemptAccountID records the Cloudflare account ID for CreateAttemptName.
+	// +optional
+	CreateAttemptAccountID string `json:"createAttemptAccountId,omitempty"`
 }
 
 // +kubebuilder:object:root=true

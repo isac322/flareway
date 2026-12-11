@@ -320,13 +320,13 @@ Variant fields:
 | `DashSSO` | `dashSso.domain` |
 | `MCPPortal` | `mcpPortal.domain` and typed `destinations[]` |
 
-SaaS OIDC supports grant types `AuthorizationCode`, `AuthorizationCodeWithPKCE`, `RefreshTokens`, `Hybrid`, and `Implicit`; scopes are `OpenID`, `Groups`, `Email`, and `Profile`. SaaS SAML supports typed NameID and attribute formats. A create-only SaaS client secret is written to a controller-owned Secret referenced by `status.saas.clientSecretRef` and is never copied into status.
+SaaS OIDC supports grant types `AuthorizationCode`, `AuthorizationCodeWithPKCE`, `RefreshTokens`, `Hybrid`, and `Implicit`; scopes are `OpenID`, `Groups`, `Email`, and `Profile`. SaaS SAML supports typed NameID and attribute formats. A create-only SaaS client secret is written to a controller-owned Secret referenced by `status.saas.clientSecretRef` and is never copied into status. Outbound SCIM credential digests are persisted in controller-owned `status.appliedScimCredentialDigest` (never user annotations), so Secret rotations apply cleanly without violating `--drift-policy=Hold`.
 
 ## Access dependencies
 
 ### Policies and groups
 
-`AccessPolicy.decision` is `Allow`, `Deny`, `NonIdentity`, or `Bypass`. `include` is required; `require` and `exclude` are optional. `AccessGroup` uses the same complete typed rule union and may nest groups through a group reference.
+`AccessPolicy.decision` is `Allow`, `Deny`, `NonIdentity`, or `Bypass`. `include` is required; `require` and `exclude` are optional. `AccessGroup` uses the same complete typed rule union and may nest groups through a group reference. Both persist `status.createAttemptName` and `status.createAttemptAccountId` before `POST` so uncheckpointed duplicate names are blocked as `Conflict`, and preserve `Accepted=True` LKG when dependency rule lookups hit `CloudflareError`.
 
 Policy attachments select either a managed `policyRef` or `externalRef.policyId`. Slice order defines remote precedence.
 
@@ -334,7 +334,7 @@ Policy attachments select either a managed `policyRef` or `externalRef.policyId`
 
 `IdentityProvider.type` values are `OneTimePIN`, `AzureAD`, `SAML`, `Centrify`, `Facebook`, `GitHub`, `GoogleApps`, `Google`, `LinkedIn`, `OIDC`, `Okta`, `OneLogin`, `PingOne`, `Yandex`, and `Cloudflare`.
 
-Provider credentials use `config.clientSecretRef`. `scimConfig` can enable directory synchronization, configure identity-update and deprovision behavior, and reference the controller-owned SCIM Secret. Status may contain bounded users, groups, and public SAML certificates, but never credentials.
+Provider credentials use `config.clientSecretRef`. `scimConfig` can enable directory synchronization, configure identity-update and deprovision behavior, and reference the controller-owned SCIM Secret. A missing `scimConfig.secretRef` Secret fails locally without disabling remote SCIM on Cloudflare, and `ObserveOnly` providers that already converged with `Accepted=True` (except remote `404`) preserve `Accepted=True` on SCIM directory read errors while reporting `Ready=False` (fresh unaccepted observers report `Pending`). Status may contain bounded users, groups, and public SAML certificates, but never credentials.
 
 `scimConfig.secretRef` becomes immutable after it is set. Flareway reserves that Secret before enabling SCIM and uses an ownership-bound journal to recover ambiguous Cloudflare create responses without creating a second provider. To move the credential, replace the `IdentityProvider` through an explicit migration instead of changing the reference in place.
 
@@ -366,7 +366,7 @@ The Secret uses `CF-Access-Client-Id` and `CF-Access-Client-Secret`. During a gr
 
 ### Device posture integrations
 
-`DevicePostureIntegration.type` is `WorkspaceOne`, `CrowdstrikeS2S`, `Uptycs`, `Intune`, `Kolide`, `TaniumS2S`, `SentinelOneS2S`, or `CustomS2S`. Provider-specific URLs and IDs are plain fields; keys and client credentials use Secret key references.
+`DevicePostureIntegration.type` is `WorkspaceOne`, `CrowdstrikeS2S`, `Uptycs`, `Intune`, `Kolide`, `TaniumS2S`, `SentinelOneS2S`, or `CustomS2S`. Provider-specific URLs and IDs are plain fields; keys and client credentials use Secret key references. `ObserveOnly` integrations are exempt from the Managed type-specific `config` and `interval` schema checks so external integrations can be observed without supplying placeholder credentials.
 
 ### Device posture rules
 
@@ -374,7 +374,7 @@ The Secret uses `CF-Access-Client-Id` and `CF-Access-Client-Secret`. During a gr
 
 ### Infrastructure targets
 
-`AccessInfrastructureTarget` registers a hostname with IPv4, IPv6, or both. Each address chooses a namespaced `virtualNetworkRef` or an external `virtualNetworkId`, not both.
+`AccessInfrastructureTarget` registers a hostname with IPv4, IPv6, or both. Each address chooses a namespaced `virtualNetworkRef` or an external `virtualNetworkId`, not both. Transient Cloudflare errors on an already-converged (`Accepted=True`) target preserve `Accepted=True` while reporting `Ready=False` (`CloudflareError`).
 
 ## Device enrollment settings
 
@@ -541,7 +541,7 @@ spec:
   deletionPolicy: Orphan
 ```
 
-`TunnelReference.kind` is `CloudflareTunnel` or `WARPConnector`; omission defaults to `CloudflareTunnel`. `NetworkRoute` and `HostnameRoute` both use this reference and `allowedNamespaces.from: Same|All|Selector` (default `Same`). The route controller checks the namespace of the referenced tunnel against `allowedNamespaces` and reports `RefNotPermitted` when it is not admitted, so a `Same` route must reference a tunnel in its own namespace. A `DeviceProfile` can include a route only when the route's `allowedNamespaces` admits the profile's namespace. Deleting a `VirtualNetwork` waits with `CleanupBlocked=True` (reason `Referenced`) while any referencing `NetworkRoute` (via `spec.virtualNetworkRef` or `spec.ipLookup.virtualNetworkRef`, active or terminating) remains in the cluster. Deleting a `WARPConnector` waits with `CleanupBlocked=True` (reason `Referenced`) while any referencing `NetworkRoute` or `HostnameRoute` (active or terminating) remains in the cluster.
+`TunnelReference.kind` is `CloudflareTunnel` or `WARPConnector`; omission defaults to `CloudflareTunnel`. `NetworkRoute` and `HostnameRoute` both use this reference and `allowedNamespaces.from: Same|All|Selector` (default `Same`). `HostnameRoute` and `DeviceProfile` private hostnames accept single-label and local private names such as `localhost`, `*.local`, and `*.internal`. The route controller checks the namespace of the referenced tunnel against `allowedNamespaces` and reports `RefNotPermitted` when it is not admitted, so a `Same` route must reference a tunnel in its own namespace. A `DeviceProfile` can include a route only when the route's `allowedNamespaces` admits the profile's namespace. Deleting a `VirtualNetwork` waits with `CleanupBlocked=True` (reason `Referenced`) while any referencing `NetworkRoute` (via `spec.virtualNetworkRef` or `spec.ipLookup.virtualNetworkRef`, active or terminating) remains in the cluster. Deleting a `WARPConnector` waits with `CleanupBlocked=True` (reason `Referenced`) while any referencing `NetworkRoute` or `HostnameRoute` (active or terminating) remains in the cluster.
 
 ## Zero Trust organization, Gateway policies, and lists
 
@@ -551,7 +551,7 @@ spec:
 
 ### `ZeroTrustList`
 
-`ZeroTrustList` owns one complete Cloudflare Gateway list and all of its items. `type` is `SERIAL`, `URL`, `DOMAIN`, `EMAIL`, or `IP`. Managed replacement and adoption are explicit; ObserveOnly status reports the item-level additions and removals that Managed mode would apply.
+`ZeroTrustList` owns one complete Cloudflare Gateway list and all of its items. `type` is `SERIAL`, `URL`, `DOMAIN`, `EMAIL`, or `IP`. Managed replacement and adoption are explicit; ObserveOnly status reports the item-level additions and removals that Managed mode would apply. Deleting a `ZeroTrustList` waits with `CleanupBlocked=True` (reason `Referenced`) while referenced by any `ZeroTrustGatewayPolicy`, `AccessPolicy`, `AccessGroup`, or `AccessStandaloneApplication` (`spec.infrastructure.policies`).
 
 ### `ZeroTrustGatewayPolicy`
 

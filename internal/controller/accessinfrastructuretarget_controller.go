@@ -332,6 +332,16 @@ func (r *AccessInfrastructureTargetReconciler) finishError(ctx context.Context, 
 }
 
 func (r *AccessInfrastructureTargetReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.AccessInfrastructureTarget, err error) (ctrl.Result, error) {
+	if !flarecloudflare.IsNotFound(err) && metaConditionTrue(object.Status.Conditions, "Accepted") {
+		forgetGate(r.Invalidator, "AccessInfrastructureTarget", client.ObjectKeyFromObject(object))
+		base := client.MergeFrom(object.DeepCopy())
+		object.Status.ObservedGeneration = object.Generation
+		object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", "CloudflareError", err.Error(), err, r.now())
+		if patchErr := r.Status().Patch(ctx, object, base); patchErr != nil {
+			return ctrl.Result{}, patchErr
+		}
+		return ctrl.Result{}, err
+	}
 	if patchErr := r.patchStatus(ctx, object, "", infrastructureTargetFromStatus(object.Status), object.Status.OwnershipVerified, nil, metav1.ConditionFalse, metav1.ConditionFalse, "CloudflareError", err.Error(), object.Status.AppliedHash, object.Status.AppliedAt); patchErr != nil {
 		return ctrl.Result{}, patchErr
 	}

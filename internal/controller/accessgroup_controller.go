@@ -113,17 +113,33 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		}
 		return ruleErr
 	}
+	finishHardRuleErr := func(hardErr error) (ctrl.Result, error) {
+		reason := accessReferenceErrorReason(hardErr)
+		if reason == "CloudflareError" {
+			if metaConditionTrue(object.Status.Conditions, "Accepted") && !flarecloudflare.IsNotFound(hardErr) {
+				if patchErr := r.patchReadyError(ctx, object, reason, hardErr.Error()); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+				return ctrl.Result{}, hardErr
+			}
+			if patchErr := r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, reason, hardErr.Error()); patchErr != nil {
+				return ctrl.Result{}, patchErr
+			}
+			return ctrl.Result{}, hardErr
+		}
+		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, reason, hardErr.Error())
+	}
 	include, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Include)
 	if hardErr := captureRuleErr(err); hardErr != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+		return finishHardRuleErr(hardErr)
 	}
 	require, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Require)
 	if hardErr := captureRuleErr(err); hardErr != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+		return finishHardRuleErr(hardErr)
 	}
 	exclude, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Exclude)
 	if hardErr := captureRuleErr(err); hardErr != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+		return finishHardRuleErr(hardErr)
 	}
 	if pendingRuleErr != nil {
 		if patchErr := r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "Pending", pendingRuleErr.Error()); patchErr != nil {
@@ -304,8 +320,14 @@ func (r *AccessGroupReconciler) ensureManaged(ctx context.Context, api flareclou
 				return remote, false, "", false, err
 			}
 			if !found {
+				if persistErr := r.persistCreateAttempt(ctx, object, accountID, input.Name); persistErr != nil {
+					return remote, false, "", false, persistErr
+				}
 				created, err := api.CreateAccessGroup(ctx, scope, input)
 				return created, created.ID != "", "", false, err
+			}
+			if object.Status.CreateAttemptName != input.Name || object.Status.CreateAttemptAccountID != accountID {
+				return recovered, false, fmt.Sprintf("remote Access group %q (%s) already exists without a prior create attempt checkpoint; set adoption.mode=AdoptById to adopt it", input.Name, recovered.ID), false, nil
 			}
 			id, remote = recovered.ID, recovered
 			if persistErr := r.persistIdentity(ctx, object, scope, accountID, id, true); persistErr != nil {
@@ -711,6 +733,35 @@ func (r *AccessGroupReconciler) patchStatus(ctx context.Context, object *v1alpha
 		current.Status.AppliedAt = object.Status.AppliedAt
 		current.Status.ObservedGeneration = generation
 		current.Status.Conditions = mergeAccessConditions(current.Status.Conditions, r.now(), accessCondition(generation, "Accepted", status, reason, message), accessCondition(generation, "Ready", status, reason, message))
+		if err := r.Status().Patch(ctx, current, base); err != nil {
+			return err
+		}
+		*object = *current
+		return nil
+	})
+}
+
+func (r *AccessGroupReconciler) persistCreateAttempt(ctx context.Context, object *v1alpha1.AccessGroup, accountID, name string) error {
+	if object.Status.CreateAttemptName == name && object.Status.CreateAttemptAccountID == accountID {
+		return nil
+	}
+	if r.Client == nil && r.APIReader == nil {
+		object.Status.CreateAttemptName = name
+		object.Status.CreateAttemptAccountID = accountID
+		return nil
+	}
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		current := new(v1alpha1.AccessGroup)
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+			return err
+		}
+		if current.Status.CreateAttemptName == name && current.Status.CreateAttemptAccountID == accountID {
+			*object = *current
+			return nil
+		}
+		base := client.MergeFrom(current.DeepCopy())
+		current.Status.CreateAttemptName = name
+		current.Status.CreateAttemptAccountID = accountID
 		if err := r.Status().Patch(ctx, current, base); err != nil {
 			return err
 		}

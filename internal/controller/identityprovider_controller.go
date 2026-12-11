@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
@@ -66,6 +67,8 @@ type IdentityProviderReconciler struct {
 	// informer cache; SetupWithManager self-initializes it.
 	APIReader           client.Reader
 	Scheme              *runtime.Scheme
+	Recorder            recorder.EventRecorder
+	DriftPolicy         DriftPolicy
 	NewCloudflareClient NewAccessCloudflareClient
 	Now                 func() time.Time
 	Freshness           freshness.Policy
@@ -122,6 +125,9 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		}
 		directory, directoryErr := r.readSCIMDirectory(ctx, api, remote)
 		if directoryErr != nil {
+			if flarecloudflare.IsNotFound(directoryErr) || metaConditionTrue(object.Status.Conditions, "Accepted") {
+				return ctrl.Result{}, r.finishRemoteError(ctx, object, directoryErr)
+			}
 			_ = r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "Pending", directoryErr.Error())
 			return ctrl.Result{}, directoryErr
 		}
@@ -325,6 +331,23 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 
 	wasSCIMEnabled := identityProviderRemoteSCIMEnabled(remote.SCIMConfig)
 	if !identityProviderMatchesInput(remote, input) {
+		if !created && !recovered {
+			shouldHold, alreadyHeld, holdMessage := evaluateOutOfBandDrift(
+				r.DriftPolicy, r.Recorder, r.Invalidator, "IdentityProvider", object, "ReconcileIdentityProvider",
+				fmt.Sprintf("Identity provider %s", id),
+				object.Generation, object.Status.AppliedGeneration, object.Status.AppliedAccountID, account.Spec.AccountID,
+				object.Status.Conditions, "Ready",
+			)
+			if shouldHold {
+				if alreadyHeld {
+					return ctrl.Result{}, nil
+				}
+				if patchErr := r.patchReadyError(ctx, object, "DriftHold", holdMessage); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+				return ctrl.Result{}, nil
+			}
+		}
 		enablingSCIM := !wasSCIMEnabled && identityProviderSCIMEnabled(input.SCIMConfig)
 		if enablingSCIM {
 			if err = r.prepareSCIMSecretForEnable(ctx, object, id); err != nil {
@@ -349,14 +372,6 @@ func (r *IdentityProviderReconciler) Reconcile(ctx context.Context, request ctrl
 		if err = r.requireSCIMSecret(ctx, object, remote.ID); err != nil {
 			if !apierrors.IsNotFound(err) && !errors.Is(err, errSCIMSecretMissingOrInvalid) {
 				return ctrl.Result{}, err
-			}
-			if identityProviderRemoteSCIMEnabled(remote.SCIMConfig) {
-				if prepareErr := r.prepareSCIMSecretForEnable(ctx, object, remote.ID); prepareErr == nil {
-					if _, disableErr := api.UpdateIdentityProvider(ctx, id, identityProviderInputWithSCIMEnabled(input, false)); disableErr != nil {
-						return ctrl.Result{}, r.finishRemoteError(ctx, object, disableErr)
-					}
-					return ctrl.Result{RequeueAfter: time.Millisecond}, nil
-				}
 			}
 			return ctrl.Result{}, r.patchStatus(ctx, object, "", remote, nil, metav1.ConditionFalse, "SecretMissing", "SCIM is enabled, but its one-time credential Secret is unavailable")
 		}
@@ -1090,6 +1105,14 @@ func (r *IdentityProviderReconciler) patchRemoteError(ctx context.Context, objec
 	return nil
 }
 
+func (r *IdentityProviderReconciler) patchReadyError(ctx context.Context, object *v1alpha1.IdentityProvider, reason, message string) error {
+	forgetGate(r.Invalidator, "IdentityProvider", client.ObjectKeyFromObject(object))
+	base := client.MergeFrom(object.DeepCopy())
+	object.Status.ObservedGeneration = object.Generation
+	object.Status.Conditions = preserveAcceptedCondition(object.Status.Conditions, object.Generation, "Accepted", "Ready", reason, message, nil, r.now())
+	return r.Status().Patch(ctx, object, base)
+}
+
 func (r *IdentityProviderReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.IdentityProvider, err error) error {
 	if patchErr := r.patchRemoteError(ctx, object, err); patchErr != nil {
 		return patchErr
@@ -1150,6 +1173,9 @@ func (r *IdentityProviderReconciler) now() time.Time {
 
 // SetupWithManager registers the IdentityProvider controller and dependency watches.
 func (r *IdentityProviderReconciler) SetupWithManager(manager ctrl.Manager) error {
+	if r.Recorder == nil {
+		r.Recorder = manager.GetEventRecorder("identity-provider")
+	}
 	if r.APIReader == nil {
 		r.APIReader = manager.GetAPIReader()
 	}

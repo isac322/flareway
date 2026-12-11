@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -54,6 +55,7 @@ type ZeroTrustListReconciler struct {
 }
 
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=zerotrustlists;cloudflareaccounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=zerotrustgatewaypolicies;accesspolicies;accessgroups;accessstandaloneapplications,verbs=get;list;watch
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=zerotrustlists/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=flareway.bhyoo.com,resources=zerotrustlists/finalizers,verbs=update;patch
 // +kubebuilder:rbac:groups="",resources=secrets;namespaces,verbs=get;list;watch
@@ -374,6 +376,13 @@ func (r *ZeroTrustListReconciler) reconcileDelete(ctx context.Context, object *v
 		return nil
 	}
 	if effectiveGlobalManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged && effectiveGlobalDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.ListID != "" && object.Status.OwnershipVerified {
+		consumers, err := r.referencingConsumers(ctx, object)
+		if err != nil {
+			return r.cleanupFailure(ctx, object, "ReferenceCheckFailed", err)
+		}
+		if len(consumers) > 0 {
+			return r.cleanupFailure(ctx, object, "Referenced", fmt.Errorf("ZeroTrustList is still referenced by %s", strings.Join(consumers, ", ")))
+		}
 		account, token, err := globalAccountToken(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name)
 		if err != nil {
 			return r.cleanupFailure(ctx, object, "CredentialsUnavailable", err)
@@ -499,12 +508,131 @@ func (r *ZeroTrustListReconciler) SetupWithManager(manager ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(manager).
 		For(&v1alpha1.ZeroTrustList{}).
 		Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange)).
+		Watches(&v1alpha1.ZeroTrustGatewayPolicy{}, handler.EnqueueRequestsFromMapFunc(r.listsForConsumer)).
+		Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.listsForConsumer)).
+		Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.listsForConsumer)).
+		Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.listsForConsumer)).
 		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.forAccount)).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.forWriterChange))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
 	return b.Complete(observedReconciler("zero-trust-list", r))
+}
+
+func (r *ZeroTrustListReconciler) listsForConsumer(ctx context.Context, _ client.Object) []reconcile.Request {
+	var list v1alpha1.ZeroTrustListList
+	if err := r.List(ctx, &list); err != nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range list.Items {
+		if !list.Items[i].DeletionTimestamp.IsZero() {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+		}
+	}
+	return requests
+}
+
+func (r *ZeroTrustListReconciler) referencingConsumers(ctx context.Context, object *v1alpha1.ZeroTrustList) ([]string, error) {
+	var references []string
+
+	var gatewayPolicies v1alpha1.ZeroTrustGatewayPolicyList
+	if listed, err := listOptionalObjects(ctx, r.Client, &gatewayPolicies); err != nil {
+		return nil, fmt.Errorf("list ZeroTrustGatewayPolicies referencing list: %w", err)
+	} else if listed {
+		for index := range gatewayPolicies.Items {
+			policy := &gatewayPolicies.Items[index]
+			if policy.Namespace != object.Namespace {
+				continue
+			}
+			for _, ref := range policy.Spec.ListRefs {
+				if ref.Name == object.Name {
+					references = append(references, "ZeroTrustGatewayPolicy/"+policy.Namespace+"/"+policy.Name)
+					break
+				}
+			}
+		}
+	}
+
+	var policies v1alpha1.AccessPolicyList
+	if listed, err := listOptionalObjects(ctx, r.Client, &policies); err != nil {
+		return nil, fmt.Errorf("list AccessPolicies referencing list: %w", err)
+	} else if listed {
+		for index := range policies.Items {
+			policy := &policies.Items[index]
+			if accessRulesContainList(policy.Spec.Include, policy.Namespace, object.Namespace, object.Name, object.Status.ListID) ||
+				accessRulesContainList(policy.Spec.Require, policy.Namespace, object.Namespace, object.Name, object.Status.ListID) ||
+				accessRulesContainList(policy.Spec.Exclude, policy.Namespace, object.Namespace, object.Name, object.Status.ListID) {
+				references = append(references, "AccessPolicy/"+policy.Namespace+"/"+policy.Name)
+			}
+		}
+	}
+
+	var groups v1alpha1.AccessGroupList
+	if listed, err := listOptionalObjects(ctx, r.Client, &groups); err != nil {
+		return nil, fmt.Errorf("list AccessGroups referencing list: %w", err)
+	} else if listed {
+		for index := range groups.Items {
+			group := &groups.Items[index]
+			if accessRulesContainList(group.Spec.Include, group.Namespace, object.Namespace, object.Name, object.Status.ListID) ||
+				accessRulesContainList(group.Spec.Require, group.Namespace, object.Namespace, object.Name, object.Status.ListID) ||
+				accessRulesContainList(group.Spec.Exclude, group.Namespace, object.Namespace, object.Name, object.Status.ListID) {
+				references = append(references, "AccessGroup/"+group.Namespace+"/"+group.Name)
+			}
+		}
+	}
+
+	var standaloneApps v1alpha1.AccessStandaloneApplicationList
+	if listed, err := listOptionalObjects(ctx, r.Client, &standaloneApps); err != nil {
+		return nil, fmt.Errorf("list AccessStandaloneApplications referencing list: %w", err)
+	} else if listed {
+		for index := range standaloneApps.Items {
+			app := &standaloneApps.Items[index]
+			if app.Spec.Infrastructure == nil {
+				continue
+			}
+			for _, pol := range app.Spec.Infrastructure.Policies {
+				if accessRulesContainList(pol.Include, app.Namespace, object.Namespace, object.Name, object.Status.ListID) ||
+					accessRulesContainList(pol.Require, app.Namespace, object.Namespace, object.Name, object.Status.ListID) ||
+					accessRulesContainList(pol.Exclude, app.Namespace, object.Namespace, object.Name, object.Status.ListID) {
+					references = append(references, "AccessStandaloneApplication/"+app.Namespace+"/"+app.Name)
+					break
+				}
+			}
+		}
+	}
+
+	slices.Sort(references)
+	return slices.Compact(references), nil
+}
+
+func accessRulesContainList(rules []v1alpha1.AccessRule, ruleNS, listNS, listName, listID string) bool {
+	matchesRule := func(listRule *v1alpha1.AccessListRule) bool {
+		if listRule == nil {
+			return false
+		}
+		if listRule.ListID != "" && listID != "" && listRule.ListID == listID {
+			return true
+		}
+		if listRule.ListRef == nil {
+			return false
+		}
+		if listRule.ListRef.ExternalID != "" && listID != "" && listRule.ListRef.ExternalID == listID {
+			return true
+		}
+		ns := listRule.ListRef.Namespace
+		if ns == "" {
+			ns = ruleNS
+		}
+		return listRule.ListRef.Name == listName && ns == listNS
+	}
+	for _, rule := range rules {
+		if matchesRule(rule.EmailList) || matchesRule(rule.IPList) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *ZeroTrustListReconciler) forWriterChange(ctx context.Context, _ client.Object) []reconcile.Request {

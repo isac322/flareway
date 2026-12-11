@@ -46,6 +46,28 @@ import (
 	"github.com/isac322/flareway/internal/ownership"
 )
 
+type accessApplicationDriftHeldError struct {
+	alreadyHeld bool
+	message     string
+}
+
+func (e *accessApplicationDriftHeldError) Error() string { return e.message }
+
+func (r *AccessApplicationReconciler) shouldHoldAccessApplicationDrift(application *v1alpha1.AccessApplication, accountID, desiredHash, desc string) (bool, bool, string) {
+	if r.DriftPolicy != DriftPolicyHold || application == nil || desiredHash == "" || application.Status.AppliedHash != desiredHash {
+		return false, false, ""
+	}
+	if application.Annotations[accessApplicationRevocationAnnotation] != "" {
+		return false, false, ""
+	}
+	return evaluateOutOfBandDrift(
+		r.DriftPolicy, r.Recorder, r.Invalidator, "AccessApplication", application, "ReconcileAccessApplication",
+		desc,
+		application.Generation, application.Status.AppliedGeneration, application.Status.AppliedAccountID, accountID,
+		application.Status.Conditions, accessApplicationConditionProgrammed,
+	)
+}
+
 func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	ctx context.Context,
 	remote AccessApplicationCloudflareClient,
@@ -54,6 +76,19 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 	application *v1alpha1.AccessApplication,
 	input flarecloudflare.AccessApplicationInput,
 	ownerTag string,
+) (flarecloudflare.AccessApplication, error) {
+	return r.reconcileRemoteApplicationWithDrift(ctx, remote, accountID, scope, application, input, ownerTag, "")
+}
+
+func (r *AccessApplicationReconciler) reconcileRemoteApplicationWithDrift(
+	ctx context.Context,
+	remote AccessApplicationCloudflareClient,
+	accountID string,
+	scope flarecloudflare.AccessScope,
+	application *v1alpha1.AccessApplication,
+	input flarecloudflare.AccessApplicationInput,
+	ownerTag string,
+	desiredHash string,
 ) (flarecloudflare.AccessApplication, error) {
 	// T0: every remote read in this function is a fresh read by contract.
 	// The desired-hash gate in reconcileActive decides whether this function
@@ -161,6 +196,9 @@ func (r *AccessApplicationReconciler) reconcileRemoteApplication(
 			}
 			if accessApplicationMatchesInput(current, input) {
 				return current, nil
+			}
+			if shouldHold, alreadyHeld, holdMessage := r.shouldHoldAccessApplicationDrift(application, accountID, desiredHash, fmt.Sprintf("Access application %s", current.ID)); shouldHold {
+				return flarecloudflare.AccessApplication{}, &accessApplicationDriftHeldError{alreadyHeld: alreadyHeld, message: holdMessage}
 			}
 			if err := ensureAccessTags(ctx, remote, input.Tags...); err != nil {
 				return flarecloudflare.AccessApplication{}, err

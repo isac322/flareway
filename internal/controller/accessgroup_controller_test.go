@@ -28,6 +28,7 @@ import (
 	cloudflaresdk "github.com/cloudflare/cloudflare-go/v7"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -205,12 +206,13 @@ func TestAccessGroupErrorPreservesRecordedZoneID(t *testing.T) {
 
 type zonedAccessGroupCloudflare struct {
 	flarecloudflare.AccessAPI
-	mu        sync.Mutex
-	zones     map[string]map[string]flarecloudflare.AccessGroup
-	nextID    int
-	deletes   []string
-	updateErr error
-	onGet     func()
+	mu          sync.Mutex
+	zones       map[string]map[string]flarecloudflare.AccessGroup
+	nextID      int
+	deletes     []string
+	updateErr   error
+	extGroupErr error
+	onGet       func()
 }
 
 func (f *zonedAccessGroupCloudflare) ensureZone(zoneID string) map[string]flarecloudflare.AccessGroup {
@@ -237,6 +239,9 @@ func (f *zonedAccessGroupCloudflare) CreateAccessGroup(_ context.Context, scope 
 func (f *zonedAccessGroupCloudflare) GetAccessGroup(_ context.Context, scope flarecloudflare.AccessScope, id string) (flarecloudflare.AccessGroup, error) {
 	if f.onGet != nil {
 		f.onGet()
+	}
+	if f.extGroupErr != nil && id == "ext-grp" {
+		return flarecloudflare.AccessGroup{}, f.extGroupErr
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -965,4 +970,91 @@ func TestAccessGroupRecordedZoneDeleteAndUpdateError(t *testing.T) {
 			t.Fatalf("expected CR finalized cleanly under Orphan, got err=%v", err)
 		}
 	})
+}
+
+func TestAccessGroupCloudflareErrorAndUncheckpointedHijackBlocked(t *testing.T) {
+	ctx := context.Background()
+	clock := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	account := &v1alpha1.CloudflareAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "account"},
+		Spec: v1alpha1.CloudflareAccountSpec{
+			AccountID:   "0123456789abcdef0123456789abcdef",
+			Credentials: v1alpha1.CloudflareAccountCredentials{APITokenSecretRef: v1alpha1.NamespacedSecretKeyReference{Namespace: "tenant", Name: "api-token", Key: "token"}},
+			Grants: []v1alpha1.CloudflareAccountGrant{{
+				NamespaceSelector: metav1.LabelSelector{MatchLabels: map[string]string{"tenant": "true"}},
+				PlatformObjects:   v1alpha1.GrantPermissionAllowed,
+				AccessPolicyRefs:  v1alpha1.GrantPermissionAllowed,
+			}},
+		},
+		Status: v1alpha1.CloudflareAccountStatus{Conditions: []metav1.Condition{
+			{Type: v1alpha1.CloudflareAccountConditionAccepted, Status: metav1.ConditionTrue},
+			{Type: v1alpha1.CloudflareAccountConditionCredentialsValid, Status: metav1.ConditionTrue},
+		}},
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", Labels: map[string]string{"tenant": "true"}}}
+	kubeNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "kube-system", UID: types.UID("cluster-1")}}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "api-token"}, Data: map[string][]byte{"token": []byte("tok")}}
+
+	// (1) Uncheckpointed remote name collision fails closed with Conflict.
+	group := &v1alpha1.AccessGroup{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "grp", UID: types.UID("g-1"), Finalizers: []string{v1alpha1.AccessGroupFinalizer}},
+		Spec: v1alpha1.AccessGroupSpec{
+			AccountRef: corev1.LocalObjectReference{Name: account.Name},
+			Name:       "preexisting",
+			Include:    []v1alpha1.AccessRule{{Everyone: &v1alpha1.AccessEveryoneRule{}}},
+		},
+	}
+	cf := &zonedAccessGroupCloudflare{}
+	cf.ensureZone("")["foreign"] = flarecloudflare.AccessGroup{ID: "foreign", Name: "flareway/cluster-1/tenant/preexisting"}
+	kube := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AccessGroup{}).WithObjects(kubeNS, ns, secret, account, group).Build()
+	r := &AccessGroupReconciler{Client: kube, APIReader: kube, Scheme: scheme, NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf, nil }, Now: func() time.Time { return clock }}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)}); err != nil {
+		t.Fatalf("unexpected error on Conflict: %v", err)
+	}
+	var after v1alpha1.AccessGroup
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(group), &after); err != nil {
+		t.Fatal(err)
+	}
+	if rdy := meta.FindStatusCondition(after.Status.Conditions, "Ready"); rdy == nil || rdy.Status != metav1.ConditionFalse || rdy.Reason != "Conflict" {
+		t.Fatalf("Ready = %#v, want False/Conflict", rdy)
+	}
+
+	// (2) Transient 503 rule resolution preserves Accepted=True and returns error for requeue.
+	conv := &v1alpha1.AccessGroup{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "conv", UID: types.UID("g-2"), Generation: 1, Finalizers: []string{v1alpha1.AccessGroupFinalizer}},
+		Spec: v1alpha1.AccessGroupSpec{
+			AccountRef: corev1.LocalObjectReference{Name: account.Name},
+			Name:       "conv",
+			Include:    []v1alpha1.AccessRule{{Group: &v1alpha1.AccessGroupRule{GroupRef: v1alpha1.AccessObjectReference{ExternalID: "ext-grp"}}}},
+		},
+		Status: v1alpha1.AccessGroupStatus{
+			GroupID: "grp-1", OwnershipVerified: true, ObservedGeneration: 1, AppliedGeneration: 1,
+			Conditions: []metav1.Condition{
+				{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+				{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready", ObservedGeneration: 1},
+			},
+		},
+	}
+	cf2 := &zonedAccessGroupCloudflare{extGroupErr: &cloudflaresdk.Error{StatusCode: http.StatusServiceUnavailable}}
+	kube2 := fakeclient.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&v1alpha1.AccessGroup{}).WithObjects(kubeNS, ns, secret, account, conv).Build()
+	r2 := &AccessGroupReconciler{Client: kube2, APIReader: kube2, Scheme: scheme, NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return cf2, nil }, Now: func() time.Time { return clock }}
+	if _, err := r2.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(conv)}); err == nil {
+		t.Fatal("expected error return for transient CloudflareError rule resolution")
+	}
+	if err := kube2.Get(ctx, client.ObjectKeyFromObject(conv), &after); err != nil {
+		t.Fatal(err)
+	}
+	if acc := meta.FindStatusCondition(after.Status.Conditions, "Accepted"); acc == nil || acc.Status != metav1.ConditionTrue {
+		t.Fatalf("transient rule error demoted Accepted: %#v", acc)
+	}
+	if rdy := meta.FindStatusCondition(after.Status.Conditions, "Ready"); rdy == nil || rdy.Status != metav1.ConditionFalse || rdy.Reason != "CloudflareError" {
+		t.Fatalf("Ready = %#v, want False/CloudflareError", rdy)
+	}
 }
