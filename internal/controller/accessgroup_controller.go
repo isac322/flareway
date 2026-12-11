@@ -46,8 +46,9 @@ import (
 )
 
 const (
-	accessGroupAccountIndex  = accessAccountIndex + ".accessGroup"
-	accessGroupDeleteRequeue = 2 * time.Second
+	accessGroupAccountIndex    = accessAccountIndex + ".accessGroup"
+	accessGroupDependencyIndex = ".spec.dependencies.accessGroup"
+	accessGroupDeleteRequeue   = 2 * time.Second
 )
 
 // AccessGroupReconciler manages reusable Cloudflare Access groups.
@@ -801,7 +802,25 @@ func (r *AccessGroupReconciler) SetupWithManager(manager ctrl.Manager) error {
 	}); err != nil {
 		return fmt.Errorf("index AccessGroup accounts: %w", err)
 	}
-	b := ctrl.NewControllerManagedBy(manager).For(&v1alpha1.AccessGroup{}, builder.WithPredicates(desiredStateChangedPredicate)).Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.groupsForAccount)).Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.groupsForConsumer)).Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.groupsForConsumer)).Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency)).Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.groupsForNamespace))
+	if err := manager.GetFieldIndexer().IndexField(context.Background(), &v1alpha1.AccessGroup{}, accessGroupDependencyIndex, func(object client.Object) []string {
+		group := object.(*v1alpha1.AccessGroup)
+		return accessRuleDependencyKeys(group.Namespace, group.Spec.Include, group.Spec.Require, group.Spec.Exclude)
+	}); err != nil {
+		return fmt.Errorf("index AccessGroup dependencies: %w", err)
+	}
+	depOpts := builder.WithPredicates(accessDependencyWatchPredicate)
+	consumerOpts := builder.WithPredicates(desiredStateChangedPredicate)
+	b := ctrl.NewControllerManagedBy(manager).
+		For(&v1alpha1.AccessGroup{}, builder.WithPredicates(desiredStateChangedPredicate)).
+		Watches(&v1alpha1.CloudflareAccount{}, handler.EnqueueRequestsFromMapFunc(r.groupsForAccount)).
+		Watches(&v1alpha1.AccessGroup{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency), depOpts).
+		Watches(&v1alpha1.AccessPolicy{}, handler.EnqueueRequestsFromMapFunc(r.groupsForConsumer), consumerOpts).
+		Watches(&v1alpha1.AccessStandaloneApplication{}, handler.EnqueueRequestsFromMapFunc(r.groupsForConsumer), consumerOpts).
+		Watches(&v1alpha1.IdentityProvider{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency), depOpts).
+		Watches(&v1alpha1.DevicePostureRule{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency), depOpts).
+		Watches(&v1alpha1.ServiceToken{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency), depOpts).
+		Watches(&v1alpha1.ZeroTrustList{}, handler.EnqueueRequestsFromMapFunc(r.groupsForDependency), depOpts).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.groupsForNamespace), builder.WithPredicates(namespaceLabelsChangedPredicate))
 	if r.SweepEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.SweepEvents, &handler.EnqueueRequestForObject{}))
 	}
@@ -814,12 +833,33 @@ func (r *AccessGroupReconciler) groupsForAccount(ctx context.Context, object cli
 	}
 	return accessGroupRequests(list.Items)
 }
-func (r *AccessGroupReconciler) groupsForDependency(ctx context.Context, _ client.Object) []reconcile.Request {
-	var list v1alpha1.AccessGroupList
-	if err := r.List(ctx, &list); err != nil {
+func (r *AccessGroupReconciler) groupsForDependency(ctx context.Context, object client.Object) []reconcile.Request {
+	key, ok := accessDependencyObjectKey(object)
+	if !ok {
 		return nil
 	}
-	return accessGroupRequests(list.Items)
+	var list v1alpha1.AccessGroupList
+	if err := r.List(ctx, &list, client.MatchingFields{accessGroupDependencyIndex: key}); err != nil {
+		return nil
+	}
+	_, isSelfKind := object.(*v1alpha1.AccessGroup)
+	selfKey := client.ObjectKeyFromObject(object)
+	var out []reconcile.Request
+	for i := range list.Items {
+		itemKey := client.ObjectKeyFromObject(&list.Items[i])
+		if isSelfKind && itemKey == selfKey {
+			continue
+		}
+		out = append(out, reconcile.Request{NamespacedName: itemKey})
+	}
+	if isSelfKind {
+		for _, req := range r.groupsForConsumer(ctx, object) {
+			if req.NamespacedName != selfKey {
+				out = append(out, req)
+			}
+		}
+	}
+	return deduplicateRequests(out)
 }
 
 func (r *AccessGroupReconciler) groupsForConsumer(ctx context.Context, _ client.Object) []reconcile.Request {
