@@ -118,14 +118,19 @@ Procedure:
    the whole outage and delay the first retry after it. A Cloudflare failure
    after recovery is reported as `RemoteError`.
 8. Account control-plane outage LKG freeze (`CloudflareAccount` `Accepted=False`
-   or `CredentialsValid=False`, Access outages where `OrganizationObserved` is
-   `False` or `Unknown`, and transient dependency recovery races). The
-   organization outage boundary matches the credential one: committed handoffs,
-   legacy handoffs without a candidate, and tunnel entries already applied for
-   that specific `AccessApplication` keep LKG forwarding; already-latched
-   revocations and explicit deletion continue; unapplied candidate-only
-   handoffs stay blocked.
-   `InvalidOrganization` clears `authDomain`/`teamName` and fails closed.
+   or `CredentialsValid=False`, `AccessApplication` outages where
+   `OrganizationObserved` is `False` or `Unknown`, and transient dependency
+   recovery races). The organization outage boundary applies to
+   `AccessApplication` mutations and Gateway Origin JWT compilation (other
+   Access/Zero Trust kinds that do not read `authDomain`/`teamName` remain
+   gated on `Accepted`/`CredentialsValid` plus `ZonesObserved` for `spec.zone`):
+   committed handoffs, legacy handoffs without a candidate, and candidate
+   handoffs matching an applied forwarding entry for the live spec generation
+   and canonical `AccessBindingDigest` at `status.configVersion.applied` keep
+   LKG forwarding; already-latched revocations and explicit deletion continue;
+   unapplied candidate-only handoffs and unapplied candidate-only sibling AUDs
+   stay blocked. `InvalidOrganization` clears `authDomain`/`teamName` and fails
+   closed.
    `CloudflareAccountReconciler.patchFailure` retains `status.verified` only while
    `status.verified.accountId` matches `spec.accountId` (or legacy empty
    `accountId` when `Accepted.observedGeneration == account.generation`).
