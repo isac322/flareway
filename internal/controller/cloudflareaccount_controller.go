@@ -177,7 +177,8 @@ func (r *CloudflareAccountReconciler) reconcileVerification(ctx context.Context,
 		transientErr = err
 		if retainPrior {
 			newVerified.Zones = prior.Zones
-		} else {
+		}
+		if !retainPrior || (len(prior.Zones) <= 0 && !accountConditionObserved(account, v1alpha1.CloudflareAccountConditionZonesObserved)) {
 			probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionZonesObserved, metav1.ConditionUnknown, "TransientError", "Cloudflare zones could not be listed due to a transient error"))
 		}
 	default:
@@ -215,7 +216,12 @@ func (r *CloudflareAccountReconciler) reconcileVerification(ctx context.Context,
 			if retainPrior {
 				newVerified.AuthDomain = prior.AuthDomain
 				newVerified.TeamName = prior.TeamName
-			} else {
+			}
+			// Keep the prior condition only when it records a real observation; a
+			// ControllersDisabled placeholder must not survive Access re-enablement.
+			organizationCond := meta.FindStatusCondition(account.Status.Conditions, v1alpha1.CloudflareAccountConditionOrganizationObserved)
+			legacyObserved := prior.AuthDomain != "" && (organizationCond == nil || organizationCond.Reason != "ControllersDisabled")
+			if !retainPrior || (!accountConditionObserved(account, v1alpha1.CloudflareAccountConditionOrganizationObserved) && !legacyObserved) {
 				probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionOrganizationObserved, metav1.ConditionUnknown, "TransientError", "Cloudflare Zero Trust organization could not be read due to a transient error"))
 			}
 		default:
