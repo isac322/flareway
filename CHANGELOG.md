@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.8.0 - 2026-12-11
+
 ### Added
 
 - Add `Reason` (`priority=0`) and `Message` (`priority=1`) CRD `additionalPrinterColumns` across all 21 status-bearing Flareway CRDs, plus `Ready` printcolumns and `kstatus`-compatible `Ready` conditions on `CloudflareAccount` (alongside non-blocking `GrantsValid` for malformed `spec.grants[]` selectors) and `AccessApplication`.
