@@ -555,6 +555,12 @@ func (r *ServiceTokenReconciler) resumePreparedServiceToken(ctx context.Context,
 	if journal.nonce == "" || journal.attemptName == "" {
 		return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Conflict", "service token journal is incomplete or malformed", serviceTokenStatusUpdate{})
 	}
+	// Both a direct Prepared journal and a Retiring journal that just
+	// finished retiring its old token reach here; neither may send a new
+	// zone-scoped create while verified zones are not observed.
+	if (object.Spec.Zone != "" || journal.zoneID != "") && !cloudflareAccountZonesReady(account) {
+		return ctrl.Result{RequeueAfter: cloudflareAccountRefresh}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Pending", "Cloudflare zones are not observed; refusing to dispatch a pending service token create", serviceTokenStatusUpdate{OwnershipVerified: object.Status.OwnershipVerified})
+	}
 	if err := r.reserveServiceTokenDestination(ctx, object); err != nil {
 		if errors.Is(err, errServiceTokenDestinationForeign) {
 			return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Conflict", "service token destination Secret is not controlled by this ServiceToken", serviceTokenStatusUpdate{})

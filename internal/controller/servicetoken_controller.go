@@ -156,11 +156,8 @@ func (r *ServiceTokenReconciler) Reconcile(ctx context.Context, request ctrl.Req
 		}
 		// A verified-zone status flap must not strand an already-issued
 		// credential: resume capture/recovery under the journaled zone binding
-		// after normal grant authorization. An undispatched Prepared attempt
-		// must not send a create while the zone is unverified.
-		if journal.phase == serviceTokenJournalPhasePrepared && object.Spec.Zone != "" && !cloudflareAccountZonesReady(account) {
-			return ctrl.Result{RequeueAfter: cloudflareAccountRefresh}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Pending", "Cloudflare zones are not observed; refusing to dispatch a pending service token create", serviceTokenStatusUpdate{OwnershipVerified: object.Status.OwnershipVerified})
-		}
+		// after normal grant authorization. resumePreparedServiceToken refuses
+		// to dispatch a new create while the zone is unverified.
 		scope = flarecloudflare.AccessScope{ZoneID: journal.zoneID}
 	} else if journal != nil && !validRejectedForObserve && journal.matchesSpecIdentity(object, account) && journal.zoneID != scope.ZoneID {
 		return ctrl.Result{}, r.patchStatus(ctx, object, scope, flarecloudflare.ServiceToken{}, metav1.ConditionFalse, "Conflict", "journaled service token zone binding no longer resolves", serviceTokenStatusUpdate{})

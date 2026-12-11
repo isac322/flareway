@@ -1279,12 +1279,13 @@ func publicDNSReady(gateway *ir.Gateway, tunnel *v1alpha1.CloudflareTunnel) bool
 }
 
 // tunnelManagedDNSReadiness withholds every retained record while the tunnel
-// reports DNSReady other than True (for example ZonesUnavailable): the
-// records stay in status as cleanup checkpoints but no longer prove that the
-// managed DNS is converged (G5).
+// reports DNSReady=False/ZonesUnavailable: the records stay in status as
+// cleanup checkpoints but no longer prove that the managed DNS is converged
+// (G5). Per-record failures such as Conflict keep per-hostname readiness so
+// healthy sibling listeners stay programmed.
 func tunnelManagedDNSReadiness(tunnel *v1alpha1.CloudflareTunnel) map[string]bool {
 	if condition := meta.FindStatusCondition(tunnel.Status.Conditions, v1alpha1.CloudflareTunnelConditionDNSReady); condition != nil &&
-		condition.Status != metav1.ConditionTrue {
+		condition.Status == metav1.ConditionFalse && condition.Reason == "ZonesUnavailable" {
 		return map[string]bool{}
 	}
 	return managedDNSReadiness(tunnel.Status.DNSRecords)

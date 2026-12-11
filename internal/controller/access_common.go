@@ -378,8 +378,10 @@ func cloudflareAccountReady(account *v1alpha1.CloudflareAccount) bool {
 
 // cloudflareAccountOrganizationOutage reports whether the independent
 // Zero Trust organization probe says the Access organization is unusable.
-// An absent condition (legacy status) is not an outage, and
-// ControllersDisabled means observation was intentionally skipped.
+// An absent condition (legacy status) is not an outage. Any Unknown,
+// including a persisted ControllersDisabled marker, means the organization
+// has not been observed and blocks active Access provisioning until the
+// account controller re-probes.
 func cloudflareAccountOrganizationOutage(account *v1alpha1.CloudflareAccount) bool {
 	if account == nil {
 		return false
@@ -392,7 +394,7 @@ func cloudflareAccountOrganizationOutage(account *v1alpha1.CloudflareAccount) bo
 	case metav1.ConditionFalse:
 		return true
 	case metav1.ConditionUnknown:
-		return cond.Reason != "ControllersDisabled"
+		return true
 	case metav1.ConditionTrue:
 		return cond.ObservedGeneration != account.Generation
 	}

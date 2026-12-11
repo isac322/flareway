@@ -1290,7 +1290,7 @@ func cloudflareAccountVerifiedForAccess(account *v1alpha1.CloudflareAccount) boo
 	return legacyVerifiedAccountUnchanged(account)
 }
 
-func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
+func accessHandoffMatchesAccount(in Inputs, applicationKey types.NamespacedName, handoff AUDSecret) bool {
 	if !handoff.Ready || handoff.ApplicationID == "" || in.CloudflareAccount == nil {
 		return false
 	}
@@ -1316,20 +1316,21 @@ func accessHandoffMatchesAccount(in Inputs, handoff AUDSecret) bool {
 		// applied to the tunnel's forwarding state cannot be admitted for
 		// the first time during an outage. Committed handoffs, legacy
 		// handoffs without a candidate, and already-applied forwarding
-		// handoffs retain LKG.
-		if handoff.Committed == nil && handoff.Candidate != nil && !tunnelHasAppliedAccessEntry(in.CloudflareTunnel) {
+		// handoffs retain LKG. Only this application's applied entry
+		// counts; another application's forwarding proves nothing.
+		if handoff.Committed == nil && handoff.Candidate != nil && !tunnelHasAppliedAccessEntry(in.CloudflareTunnel, applicationKey) {
 			return false
 		}
 	}
 	return true
 }
 
-func tunnelHasAppliedAccessEntry(tunnel *v1alpha1.CloudflareTunnel) bool {
+func tunnelHasAppliedAccessEntry(tunnel *v1alpha1.CloudflareTunnel, applicationKey types.NamespacedName) bool {
 	if tunnel == nil {
 		return false
 	}
 	for i := range tunnel.Status.Hostnames {
-		if tunnel.Status.Hostnames[i].AccessApplication != "" && tunnel.Status.Hostnames[i].AppliedVersion > 0 {
+		if tunnel.Status.Hostnames[i].AccessApplication == applicationKey.String() && tunnel.Status.Hostnames[i].AppliedVersion > 0 {
 			return true
 		}
 	}
@@ -1337,7 +1338,7 @@ func tunnelHasAppliedAccessEntry(tunnel *v1alpha1.CloudflareTunnel) bool {
 }
 
 func accessApplicationReady(in Inputs, applicationKey types.NamespacedName) bool {
-	return accessHandoffMatchesAccount(in, in.AUDSecrets[applicationKey])
+	return accessHandoffMatchesAccount(in, applicationKey, in.AUDSecrets[applicationKey])
 }
 
 func accessAudiencesForDomain(in Inputs, statuses *Statuses, applicationKey types.NamespacedName, listener, hostname string) ([]string, bool) {

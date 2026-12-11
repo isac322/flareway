@@ -32,6 +32,7 @@ import (
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	flarecloudflare "github.com/isac322/flareway/internal/cloudflare"
 	"github.com/isac322/flareway/internal/freshness"
 	"github.com/isac322/flareway/internal/ir"
 )
@@ -58,7 +59,7 @@ func TestCloudflareAccountOrganizationOutage(t *testing.T) {
 		{name: "true stale generation", account: capabilityAccount(2, org(metav1.ConditionTrue, "Observed", 1)), want: true},
 		{name: "false permission denied", account: capabilityAccount(2, org(metav1.ConditionFalse, "PermissionDenied", 2)), want: true},
 		{name: "false invalid organization", account: capabilityAccount(2, org(metav1.ConditionFalse, "InvalidOrganization", 2)), want: true},
-		{name: "unknown controllers disabled", account: capabilityAccount(2, org(metav1.ConditionUnknown, "ControllersDisabled", 2)), want: false},
+		{name: "unknown controllers disabled", account: capabilityAccount(2, org(metav1.ConditionUnknown, "ControllersDisabled", 2)), want: true},
 		{name: "unknown transient error", account: capabilityAccount(2, org(metav1.ConditionUnknown, "TransientError", 2)), want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -490,4 +491,100 @@ func TestCloudflareTunnelZonesOutageBypassesFreshnessAndUnreadiesGateway(t *test
 	if cloudflareListenerReadiness(gateway, outage, true)["web"] {
 		t.Fatal("public listener must be Programmed=False while DNSReady=False(ZonesUnavailable)")
 	}
+}
+
+// setServiceTokenZonesUnobserved marks the account's zone probe as
+// PermissionDenied at the current generation, keeping status.verified.zones.
+func setServiceTokenZonesUnobserved(t *testing.T, world *serviceTokenWorld) {
+	t.Helper()
+	ctx := context.Background()
+	var account v1alpha1.CloudflareAccount
+	if err := world.kube.Get(ctx, types.NamespacedName{Name: world.account.Name}, &account); err != nil {
+		t.Fatal(err)
+	}
+	meta.SetStatusCondition(&account.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.CloudflareAccountConditionZonesObserved,
+		Status:             metav1.ConditionFalse,
+		Reason:             "PermissionDenied",
+		Message:            "zones unavailable",
+		ObservedGeneration: account.Generation,
+	})
+	if err := world.kube.Update(ctx, &account); err != nil {
+		t.Fatal(err)
+	}
+	world.account = &account
+}
+
+func assertServiceTokenZonePending(t *testing.T, world *serviceTokenWorld, res ctrl.Result) {
+	t.Helper()
+	if res.RequeueAfter != cloudflareAccountRefresh {
+		t.Fatalf("RequeueAfter = %v, want %v", res.RequeueAfter, cloudflareAccountRefresh)
+	}
+	var current v1alpha1.ServiceToken
+	if err := world.kube.Get(context.Background(), world.request.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	if ready := serviceTokenCondition(current.Status.Conditions, "Ready"); ready == nil || ready.Reason != "Pending" {
+		t.Fatalf("Ready condition = %#v, want Pending", ready)
+	}
+}
+
+// A Retiring journal whose old token is gone transitions to Prepared and
+// would dispatch a fresh zone-scoped create in the same pass; a direct
+// Prepared journal would do the same. Neither may call CreateServiceToken
+// while ZonesObserved=False, and the create resumes once zones recover.
+func TestServiceTokenZoneScopedCreateBlockedWhileZonesUnobserved(t *testing.T) {
+	ctx := context.Background()
+	clock := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	api := &serviceTokenFakeAPI{now: func() time.Time { return clock }, tokens: make(map[string]flarecloudflare.ServiceToken), secrets: make(map[string]string)}
+	world := newZoneServiceTokenWorld(t, api, clock)
+
+	// Pass 1: create succeeds, credential capture fails -> stranded token.
+	world.restart(&serviceTokenFaultClient{Client: world.kube, credentialName: "token-credentials", failCredentialWriteAt: 1})
+	if _, err := world.reconciler.Reconcile(ctx, world.request); err == nil {
+		t.Fatal("reconcile unexpectedly succeeded while credential Secret write failed")
+	}
+	// Pass 2: Retiring deletes the stranded token (owned cleanup still runs).
+	world.restart(nil)
+	if _, err := world.reconciler.Reconcile(ctx, world.request); err != nil {
+		t.Fatalf("retiring delete reconcile failed: %v", err)
+	}
+	if len(api.tokens) != 0 {
+		t.Fatalf("stranded token not retired: %v", api.tokens)
+	}
+
+	setServiceTokenZonesUnobserved(t, world)
+	createsBefore := api.createCalls
+
+	// Pass 3: Retiring confirms the old token is gone and hands off to Prepared.
+	res, err := world.reconciler.Reconcile(ctx, world.request)
+	if err != nil {
+		t.Fatalf("retiring->prepared reconcile failed: %v", err)
+	}
+	if api.createCalls != createsBefore {
+		t.Fatalf("Retiring journal dispatched CreateServiceToken while zones unobserved: %d -> %d", createsBefore, api.createCalls)
+	}
+	assertServiceTokenZonePending(t, world, res)
+
+	var current v1alpha1.ServiceToken
+	if err := world.kube.Get(ctx, world.request.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	journals, err := serviceTokenJournalSecrets(ctx, world.kube, &current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(journals) != 1 {
+		t.Fatalf("expected the Prepared journal to remain, got %d journals", len(journals))
+	}
+
+	// Pass 4: the now-direct Prepared journal must also refuse to dispatch.
+	res, err = world.reconciler.Reconcile(ctx, world.request)
+	if err != nil {
+		t.Fatalf("prepared reconcile failed: %v", err)
+	}
+	if api.createCalls != createsBefore {
+		t.Fatalf("Prepared journal dispatched CreateServiceToken while zones unobserved: %d -> %d", createsBefore, api.createCalls)
+	}
+	assertServiceTokenZonePending(t, world, res)
 }

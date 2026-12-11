@@ -178,7 +178,7 @@ func (r *CloudflareAccountReconciler) reconcileVerification(ctx context.Context,
 		if retainPrior {
 			newVerified.Zones = prior.Zones
 		}
-		if !retainPrior || (len(prior.Zones) <= 0 && !accountConditionObserved(account, v1alpha1.CloudflareAccountConditionZonesObserved)) {
+		if !retainPrior || (len(prior.Zones) == 0 && !accountConditionObserved(account, v1alpha1.CloudflareAccountConditionZonesObserved)) {
 			probeConditions = append(probeConditions, accountCondition(account, v1alpha1.CloudflareAccountConditionZonesObserved, metav1.ConditionUnknown, "TransientError", "Cloudflare zones could not be listed due to a transient error"))
 		}
 	default:

@@ -96,10 +96,10 @@ func TestAccessHandoffOrganizationObservationOutage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			acct := orgOutageAccount(tc.org, true)
 			in := testOutageGatewayInputs(acct, []v1alpha1.AccessApplication{orgOutageApp()}, nil)
-			if !accessHandoffMatchesAccount(in, matching) {
+			if !accessHandoffMatchesAccount(in, appKey, matching) {
 				t.Fatal("handoff carrying the current accountId must match")
 			}
-			if got := accessHandoffMatchesAccount(in, legacy); got != tc.legacyMatches {
+			if got := accessHandoffMatchesAccount(in, appKey, legacy); got != tc.legacyMatches {
 				t.Fatalf("legacy empty-accountId handoff match = %v, want %v", got, tc.legacyMatches)
 			}
 
@@ -142,17 +142,33 @@ func TestAccessHandoffOrganizationOutageRejectsUncommittedCandidate(t *testing.T
 		Committed: committed, Candidate: &CommittedAccessHandoff{Generation: 2, AccountRefName: "acct"}}
 
 	healthy := orgOutageAccount(&metav1.Condition{Status: metav1.ConditionTrue, Reason: "Observed"}, true)
-	if !accessHandoffMatchesAccount(testOutageGatewayInputs(healthy, nil, nil), candidateOnly) {
+	if !accessHandoffMatchesAccount(testOutageGatewayInputs(healthy, nil, nil), appKey, candidateOnly) {
 		t.Fatal("candidate-only handoff must match while the organization is observed")
 	}
 
 	outage := orgOutageAccount(&metav1.Condition{Status: metav1.ConditionFalse, Reason: "PermissionDenied"}, true)
 	in := testOutageGatewayInputs(outage, nil, nil)
-	if accessHandoffMatchesAccount(in, candidateOnly) {
+	if accessHandoffMatchesAccount(in, appKey, candidateOnly) {
 		t.Fatal("candidate-only handoff must be rejected during an organization outage")
 	}
-	if !accessHandoffMatchesAccount(in, committedLKG) {
+	if !accessHandoffMatchesAccount(in, appKey, committedLKG) {
 		t.Fatal("committed account-matching handoff must preserve LKG during an organization outage")
+	}
+
+	// Another application's applied forwarding entry does not prove that
+	// this application's candidate was ever applied.
+	mixed := testOutageGatewayInputs(outage, nil, nil)
+	mixed.CloudflareTunnel.Status.Hostnames = []v1alpha1.CloudflareTunnelHostnameStatus{{
+		Hostname: "other.example.com", AccessApplication: "apps/other-app", AppliedVersion: 1,
+	}}
+	if accessHandoffMatchesAccount(mixed, appKey, candidateOnly) {
+		t.Fatal("candidate-only handoff must stay rejected when only another application has an applied entry")
+	}
+	mixed.CloudflareTunnel.Status.Hostnames = append(mixed.CloudflareTunnel.Status.Hostnames, v1alpha1.CloudflareTunnelHostnameStatus{
+		Hostname: "app.example.com", AccessApplication: appKey.String(), AppliedVersion: 1,
+	})
+	if !accessHandoffMatchesAccount(mixed, appKey, candidateOnly) {
+		t.Fatal("candidate-only handoff with its own applied entry must retain LKG")
 	}
 
 	for _, h := range []struct {
