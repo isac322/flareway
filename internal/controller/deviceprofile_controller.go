@@ -103,7 +103,7 @@ func (r *DeviceProfileReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "DeviceProfile", request.NamespacedName, err)
 	}
 	if !object.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.DeviceProfileFinalizer) {
 		before := object.DeepCopy()
@@ -204,7 +204,7 @@ func (r *DeviceProfileReconciler) Reconcile(ctx context.Context, request ctrl.Re
 		return ctrl.Result{}, r.patchStatus(ctx, object, status)
 	}
 	if object.Spec.Profile.Kind == v1alpha1.DeviceProfileKindCustom && !object.Status.OwnershipVerified {
-		return r.finishError(ctx, object, deviceProfileInvalid("Conflict", "custom profile %q is not verified as created by this DeviceProfile", profileID))
+		return r.finishError(ctx, object, privateInvalid("Conflict", "custom profile %q is not verified as created by this DeviceProfile", profileID))
 	}
 	if err := syncDeviceProfile(ctx, api, ref, object.Spec.SplitTunnel.Mode, input, include, exclude, fallback, desired, wouldApply); err != nil {
 		return r.finishRemoteError(ctx, object, err)
@@ -257,7 +257,7 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 	if sources.NetworkRoutes != nil {
 		selector, err := metav1.LabelSelectorAsSelector(&sources.NetworkRoutes.Selector)
 		if err != nil {
-			return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "compile NetworkRoute selector: %v", err)
+			return aggregatedDeviceProfile{}, privateInvalid("Invalid", "compile NetworkRoute selector: %v", err)
 		}
 		var routes v1alpha1.NetworkRouteList
 		if err := r.List(ctx, &routes); err != nil {
@@ -271,14 +271,14 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 			}
 			allowed, err := privateRouteAllowsNamespace(route.Namespace, route.Spec.AllowedNamespaces, namespace)
 			if err != nil {
-				return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "the NetworkRoute %s/%s allowedNamespaces: %v", route.Namespace, route.Name, err)
+				return aggregatedDeviceProfile{}, privateInvalid("Invalid", "the NetworkRoute %s/%s allowedNamespaces: %v", route.Namespace, route.Name, err)
 			}
 			if !allowed {
-				return aggregatedDeviceProfile{}, deviceProfileInvalid("RefNotPermitted", "the NetworkRoute %s/%s does not allow namespace %q", route.Namespace, route.Name, namespace.Name)
+				return aggregatedDeviceProfile{}, privateInvalid("RefNotPermitted", "the NetworkRoute %s/%s does not allow namespace %q", route.Namespace, route.Name, namespace.Name)
 			}
 			decision := authz.Evaluate(account, namespace, authz.Request{Exposure: v1alpha1.ExposurePrivate, PrivateRoute: &authz.PrivateRouteRequest{Kind: authz.PrivateRouteNetwork, Labels: route.Labels}})
 			if !decision.Allowed {
-				return aggregatedDeviceProfile{}, deviceProfileInvalid(decision.Reason, "the NetworkRoute %s/%s: %s", route.Namespace, route.Name, decision.Message)
+				return aggregatedDeviceProfile{}, privateInvalid(decision.Reason, "the NetworkRoute %s/%s: %s", route.Namespace, route.Name, decision.Message)
 			}
 			value := route.Status.Applied.Network
 			if value == "" {
@@ -290,7 +290,7 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 	if sources.HostnameRoutes != nil {
 		selector, err := metav1.LabelSelectorAsSelector(&sources.HostnameRoutes.Selector)
 		if err != nil {
-			return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "compile HostnameRoute selector: %v", err)
+			return aggregatedDeviceProfile{}, privateInvalid("Invalid", "compile HostnameRoute selector: %v", err)
 		}
 		var routes v1alpha1.HostnameRouteList
 		if err := r.List(ctx, &routes); err != nil {
@@ -304,10 +304,10 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 			}
 			allowed, err := privateRouteAllowsNamespace(route.Namespace, route.Spec.AllowedNamespaces, namespace)
 			if err != nil {
-				return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "the HostnameRoute %s/%s allowedNamespaces: %v", route.Namespace, route.Name, err)
+				return aggregatedDeviceProfile{}, privateInvalid("Invalid", "the HostnameRoute %s/%s allowedNamespaces: %v", route.Namespace, route.Name, err)
 			}
 			if !allowed {
-				return aggregatedDeviceProfile{}, deviceProfileInvalid("RefNotPermitted", "the HostnameRoute %s/%s does not allow namespace %q", route.Namespace, route.Name, namespace.Name)
+				return aggregatedDeviceProfile{}, privateInvalid("RefNotPermitted", "the HostnameRoute %s/%s does not allow namespace %q", route.Namespace, route.Name, namespace.Name)
 			}
 			value := route.Status.Applied.Hostname
 			if value == "" {
@@ -315,14 +315,14 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 			}
 			decision := authz.Evaluate(account, namespace, authz.Request{Hostname: value, Exposure: v1alpha1.ExposurePrivate, PrivateRoute: &authz.PrivateRouteRequest{Kind: authz.PrivateRouteHostname, Labels: route.Labels}})
 			if !decision.Allowed {
-				return aggregatedDeviceProfile{}, deviceProfileInvalid(decision.Reason, "the HostnameRoute %s/%s: %s", route.Namespace, route.Name, decision.Message)
+				return aggregatedDeviceProfile{}, privateInvalid(decision.Reason, "the HostnameRoute %s/%s: %s", route.Namespace, route.Name, decision.Message)
 			}
 			candidates = append(candidates, splitCandidate{entry: v1alpha1.DeviceProfileSplitTunnelEntry{Host: &value, Description: "HostnameRoute " + route.Namespace + "/" + route.Name}, provenance: "HostnameRoute/" + route.Namespace + "/" + route.Name, priority: 1})
 		}
 	}
 	if sources.PrivateHostnameRange {
 		if profile.Spec.SplitTunnel.Mode != v1alpha1.DeviceProfileSplitTunnelModeInclude {
-			return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "privateHostnameRange requires Include mode")
+			return aggregatedDeviceProfile{}, privateInvalid("Invalid", "privateHostnameRange requires Include mode")
 		}
 		for _, address := range privateHostnameRanges {
 			value := address
@@ -331,11 +331,11 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 	}
 	if sources.AccessApplications != nil {
 		if profile.Spec.SplitTunnel.Mode != v1alpha1.DeviceProfileSplitTunnelModeInclude {
-			return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "the AccessApplication sources require Include mode")
+			return aggregatedDeviceProfile{}, privateInvalid("Invalid", "the AccessApplication sources require Include mode")
 		}
 		selector, err := metav1.LabelSelectorAsSelector(&sources.AccessApplications.NamespaceSelector)
 		if err != nil {
-			return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "compile AccessApplication namespace selector: %v", err)
+			return aggregatedDeviceProfile{}, privateInvalid("Invalid", "compile AccessApplication namespace selector: %v", err)
 		}
 		var namespaces corev1.NamespaceList
 		if err := r.List(ctx, &namespaces, client.MatchingLabelsSelector{Selector: selector}); err != nil {
@@ -359,11 +359,11 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 					}
 					hostname, err := publicDestinationHostname(destination.URI)
 					if err != nil {
-						return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "the AccessApplication %s/%s destination %q: %v", application.Namespace, application.Name, destination.URI, err)
+						return aggregatedDeviceProfile{}, privateInvalid("Invalid", "the AccessApplication %s/%s destination %q: %v", application.Namespace, application.Name, destination.URI, err)
 					}
 					decision := authz.Evaluate(account, &namespaces.Items[i], authz.Request{Hostname: hostname, Exposure: v1alpha1.ExposurePublic})
 					if !decision.Allowed {
-						return aggregatedDeviceProfile{}, deviceProfileInvalid(decision.Reason, "the AccessApplication %s/%s hostname %q: %s", application.Namespace, application.Name, hostname, decision.Message)
+						return aggregatedDeviceProfile{}, privateInvalid(decision.Reason, "the AccessApplication %s/%s hostname %q: %s", application.Namespace, application.Name, hostname, decision.Message)
 					}
 					value := hostname
 					candidates = append(candidates, splitCandidate{entry: v1alpha1.DeviceProfileSplitTunnelEntry{Host: &value, Description: "AccessApplication " + application.Namespace + "/" + application.Name}, provenance: "AccessApplication/" + application.Namespace + "/" + application.Name, priority: 1})
@@ -374,14 +374,14 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 
 	applied, remote, err := normalizeSplitCandidates(candidates)
 	if err != nil {
-		return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "%v", err)
+		return aggregatedDeviceProfile{}, privateInvalid("Invalid", "%v", err)
 	}
 	if len(remote) > deviceProfileEntryLimit {
-		return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "split-tunnel aggregate has %d entries; maximum is %d", len(remote), deviceProfileEntryLimit)
+		return aggregatedDeviceProfile{}, privateInvalid("Invalid", "split-tunnel aggregate has %d entries; maximum is %d", len(remote), deviceProfileEntryLimit)
 	}
 	fallbackApplied, fallbackRemote, err := normalizeFallbackDomains(profile.Spec.FallbackDomains.Static)
 	if err != nil {
-		return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "%v", err)
+		return aggregatedDeviceProfile{}, privateInvalid("Invalid", "%v", err)
 	}
 
 	result := aggregatedDeviceProfile{fallback: fallbackRemote, appliedFallback: fallbackApplied}
@@ -393,7 +393,7 @@ func (r *DeviceProfileReconciler) aggregate(ctx context.Context, profile *v1alph
 		result.exclude = remote
 		result.appliedExclude = applied
 	default:
-		return aggregatedDeviceProfile{}, deviceProfileInvalid("Invalid", "unsupported splitTunnel.mode %q", profile.Spec.SplitTunnel.Mode)
+		return aggregatedDeviceProfile{}, privateInvalid("Invalid", "unsupported splitTunnel.mode %q", profile.Spec.SplitTunnel.Mode)
 	}
 	return result, nil
 }
@@ -592,10 +592,10 @@ func (r *DeviceProfileReconciler) profileInput(ctx context.Context, object *v1al
 	for _, suffix := range object.Spec.DNSSearchSuffixes {
 		suffix.Suffix = normalizeDomain(suffix.Suffix)
 		if suffix.Suffix == "" {
-			return flarecloudflare.DeviceProfileInput{}, deviceProfileInvalid("Invalid", "the DNS search suffix is empty")
+			return flarecloudflare.DeviceProfileInput{}, privateInvalid("Invalid", "the DNS search suffix is empty")
 		}
 		if _, found := seen[suffix.Suffix]; found {
-			return flarecloudflare.DeviceProfileInput{}, deviceProfileInvalid("Invalid", "the DNS search suffix %q is duplicated", suffix.Suffix)
+			return flarecloudflare.DeviceProfileInput{}, privateInvalid("Invalid", "the DNS search suffix %q is duplicated", suffix.Suffix)
 		}
 		seen[suffix.Suffix] = struct{}{}
 		suffixes = append(suffixes, flarecloudflare.DNSSearchSuffix{Suffix: suffix.Suffix, Description: strings.TrimSpace(suffix.Description)})
@@ -608,13 +608,13 @@ func (r *DeviceProfileReconciler) resolveProfileVirtualNetworks(ctx context.Cont
 	resolve := func(name string) (string, error) {
 		var network v1alpha1.VirtualNetwork
 		if err := r.Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: name}, &network); err != nil {
-			return "", deviceProfileInvalid("TargetNotFound", "resolve VirtualNetwork %s/%s: %v", object.Namespace, name, err)
+			return "", classifyKubeLookupError(err, "TargetNotFound", fmt.Sprintf("resolve VirtualNetwork %s/%s", object.Namespace, name))
 		}
 		if network.Spec.AccountRef.Name != object.Spec.AccountRef.Name {
-			return "", deviceProfileInvalid("RefNotPermitted", "the VirtualNetwork %s/%s uses CloudflareAccount %q", object.Namespace, name, network.Spec.AccountRef.Name)
+			return "", privateInvalid("RefNotPermitted", "the VirtualNetwork %s/%s uses CloudflareAccount %q", object.Namespace, name, network.Spec.AccountRef.Name)
 		}
 		if !metaConditionTrue(network.Status.Conditions, v1alpha1.PrivateNetworkConditionAccepted) || network.Status.VirtualNetworkID == "" {
-			return "", deviceProfileInvalid("Pending", "the VirtualNetwork %s/%s is not accepted with a remote ID", object.Namespace, name)
+			return "", privateInvalid("Pending", "the VirtualNetwork %s/%s is not accepted with a remote ID", object.Namespace, name)
 		}
 		return network.Status.VirtualNetworkID, nil
 	}
@@ -622,7 +622,7 @@ func (r *DeviceProfileReconciler) resolveProfileVirtualNetworks(ctx context.Cont
 		return ref.Name == refs.DefaultRef.Name
 	})
 	if !defaultAllowed {
-		return nil, deviceProfileInvalid("Invalid", "virtualNetworks.defaultRef %q must also appear in allowedRefs", refs.DefaultRef.Name)
+		return nil, privateInvalid("Invalid", "virtualNetworks.defaultRef %q must also appear in allowedRefs", refs.DefaultRef.Name)
 	}
 	defaultID, err := resolve(refs.DefaultRef.Name)
 	if err != nil {
@@ -649,7 +649,7 @@ func (r *DeviceProfileReconciler) resolveRemoteProfile(ctx context.Context, api 
 	case v1alpha1.DeviceProfileKindDefault:
 		remote, err := api.GetDefaultDeviceProfile(ctx)
 		if err == nil && !remote.Default {
-			return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("Conflict", "the Cloudflare service returned a custom profile from the default profile endpoint")
+			return flarecloudflare.DeviceProfile{}, false, privateInvalid("Conflict", "the Cloudflare service returned a custom profile from the default profile endpoint")
 		}
 		return remote, false, err
 	case v1alpha1.DeviceProfileKindCustom:
@@ -659,11 +659,11 @@ func (r *DeviceProfileReconciler) resolveRemoteProfile(ctx context.Context, api 
 			externalID = object.Spec.ExternalRef.ProfileID
 		}
 		if managementPolicy == v1alpha1.ManagementPolicyManaged && object.Status.ProfileID != "" && externalID != "" && object.Status.ProfileID != externalID {
-			return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("Conflict", "owned custom profile %q does not match externalRef.profileId %q", object.Status.ProfileID, externalID)
+			return flarecloudflare.DeviceProfile{}, false, privateInvalid("Conflict", "owned custom profile %q does not match externalRef.profileId %q", object.Status.ProfileID, externalID)
 		}
 		if managementPolicy == v1alpha1.ManagementPolicyManaged && object.Spec.Adoption.Mode == v1alpha1.AdoptionModeAdoptByID {
 			if externalID == "" {
-				return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("Invalid", "adoption mode AdoptById requires externalRef.profileId")
+				return flarecloudflare.DeviceProfile{}, false, privateInvalid("Invalid", "adoption mode AdoptById requires externalRef.profileId")
 			}
 			remote, err := api.GetCustomDeviceProfile(ctx, externalID)
 			acquired := err == nil && (!object.Status.OwnershipVerified || object.Status.ProfileID != externalID)
@@ -675,7 +675,7 @@ func (r *DeviceProfileReconciler) resolveRemoteProfile(ctx context.Context, api 
 		}
 		if object.Status.ProfileID != "" {
 			if managementPolicy == v1alpha1.ManagementPolicyManaged && !object.Status.OwnershipVerified {
-				return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("Conflict", "custom profile %q is not verified as created or explicitly adopted by this DeviceProfile", object.Status.ProfileID)
+				return flarecloudflare.DeviceProfile{}, false, privateInvalid("Conflict", "custom profile %q is not verified as created or explicitly adopted by this DeviceProfile", object.Status.ProfileID)
 			}
 			remote, err := api.GetCustomDeviceProfile(ctx, object.Status.ProfileID)
 			return validateResolvedCustomProfile(remote, false, object, err)
@@ -695,14 +695,14 @@ func (r *DeviceProfileReconciler) resolveRemoteProfile(ctx context.Context, api 
 			}
 		}
 		if len(matches) == 0 {
-			return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("TargetNotFound", "no custom device profile matches name, match, and precedence")
+			return flarecloudflare.DeviceProfile{}, false, remoteObservedMissingError(externalRefNotFoundRequeue, "no custom device profile matches name, match, and precedence")
 		}
 		if len(matches) > 1 {
-			return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("Conflict", "%d custom device profiles match name, match, and precedence", len(matches))
+			return flarecloudflare.DeviceProfile{}, false, privateInvalid("Conflict", "%d custom device profiles match name, match, and precedence", len(matches))
 		}
 		return validateResolvedCustomProfile(matches[0], false, object, nil)
 	default:
-		return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("Invalid", "unsupported profile.kind %q", object.Spec.Profile.Kind)
+		return flarecloudflare.DeviceProfile{}, false, privateInvalid("Invalid", "unsupported profile.kind %q", object.Spec.Profile.Kind)
 	}
 }
 
@@ -717,10 +717,10 @@ func validateResolvedCustomProfile(remote flarecloudflare.DeviceProfile, acquire
 		return flarecloudflare.DeviceProfile{}, false, err
 	}
 	if remote.Default {
-		return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("Conflict", "custom profile reference %q resolves to the account default profile", remote.PolicyID)
+		return flarecloudflare.DeviceProfile{}, false, privateInvalid("Conflict", "custom profile reference %q resolves to the account default profile", remote.PolicyID)
 	}
 	if expected := object.Spec.Adoption.Expect.Name; expected != "" && remote.Name != expected {
-		return flarecloudflare.DeviceProfile{}, false, deviceProfileInvalid("Conflict", "remote custom profile name %q does not match expected %q", remote.Name, expected)
+		return flarecloudflare.DeviceProfile{}, false, privateInvalid("Conflict", "remote custom profile name %q does not match expected %q", remote.Name, expected)
 	}
 	return remote, acquired, nil
 }
@@ -1103,7 +1103,7 @@ func (r *DeviceProfileReconciler) clientForVerifiedDeletion(ctx context.Context,
 
 func (r *DeviceProfileReconciler) clientForProfileAccess(ctx context.Context, object *v1alpha1.DeviceProfile, requireGrant bool) (flarecloudflare.DeviceProfileAPI, *v1alpha1.CloudflareAccount, *corev1.Namespace, error) {
 	if object.Spec.AccountRef.Name == "" {
-		return nil, nil, nil, deviceProfileInvalid("InvalidAccountRef", "accountRef.name is required")
+		return nil, nil, nil, privateInvalid("InvalidAccountRef", "accountRef.name is required")
 	}
 	if r.NewCloudflareClient == nil {
 		return nil, nil, nil, errors.New("cloudflare device profile client factory is required")
@@ -1111,7 +1111,7 @@ func (r *DeviceProfileReconciler) clientForProfileAccess(ctx context.Context, ob
 	account := new(v1alpha1.CloudflareAccount)
 	if err := r.Get(ctx, types.NamespacedName{Name: object.Spec.AccountRef.Name}, account); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, nil, nil, deviceProfileInvalid("InvalidAccountRef", "the CloudflareAccount %q was not found", object.Spec.AccountRef.Name)
+			return nil, nil, nil, privateInvalid("InvalidAccountRef", "the CloudflareAccount %q was not found", object.Spec.AccountRef.Name)
 		}
 		return nil, nil, nil, fmt.Errorf("get CloudflareAccount %q: %w", object.Spec.AccountRef.Name, err)
 	}
@@ -1120,13 +1120,13 @@ func (r *DeviceProfileReconciler) clientForProfileAccess(ctx context.Context, ob
 		namespace = new(corev1.Namespace)
 		if err := r.Get(ctx, types.NamespacedName{Name: object.Namespace}, namespace); err != nil {
 			if apierrors.IsNotFound(err) {
-				return nil, nil, nil, deviceProfileInvalid(authz.ReasonRefNotPermitted, "the Namespace %q was not found", object.Namespace)
+				return nil, nil, nil, privateInvalid(authz.ReasonRefNotPermitted, "the Namespace %q was not found", object.Namespace)
 			}
 			return nil, nil, nil, fmt.Errorf("get DeviceProfile namespace %q: %w", object.Namespace, err)
 		}
 		decision := authz.Evaluate(account, namespace, authz.Request{PlatformObject: true})
 		if !decision.Allowed {
-			return nil, nil, nil, deviceProfileInvalid(decision.Reason, "%s", decision.Message)
+			return nil, nil, nil, privateInvalid(decision.Reason, "%s", decision.Message)
 		}
 	}
 	token, err := verifiedAccountAPIToken(ctx, r.Client, account)
@@ -1140,26 +1140,30 @@ func (r *DeviceProfileReconciler) clientForProfileAccess(ctx context.Context, ob
 	return api, account, namespace, nil
 }
 
-func (r *DeviceProfileReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.DeviceProfile) error {
+func (r *DeviceProfileReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.DeviceProfile) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.DeviceProfileFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
+	}
+	failDelete := func(err error, defaultReason string) (ctrl.Result, error) {
+		if errors.Is(err, errUnverifiedAccountSecretRevision) {
+			err = newWatchWaitError("Pending", nil, "%s", err.Error())
+		}
+		return finishCleanupError(err, defaultReason, func(reason, message string) error {
+			return r.patchDeleteConditionStatus(ctx, object, reason, message)
+		})
 	}
 	shouldDelete := object.Spec.Profile.Kind == v1alpha1.DeviceProfileKindCustom && effectiveDeviceProfileManagementPolicy(object.Spec.ManagementPolicy) == v1alpha1.ManagementPolicyManaged && effectiveDeviceProfileDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete && object.Status.ProfileID != "" && object.Status.OwnershipVerified
 	if shouldDelete {
 		api, account, err := r.clientForVerifiedDeletion(ctx, object)
 		if err != nil {
-			var problem *deviceProfileProblem
-			if errors.As(err, &problem) {
-				return r.patchDeleteConditionStatus(ctx, object, problem.reason, problem.message)
+			if _, disp, _ := classifyReconcileError(err, ""); disp == dispositionRetry {
+				err = fmt.Errorf("resolve Cloudflare client for custom device profile deletion: %w", err)
 			}
-			if privateIsValidationError(err) {
-				return r.patchDeleteConditionStatus(ctx, object, privateErrorReason(err), privateErrorMessage(err))
-			}
-			return err
+			return failDelete(err, "CredentialsUnavailable")
 		}
 		conflicts, err := r.writerConflicts(ctx, object, account.Spec.AccountID, object.Status.ProfileID)
 		if err != nil {
-			return err
+			return failDelete(err, "RemoteError")
 		}
 		if len(conflicts) == 0 {
 			remote, getErr := api.GetCustomDeviceProfile(ctx, object.Status.ProfileID)
@@ -1167,28 +1171,34 @@ func (r *DeviceProfileReconciler) reconcileDelete(ctx context.Context, object *v
 			case flarecloudflare.IsNotFound(getErr):
 				// Already deleted remotely; allow local finalizer removal.
 			case getErr != nil:
-				return fmt.Errorf("read custom device profile %q for deletion: %w", object.Status.ProfileID, getErr)
+				return failDelete(fmt.Errorf("read custom device profile %q for deletion: %w", object.Status.ProfileID, getErr), "RemoteError")
 			default:
 				if err := validateCustomDeviceProfileDeletion(object, remote); err != nil {
-					return err
+					return failDelete(err, "Conflict")
 				}
 				if err := api.DeleteCustomDeviceProfile(ctx, object.Status.ProfileID); err != nil && !flarecloudflare.IsNotFound(err) {
-					return fmt.Errorf("delete custom device profile %q: %w", object.Status.ProfileID, err)
+					if flarecloudflare.IsConflict(err) {
+						return failDelete(newPollWaitError("Conflict", privateNetworkRequeue, err, "%s", err.Error()), "Conflict")
+					}
+					return failDelete(fmt.Errorf("delete custom device profile %q: %w", object.Status.ProfileID, err), "RemoteError")
 				}
 			}
 		}
 	}
 	before := object.DeepCopy()
 	controllerutil.RemoveFinalizer(object, v1alpha1.DeviceProfileFinalizer)
-	return r.Patch(ctx, object, client.MergeFrom(before))
+	if err := r.Patch(ctx, object, client.MergeFrom(before)); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
 }
 
 func validateCustomDeviceProfileDeletion(object *v1alpha1.DeviceProfile, remote flarecloudflare.DeviceProfile) error {
 	if remote.Default || remote.PolicyID != object.Status.ProfileID {
-		return deviceProfileInvalid("Conflict", "refusing to delete device profile %q whose remote identity (%q, default=%t) does not match", object.Status.ProfileID, remote.PolicyID, remote.Default)
+		return newPollWaitError("Conflict", privateNetworkRequeue, nil, "refusing to delete device profile %q whose remote identity (%q, default=%t) does not match", object.Status.ProfileID, remote.PolicyID, remote.Default)
 	}
 	if object.Spec.ExternalRef != nil && object.Spec.ExternalRef.ProfileID != "" && object.Spec.ExternalRef.ProfileID != object.Status.ProfileID {
-		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q because externalRef.profileId %q differs", object.Status.ProfileID, object.Spec.ExternalRef.ProfileID)
+		return privateInvalid("Conflict", "refusing to delete custom device profile %q because externalRef.profileId %q differs", object.Status.ProfileID, object.Spec.ExternalRef.ProfileID)
 	}
 	expected := strings.TrimSpace(object.Spec.Adoption.Expect.Name)
 	fieldName := ""
@@ -1196,7 +1206,7 @@ func validateCustomDeviceProfileDeletion(object *v1alpha1.DeviceProfile, remote 
 		fieldName = strings.TrimSpace(*object.Spec.Profile.Fields.Name)
 	}
 	if expected == "" && fieldName == "" {
-		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q without an expected profile name", object.Status.ProfileID)
+		return privateInvalid("Conflict", "refusing to delete custom device profile %q without an expected profile name", object.Status.ProfileID)
 	}
 	// Accept either the target spec name or the AdoptById expected name so an
 	// adopted profile can delete cleanly before or after a rename.
@@ -1206,31 +1216,20 @@ func validateCustomDeviceProfileDeletion(object *v1alpha1.DeviceProfile, remote 
 		if wanted == "" {
 			wanted = expected
 		}
-		return deviceProfileInvalid("Conflict", "refusing to delete custom device profile %q with remote name %q instead of expected %q", object.Status.ProfileID, remote.Name, wanted)
+		return newPollWaitError("Conflict", privateNetworkRequeue, nil, "refusing to delete custom device profile %q with remote name %q instead of expected %q", object.Status.ProfileID, remote.Name, wanted)
 	}
 	return nil
 }
 
-type deviceProfileProblem struct {
-	reason  string
-	message string
-}
-
-func (e *deviceProfileProblem) Error() string { return e.message }
-
-func deviceProfileInvalid(reason, format string, args ...any) error {
-	return &deviceProfileProblem{reason: reason, message: fmt.Sprintf(format, args...)}
-}
-
 func (r *DeviceProfileReconciler) finishError(ctx context.Context, object *v1alpha1.DeviceProfile, err error) (ctrl.Result, error) {
-	var problem *deviceProfileProblem
-	if errors.As(err, &problem) {
-		status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, problem.reason, problem.message)
-		return ctrl.Result{}, r.patchStatus(ctx, object, status)
+	if errors.Is(err, errUnverifiedAccountSecretRevision) {
+		err = newWatchWaitError("Pending", nil, "%s", err.Error())
 	}
-	if privateIsValidationError(err) {
-		status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
-		return ctrl.Result{}, r.patchStatus(ctx, object, status)
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+		return finishClassifiedError(err, "Pending", func(reason, message string) error {
+			status := deviceProfileStatus(object, object.Status.ProfileID, object.Status.OwnershipVerified, lastAppliedDeviceProfile(object), nil, nil, metav1.ConditionFalse, reason, message)
+			return r.patchStatus(ctx, object, status)
+		})
 	}
 	return r.finishRemoteError(ctx, object, err)
 }
@@ -1339,6 +1338,7 @@ func (r *DeviceProfileReconciler) patchDeleteConditionStatus(ctx context.Context
 		current.Status.Conditions = statusutil.MergeConditions(current.Status.Conditions, metav1.Now(),
 			metav1.Condition{Type: v1alpha1.DeviceProfileConditionAccepted, Status: metav1.ConditionFalse, Reason: reason, Message: message, ObservedGeneration: current.Generation},
 			metav1.Condition{Type: v1alpha1.DeviceProfileConditionReady, Status: metav1.ConditionFalse, Reason: reason, Message: message, ObservedGeneration: current.Generation},
+			metav1.Condition{Type: "CleanupBlocked", Status: metav1.ConditionTrue, Reason: reason, Message: message, ObservedGeneration: current.Generation},
 		)
 		current.Status.ObservedGeneration = current.Generation
 		if reflect.DeepEqual(before.Status, current.Status) {

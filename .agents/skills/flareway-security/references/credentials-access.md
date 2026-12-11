@@ -201,24 +201,27 @@ Procedure:
    `Unprotected` hosts remain active while unconverged/new hosts in the same
    domain are blocked individually).
    `verifiedAccountAPIToken` routes unverified Secret revisions (`Secret.ResourceVersion !=
-   status.verified.secretResourceVersion`) to `privateInvalid("Pending", ...)` and
-   propagates Secret read failures (`NotFound` included) and empty-token errors with `Pending`
-   status and zero Cloudflare calls after local grant/target checks across
-   `privateNetworkClient` (`HostnameRoute`, `NetworkRoute`, `VirtualNetwork`),
-   `globalAccountToken` (Managed `DeviceSettings`, `ZeroTrustList`, `ZeroTrustOrganization`),
-   `WARPConnectorReconciler.clientForAccount`, and `DeviceProfileReconciler.clientForProfileAccess`
-   (active reconciliation evaluates the namespace `PlatformObjects` grant before
-   `verifiedAccountAPIToken` credential checks and surfaces `RefNotPermitted`; ownership-verified
-   deletion via `clientForVerifiedDeletion` uses the `ownershipVerified` grant exemption while still
-   enforcing `verifiedAccountAPIToken` credential readiness; both paths surface `InvalidAccountRef`
-   when `accountRef.name` is empty or the `CloudflareAccount` is absent and wait with `Pending`
-   without error backoff on unready accounts or unverified Secret revisions), preventing
-   `CloudflareError` disruption on established private listeners.
-   `CloudflareTunnelReconciler.reconcileDelete` and `cloudflareClient` gate
-   client creation and remote cleanup on `cloudflareAccountReady` plus matching
-   `Secret.ResourceVersion == status.verified.secretResourceVersion` and
-   non-empty Secret token presence (`CredentialsUnavailable` / `errCloudflareAccountUnavailable`
-   watch wait without error backoff, while propagating non-NotFound Secret read errors).
+   status.verified.secretResourceVersion`) to a `Pending` `privateNetworkRequeue` poll-wait
+   (`errUnverifiedAccountSecretRevision`, downgraded to a zero-requeue watch-wait in
+   `DeviceProfileReconciler`) and propagates Secret read failures (`NotFound` included) and
+   empty-token errors with `Pending` status and zero Cloudflare calls after local grant/target
+   checks across `privateNetworkClient` (`HostnameRoute`, `NetworkRoute`, `VirtualNetwork`),
+   `globalAccountToken` (Managed `DeviceSettings`, `ZeroTrustList`, `ZeroTrustGatewayPolicy`,
+   `ZeroTrustOrganization`), `WARPConnectorReconciler.clientForAccount`, and
+   `DeviceProfileReconciler.clientForProfileAccess` (active reconciliation evaluates the
+   namespace `PlatformObjects` grant before `verifiedAccountAPIToken` credential checks and
+   surfaces `RefNotPermitted`; ownership-verified deletion via `clientForVerifiedDeletion` uses
+   the `ownershipVerified` grant exemption while still enforcing `verifiedAccountAPIToken`
+   credential readiness; both paths surface `InvalidAccountRef` when `accountRef.name` is empty
+   or the `CloudflareAccount` is absent and wait with `Pending` without error backoff on unready
+   accounts or unverified Secret revisions), preventing `CloudflareError` disruption on
+   established private listeners. `CloudflareTunnelReconciler.reconcileDelete` and
+   `cloudflareClient` gate client creation and remote cleanup on `cloudflareAccountReady` plus
+   matching `Secret.ResourceVersion == status.verified.secretResourceVersion` and non-empty Secret
+   token presence (`CredentialsUnavailable` / `errCloudflareAccountUnavailable` watch wait without
+   error backoff when `CloudflareAccount` is `NotFound` or unready, while propagating
+   non-`NotFound` Kubernetes `CloudflareAccount` `Get` errors and Secret read errors so
+   transient control-plane failures retry).
    Per-account drift
    sweepers stop and refuse restarts when a rotated Secret `resourceVersion` or
    changed `AccountID` has not yet been verified on `CloudflareAccount.status.verified`.

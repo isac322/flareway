@@ -192,15 +192,23 @@ func TestAccessPolicyReconcileDeniedWithoutPlatformObjectsGrant(t *testing.T) {
 		Client: kube, Scheme: scheme,
 		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return api, nil },
 	}
-	_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(policy)})
-	if err == nil || privateErrorReason(err) != authz.ReasonRefNotPermitted || !strings.Contains(err.Error(), "spec.grants[].platformObjects") {
-		t.Fatalf("reconcile error = %v (reason=%q), want a RefNotPermitted denial naming spec.grants[].platformObjects", err, privateErrorReason(err))
+	res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(policy)})
+	if err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("reconcile result = %+v, err = %v; want Result{} nil (no backoff on terminal RefNotPermitted)", res, err)
 	}
 	if api.creates != 0 || len(api.policies) != 0 {
 		t.Fatalf("denied reconcile mutated the remote: creates=%d policies=%d", api.creates, len(api.policies))
 	}
-	if condition := accessPolicyReadyCondition(t, kube, client.ObjectKeyFromObject(policy)); condition != nil && condition.Status == metav1.ConditionTrue {
-		t.Errorf("Ready condition = %#v, want no Ready=True under a denied platformObjects grant", condition)
+	var updated v1alpha1.AccessPolicy
+	if err := kube.Get(ctx, client.ObjectKeyFromObject(policy), &updated); err != nil {
+		t.Fatal(err)
+	}
+	accepted := meta.FindStatusCondition(updated.Status.Conditions, accessApplicationConditionAccepted)
+	if accepted == nil || accepted.Status != metav1.ConditionFalse || accepted.Reason != authz.ReasonRefNotPermitted || !strings.Contains(accepted.Message, "spec.grants[].platformObjects") {
+		t.Fatalf("Accepted condition = %#v, want False/RefNotPermitted naming spec.grants[].platformObjects", accepted)
+	}
+	if condition := accessPolicyReadyCondition(t, kube, client.ObjectKeyFromObject(policy)); condition == nil || condition.Status == metav1.ConditionTrue || condition.Reason != authz.ReasonRefNotPermitted {
+		t.Errorf("Ready condition = %#v, want False/RefNotPermitted under a denied platformObjects grant", condition)
 	}
 }
 

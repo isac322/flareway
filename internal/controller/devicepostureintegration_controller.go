@@ -28,6 +28,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -81,7 +82,7 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "DevicePostureIntegration", request.NamespacedName, err)
 	}
 	if !object.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.DevicePostureIntegrationFinalizer) {
 		base := client.MergeFrom(object.DeepCopy())
@@ -94,13 +95,12 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 
 	accessAPI, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 	if err != nil {
-		_ = r.patchStatus(ctx, object, "", nil, object.Status.IntegrationID, metav1.ConditionFalse, privateErrorReason(err), err.Error())
-		return ctrl.Result{}, err
+		return r.finishError(ctx, object, privateErrorReason(err), err)
 	}
 	api, ok := accessAPI.(flarecloudflare.DevicePostureIntegrationAPI)
 	if !ok {
-		err = errors.New("the Cloudflare client does not support device posture integrations")
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, object.Status.IntegrationID, metav1.ConditionFalse, "Unsupported", err.Error())
+		err = newTerminalError("Unsupported", "the Cloudflare client does not support device posture integrations")
+		return r.finishError(ctx, object, "Unsupported", err)
 	}
 
 	if object.Spec.ManagementPolicy == v1alpha1.ManagementPolicyObserveOnly {
@@ -118,17 +118,17 @@ func (r *DevicePostureIntegrationReconciler) Reconcile(ctx context.Context, requ
 		return ctrl.Result{}, r.patchStatus(ctx, object, account.Spec.AccountID, &remote, id, metav1.ConditionTrue, "Ready", "Device posture integration is observed")
 	}
 	if err = validateDevicePostureIntegrationSpec(&object.Spec); err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, object.Status.IntegrationID, metav1.ConditionFalse, "Invalid", err.Error())
+		return r.finishError(ctx, object, "Invalid", privateInvalid("Invalid", "%s", err.Error()))
 	}
 	credentials, revision, err := r.integrationCredentials(ctx, object)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", nil, object.Status.IntegrationID, metav1.ConditionFalse, "SecretNotFound", err.Error())
+		return r.finishError(ctx, object, "Pending", err)
 	}
 	credentialsChanged := r.credentialsRevisionChanged(object, revision)
 	name, err := accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 	if err != nil {
 		forgetGate(r.Invalidator, "DevicePostureIntegration", request.NamespacedName)
-		return ctrl.Result{}, err
+		return r.finishError(ctx, object, "Pending", err)
 	}
 	input := flarecloudflare.DevicePostureIntegrationInput{Name: name, Type: object.Spec.Type, Interval: object.Spec.Interval, Config: object.Spec.Config, ClientSecret: credentials.clientSecret, ClientKey: credentials.clientKey, AccessClientID: credentials.accessClientID, AccessClientSecret: credentials.accessClientSecret}
 
@@ -247,13 +247,13 @@ func (r *DevicePostureIntegrationReconciler) integrationCredentials(ctx context.
 		if secret == nil {
 			secret = new(corev1.Secret)
 			if err := r.Get(ctx, types.NamespacedName{Namespace: object.Namespace, Name: ref.Name}, secret); err != nil {
-				return "", err
+				return "", classifyKubeLookupError(err, "SecretNotFound", fmt.Sprintf("get Secret %s/%s", object.Namespace, ref.Name))
 			}
 			cache[ref.Name] = secret
 		}
 		value := trimSecret(secret.Data[ref.Key])
 		if value == "" {
-			return "", fmt.Errorf("secret %s/%s has no non-empty %q key", object.Namespace, ref.Name, ref.Key)
+			return "", newWatchWaitError("SecretNotFound", nil, "secret %s/%s has no non-empty %q key", object.Namespace, ref.Name, ref.Key)
 		}
 		revisions = append(revisions, ref.Name+":"+ref.Key+":"+string(secret.UID)+":"+secret.ResourceVersion)
 		return value, nil
@@ -365,30 +365,53 @@ func devicePostureIntegrationMatches(input flarecloudflare.DevicePostureIntegrat
 	return remote.Name == input.Name && remote.Type == input.Type && remote.Interval == input.Interval && reflect.DeepEqual(remote.Config, desired)
 }
 
-func (r *DevicePostureIntegrationReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.DevicePostureIntegration) error {
+func (r *DevicePostureIntegrationReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.DevicePostureIntegration) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.DevicePostureIntegrationFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
 	}
 	if object.Spec.ManagementPolicy != v1alpha1.ManagementPolicyObserveOnly && object.Spec.DeletionPolicy == v1alpha1.DeletionPolicyDelete && object.Status.IntegrationID != "" && object.Status.OwnershipVerified {
 		accessAPI, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
-			return err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		if err = checkDeleteAccountMatch("DevicePostureIntegration", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
-			return err
+			return finishCleanupError(err, "Conflict", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		api, ok := accessAPI.(flarecloudflare.DevicePostureIntegrationAPI)
 		if !ok {
-			return errors.New("the Cloudflare client does not support device posture integrations")
+			unsupportedErr := newTerminalError("Unsupported", "the Cloudflare client does not support device posture integrations")
+			return finishCleanupError(unsupportedErr, "Unsupported", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		if err = ignoreRemoteNotFound(api.DeleteDevicePostureIntegration(ctx, object.Status.IntegrationID)); err != nil {
-			return err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	controllerutil.RemoveFinalizer(object, v1alpha1.DevicePostureIntegrationFinalizer)
 	r.credentialRevisions.Delete(devicePostureIntegrationRevisionKey(object))
-	return r.Patch(ctx, object, base)
+	return ctrl.Result{}, r.Patch(ctx, object, base)
+}
+
+func (r *DevicePostureIntegrationReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.DevicePostureIntegration, reason, message string) error {
+	forgetGate(r.Invalidator, "DevicePostureIntegration", client.ObjectKeyFromObject(object))
+	baseObject := object.DeepCopy()
+	object.Status.ObservedGeneration = object.Generation
+	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
+		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
+		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
+	)
+	if equality.Semantic.DeepEqual(baseObject.Status, object.Status) {
+		return nil
+	}
+	return r.Status().Patch(ctx, object, client.MergeFrom(baseObject))
 }
 
 func (r *DevicePostureIntegrationReconciler) patchStatus(ctx context.Context, object *v1alpha1.DevicePostureIntegration, appliedAccountID string, remote *flarecloudflare.DevicePostureIntegration, id string, status metav1.ConditionStatus, reason, message string) error {
@@ -411,19 +434,23 @@ func (r *DevicePostureIntegrationReconciler) patchStatus(ctx context.Context, ob
 		object.Status.AppliedAccountID = appliedAccountID
 	}
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), accessCondition(object.Generation, "Accepted", status, reason, message), accessCondition(object.Generation, "Ready", status, reason, message))
-	if reflect.DeepEqual(baseObject.Status, object.Status) {
+	if equality.Semantic.DeepEqual(baseObject.Status, object.Status) {
 		return nil
 	}
 	return r.Status().Patch(ctx, object, client.MergeFrom(baseObject))
 }
 
-// finishRemoteError records the remote failure before returning it for retry.
-// A missing remote object fails closed with Accepted=False; a transient error
-// preserves an established Accepted=True so dependents are not torn down by a
-// temporary Cloudflare outage. The remote argument stays nil so a failed call
-// never stamps ownership or changes the recorded ID.
+func (r *DevicePostureIntegrationReconciler) finishError(ctx context.Context, object *v1alpha1.DevicePostureIntegration, reason string, err error) (ctrl.Result, error) {
+	return finishClassifiedError(err, reason, func(resolvedReason, message string) error {
+		return r.patchStatus(ctx, object, "", nil, object.Status.IntegrationID, metav1.ConditionFalse, resolvedReason, message)
+	})
+}
+
 func (r *DevicePostureIntegrationReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.DevicePostureIntegration, err error) (ctrl.Result, error) {
 	forgetGate(r.Invalidator, "DevicePostureIntegration", client.ObjectKeyFromObject(object))
+	if _, disp, _ := classifyReconcileError(err, ""); disp != dispositionRetry {
+		return r.finishError(ctx, object, "Invalid", err)
+	}
 	reason := "CloudflareError"
 	if flarecloudflare.IsNotFound(err) {
 		reason = "RemoteMissing"
@@ -435,9 +462,9 @@ func (r *DevicePostureIntegrationReconciler) finishRemoteError(ctx context.Conte
 	baseObject := object.DeepCopy()
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(), conditions...)
-	if !reflect.DeepEqual(baseObject.Status, object.Status) {
+	if !equality.Semantic.DeepEqual(baseObject.Status, object.Status) {
 		if patchErr := r.Status().Patch(ctx, object, client.MergeFrom(baseObject)); patchErr != nil {
-			return ctrl.Result{}, patchErr
+			return ctrl.Result{}, errors.Join(err, patchErr)
 		}
 	}
 	return ctrl.Result{}, err

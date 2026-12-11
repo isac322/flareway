@@ -18,8 +18,8 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -210,8 +210,8 @@ func TestServiceTokenGrantDenialReportsRefNotPermitted(t *testing.T) {
 		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return api, nil },
 		Now:                 func() time.Time { return clock },
 	}
-	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(token)}); err == nil {
-		t.Fatal("reconcile in an ungranted namespace unexpectedly succeeded")
+	if res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(token)}); err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("reconcile result = %+v, err = %v; want Result{} nil on terminal RefNotPermitted", res, err)
 	}
 	if api.creates != 0 {
 		t.Fatalf("a remote service token was issued despite the grant denial: creates=%d", api.creates)
@@ -273,8 +273,8 @@ func TestServiceTokenMissingAccountReportsPending(t *testing.T) {
 		NewCloudflareClient: func(string, string) (flarecloudflare.AccessAPI, error) { return &denialRecordingAccessAPI{}, nil },
 		Now:                 func() time.Time { return clock },
 	}
-	if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(token)}); err == nil {
-		t.Fatal("reconcile with a missing CloudflareAccount unexpectedly succeeded")
+	if res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(token)}); err != nil || res.RequeueAfter != 0 {
+		t.Fatalf("reconcile result = %+v, err = %v; want Result{} nil on watch-wait missing CloudflareAccount", res, err)
 	}
 
 	var pending v1alpha1.ServiceToken
@@ -525,8 +525,8 @@ func TestRecordedZoneCleanupAuthorizationPrecedence(t *testing.T) {
 				},
 				Now: func() time.Time { return clock },
 			}
-			if _, err := stReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&tok)}); err == nil {
-				t.Fatal("expected ServiceToken delete to fail closed")
+			if res, err := stReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&tok)}); err != nil || res.RequeueAfter != 0 {
+				t.Fatalf("expected non-backoff fail-closed ServiceToken delete, got res=%+v err=%v", res, err)
 			}
 
 			saAPI := &zonedStandaloneCloudflare{}
@@ -539,8 +539,8 @@ func TestRecordedZoneCleanupAuthorizationPrecedence(t *testing.T) {
 				},
 				Now: func() time.Time { return clock },
 			}
-			if _, err := saReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&app)}); err == nil {
-				t.Fatal("expected AccessStandaloneApplication delete to fail closed")
+			if res, err := saReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&app)}); err != nil || res.RequeueAfter != 0 {
+				t.Fatalf("expected non-backoff fail-closed AccessStandaloneApplication delete, got res=%+v err=%v", res, err)
 			}
 
 			if kube.secretReads != 0 {
@@ -660,12 +660,15 @@ func TestRecordedZoneCleanupAuthorizationPrecedence(t *testing.T) {
 			},
 			Now: func() time.Time { return clock },
 		}
-		if _, err := saReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&app)}); err == nil || clientCalls != 0 {
-			t.Fatalf("expected fail-closed error with 0 client calls, err=%v clientCalls=%d", err, clientCalls)
+		if res, err := saReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&app)}); err != nil || res.RequeueAfter != 0 || clientCalls != 0 {
+			t.Fatalf("expected non-backoff fail-closed delete with 0 client calls, res=%+v err=%v clientCalls=%d", res, err, clientCalls)
 		}
 		var retained v1alpha1.AccessStandaloneApplication
 		if err := kube.Get(ctx, client.ObjectKeyFromObject(&app), &retained); err != nil || !controllerutil.ContainsFinalizer(&retained, v1alpha1.AccessStandaloneApplicationFinalizer) {
 			t.Fatalf("expected finalizer retained, err=%v", err)
+		}
+		if blocked := meta.FindStatusCondition(retained.Status.Conditions, "CleanupBlocked"); blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "InvalidAccountRef" {
+			t.Fatalf("CleanupBlocked = %#v, want True/InvalidAccountRef", blocked)
 		}
 	})
 
@@ -786,7 +789,7 @@ func TestRecordedZoneCleanupAuthorizationPrecedence(t *testing.T) {
 				},
 				Now: func() time.Time { return clock },
 			}
-			_, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(grp)})
+			res, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(grp)})
 			if tc.wantDeleted {
 				if err != nil {
 					t.Fatalf("expected AccessGroup delete to succeed, got %v", err)
@@ -799,14 +802,8 @@ func TestRecordedZoneCleanupAuthorizationPrecedence(t *testing.T) {
 				}
 				return
 			}
-			if err == nil {
-				t.Fatal("expected AccessGroup delete to fail closed")
-			}
-			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-				t.Fatalf("err = %v, want %v", err, tc.wantErr)
-			}
-			if tc.wantReason != "" && privateErrorReason(err) != tc.wantReason {
-				t.Fatalf("reason = %q, want %q", privateErrorReason(err), tc.wantReason)
+			if err != nil || res.RequeueAfter != 0 {
+				t.Fatalf("expected non-backoff fail-closed AccessGroup delete, got res=%+v err=%v", res, err)
 			}
 			if kube.secretReads != 0 {
 				t.Fatalf("expected 0 API-token Secret reads, got %d", kube.secretReads)
@@ -924,8 +921,8 @@ func TestRecordedZoneCleanupAuthorizationPrecedence(t *testing.T) {
 			},
 			Now: func() time.Time { return clock },
 		}
-		if _, err := stReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tok)}); !errors.Is(err, errRecordedAccountMismatch) {
-			t.Fatalf("ServiceToken err = %v, want errRecordedAccountMismatch", err)
+		if res, err := stReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tok)}); err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("ServiceToken res=%+v err=%v, want Result{} nil", res, err)
 		}
 
 		grpReconciler := &AccessGroupReconciler{
@@ -936,8 +933,8 @@ func TestRecordedZoneCleanupAuthorizationPrecedence(t *testing.T) {
 			},
 			Now: func() time.Time { return clock },
 		}
-		if _, err := grpReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(grp)}); !errors.Is(err, errRecordedAccountMismatch) {
-			t.Fatalf("AccessGroup err = %v, want errRecordedAccountMismatch", err)
+		if res, err := grpReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(grp)}); err != nil || res.RequeueAfter != 0 {
+			t.Fatalf("AccessGroup res=%+v err=%v, want Result{} nil", res, err)
 		}
 
 		if kube.secretReads != 0 {
@@ -951,12 +948,15 @@ func TestRecordedZoneCleanupAuthorizationPrecedence(t *testing.T) {
 			t.Fatalf("expected ServiceToken finalizer retained, err=%v", err)
 		}
 		blocked := meta.FindStatusCondition(retainedTok.Status.Conditions, "CleanupBlocked")
-		if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" {
-			t.Fatalf("ServiceToken CleanupBlocked = %#v, want True/Conflict", blocked)
+		if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != "Conflict" || !strings.Contains(blocked.Message, errRecordedAccountMismatch.Error()) {
+			t.Fatalf("ServiceToken CleanupBlocked = %#v, want True/Conflict matching errRecordedAccountMismatch", blocked)
 		}
 		var retainedGrp v1alpha1.AccessGroup
 		if err := kube.Get(ctx, client.ObjectKeyFromObject(grp), &retainedGrp); err != nil || !controllerutil.ContainsFinalizer(&retainedGrp, v1alpha1.AccessGroupFinalizer) {
 			t.Fatalf("expected AccessGroup finalizer retained, err=%v", err)
+		}
+		if grpBlocked := meta.FindStatusCondition(retainedGrp.Status.Conditions, "CleanupBlocked"); grpBlocked == nil || grpBlocked.Status != metav1.ConditionTrue || grpBlocked.Reason != "Conflict" || !strings.Contains(grpBlocked.Message, errRecordedAccountMismatch.Error()) {
+			t.Fatalf("AccessGroup CleanupBlocked = %#v, want True/Conflict matching errRecordedAccountMismatch", grpBlocked)
 		}
 	})
 }

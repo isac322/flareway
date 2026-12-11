@@ -25,6 +25,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -91,22 +92,19 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	recordedScope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
 	api, account, err := accessClientForAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, authz.Request{Zone: object.Spec.Zone, PlatformObject: true}, r.NewCloudflareClient)
 	if err != nil {
-		_ = r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, privateErrorReason(err), err.Error())
-		if _, waiting := cloudflareAccountNotReady(err); waiting {
-			return ctrl.Result{}, nil
-		}
-		return ctrl.Result{}, err
+		return r.finishError(ctx, object, recordedScope, privateErrorReason(err), err)
 	}
 	scope, err := accessGroupScope(object.Spec.Zone, account.Status.Verified.Zones)
 	if err != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "Invalid", err.Error())
+		return r.finishError(ctx, object, recordedScope, "Invalid", newTerminalError("Invalid", "%v", err))
 	}
 	var pendingRuleErr error
 	captureRuleErr := func(ruleErr error) error {
 		if ruleErr == nil {
 			return nil
 		}
-		if accessReferenceErrorReason(ruleErr) == "Pending" {
+		var pending accessReferencePendingError
+		if errors.As(ruleErr, &pending) {
 			if pendingRuleErr == nil {
 				pendingRuleErr = ruleErr
 			}
@@ -116,21 +114,18 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 	}
 	include, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Include)
 	if hardErr := captureRuleErr(err); hardErr != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+		return r.finishError(ctx, object, recordedScope, accessReferenceErrorReason(hardErr), hardErr)
 	}
 	require, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Require)
 	if hardErr := captureRuleErr(err); hardErr != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+		return r.finishError(ctx, object, recordedScope, accessReferenceErrorReason(hardErr), hardErr)
 	}
 	exclude, err := resolveAccessRules(ctx, r.Client, object.Namespace, account, api, object.Spec.Exclude)
 	if hardErr := captureRuleErr(err); hardErr != nil {
-		return ctrl.Result{}, r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, accessReferenceErrorReason(hardErr), hardErr.Error())
+		return r.finishError(ctx, object, recordedScope, accessReferenceErrorReason(hardErr), hardErr)
 	}
 	if pendingRuleErr != nil {
-		if patchErr := r.patchStatus(ctx, object, "", recordedScope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, "Pending", pendingRuleErr.Error()); patchErr != nil {
-			return ctrl.Result{}, patchErr
-		}
-		return ctrl.Result{RequeueAfter: accessApplicationRequeue}, nil
+		return r.finishError(ctx, object, recordedScope, "Pending", pendingRuleErr)
 	}
 
 	name := object.Spec.Name
@@ -138,7 +133,7 @@ func (r *AccessGroupReconciler) Reconcile(ctx context.Context, request ctrl.Requ
 		name, err = accessRemoteName(ctx, r.Client, object.Namespace, object.Spec.Name)
 		if err != nil {
 			forgetGate(r.Invalidator, "AccessGroup", request.NamespacedName)
-			return ctrl.Result{}, err
+			return r.finishError(ctx, object, recordedScope, "Pending", err)
 		}
 		var peers v1alpha1.AccessGroupList
 		if err := r.List(ctx, &peers, client.InNamespace(object.Namespace)); err != nil {
@@ -470,7 +465,7 @@ func (r *AccessGroupReconciler) reconcileDelete(ctx context.Context, object *v1a
 		}
 		if len(references) > 0 {
 			message := "Access group is still referenced by " + strings.Join(references, ", ")
-			if patchErr := r.patchCleanupBlocked(ctx, object, message); patchErr != nil {
+			if patchErr := r.patchCleanupBlocked(ctx, object, "Referenced", message); patchErr != nil {
 				return ctrl.Result{}, patchErr
 			}
 			return ctrl.Result{RequeueAfter: accessGroupDeleteRequeue}, nil
@@ -478,19 +473,32 @@ func (r *AccessGroupReconciler) reconcileDelete(ctx context.Context, object *v1a
 		recordedAccountID := object.Status.AppliedAccountID
 		api, account, err := accessClientForRecordedZoneAccount(ctx, r.Client, object.Namespace, object.Spec.AccountRef.Name, object.Status.ZoneID, recordedAccountID, authz.Request{PlatformObject: true}, r.NewCloudflareClient)
 		if err != nil {
-			return ctrl.Result{}, err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 		scope := flarecloudflare.AccessScope{ZoneID: object.Status.ZoneID}
 		if object.Status.ZoneID == "" && recordedAccountID == "" && object.Spec.Zone != "" {
 			remote, getErr := api.GetAccessGroup(ctx, scope, object.Status.GroupID)
 			if getErr != nil {
-				return ctrl.Result{}, ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
+				err = ignoreRecordedScopeDeleteNotFound(getErr, object.Status.ZoneID, recordedAccountID, object.Spec.Zone)
+				if err == nil {
+					err = errAmbiguousAccountScoped404
+				}
+				return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 			if remote.ID != object.Status.GroupID {
-				return ctrl.Result{}, fmt.Errorf("%w: remote Access group ID %q does not match status.groupId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.GroupID)
+				mismatchErr := fmt.Errorf("%w: remote Access group ID %q does not match status.groupId %q", errAmbiguousAccountScoped404, remote.ID, object.Status.GroupID)
+				return finishCleanupError(mismatchErr, "Conflict", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 			if account.Spec.AccountID == "" {
-				return ctrl.Result{}, errors.New("selected CloudflareAccount spec.accountId is empty")
+				return finishCleanupError(newTerminalError("Invalid", "selected CloudflareAccount spec.accountId is empty"), "Invalid", func(reason, message string) error {
+					return r.patchCleanupBlocked(ctx, object, reason, message)
+				})
 			}
 			statusBase := client.MergeFromWithOptions(object.DeepCopy(), client.MergeFromWithOptimisticLock{})
 			object.Status.AppliedAccountID = account.Spec.AccountID
@@ -500,7 +508,9 @@ func (r *AccessGroupReconciler) reconcileDelete(ctx context.Context, object *v1a
 			recordedAccountID = object.Status.AppliedAccountID
 		}
 		if err = ignoreRecordedScopeDeleteNotFound(api.DeleteAccessGroup(ctx, scope, object.Status.GroupID), object.Status.ZoneID, recordedAccountID, object.Spec.Zone); err != nil {
-			return ctrl.Result{}, err
+			return finishCleanupError(err, "RemoteError", func(reason, message string) error {
+				return r.patchCleanupBlocked(ctx, object, reason, message)
+			})
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
@@ -627,14 +637,47 @@ func accessGroupGraphReaches(deps map[types.NamespacedName][]types.NamespacedNam
 	return false
 }
 
-func (r *AccessGroupReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.AccessGroup, message string) error {
-	base := client.MergeFrom(object.DeepCopy())
-	object.Status.ObservedGeneration = object.Generation
-	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
-		accessCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, "Referenced", message),
-		accessCondition(object.Generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
-	)
-	return r.Status().Patch(ctx, object, base)
+func (r *AccessGroupReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.AccessGroup, reason, message string) error {
+	forgetGate(r.Invalidator, "AccessGroup", client.ObjectKeyFromObject(object))
+	generation := object.Generation
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		current := new(v1alpha1.AccessGroup)
+		if err := r.reader().Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+			return err
+		}
+		if current.Generation != generation {
+			return nil
+		}
+		before := current.DeepCopy()
+		base := client.MergeFrom(before)
+		current.Status.ObservedGeneration = generation
+		current.Status.Conditions = mergeAccessConditions(current.Status.Conditions, r.now(),
+			accessCondition(generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
+			accessCondition(generation, "Ready", metav1.ConditionFalse, "CleanupBlocked", message),
+		)
+		if equality.Semantic.DeepEqual(before.Status, current.Status) {
+			*object = *current
+			return nil
+		}
+		if err := r.Status().Patch(ctx, current, base); err != nil {
+			return err
+		}
+		*object = *current
+		return nil
+	})
+}
+
+func (r *AccessGroupReconciler) finishError(ctx context.Context, object *v1alpha1.AccessGroup, scope flarecloudflare.AccessScope, reason string, err error) (ctrl.Result, error) {
+	resolvedReason, disp, _ := classifyReconcileError(err, reason)
+	if disp == dispositionRetry && metaConditionTrue(object.Status.Conditions, "Accepted") && !flarecloudflare.IsNotFound(err) {
+		if patchErr := r.patchReadyError(ctx, object, resolvedReason, err.Error()); patchErr != nil {
+			return ctrl.Result{}, errors.Join(err, patchErr)
+		}
+		return ctrl.Result{}, err
+	}
+	return finishClassifiedError(err, reason, func(finalReason, message string) error {
+		return r.patchStatus(ctx, object, "", scope, flarecloudflare.AccessGroup{ID: object.Status.GroupID}, object.Status.OwnershipVerified, metav1.ConditionFalse, finalReason, message)
+	})
 }
 func accessGroupObservedState(remote flarecloudflare.AccessGroup) (*v1alpha1.AccessGroupObservedState, error) {
 	include, err := accessRulesObserved(remote.Include)
@@ -693,7 +736,8 @@ func (r *AccessGroupReconciler) patchStatus(ctx context.Context, object *v1alpha
 		if current.Generation != generation {
 			return nil
 		}
-		base := client.MergeFrom(current.DeepCopy())
+		before := current.DeepCopy()
+		base := client.MergeFrom(before)
 		if observed != nil {
 			current.Status.Observed = observed
 		}
@@ -712,6 +756,10 @@ func (r *AccessGroupReconciler) patchStatus(ctx context.Context, object *v1alpha
 		current.Status.AppliedAt = object.Status.AppliedAt
 		current.Status.ObservedGeneration = generation
 		current.Status.Conditions = mergeAccessConditions(current.Status.Conditions, r.now(), accessCondition(generation, "Accepted", status, reason, message), accessCondition(generation, "Ready", status, reason, message))
+		if equality.Semantic.DeepEqual(before.Status, current.Status) {
+			*object = *current
+			return nil
+		}
 		if err := r.Status().Patch(ctx, current, base); err != nil {
 			return err
 		}
@@ -764,9 +812,14 @@ func (r *AccessGroupReconciler) patchReadyError(ctx context.Context, object *v1a
 		if current.Generation != generation {
 			return nil
 		}
-		base := client.MergeFrom(current.DeepCopy())
+		before := current.DeepCopy()
+		base := client.MergeFrom(before)
 		current.Status.ObservedGeneration = generation
 		current.Status.Conditions = preserveAcceptedCondition(current.Status.Conditions, generation, "Accepted", "Ready", reason, message, nil, r.now())
+		if equality.Semantic.DeepEqual(before.Status, current.Status) {
+			*object = *current
+			return nil
+		}
 		if err := r.Status().Patch(ctx, current, base); err != nil {
 			return err
 		}

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -68,7 +69,7 @@ func (r *VirtualNetworkReconciler) Reconcile(ctx context.Context, request ctrl.R
 		return ctrl.Result{}, releaseGoneObject(r.Invalidator, "VirtualNetwork", request.NamespacedName, err)
 	}
 	if !object.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.reconcileDelete(ctx, object)
+		return r.reconcileDelete(ctx, object)
 	}
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.VirtualNetworkFinalizer) {
 		base := client.MergeFrom(object.DeepCopy())
@@ -326,84 +327,86 @@ func (r *VirtualNetworkReconciler) checkSingleWriter(ctx context.Context, accoun
 	return nil
 }
 
-func (r *VirtualNetworkReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.VirtualNetwork) error {
+func (r *VirtualNetworkReconciler) reconcileDelete(ctx context.Context, object *v1alpha1.VirtualNetwork) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(object, v1alpha1.VirtualNetworkFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
+	}
+	failDelete := func(err error, defaultReason string) (ctrl.Result, error) {
+		return finishCleanupError(err, defaultReason, func(reason, message string) error {
+			return r.patchCleanupBlocked(ctx, object, reason, message)
+		})
 	}
 	if blockedBy, err := r.networkRouteReferences(ctx, object); err != nil {
-		return err
+		return failDelete(err, "RemoteError")
 	} else if blockedBy != "" {
-		message := fmt.Sprintf("the VirtualNetwork deletion is blocked by NetworkRoute %s", blockedBy)
-		if err := r.patchCleanupBlocked(ctx, object, message); err != nil {
-			return err
-		}
-		return fmt.Errorf("%s", message)
+		return failDelete(newTerminalError("Referenced", "the VirtualNetwork deletion is blocked by NetworkRoute %s", blockedBy), "Referenced")
 	}
 	if effectivePrivateManagementPolicy(object.Spec.ManagementPolicy) != v1alpha1.ManagementPolicyObserveOnly &&
 		effectivePrivateDeletionPolicy(object.Spec.DeletionPolicy) == v1alpha1.DeletionPolicyDelete &&
 		object.Status.VirtualNetworkID != "" && object.Status.OwnershipVerified {
 		account, err := loadPrivateAccount(ctx, r.Client, object.Spec.AccountRef.Name)
 		if err != nil {
-			return err
+			return failDelete(err, "CredentialsUnavailable")
 		}
 		if err = checkDeleteAccountMatch("VirtualNetwork", object.Status.AppliedAccountID, account.Spec.AccountID); err != nil {
-			return err
+			return failDelete(err, "AccountMismatch")
 		}
 		ownerComment, err := privateOwnerComment(ctx, r.Client, object, object.Spec.Comment)
 		if err != nil {
-			return err
+			return failDelete(err, "RemoteError")
 		}
 		api, err := privateNetworkClient(ctx, r.Client, account, r.NewCloudflareClient)
 		if err != nil {
-			return err
+			return failDelete(err, "CredentialsUnavailable")
 		}
 		remote, err := api.GetVirtualNetwork(ctx, object.Status.VirtualNetworkID)
 		if err != nil {
 			if !flarecloudflare.IsNotFound(err) {
-				return err
+				return failDelete(err, "RemoteError")
 			}
 		} else if !remote.Deleted {
 			if remote.IsDefault != object.Status.IsDefault {
-				return privateInvalid("Conflict", "refusing to delete virtual network %q after its default flag changed", remote.ID)
+				return failDelete(newPollWaitError("Conflict", privateNetworkRequeue, nil, "refusing to delete virtual network %q after its default flag changed", remote.ID), "Conflict")
 			}
 			if !privateCommentOwnedBy(remote.Comment, ownerComment) {
-				return privateInvalid("Conflict", "refusing to delete virtual network %q without this object's ownership comment", remote.ID)
+				return failDelete(newPollWaitError("Conflict", privateNetworkRequeue, nil, "refusing to delete virtual network %q without this object's ownership comment", remote.ID), "Conflict")
 			}
 			if object.Status.Name != "" && remote.Name != object.Status.Name {
-				return privateInvalid("Conflict", "refusing to delete virtual network %q after its name changed from %q to %q", remote.ID, object.Status.Name, remote.Name)
+				return failDelete(newPollWaitError("Conflict", privateNetworkRequeue, nil, "refusing to delete virtual network %q after its name changed from %q to %q", remote.ID, object.Status.Name, remote.Name), "Conflict")
 			}
 			if err = ignoreRemoteNotFound(api.DeleteVirtualNetwork(ctx, object.Status.VirtualNetworkID)); err != nil {
-				return err
+				if flarecloudflare.IsConflict(err) {
+					return failDelete(newPollWaitError("Conflict", privateNetworkRequeue, err, "%s", err.Error()), "Conflict")
+				}
+				return failDelete(err, "RemoteError")
 			}
 		}
 	}
 	base := client.MergeFrom(object.DeepCopy())
 	controllerutil.RemoveFinalizer(object, v1alpha1.VirtualNetworkFinalizer)
-	return r.Patch(ctx, object, base)
+	if err := r.Patch(ctx, object, base); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
 }
 
-func (r *VirtualNetworkReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.VirtualNetwork, message string) error {
-	base := client.MergeFrom(object.DeepCopy())
+func (r *VirtualNetworkReconciler) patchCleanupBlocked(ctx context.Context, object *v1alpha1.VirtualNetwork, reason, message string) error {
+	before := object.DeepCopy()
 	object.Status.ObservedGeneration = object.Generation
 	object.Status.Conditions = mergeAccessConditions(object.Status.Conditions, r.now(),
-		privateCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, "Referenced", message),
+		privateCondition(object.Generation, "CleanupBlocked", metav1.ConditionTrue, reason, message),
 		privateCondition(object.Generation, v1alpha1.PrivateNetworkConditionReady, metav1.ConditionFalse, "CleanupBlocked", message),
 	)
-	return r.Status().Patch(ctx, object, base)
+	if equality.Semantic.DeepEqual(before.Status, object.Status) {
+		return nil
+	}
+	return r.Status().Patch(ctx, object, client.MergeFrom(before))
 }
 
 func (r *VirtualNetworkReconciler) finishError(ctx context.Context, object *v1alpha1.VirtualNetwork, err error) (ctrl.Result, error) {
-	patchErr := r.patchStatus(ctx, object, "", virtualNetworkFromStatus(object), object.Status.OwnershipVerified, metav1.ConditionFalse, privateErrorReason(err), privateErrorMessage(err))
-	if patchErr != nil {
-		return ctrl.Result{}, patchErr
-	}
-	if privateIsValidationError(err) {
-		if privateErrorReason(err) == "Pending" {
-			return ctrl.Result{RequeueAfter: privateNetworkRequeue}, nil
-		}
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{}, err
+	return finishClassifiedError(err, "Pending", func(reason, message string) error {
+		return r.patchStatus(ctx, object, "", virtualNetworkFromStatus(object), object.Status.OwnershipVerified, metav1.ConditionFalse, reason, message)
+	})
 }
 
 func (r *VirtualNetworkReconciler) finishRemoteError(ctx context.Context, object *v1alpha1.VirtualNetwork, err error) (ctrl.Result, error) {

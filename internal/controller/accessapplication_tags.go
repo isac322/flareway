@@ -96,14 +96,14 @@ func desiredAccessTags(names []string) ([]string, error) {
 	slices.Sort(names)
 	names = slices.Compact(names)
 	if len(names) > flarecloudflare.AccessApplicationTagLimit {
-		return nil, fmt.Errorf("access application has %d tags; Cloudflare permits at most %d", len(names), flarecloudflare.AccessApplicationTagLimit)
+		return nil, accessValidationError{reason: "Invalid", message: fmt.Sprintf("access application has %d tags; Cloudflare permits at most %d", len(names), flarecloudflare.AccessApplicationTagLimit)}
 	}
 	for _, name := range names {
 		if name == "" {
-			return nil, errors.New("access tag name is required")
+			return nil, accessValidationError{reason: "Invalid", message: "access tag name is required"}
 		}
 		if len(name) > accessTagNameMaxLength {
-			return nil, fmt.Errorf("access tag name %q exceeds Cloudflare's %d-character limit", name, accessTagNameMaxLength)
+			return nil, accessValidationError{reason: "Invalid", message: fmt.Sprintf("access tag name %q exceeds Cloudflare's %d-character limit", name, accessTagNameMaxLength)}
 		}
 		for index := range len(name) {
 			value := name[index]
@@ -113,7 +113,7 @@ func desiredAccessTags(names []string) ([]string, error) {
 				value == '_' || value == '-' {
 				continue
 			}
-			return nil, fmt.Errorf("access tag name %q contains unsupported character %q", name, value)
+			return nil, accessValidationError{reason: "Invalid", message: fmt.Sprintf("access tag name %q contains unsupported character %q", name, value)}
 		}
 	}
 	return names, nil
@@ -224,7 +224,7 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 				page, err := remote.GetAccessCustomPage(ctx, reference.id)
 				if err != nil {
 					if isRemoteNotFound(err) {
-						return accessValidationError{reason: "TargetNotFound", message: fmt.Sprintf("%s could not be resolved: %v", reference.missing, err)}
+						return newPollWaitFault(faults.ClassInvalid, "TargetNotFound", externalRefNotFoundRequeue, err, "%s could not be resolved: %v", reference.missing, err)
 					}
 					return fmt.Errorf("resolve %s: %w", reference.missing, err)
 				}
@@ -253,7 +253,7 @@ func (r *AccessApplicationReconciler) resolveCustomPages(ctx context.Context, ap
 func authorizeCustomPageReferences(ctx context.Context, kube client.Client, namespaceName string, account *v1alpha1.CloudflareAccount, request authz.Request) error {
 	var namespace corev1.Namespace
 	if err := kube.Get(ctx, types.NamespacedName{Name: namespaceName}, &namespace); err != nil {
-		return fmt.Errorf("get AccessApplication namespace %q: %w", namespaceName, err)
+		return classifyKubeLookupError(err, authz.ReasonRefNotPermitted, fmt.Sprintf("get AccessApplication namespace %q", namespaceName))
 	}
 	decision := authz.Evaluate(account, &namespace, request)
 	if !decision.Allowed {
