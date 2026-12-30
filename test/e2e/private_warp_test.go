@@ -270,12 +270,18 @@ var _ = Describe("Private WARP hostname", Label("warp"), Ordered, func() {
 			Expect(reachable).To(BeFalse(), "an explicitly unregistered DNS path returned a Cloudflare synthetic address")
 		}
 
-		status, body, requestErr := privateHTTPSRequest(ctx, privateHostname, "/get")
-		Expect(requestErr).NotTo(HaveOccurred())
-		Expect(status).To(Equal(http.StatusOK), "private WARP request must reach the backend; body: %s", body)
+		expectEdgeConverged(ctx, "private-warp-https-ready", poll.EdgeCheck{
+			Name: "private WARP /get",
+			Want: poll.WantOK,
+			Probe: func(probeCtx context.Context) (int, http.Header, error) {
+				status, body, err := privateHTTPSRequest(probeCtx, privateHostname, "/get")
+				GinkgoWriter.Printf("edge convergence private WARP /get: HTTP %d body=%q error=%v\n", status, body, err)
+				return status, nil, err
+			},
+		})
 		writePrivateWARPResult(result)
 		GinkgoWriter.Printf("private WARP result: pass; DNS=%s\n", strings.Join(result.DNSAddresses, ","))
-	}, NodeTimeout(5*time.Minute))
+	}, NodeTimeout(8*time.Minute))
 })
 
 func privateTLSSecret(hostname string) (*corev1.Secret, error) {
