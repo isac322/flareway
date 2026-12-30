@@ -277,6 +277,24 @@ func (m *accessMachine) refreshDenyMarks() {
 	}
 }
 
+// observeAccountAbsent records that the account is gone. A terminating account
+// stays authorized until its last dependent is deleted, so it disappears
+// asynchronously, outside settleDenyEdge. Its absence is then the denial edge:
+// calls journaled earlier were authorized. A denial that already held keeps
+// its watermark.
+func (m *accessMachine) observeAccountAbsent() {
+	accessRising, tokenRising := !m.accessDenied(), !m.tokenDenied()
+	m.accountExists = false
+	m.accountDeleting = false
+	journal := len(m.world.h.stub.PublicJournal())
+	if accessRising {
+		m.denyMark = journal
+	}
+	if tokenRising {
+		m.tokenDenyMark = journal
+	}
+}
+
 // settleDenyEdge keeps revocation on the warm account/Secret watch paths,
 // waits for existing dependents to report the denial or finish deletion, and
 // then opens the journal window used to verify the denied steady state.
@@ -466,8 +484,7 @@ func (m *accessMachine) MutateAccountGrants(rt *rapid.T) {
 	ctx := context.Background()
 	var liveAccount v1alpha1.CloudflareAccount
 	if err := m.world.h.apiReader.Get(ctx, types.NamespacedName{Name: m.account}, &liveAccount); apierrors.IsNotFound(err) {
-		m.accountExists = false
-		m.accountDeleting = false
+		m.observeAccountAbsent()
 		rt.Skip("account no longer exists")
 	} else if err != nil {
 		rt.Fatalf("get CloudflareAccount before grant mutation: %v", err)
@@ -942,8 +959,7 @@ func (m *accessMachine) syncModel(rt *rapid.T, ctx context.Context) {
 			w.rec.RecordCondition("CloudflareAccount", condition.Type, string(condition.Status), condition.Reason)
 		}
 	} else if apierrors.IsNotFound(err) {
-		m.accountExists = false
-		m.accountDeleting = false
+		m.observeAccountAbsent()
 	} else {
 		rt.Fatalf("get CloudflareAccount: %v", err)
 	}

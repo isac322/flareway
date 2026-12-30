@@ -57,7 +57,9 @@ count, total bytes), not Secret values.
 Access (`Check` in `access_state_machine_test.go`):
 
 - No new Access provisioning (POST/PUT/PATCH) after the denial watermark.
-  GET/DELETE may finish cleanup that already passed the grant gate.
+  GET/DELETE may finish cleanup that already passed the grant gate. A
+  terminating account stays authorized until its last dependent is gone; the
+  watermark is then the moment the account is observed absent.
 - An application is not `Programmed` under policy uncertainty or a latched
   revocation; this family does not publish AUD Secrets.
 - ServiceToken one-time credentials are captured before Ready.
@@ -84,7 +86,9 @@ Network (`Check` in `network_state_machine_test.go`):
 - Applied status converges for managed objects that still have a granted
   account.
 - `RemoteDrift` only targets managed objects whose account still exists and
-  is granted.
+  is granted. It skips a route whose VirtualNetwork is terminating or faulted:
+  the controller does not resolve that reference, so it does not repair the
+  route.
 
 These checks apply the Flareway invariants; they do not redefine them.
 

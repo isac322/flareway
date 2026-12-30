@@ -19,12 +19,65 @@ limitations under the License.
 package exploratory
 
 import (
+	"net/http"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	v1alpha1 "github.com/isac322/flareway/api/v1alpha1"
+	"github.com/isac322/flareway/test/cfstub"
 )
+
+// TestAccountLossDenyMarks pins the Access G1 window when a terminating account
+// disappears: calls made while it was authorized are outside the window, and an
+// earlier denial keeps the window it opened.
+func TestAccountLossDenyMarks(t *testing.T) {
+	stub := cfstub.New(t)
+	request := func() {
+		t.Helper()
+		response, err := http.Post(
+			stub.URL+"/accounts/"+accessAccountID+"/access/service_tokens",
+			"application/json", strings.NewReader(`{"name":"token"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := response.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	machine := func(platformOK bool) *accessMachine {
+		return &accessMachine{
+			world:         &accessWorld{h: &explorationHarness{stub: stub}},
+			accountExists: true, accountDeleting: true,
+			granted: true, credSecret: true, platformOK: platformOK,
+		}
+	}
+	authorized, platformDenied := machine(true), machine(false)
+	request()
+	authorized.observeAccountAbsent()
+	platformDenied.observeAccountAbsent()
+
+	journal := len(stub.PublicJournal())
+	if journal == 0 {
+		t.Fatal("the stub journaled no call")
+	}
+	if authorized.denyMark != journal || authorized.tokenDenyMark != journal {
+		t.Fatalf("authorized calls are inside the denial window: marks %d/%d, journal %d",
+			authorized.denyMark, authorized.tokenDenyMark, journal)
+	}
+	if platformDenied.tokenDenyMark != 0 {
+		t.Fatalf("account loss moved an open token denial window to %d", platformDenied.tokenDenyMark)
+	}
+
+	// A repeated observation must not hide calls made after the loss.
+	request()
+	authorized.observeAccountAbsent()
+	if authorized.denyMark != journal || authorized.tokenDenyMark != journal {
+		t.Fatalf("a repeated observation moved the denial window to %d/%d, want %d",
+			authorized.denyMark, authorized.tokenDenyMark, journal)
+	}
+}
 
 // TestAccountLossOracle pins the account-loss oracle against the tunnel
 // status contract. A live tunnel reports account loss as Accepted=False. A
