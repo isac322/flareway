@@ -155,26 +155,13 @@ var _ = Describe("Access revocation tombstone port", Label("access-revocation"),
 		waitForAccessReady(readyCtx, gateway, tunnel, previewApplication, revocationPreviewHostname)
 		GinkgoWriter.Printf("Access data planes before revocation:\n%s", accessDataPlanePorts(previewApplication, webApplication))
 
-		for _, host := range []string{revocationWebHostname, revocationPreviewHostname} {
-			var status int
-			var body string
-			var requestErr error
-			_, err := poll.Until(readyCtx, 2*time.Second, func(checkCtx context.Context) (bool, error) {
-				status, _, body, requestErr = edgeRequestTo(checkCtx, host, "/get", serviceTokenHeader)
-				return requestErr == nil && status == http.StatusOK, nil
-			})
-			if err != nil {
-				GinkgoWriter.Printf("Dataplane diagnostics:\n%s\n", dataplaneDiagnostics())
-			}
-			Expect(err).NotTo(HaveOccurred(),
-				"service token must reach the origin through %s: status=%d body=%q error=%v",
-				host, status, body, requestErr)
-
-			status, headers, body, err := edgeRequestTo(readyCtx, host, "/get", nil)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(status).To(Equal(http.StatusFound),
-				"unauthenticated request to %s must redirect to authentication: body: %s", host, body)
-			expectAccessChallenge(headers, "unauthenticated request to "+host)
+		for _, target := range []struct{ name, host string }{
+			{"web", revocationWebHostname}, {"preview", revocationPreviewHostname},
+		} {
+			expectEdgeConverged(readyCtx, "access-revocation-edge-ready-"+target.name,
+				challengedCheck(target.host, "/get"),
+				reachableCheck("service token", target.host, "/get", serviceTokenHeader),
+			)
 		}
 	}, NodeTimeout(10*time.Minute))
 

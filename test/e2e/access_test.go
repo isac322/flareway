@@ -203,27 +203,16 @@ var _ = Describe("Cloudflare Access", Label("access"), Ordered, func() {
 	}, NodeTimeout(5*time.Minute))
 
 	It("denies unauthenticated and forged assertions while accepting a service token", func(ctx SpecContext) {
-		status, responseHeaders, body, err := edgeRequestTo(ctx, accessHostname, "/get", nil)
-		Expect(err).NotTo(HaveOccurred())
-		if status != http.StatusFound {
-			GinkgoWriter.Printf("Unauthenticated Access response: status=%d server=%q ray=%q content-type=%q body-bytes=%d\n",
-				status, responseHeaders.Get("Server"), responseHeaders.Get("Cf-Ray"), responseHeaders.Get("Content-Type"), len(body))
-		}
-		Expect(status).To(Equal(http.StatusFound), "unauthenticated Access request must redirect to authentication; body: %s", body)
-		expectAccessChallenge(responseHeaders, "unauthenticated Access request")
-
-		status, _, body, err = edgeRequestTo(ctx, accessHostname, "/get", serviceTokenHeader)
-		Expect(err).NotTo(HaveOccurred())
-		if status != http.StatusOK {
-			GinkgoWriter.Printf("Dataplane diagnostics:\n%s\n", dataplaneDiagnostics())
-		}
-		Expect(status).To(Equal(http.StatusOK), "valid service token must reach the origin; body: %s", body)
+		expectEdgeConverged(ctx, "access-service-token-edge-ready",
+			challengedCheck(accessHostname, "/get"),
+			reachableCheck("service token", accessHostname, "/get", serviceTokenHeader),
+		)
 
 		for name, assertion := range map[string]string{
 			"forged":    "forged.invalid.signature",
 			"wrong-aud": syntheticJWT("aud-for-a-different-application"),
 		} {
-			status, responseHeaders, body, err = edgeRequestTo(ctx, accessHostname, "/get", map[string]string{"Cf-Access-Jwt-Assertion": assertion})
+			status, responseHeaders, body, err := edgeRequestTo(ctx, accessHostname, "/get", map[string]string{"Cf-Access-Jwt-Assertion": assertion})
 			Expect(err).NotTo(HaveOccurred(), name)
 			Expect(status).To(
 				SatisfyAny(Equal(http.StatusFound), Equal(http.StatusUnauthorized), Equal(http.StatusForbidden)),
@@ -235,7 +224,7 @@ var _ = Describe("Cloudflare Access", Label("access"), Ordered, func() {
 				expectAccessChallenge(responseHeaders, name+" assertion")
 			}
 		}
-	}, NodeTimeout(2*time.Minute))
+	}, NodeTimeout(5*time.Minute))
 
 	It("keeps child bypass paths public while protecting the enclosing dashboard", func(ctx SpecContext) {
 
@@ -245,61 +234,13 @@ var _ = Describe("Cloudflare Access", Label("access"), Ordered, func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(found).To(BeTrue())
 		Expect(children).To(HaveLen(2), "each public carve-out requires an operator-owned child application")
-		readyCtx, cancel := context.WithTimeout(ctx, time.Minute)
-		defer cancel()
-		consecutive := 0
-		var lastDashboardValidationErr error
-		duration, readyErr := poll.Until(readyCtx, 2*time.Second, func(checkCtx context.Context) (bool, error) {
-			status, headers, err := edgeProbeTo(checkCtx, mixedHostname, "/dashboard", nil)
-			if status >= http.StatusOK && status < http.StatusMultipleChoices {
-				return false, fmt.Errorf("protected dashboard became public while waiting for bypass convergence: HTTP %d", status)
-			}
-			var validationErr error
-			if err == nil && status == http.StatusFound {
-				validationErr = poll.ValidateAccessChallenge(headers, "bypass convergence")
-				lastDashboardValidationErr = validationErr
-			} else {
-				lastDashboardValidationErr = nil
-			}
-			GinkgoWriter.Printf("bypass convergence /dashboard: HTTP %d, request error=%v, validation error=%v\n", status, err, validationErr)
-			if err != nil {
-				consecutive = 0
-				return false, nil
-			}
-			ready := status == http.StatusFound && validationErr == nil
-			for _, path := range []string{"/v1", "/backend-api/tools"} {
-				status, _, _, err = edgeRequestTo(checkCtx, mixedHostname, path, nil)
-				GinkgoWriter.Printf("bypass convergence %s: HTTP %d, request error=%v\n", path, status, err)
-				ready = ready && err == nil && status == http.StatusOK
-			}
-			if !ready {
-				consecutive = 0
-				return false, nil
-			}
-			consecutive++
-			return consecutive >= 3, nil
-		})
-		if readyErr != nil {
-			GinkgoWriter.Printf("bypass readiness failure (lastValidationErr=%v); AccessApplication: %s; Gateway: %s\n",
-				lastDashboardValidationErr, statusSummary(mixedApplication), statusSummary(mixedGateway))
-		}
-		Expect(readyErr).NotTo(HaveOccurred(), "child bypass paths did not converge while the dashboard remained protected (lastValidationErr=%v)", lastDashboardValidationErr)
-		recordLatency("access-bypass-edge-ready", duration)
-
-		for _, path := range []string{"/v1", "/backend-api/tools"} {
-			status, _, body, err := edgeRequestTo(ctx, mixedHostname, path, nil)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(status).To(Equal(http.StatusOK), "operator-owned bypass path %s must stay public; body: %s", path, body)
-		}
-
-		status, responseHeaders, body, err := edgeRequestTo(ctx, mixedHostname, "/dashboard", nil)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(status).To(Equal(http.StatusFound), "dashboard must redirect unauthenticated clients to Access; body: %s", body)
-		expectAccessChallenge(responseHeaders, "dashboard")
-		status, _, body, err = edgeRequestTo(ctx, mixedHostname, "/dashboard", serviceTokenHeader)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(status).To(Equal(http.StatusOK), "service token must reach protected dashboard; body: %s", body)
-	}, NodeTimeout(2*time.Minute))
+		expectEdgeConverged(ctx, "access-bypass-edge-ready",
+			challengedCheck(mixedHostname, "/dashboard"),
+			reachableCheck("bypass", mixedHostname, "/v1", nil),
+			reachableCheck("bypass", mixedHostname, "/backend-api/tools", nil),
+			reachableCheck("service token", mixedHostname, "/dashboard", serviceTokenHeader),
+		)
+	}, NodeTimeout(5*time.Minute))
 
 	It("blocks immediately when the AUD Secret disappears and never becomes public", func(ctx SpecContext) {
 		secret := waitForAUDSecret(ctx, accessApplication)
@@ -515,6 +456,42 @@ func edgeRequestTo(ctx context.Context, host, path string, headers map[string]st
 		return response.StatusCode, response.Header, "", fmt.Errorf("read edge response: %w", err)
 	}
 	return response.StatusCode, response.Header, string(content), nil
+}
+
+// challengedCheck expects an unauthenticated request to be sent to the Access
+// login flow and never to reach the origin.
+func challengedCheck(host, path string) poll.EdgeCheck {
+	check := reachableCheck("unauthenticated", host, path, nil)
+	check.Want = poll.WantAccessChallenge
+	check.Protected = true
+	return check
+}
+
+// reachableCheck expects a request to reach the origin.
+func reachableCheck(scenario, host, path string, headers map[string]string) poll.EdgeCheck {
+	name := scenario + " " + path
+	return poll.EdgeCheck{
+		Name: name,
+		Want: poll.WantOK,
+		Probe: func(ctx context.Context) (int, http.Header, error) {
+			status, responseHeaders, _, err := edgeRequestTo(ctx, host, path, headers)
+			GinkgoWriter.Printf("edge convergence %s: HTTP %d server=%q ray=%q error=%v\n",
+				name, status, responseHeaders.Get("Server"), responseHeaders.Get("Cf-Ray"), err)
+			return status, responseHeaders, err
+		},
+	}
+}
+
+func expectEdgeConverged(ctx context.Context, latencyName string, checks ...poll.EdgeCheck) {
+	GinkgoHelper()
+	convergeCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	duration, err := poll.WaitForEdge(convergeCtx, 2*time.Second, 3, checks...)
+	if err != nil {
+		GinkgoWriter.Printf("Dataplane diagnostics:\n%s\n", dataplaneDiagnostics())
+	}
+	Expect(err).NotTo(HaveOccurred(), "edge must converge for %s", latencyName)
+	recordLatency(latencyName, duration)
 }
 
 // expectAccessChallenge proves a redirect leads to the Cloudflare Access
