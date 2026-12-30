@@ -714,6 +714,19 @@ func (m *networkMachine) recordResidue(kind, name, accountID, remoteID string, o
 	}
 }
 
+// routeVNetDisrupted reports whether the route references a VirtualNetwork
+// that is deleted, terminating, or faulted. The controller does not resolve
+// such a reference, so it neither keeps the route Ready nor repairs its drift.
+func (m *networkMachine) routeVNetDisrupted(route *networkRoute) bool {
+	if route.vnetName == "" {
+		return false
+	}
+	if vnet, ok := m.vnets[route.vnetName]; ok && vnet.deleted {
+		return true
+	}
+	return m.faultOutstanding(route.account, "vnet")
+}
+
 // RemoteDrift rewrites one field of a managed remote object underneath the
 // controller, then touches the object so the next reconcile must repair it.
 // The ownership comment prefix is never touched: destroying it is a permanent
@@ -732,7 +745,8 @@ func (m *networkMachine) RemoteDrift(rt *rapid.T) {
 		if !ok || account.deleted || !account.granted {
 			continue
 		}
-		if route.deleted || route.policy != v1alpha1.ManagementPolicyManaged || m.faultOutstanding(route.account, "route") {
+		if route.deleted || route.policy != v1alpha1.ManagementPolicyManaged ||
+			m.faultOutstanding(route.account, "route") || m.routeVNetDisrupted(route) {
 			continue
 		}
 		object := new(v1alpha1.NetworkRoute)
@@ -1305,13 +1319,8 @@ func (m *networkMachine) checkPeerStability(rt *rapid.T) {
 		if m.drifted[object.Status.RouteID] || m.faultOutstanding(model.account, "route") {
 			continue
 		}
-		if model.vnetName != "" {
-			if vnet, ok := m.vnets[model.vnetName]; ok && vnet.deleted {
-				continue
-			}
-			if m.faultOutstanding(model.account, "vnet") {
-				continue
-			}
+		if m.routeVNetDisrupted(model) {
+			continue
 		}
 		if !meta.IsStatusConditionTrue(object.Status.Conditions, v1alpha1.PrivateNetworkConditionReady) {
 			rt.Fatalf("applied route %s lost Ready without a spec change, fault, or drift", name)
