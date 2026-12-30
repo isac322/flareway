@@ -38,6 +38,13 @@ diagnostics.
   `NodeTimeout`); never sleep and never poll unbounded.
 - Where propagation noise is expected (e.g. a path that must stay 404), require
   consecutive identical observations rather than a single sample.
+- A streak of matching responses is not proof of global convergence: edge
+  servers pick up new Access configuration independently, so the next request
+  may still land on a stale one. Never follow a readiness wait with a
+  single-shot assertion of a converged response (200 for a valid token or a
+  bypass path, 302 for an unauthenticated request). Assert it with
+  `poll.WaitForEdge`, which waits for convergence under a deadline and aborts
+  on any 2xx to a `Protected` request.
 - On poll failure, print diagnostics before asserting: `conditionSummary`,
   `statusSummary`, `dataplaneDiagnostics`, `audSecretDiagnostics` exist so a
   failure message carries the object's conditions and data-plane state.
