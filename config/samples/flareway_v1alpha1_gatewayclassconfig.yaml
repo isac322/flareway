@@ -6,12 +6,12 @@ spec:
   accountRef:
     name: example-account
   connector:
-    image: cloudflare/cloudflared:2026.10.2@sha256:0e56c13c7058fcef9c4f0e7d83372f82330548dbf8f8b366f3d8b506526d93b2
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
     replicas: 2
     protocol: Auto
     gracePeriod: 60s
   proxy:
-    image: envoyproxy/envoy:distroless-v1.40.0
+    image: envoyproxy/envoy:distroless-v1.40.2
     streamIdleTimeout: 1h
     concurrency: 1
   privateDNS:
